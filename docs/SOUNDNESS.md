@@ -458,6 +458,18 @@ that stores such a value in a column that can tell equal values apart, a text co
 in place from values whose `=` is identity, the same value is read through its spelling and still
 proved: `CAST(round(i, 1) AS TEXT)` over `i = j`.
 
+An integer is such a value in one respect: it has a width, and the IR does not keep it. `smallint`,
+`integer` and `bigint` are one INTEGER, `a = b` across two of them makes the two columns one value,
+and a cast from one to another is a cast between equal types, the identity to a prover. Nearly
+every function gives one result for one number whatever its width. A few read the width, or the type. `to_hex`, `to_bin` and
+`to_oct` print a negative number in two's complement at the width of its type, so `to_hex(-1)` is
+`ffffffff` for an `integer` and `ffffffffffffffff` for a `bigint`. `pg_typeof`, `pg_collation_for`,
+`pg_column_size`, `pg_column_compression` and `pg_column_toast_chunk_id` return the type, its
+collation, or how the value is stored. A call of one of these is refused (`lower::TYPE_READERS`),
+and here too wherever the two sides lower to one plan: over the merged column of `USING (a)`, an
+`integer` on one side of the join and a `bigint` on the other, `to_hex(a)` and `to_hex(t.a)` are one
+plan, and Postgres computes the first over a `bigint`.
+
 ### Shapes that look like something simpler
 
 A few constructs read like a simpler one and compute something else, and each is either lowered as

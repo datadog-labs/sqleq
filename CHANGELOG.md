@@ -31,6 +31,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`to_hex(a)` and `to_hex(b)` are no longer proved equal under `a = b`** for an `integer` and a
+  `bigint` column (#320). The IR has one type for every integer width, and PostgreSQL prints a
+  negative number at the width of its type: `ffffffff` and `ffffffffffffffff` for `-1`. A call of
+  a function that reads its argument's type is now refused: `to_hex`, `to_bin`, `to_oct`,
+  `pg_typeof`, `pg_collation_for`, `pg_column_size`, `pg_column_compression` and
+  `pg_column_toast_chunk_id`.
 - **A build from a checkout with cargo 1.100 or later finds the PostgreSQL it fetched.** Cargo
   1.100 changed where a build script's output goes, and the build script counted directories up
   from it: the PostgreSQL landed under `target/<profile>/build/`, where `sqleq-fuzz` and its tests
