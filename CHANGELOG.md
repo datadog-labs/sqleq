@@ -40,6 +40,11 @@ the command line, the IR or the library's API.
   an array of one) is a row too, where it was a value of a type the frontend does not know: a
   query that reads one is refused, and so is a cast to such a type and a call of a function that
   returns a row. A pair over a composite column passed every axis, the fuzz included.
+- **`sqleq-fuzz` compares a `char(n)` or `bit(n)` result whole** (#331). Where two results print
+  differently it reads each value back and compares under PostgreSQL's `=`, through a cast to the
+  column's type. A result's type comes with no length, and `character` and `bit` so named are
+  `character(1)` and `bit(1)` as a cast's target, so each value was compared by its first
+  character, or its first bit: two queries that differ after it got `no-counterexample`.
 - **A set-returning function is refused whichever one it is** (#322). The frontend's list of them
   had fourteen names, and every other was lowered as a scalar, one value for each row:
   `regexp_matches`, `string_to_table`, `json_each`, `json_object_keys`. The list is now every
