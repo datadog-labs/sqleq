@@ -632,6 +632,14 @@ what it is or refused:
   the same level of Postgres's grammar, so it is read wherever Postgres reads it. An alias spelled
   as any of the 39 with no `AS` before it is refused: the text is something the parser did not
   read.
+- **A regular-expression match binds as tightly as `||`.** Postgres gives `~`, `~*`, `!~` and `!~*`
+  the precedence of any other operator, above `LIKE` and the comparisons. The parser gives them the
+  comparisons', so it read `s ~ r || 'a'` as `s ~ (r || 'a')`, where Postgres reads the text
+  `(s ~ r) || 'a'`, and `p = s ~ r` as `(p = s) ~ r`. Each shape where the two groupings part is
+  refused (`normalize::fix_precedence`): a match whose right operand is, without parentheses, an
+  operator of that level or a `LIKE`, `BETWEEN` or `IN`, or whose left operand is a comparison, a
+  `LIKE` or a `BETWEEN`. Written with parentheses, either grouping is lowered. `==` is refused
+  too: Postgres has no such operator of its own, and the parser reads `=`.
 - **Integer division truncates.** Postgres rounds `-7 / 2` toward zero and gives `-7 % 2` the sign
   of the dividend; a prover's integer division is Euclidean. So `/` and `%` on integers are
   functions named after their operand types (`q_arith_div_integer_integer`), never the native
