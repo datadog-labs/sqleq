@@ -31,6 +31,11 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-fuzz` compares a `char(n)` or `bit(n)` result whole** (#331). Where two results print
+  differently it reads each value back and compares under PostgreSQL's `=`, through a cast to the
+  column's type. A result's type comes with no length, and `character` and `bit` so named are
+  `character(1)` and `bit(1)` as a cast's target, so each value was compared by its first
+  character, or its first bit: two queries that differ after it got `no-counterexample`.
 - **`SELECT q ISNULL FROM t` is no longer one plan with `SELECT q FROM t`** (#324). The parser read
   Postgres's postfix `ISNULL` after a select item as an alias. The frontend now reads it as the
   `IS NULL` it is, in a select list and everywhere else, so a pair that writes `x ISNULL` in a

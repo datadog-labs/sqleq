@@ -122,6 +122,49 @@ fn values_equal_under_equality_are_the_same_rows() {
 }
 
 #[test]
+fn a_char_or_bit_value_is_compared_whole() {
+    // A result column's type comes with no length, and `character` and `bit` so named are
+    // `character(1)` and `bit(1)` as the target of a cast. Each value was read back by its first
+    // character, or its first bit, so two columns that agree on that much were the same rows.
+    assert_kind!(
+        r#"SELECT ("a"::text || 'x')::bpchar FROM "t""#,
+        r#"SELECT "a"::text::bpchar FROM "t""#,
+        r#"create table "t" ("id" INTEGER PRIMARY KEY, "a" INTEGER NOT NULL)"#,
+        "NOT-EQUIVALENT"
+    );
+    // Over a `char(5)` column. The empty string is left out: there the two differ in their first
+    // character, which the comparison did read.
+    let ddl = r#"create table "t" ("id" INTEGER PRIMARY KEY, "a" INTEGER NOT NULL, "c" CHAR(5) NOT NULL)"#;
+    assert_kind!(
+        r#"SELECT "c" FROM "t" WHERE "c" <> ''"#,
+        r#"SELECT ("c" || 'x')::char(5) FROM "t" WHERE "c" <> ''"#,
+        ddl,
+        "NOT-EQUIVALENT"
+    );
+    // `~b # B'1000'` keeps the first bit of `b` and flips the other three.
+    assert_kind!(
+        r#"SELECT "a"::bit(4) FROM "t""#,
+        r#"SELECT ~("a"::bit(4)) # B'1000' FROM "t""#,
+        ddl,
+        "NOT-EQUIVALENT"
+    );
+    // An array of either is read back the same way.
+    assert_kind!(
+        r#"SELECT ARRAY["c"] FROM "t" WHERE "c" <> ''"#,
+        r#"SELECT ARRAY[("c" || 'x')::char(5)] FROM "t" WHERE "c" <> ''"#,
+        ddl,
+        "NOT-EQUIVALENT"
+    );
+    // The comparison is still `char(n)`'s own, which ignores trailing spaces.
+    assert_kind!(
+        r#"SELECT "c" FROM "t""#,
+        r#"SELECT ("c" || '  ')::bpchar FROM "t""#,
+        ddl,
+        "NO-COUNTEREXAMPLE"
+    );
+}
+
+#[test]
 fn a_value_with_no_equality_is_compared_by_its_text() {
     // `json` has no `=`, and `true` and `1` are two texts.
     assert_kind!(
