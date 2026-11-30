@@ -204,7 +204,9 @@ Where this encoding departs from the Java translator, deliberately:
   equates `CAST(a AS REAL) / b` with `a / b`. Here a cast is an uninterpreted function named by its
   source and target type, and so is every function the encoding does not interpret -- strict
   (null exactly when an argument is) where the frontend's naming guarantees it (`q_conv_*`,
-  `q_arith_*` over other types, `q_cast_*`, `QCASTn`, and the handful `sqleq-solver` lists), and
+  `q_arith_*` over other types, `q_cast_*`, `QCASTn`, and the handful `sqleq-solver` lists, each
+  over the operand types it is such a function for: `UPPER` and `LOWER` of a string, `TO_CHAR` of a
+  number, `SUBSTRING` with integer positions), and
   otherwise a function over the nullable sorts, which assumes nothing about null. `||`,
   `SUBSTRING`, `ABS` and `LIKE` against a literal pattern are interpreted only where the frontend
   typed them as cvc5 would; a call it types opaque is a function it does not know, and stays one
