@@ -400,6 +400,13 @@ pub fn scalar_class(name: &str) -> Option<Scalar> {
 /// chain (checked on Postgres 17). A prover reads `=` as an equivalence on every type, and would
 /// prove `a = b AND b = c` the same predicate as `a = b AND b = c AND a = c`. (`path`'s `=`, which
 /// compares the number of points, is an equivalence; `point` and `polygon` have no `=`.)
+///
+/// And a row value ([`RECORD`]) is here for its null tests, which are not a scalar's (#323). `r IS
+/// NULL` holds of a row where every field is NULL, and `r IS NOT NULL` where none is, so over a row
+/// with one NULL field both are false: neither is the negation of the other, and `count(r)`,
+/// `COALESCE(r, s)` and `r IS NOT DISTINCT FROM NULL` read the value as present all the same. A
+/// prover reads each of those as it does for a scalar. A plan that carries a row is refused where
+/// the two queries are one plan too ([`refuse_unfaithful`]).
 pub const UNFAITHFUL: &[(&str, &str)] = &[
     ("CITEXT", "citext compares case-insensitively"),
     ("BPCHAR", "char(n) compares ignoring trailing spaces"),
@@ -410,6 +417,34 @@ pub const UNFAITHFUL: &[(&str, &str)] = &[
     // A column under a collation the IR cannot carry (`crate::collation`), whose own refusal, with
     // its own message, runs first.
     (crate::collation::COLLATED, "its collation may compare different strings as equal"),
+    (RECORD, "a row is NULL where every field is and NOT NULL where none is"),
+];
+
+/// The type of a row value: a column of a composite type the DDL creates, or of a table's own row
+/// type, an array of one, a cast to one, and the result of a function that returns a row
+/// ([`RECORD_RESULTS`]). One of the [`UNFAITHFUL`] types. A row a query writes out, `ROW(a, b)`, is
+/// a tuple to the lowering, which reads it in a comparison with another row and nowhere else.
+///
+/// A row type is one the pair's DDL says is one. A type no DDL declares is a name like any other,
+/// and so is every type where the catalog is inferred from the queries, with no DDL read.
+pub const RECORD: &str = "RECORD";
+
+/// The core Postgres functions that return a row and not a set of them, by their unqualified,
+/// upper-cased names: every function `pg_proc` lists with a composite or `record` result on
+/// Postgres 17 and no `proretset` (the set-returning ones are `lower::SET_RETURNING_FUNCTIONS`'s).
+/// No name returns a row in one overload and a scalar in another. With them, the three that return
+/// the row type they are given: `json_populate_record`, `jsonb_populate_record` and `hstore`'s
+/// `populate_record`.
+const RECORD_RESULTS: [&str; 34] = [
+    "JSONB_POPULATE_RECORD", "JSONB_TO_RECORD", "JSON_POPULATE_RECORD", "JSON_TO_RECORD", "PG_BACKUP_STOP",
+    "PG_CONTROL_CHECKPOINT", "PG_CONTROL_INIT", "PG_CONTROL_RECOVERY", "PG_CONTROL_SYSTEM",
+    "PG_COPY_LOGICAL_REPLICATION_SLOT", "PG_COPY_PHYSICAL_REPLICATION_SLOT",
+    "PG_CREATE_LOGICAL_REPLICATION_SLOT", "PG_CREATE_PHYSICAL_REPLICATION_SLOT", "PG_GET_OBJECT_ADDRESS",
+    "PG_GET_WAL_SUMMARIZER_STATE", "PG_IDENTIFY_OBJECT", "PG_IDENTIFY_OBJECT_AS_ADDRESS", "PG_INPUT_ERROR_INFO",
+    "PG_LAST_COMMITTED_XACT", "PG_REPLICATION_SLOT_ADVANCE", "PG_SEQUENCE_PARAMETERS", "PG_SPLIT_WALFILE_NAME",
+    "PG_STAT_FILE", "PG_STAT_GET_ARCHIVER", "PG_STAT_GET_BACKEND_SUBXACT", "PG_STAT_GET_REPLICATION_SLOT",
+    "PG_STAT_GET_SUBSCRIPTION_STATS", "PG_STAT_GET_WAL", "PG_STAT_GET_WAL_RECEIVER", "PG_WALFILE_NAME_OFFSET",
+    "PG_XACT_COMMIT_TIMESTAMP_ORIGIN", "POPULATE_RECORD", "RECORD_IN", "RECORD_RECV",
 ];
 
 /// The core Postgres functions that return a value of one of the geometric [`UNFAITHFUL`] types, with
@@ -448,11 +483,14 @@ const GEOMETRIC_RESULTS: [(&str, &str); 25] = [
     ("LINE_RECV", "LINE"),
 ];
 
-/// The geometric [`UNFAITHFUL`] type a call to the function `name` returns, if it is one of the
-/// [`GEOMETRIC_RESULTS`]. `name` as the IR spells a call, upper-cased; a qualified name is matched on
-/// its last part, since `pg_catalog.box` is `box`.
+/// The [`UNFAITHFUL`] type a call to the function `name` returns, if it is one of the
+/// [`GEOMETRIC_RESULTS`] or of the [`RECORD_RESULTS`]. `name` as the IR spells a call, upper-cased; a
+/// qualified name is matched on its last part, since `pg_catalog.box` is `box`.
 pub fn unfaithful_result(name: &str) -> Option<&'static str> {
     let bare = name.rsplit('.').next().unwrap_or(name);
+    if RECORD_RESULTS.contains(&bare) {
+        return Some(RECORD);
+    }
     GEOMETRIC_RESULTS.iter().find(|(n, _)| *n == bare).map(|(_, t)| *t)
 }
 
@@ -475,6 +513,8 @@ pub fn unfaithful_type(name: &str) -> Option<&'static str> {
         "CIRCLE" => Some("CIRCLE"),
         "LSEG" => Some("LSEG"),
         "LINE" => Some("LINE"),
+        // The pseudo-type a row with no declared type has: `x::record`.
+        "RECORD" => Some(RECORD),
         _ => None,
     }
 }
@@ -495,30 +535,41 @@ pub fn unfaithful_type(name: &str) -> Option<&'static str> {
 /// The types whose `=` is coarser than identity in a way some IR type can still carry -- `numeric`,
 /// the floats, `interval`, `jsonb`, and any other whose `=` is not known to be identity -- are
 /// [`crate::equality`]'s.
+///
+/// A row ([`RECORD`]) is refused whatever `one_plan` says. What the provers misread of it is its
+/// null tests and not its `=`, and the lowering itself reads a null test as a scalar's: nothing
+/// says that two queries it lowers to one plan test a row alike.
 pub fn refuse_unfaithful(input: &Value, one_plan: bool) -> Result<()> {
-    if one_plan {
-        return Ok(());
-    }
-    fn walk(v: &Value) -> Option<crate::error::FrontendError> {
+    fn walk(v: &Value, refused: &dyn Fn(&str) -> bool) -> Option<crate::error::FrontendError> {
         match v {
             Value::Object(m) => {
                 if let Some(Value::String(t)) = m.get("type") {
-                    if UNFAITHFUL.iter().any(|(n, _)| n == t) {
+                    if refused(t) {
                         return Some(unfaithful_refusal(t));
                     }
                 }
-                m.values().find_map(walk)
+                m.values().find_map(|x| walk(x, refused))
             }
-            Value::Array(a) => a.iter().find_map(walk),
+            Value::Array(a) => a.iter().find_map(|x| walk(x, refused)),
             _ => None,
         }
     }
-    input.get("queries").and_then(walk).map_or(Ok(()), Err)
+    let Some(queries) = input.get("queries") else { return Ok(()) };
+    if let Some(e) = walk(queries, &|t| t == RECORD) {
+        return Err(e);
+    }
+    if one_plan {
+        return Ok(());
+    }
+    walk(queries, &|t| UNFAITHFUL.iter().any(|(n, _)| *n == t)).map_or(Ok(()), Err)
 }
 
 /// The refusal for a value of the [`UNFAITHFUL`] type `name`.
 pub fn unfaithful_refusal(name: &str) -> crate::error::FrontendError {
     let why = UNFAITHFUL.iter().find(|(n, _)| *n == name).map_or("", |(_, w)| w);
+    if name == RECORD {
+        return unsupported(format!("a row value: {why}, which no prover's null test does"));
+    }
     unsupported(format!("a value of type {}: {why}, which no prover's equality does", name.to_lowercase()))
 }
 

@@ -31,6 +31,15 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`ROW(a, b) IS NOT NULL` is no longer proved the negation of `ROW(a, b) IS NULL`** (#323). A
+  row is NULL where every field is and NOT NULL where none is, so a row with one NULL field is
+  neither, and the provers read both tests as a scalar's. `ROW(a, b)` is now the row `(a, b)` is:
+  read in `=`, `<>` and `IN` against another row, field by field, and refused everywhere else but
+  as the operand of a cast (`ROW(a, b)::text`), which reads it whole. A
+  column of a row type the DDL declares (a composite type, a table's row type, a domain over one,
+  an array of one) is a row too, where it was a value of a type the frontend does not know: a
+  query that reads one is refused, and so is a cast to such a type and a call of a function that
+  returns a row. A pair over a composite column passed every axis, the fuzz included.
 - **A set-returning function is refused whichever one it is** (#322). The frontend's list of them
   had fourteen names, and every other was lowered as a scalar, one value for each row:
   `regexp_matches`, `string_to_table`, `json_each`, `json_object_keys`. The list is now every
