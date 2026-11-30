@@ -36,6 +36,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`SELECT q ISNULL FROM t` is no longer one plan with `SELECT q FROM t`** (#324). The parser read
+  Postgres's postfix `ISNULL` after a select item as an alias. The frontend now reads it as the
+  `IS NULL` it is, in a select list and everywhere else, so a pair that writes `x ISNULL` in a
+  `WHERE` is lowered where it was refused. An alias written without `AS` that Postgres cannot
+  read as one, because the word is a keyword it does not take for a bare column label, is refused:
+  `a::nchar varying`, a cast to `varchar`, was read as `a::nchar AS varying`.
 - **A build from a checkout with cargo 1.100 or later finds the PostgreSQL it fetched.** Cargo
   1.100 changed where a build script's output goes, and the build script counted directories up
   from it: the PostgreSQL landed under `target/<profile>/build/`, where `sqleq-fuzz` and its tests
