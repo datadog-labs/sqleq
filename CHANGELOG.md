@@ -42,6 +42,11 @@ the command line, the IR or the library's API.
   `WHERE` is lowered where it was refused. An alias written without `AS` that Postgres cannot
   read as one, because the word is a keyword it does not take for a bare column label, is refused:
   `a::nchar varying`, a cast to `varchar`, was read as `a::nchar AS varying`.
+- **`s ~ r || 'a'` is no longer one plan with `s ~ (r || 'a')`** (#325). Postgres ranks the
+  regular-expression operators with `||`, so the bare spelling is the text `(s ~ r) || 'a'`; the
+  parser ranks them with the comparisons. A match beside an operator the two group differently
+  is refused, on either side (`p = s ~ r` is `p = (s ~ r)` to Postgres, and was `(p = s) ~ r`).
+  Parenthesised, either grouping is lowered. `a == b` is refused where it was read as `a = b`.
 - **A build from a checkout with cargo 1.100 or later finds the PostgreSQL it fetched.** Cargo
   1.100 changed where a build script's output goes, and the build script counted directories up
   from it: the PostgreSQL landed under `target/<profile>/build/`, where `sqleq-fuzz` and its tests

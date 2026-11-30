@@ -318,3 +318,58 @@ fn a_keyword_postgres_does_not_take_for_a_label_is_never_an_alias() {
         }
     }
 }
+
+#[test]
+fn a_regex_match_is_never_regrouped_around_the_operator_beside_it() {
+    // sqlparser ranks `~` with the comparisons and Postgres with `||`, so `s ~ r || 'a'`, which is
+    // `(s ~ r) || 'a'` to Postgres, was one plan with `s ~ (r || 'a')` (#325).
+    let ddl = r#"create table "t" ("id" INTEGER, "p" BOOLEAN, "s" TEXT, "r" TEXT);"#;
+    let modes = [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred];
+    for (a, b) in [
+        (r#"SELECT "s" ~ "r" || 'a' FROM "t""#, r#"SELECT "s" ~ ("r" || 'a') FROM "t""#),
+        (r#"SELECT "s" !~ "r" || 'a' FROM "t""#, r#"SELECT "s" !~ ("r" || 'a') FROM "t""#),
+        (r#"SELECT "s" ~* "r" || 'a' FROM "t""#, r#"SELECT "s" ~* ("r" || 'a') FROM "t""#),
+        (r#"SELECT "s" !~* "r" || 'a' FROM "t""#, r#"SELECT "s" !~* ("r" || 'a') FROM "t""#),
+        (r#"SELECT ("s" ~ "r" || 'a')::text FROM "t""#, r#"SELECT ("s" ~ ("r" || 'a'))::text FROM "t""#),
+        // The comparison on the left: `p = (s ~ r)` to Postgres, `(p = s) ~ r` to the parser.
+        (r#"SELECT "id" FROM "t" WHERE "p" = "s" ~ "r""#, r#"SELECT "id" FROM "t" WHERE ("p" = "s") ~ "r""#),
+    ] {
+        let src = format!("{ddl}\n{a};\n{b};");
+        for mode in modes {
+            match lower_with(&src, mode) {
+                Err(FrontendError::Unsupported(m)) => assert!(m.contains("regular-expression operator"), "{a}: {m}"),
+                other => panic!("{a} ({mode:?}): expected the precedence refusal, got {other:?}"),
+            }
+        }
+        assert!(!sqleq::reflexive(&src), "{a}: reflexive");
+    }
+    // Controls: the groupings both parsers agree on, and the ones parentheses state, still lower.
+    for q in [
+        r#"SELECT "id" FROM "t" WHERE "s" || 'x' ~ "r""#,
+        r#"SELECT "id" FROM "t" WHERE "s" ~ ("r" || 'a')"#,
+        r#"SELECT ("s" ~ "r") || 'a' FROM "t""#,
+        r#"SELECT "id" FROM "t" WHERE "p" = ("s" ~ "r")"#,
+        r#"SELECT "id" FROM "t" WHERE "id" = 1 AND "s" ~ "r""#,
+        r#"SELECT "id" FROM "t" WHERE NOT "s" ~ "r""#,
+    ] {
+        let src = format!("{ddl}\n{q};\n{q};");
+        for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded] {
+            assert!(lower_with(&src, mode).is_ok(), "{q} ({mode:?}): {:?}", lower_with(&src, mode));
+        }
+    }
+}
+
+#[test]
+fn double_equals_is_not_read_as_equality() {
+    // Postgres has no `==`: it is an operator a schema may define, or an error. sqlparser reads `=`.
+    let src = r#"create table "t" ("a" INTEGER, "b" INTEGER);
+SELECT "a" FROM "t" WHERE "a" == "b";
+SELECT "a" FROM "t" WHERE "a" = "b";"#;
+    for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred] {
+        match lower_with(src, mode) {
+            Err(FrontendError::Unsupported(m)) => assert!(m.contains("the operator `==`"), "{m}"),
+            other => panic!("({mode:?}): expected the `==` refusal, got {other:?}"),
+        }
+    }
+    assert!(!sqleq::reflexive(src));
+}
