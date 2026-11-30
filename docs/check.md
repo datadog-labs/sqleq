@@ -116,6 +116,8 @@ sqleq-check --keep ./work rewrites/
 | `--sqlsolver-jvm` | Ask the original SQLSolver in sqleq-solver's place, as a JVM fork through `tools/sqlsolver/IrDriver`: `sqleq-solver`'s backup cross-check, and deprecated. Same jobs, same result rows, same buckets, but it never decides `--expect equivalent`: add `--qed` for a prover that does, or use `report-only` or `pinned`. Not with `--sqleq-solver` or `--portfolio`. |
 | `--sqlsolver-tree DIR` | With `--sqlsolver-jvm`: the fork to run it from, either as this flag or as `$SQLEQ_SQLSOLVER`. |
 | `--cvc5` | Also ask `sqleq-cvc5`, the lowered plan encoded over cvc5's bags or sets of tuples — see [The cvc5 axis](#the-cvc5-axis). Its `proved` is a proof under that encoding, half of an [alarm](#alarms) against a sqleq-fuzz counterexample, and its `model` a refutation of the plan, half of one against a proof over the same plan; neither decides a verdict while the axis is experimental, so it never changes the exit code but by an alarm or a pin. The same as adding `cvc5` to `--axes`. |
+| `--cvc5-bounded` | Also ask `sqleq-cvc5 --bound`: every table a bag of 0 to `--cvc5-bound` symbolic rows, the smaller databases first, for a small database on which the two plans differ — see [The cvc5 axis](#the-cvc5-axis). The same as adding `cvc5-bounded` to `--axes`. |
+| `--cvc5-bound N` | The most rows a table holds under `--cvc5-bounded` (default 3). `--expect pinned` takes no other: a `no-model` pin is true of one bound only. |
 | `--cvc5-bin PATH` | The `sqleq-cvc5` binary ([lookup order](#requirements)). |
 | `--cvc5-semantics bags\|sets` | The semantics it encodes under (default `bags`, SQL's own; `sets` collapses duplicates and is far easier for the solver). |
 | `--cvc5-opt NAME=VALUE` | A further cvc5 option, repeatable: `bags-deq-decompose=false`, say. |
@@ -340,6 +342,17 @@ been cross-checked against sqleq-fuzz. Under `--portfolio` a case only cvc5 left
 one set), so they neither claim nor refute anything about the pair, and `--expect pinned` refuses
 the flag (exit 2), since the pins are bags answers.
 
+`--cvc5-bounded` adds the **cvc5-bounded** axis: the same plan, with every table a bag of exactly
+0, 1, ... up to `--cvc5-bound` symbolic rows, the smaller databases first. Its `model` is the cvc5
+axis's, found on a database that small; `no-model` says there is none that small, and is **no
+proof**; `unknown` is cvc5 giving up on some size. Its section of the report has the same layout,
+headed `cvc5-bounded axis`. [`docs/CVC5.md`](CVC5.md#the-cvc5-bounded-axis-small-databases) has
+the encoding.
+
+```sh
+sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 3 -t 10 pairs/
+```
+
 Each case is one process, killed at the case's deadline; `--cvc5-timeout` is cvc5's own cap within
 it, and `--cvc5-mem-gib` caps the process's address space. A case the cap kills is an `error`.
 `--csv` gains the axis's `c_bucket`, `c_verdict`, `c_ms` and `c_note` columns when it is asked.
@@ -523,6 +536,9 @@ Two things a pin depends on, though neither is particular to this policy:
   experimental, so it is no evidence for a case's `truth:`, though on a non-equivalent pair it
   contradicts it as any prover's would; its `model`, a refutation of the plan, contradicts no
   truth, and is an alarm against a proof over the same plan instead.
+* **The cvc5-bounded axis.** Its pins are answers at the default bound, 3; `--expect pinned`
+  refuses any other `--cvc5-bound` (exit 2), since a pair with no model of 1 row may have one of
+  3. Its `no-model` is no proof, and is evidence for no truth.
 * **The catalog header.** A case may say `-- catalog: inferred` or `-- catalog: inferred-seeded`,
   and the frontend is run with the matching flag; any `.sql` input may, not only a pinned one.
 

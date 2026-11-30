@@ -82,6 +82,16 @@ pub fn setup(args: &Args) -> Result<Env, String> {
             args.fuzz_seed
         ));
     }
+    // And cvc5-bounded's bound: a pin is its answer at the default one, and a `no-model` blessed at
+    // a smaller bound is a `model` at the default.
+    if pinned && axes.contains(&"cvc5-bounded") && args.cvc5_bound != crate::check::axes::cvc5::DEFAULT_BOUND {
+        return Err(format!(
+            "error: --expect pinned checks the cvc5-bounded axis at bound {}, the bound its pins were \
+             blessed at; run --cvc5-bound {} with --expect report-only",
+            crate::check::axes::cvc5::DEFAULT_BOUND,
+            args.cvc5_bound
+        ));
+    }
     if pinned && args.corpus.is_some() {
         return Err("error: --expect pinned reads each case's header, and a corpus row has none; pin pair files".into());
     }

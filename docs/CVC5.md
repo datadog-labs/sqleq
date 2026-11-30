@@ -149,7 +149,7 @@ is `src/main.rs`'s module doc.
 | `proved` | `EQ` | `unsat`: no database the encoding admits distinguishes the two queries. |
 | `proved-literal` | `EQ`, `literal` | The two IR trees were identical (tier 0); never a proof. |
 | `model` | `NEQ` with an exact model | `sat`: a database on which the two encodings differ, with no uninterpreted symbol in the problem. Refutes the plan (the suite's `ir` binding): an alarm against a proof over the same plan; no verdict on its own, and no contradiction with a pair pinned `truth: equivalent`, whose equivalence may rest on a constraint the plan lacks -- `tests/pairs/constraints/expression_unique_index.sql` is one, and is pinned `model`. |
-| `no-proof` | `UNKNOWN`; `NEQ` under uninterpreted symbols; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, kept in the note as a candidate; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER). |
+| `no-proof` | `UNKNOWN`; `NEQ` under uninterpreted symbols; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, kept in the note as a candidate; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER); or a column of a date, a time or a timestamp on one side against one of another type on the other, which share the sort `Int` but which Postgres never compares (below). |
 | `unsupported` | `NOTRANS`, `NOIR` | The plan was not encoded: the reason, in `sqleq-solver`'s spelling where it is the IR reader's (`correlated`, `unsupported-sort`, `aggregate:ARRAY_AGG`), else `unsupported:<what>`. |
 | `timeout` | `HANG`, or anything but a claim cut off at the cap | |
 | `error` | `ERROR`, or the driver died | A cvc5 call failed, or cvc5 aborted: a model that failed its own check ends the process, which is recorded here rather than as a `model`. |
@@ -188,7 +188,10 @@ sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 
 | `unknown` | `UNKNOWN`; `NEQ` under uninterpreted symbols or with no model | cvc5 gave up on some size (the note says up to which size every database was `unsat`), or a candidate model, or rows the encoding cannot compare. |
 | `proved-literal` | `EQ`, `literal` | The two plans are one. |
 
-`unsupported`, `timeout` and `error` are the cvc5 axis's. The axis shares `--cvc5-bin`,
+`unsupported`, `timeout` and `error` are the cvc5 axis's; a search that runs out of time before
+the bound is a `timeout`, wherever its clock stopped, with the note saying up to which size every
+database was `unsat`. A `no-model` is true of one bound only, so the pins are answers at the
+default bound, 3, and `--expect pinned` refuses another `--cvc5-bound`. The axis shares `--cvc5-bin`,
 `--cvc5-opt`, `--cvc5-timeout` and `--cvc5-mem-gib` with it, always encodes under bags, and reads
 the same job: under `--portfolio` both run beside the other backends on each case. Like the cvc5
 axis it decides no verdict alone: a pair only it refutes is `undecided`.
@@ -326,7 +329,20 @@ every `DateStyle` reads alike, the encoding writes the day it names, counted fro
 ```
 
 So `d >= '2019-07-01'` and `d > '2019-06-30'` are proved equivalent, and a model of a pair that
-differs on a date is a database, not a candidate.
+differs on a date is a database, not a candidate. The year must be 1 or later: Postgres has no
+year 0, so `'0000-01-01'` stays uninterpreted.
+
+A day is an integer to cvc5, as is a time or a timestamp, each in its own unit, so the sorts alone
+would compare a date with a number. Postgres does not: it returns a `date` beside an `integer`, and
+has no `=` between them. A pair whose two queries return a temporal type and another type in one
+column is therefore `no-proof`, the two rows incomparable:
+
+```sql
+SELECT DATE '1970-01-02' FROM t;   -- (nullable.some 1)
+SELECT 1 FROM t;                   -- (nullable.some 1) too, but an integer: no-proof
+```
+
+A column that is NULL in every row is left out, as it is the NULL of any type.
 
 Any other text, and the conversion of a value that is not a literal, stays uninterpreted.
 

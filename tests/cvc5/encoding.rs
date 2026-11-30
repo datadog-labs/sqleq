@@ -183,6 +183,41 @@ fn a_date_literal_is_the_day_it_names() {
 }
 
 #[test]
+fn a_date_is_never_equal_to_a_number() {
+    // `SELECT DATE '1970-01-02' FROM t` against `SELECT 1 FROM t`: the day is the integer 1, and a
+    // DATE and an INTEGER share the sort Int, but Postgres returns a date and an integer, so the
+    // two are incomparable, not proved. Likewise against `1.0`, and a DATE column against a TIME
+    // or a TIMESTAMP one, each of which counts in its own unit.
+    let day = |text: &str| call("q_conv_varchar_date", "DATE", vec![lit(text, "VARCHAR")]);
+    let date = project(scan(0), vec![day("1970-01-02")]);
+    for other in [lit("1", "INTEGER"), lit("1.0", "REAL")] {
+        match run(Semantics::Bags, t(), date.clone(), project(scan(0), vec![other])) {
+            Ok(Outcome::Incomparable(note)) => assert!(note.contains("differ in type: DATE against"), "{note}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let s = vec![table("s", &["DATE", "TIME", "TIMESTAMP", "INTEGER"], &[true; 4], &[])];
+    for (i, ty) in [(1, "TIME"), (2, "TIMESTAMP"), (3, "INTEGER")] {
+        let a = project(scan(0), vec![col(0, "DATE")]);
+        let b = project(scan(0), vec![col(i, ty)]);
+        assert!(matches!(run(Semantics::Bags, s.clone(), a, b), Ok(Outcome::Incomparable(_))), "DATE against {ty}");
+    }
+    // The bounded search says so too, before any size is tried.
+    let input = Input::parse(&json!({ "schemas": t(), "queries": [date, project(scan(0), vec![lit("1", "INTEGER")])] }))
+        .expect("well-formed");
+    let bounded = Options { bound: Some(2), ..opts(Semantics::Bags) };
+    assert!(matches!(check_bounded(&input, &bounded), Ok(Bounded::Incomparable(_))));
+    // A column NULL in every row is the NULL of any type: a NULL date and a NULL integer are one
+    // cell, as before.
+    let null_date = project(scan(0), vec![lit("NULL", "DATE")]);
+    let null_int = project(scan(0), vec![lit("NULL", "INTEGER")]);
+    match run(Semantics::Bags, t(), null_date, null_int) {
+        Ok(Outcome::Equivalent) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn integer_division_truncates_toward_zero() {
     // `a + 10 / 2` against `a + 5`, with the division as the frontend names it.
     let div = call("q_arith_div_integer_integer", "INTEGER", vec![lit("10", "INTEGER"), lit("2", "INTEGER")]);

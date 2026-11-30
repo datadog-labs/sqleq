@@ -21,7 +21,7 @@
 //! alarm, and a model alone decides no verdict.
 //!
 //! The **cvc5-bounded** axis asks the same driver under `--bound=N` (`--cvc5-bounded`): every
-//! table holds at most `k` rows, for `k` from 1 to `N`, and the first `sat` is its `model`, a
+//! table holds at most `k` rows, for `k` from 0 to `N`, and the first `sat` is its `model`, a
 //! database that small -- under the encoding's readings, like the cvc5 axis's model, and so the same
 //! refutation of the plan. `unsat` up to `N` is `no-model`, which is no proof: a pair may differ
 //! only on a bigger database. It is a model finder beside the prover, as sqleq-fuzz is beside
@@ -73,6 +73,9 @@ pub const NO_MODEL: &str = "no-model";
 /// cvc5-bounded: `unknown` before the bound was reached, a candidate model under uninterpreted
 /// symbols, or rows the encoding cannot compare.
 pub const UNKNOWN: &str = "unknown";
+/// The most rows a table holds under cvc5-bounded unless `--cvc5-bound` says otherwise, the bound
+/// its pins were blessed at: a `no-model` is only true of one bound.
+pub const DEFAULT_BOUND: u32 = 3;
 pub const BOUNDED_ORDER: [&str; 8] = [PROVED_LITERAL, MODEL, NO_MODEL, UNKNOWN, UNSUPPORTED, TIMEOUT, ERROR, MISSING];
 
 /// The driver's raw verdicts, bucketed. `NEQ` is a `model` only with an exact model: one found

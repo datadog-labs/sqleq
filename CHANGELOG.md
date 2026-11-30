@@ -33,6 +33,16 @@ the command line, the IR or the library's API.
   The axis's answers are not comparable with the previous pin's: the pinned pairs
   `joins/self_join_on_a_key_is_not_distinct_from`, `windows/rank_partitioned` and
   `windows/rank_two_keys` are no longer proved.
+- **The cvc5 pin moves to `c445480c`**: `28dd0643` with cvc5/cvc5#13196, whose rewriter writes
+  out the `table.group` and `table.aggr` of a table of known rows, as the cvc5-bounded axis's
+  tables are. Run `tools/build_cvc5.sh` again. The cvc5 axis's pins hold on it unchanged.
+- **An ISO date literal is the day it names on the cvc5 axes** (`'2019-07-27'` read as a `DATE`,
+  year 1 or later), where it was an uninterpreted conversion. `d >= '2019-07-01'` against
+  `d > '2019-06-30'` moves from `no-proof` to `proved`, and a model that differs on a date is
+  exact, a `model` rather than a candidate: the pinned pairs `literals/off_by_one_date` and
+  `literals/literal_in_a_case_arm` move from `no-proof` to `model`. A column of a date, a time or
+  a timestamp against one of another type is `no-proof`, as Postgres compares no such pair:
+  `SELECT DATE '1970-01-02'` against `SELECT 1` is not proved.
 
 ### Fixed
 

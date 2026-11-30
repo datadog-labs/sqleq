@@ -233,6 +233,8 @@ pub enum Bounded {
     /// `unknown` for some sizes, with cvc5's explanation, and `unsat` for every table of at most
     /// `checked` rows.
     Unknown { why: String, checked: Option<u32> },
+    /// The time ran out before the bound, after `unsat` for every table of at most `checked` rows.
+    Timeout { checked: Option<u32> },
     /// As [`Outcome::Incomparable`].
     Incomparable(String),
 }
@@ -241,7 +243,8 @@ pub enum Bounded {
 /// rows, every size from 0 up to `opts.bound` (1 if unset), the smaller databases first, each
 /// check within what is left of `opts.timeout_ms`, until one is `sat`. A model is therefore as
 /// small as the encoding allows. The sizes go up a level at a time: at level `k`, every
-/// assignment of 0 to `k` rows to the tables with one table at `k`.
+/// assignment of 0 to `k` rows to the tables with one table at `k`. A check cut off by the time
+/// limit, or a limit spent before the next one, ends the search as [`Bounded::Timeout`].
 pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
     let t0 = std::time::Instant::now();
     let n = opts.bound.unwrap_or(1).max(1);
@@ -262,7 +265,7 @@ pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
             if let Some(ms) = opts.timeout_ms {
                 let left = ms.saturating_sub(t0.elapsed().as_millis() as u64);
                 if left == 0 {
-                    return Ok(Bounded::Unknown { why: "TIMEOUT".into(), checked });
+                    return Ok(Bounded::Timeout { checked });
                 }
                 o.timeout_ms = Some(left);
             }
@@ -274,6 +277,10 @@ pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
             match e.check(input)? {
                 Outcome::Equivalent => {}
                 Outcome::Different { model, exact } => return Ok(Bounded::Different { model, exact, rows: k }),
+                // cvc5's limit is what was left of the whole budget, so nothing is left after it
+                Outcome::Unknown(why) if why == "TIMEOUT" && opts.timeout_ms.is_some() => {
+                    return Ok(Bounded::Timeout { checked })
+                }
                 Outcome::Unknown(why) => {
                     level_unknown = true;
                     unknown = Some(why);
@@ -292,15 +299,58 @@ pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
 }
 
 /// The sizes of `tables` tables at level `k`: each 0 to `k`, one of them `k`, fewer rows in all
-/// first. Level 0 is the one database of empty tables.
-fn level(tables: usize, k: u32) -> Vec<Vec<u32>> {
-    let mut out: Vec<Vec<u32>> = vec![Vec::new()];
-    for _ in 0..tables {
-        out = out.into_iter().flat_map(|v| (0..=k).map(move |x| [v.clone(), vec![x]].concat())).collect();
+/// first, and in lexicographic order among those of one total. Level 0 is the one database of
+/// empty tables. They are made one at a time, as the search reaches them: a level holds up to
+/// `(k+1)^tables` of them, too many to build first for a query over many tables. The ones skipped,
+/// with no table at `k`, are the lower levels' sizes, each of which cost a cvc5 call already.
+fn level(tables: usize, k: u32) -> impl Iterator<Item = Vec<u32>> {
+    let most = tables as u64 * u64::from(k);
+    (u64::from(k)..=most)
+        .flat_map(move |total| Totals { k, next: pushed_right(tables, k, total) })
+        .filter(move |v| v.iter().max().copied().unwrap_or(0) == k)
+}
+
+/// Every list of sizes of one length, each 0 to `k`, that add up to one total, in lexicographic
+/// order: `next` is the one to yield next.
+struct Totals {
+    k: u32,
+    next: Option<Vec<u32>>,
+}
+
+impl Iterator for Totals {
+    type Item = Vec<u32>;
+
+    fn next(&mut self) -> Option<Vec<u32>> {
+        let cur = self.next.take()?;
+        // The one after: the rightmost size below `k` with rows after it takes one of them, and
+        // the rest of those rows are pushed right again.
+        let mut after: u64 = 0;
+        for i in (0..cur.len()).rev() {
+            if after > 0 && cur[i] < self.k {
+                if let Some(tail) = pushed_right(cur.len() - i - 1, self.k, after - 1) {
+                    let mut v = cur.clone();
+                    v[i] += 1;
+                    v[i + 1..].copy_from_slice(&tail);
+                    self.next = Some(v);
+                }
+                break;
+            }
+            after += u64::from(cur[i]);
+        }
+        Some(cur)
     }
-    out.retain(|v| v.iter().max().copied().unwrap_or(0) == k);
-    out.sort_by_key(|v| v.iter().sum::<u32>());
-    out
+}
+
+/// The lexicographically least `n` sizes of at most `k` rows that add up to `total`, every row as
+/// far right as it goes; `None` when `total` does not fit.
+fn pushed_right(n: usize, k: u32, mut total: u64) -> Option<Vec<u32>> {
+    let mut v = vec![0; n];
+    for x in v.iter_mut().rev() {
+        let take = total.min(u64::from(k));
+        *x = take as u32;
+        total -= take;
+    }
+    (total == 0).then_some(v)
 }
 
 /// The problem [`check`] would solve, as SMT-LIB text, for re-checking with the `cvc5` binary;
@@ -429,6 +479,9 @@ impl Encoder {
             } else {
                 format!("the two queries' columns differ in sort: {} against {}", self.elem(&s1)?, self.elem(&s2)?)
             }));
+        }
+        if let Some(note) = temporal_mismatch(input) {
+            return Ok(Some(note));
         }
         let q1 = Rel { term: q1 };
         let q2 = Rel { term: q2 };
@@ -3000,9 +3053,33 @@ fn strict_function(op: &str) -> bool {
         || op.starts_with("q_cast_")
 }
 
+/// A column the two queries return at two IR types of one sort, where one of them is temporal, as
+/// a note. INTEGER, DATE, TIME and TIMESTAMP are all `Int`, each a count in its own unit, and an
+/// INTEGER is read as a REAL beside one ([`Encoder::widen`]), so the sorts alone would compare the
+/// day `DATE '1970-01-02'` is with the integer `1`. Postgres returns each column at its own type,
+/// and has no `=` between a date and an integer. A column NULL in every row is the NULL of any
+/// type ([`Encoder::coerce_null_columns`]), and is left out.
+fn temporal_mismatch(input: &Input) -> Option<String> {
+    let temporal = |t: &Option<Type>| matches!(t, Some(Type::Date | Type::Time | Type::Timestamp));
+    let [a, b] = &input.queries;
+    let (ta, tb) = (a.output_types(&input.schemas), b.output_types(&input.schemas));
+    if ta.len() != tb.len() {
+        return None;
+    }
+    ta.iter().zip(&tb).enumerate().find_map(|(i, (x, y))| {
+        if x == y || !(temporal(x) || temporal(y)) || always_null(a, i, &input.schemas) || always_null(b, i, &input.schemas)
+        {
+            return None;
+        }
+        let name = |t: &Option<Type>| t.map_or("of no one type", |t| t.name());
+        Some(format!("the two queries' columns differ in type: {} against {} (column {})", name(x), name(y), i + 1))
+    })
+}
+
 /// The day an ISO date `Y-M-D` names (a four-digit year, a month and a day of one or two digits),
 /// counted from 1970-01-01, in the proleptic Gregorian calendar Postgres uses; `None` for any other
-/// text and for a day that does not exist, which Postgres refuses.
+/// text, for the year 0, which Postgres has not, and for a day that does not exist, which it
+/// refuses too.
 fn iso_day(text: &str) -> Option<i64> {
     let mut parts = text.split('-');
     let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
@@ -3011,6 +3088,9 @@ fn iso_day(text: &str) -> Option<i64> {
         return None;
     }
     let (y, m, d): (i64, i64, i64) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+    if y < 1 {
+        return None;
+    }
     let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
     let days_in_month = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     if !(1..=12).contains(&m) || d < 1 || d > days_in_month[(m - 1) as usize] {
@@ -3093,10 +3173,36 @@ mod tests {
         assert_eq!(iso_day("2000-02-29"), Some(11016));
         assert_eq!(iso_day("1969-12-31"), Some(-1));
         // not a day, or not the ISO form: left to the uninterpreted conversion
+        assert_eq!(iso_day("0001-01-01"), Some(-719_162));
         for t in ["2019-02-29", "1900-02-29", "2019-13-01", "2019-00-10", "2019-07-32", " 2019-07-27",
-                  "2019-07-27 10:00", "19-07-27", "2019/07/27", "today", "infinity", "+2019-07-27"] {
+                  "2019-07-27 10:00", "19-07-27", "2019/07/27", "today", "infinity", "+2019-07-27",
+                  "0000-01-01", "0000-12-31"] {
             assert_eq!(iso_day(t), None, "{t}");
         }
+    }
+
+    #[test]
+    fn a_level_is_every_size_with_one_table_at_k_fewer_rows_first() {
+        // what the sizes were when every one was built first: the lexicographic order, then a
+        // stable sort by total
+        fn built(tables: usize, k: u32) -> Vec<Vec<u32>> {
+            let mut out: Vec<Vec<u32>> = vec![Vec::new()];
+            for _ in 0..tables {
+                out = out.into_iter().flat_map(|v| (0..=k).map(move |x| [v.clone(), vec![x]].concat())).collect();
+            }
+            out.retain(|v| v.iter().max().copied().unwrap_or(0) == k);
+            out.sort_by_key(|v| v.iter().sum::<u32>());
+            out
+        }
+        for tables in 0..=4 {
+            for k in 0..=3 {
+                assert_eq!(level(tables, k).collect::<Vec<_>>(), built(tables, k), "{tables} tables, level {k}");
+            }
+        }
+        assert_eq!(level(2, 1).collect::<Vec<_>>(), [[0, 1], [1, 0], [1, 1]]);
+        // made as they are reached: the first of a level over many tables comes at once
+        assert_eq!(level(40, 1).next(), Some([vec![0; 39], vec![1]].concat()));
+        assert_eq!(level(40, 3).take(2).count(), 2);
     }
 
     #[test]

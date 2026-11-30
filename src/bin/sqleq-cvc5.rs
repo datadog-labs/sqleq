@@ -35,7 +35,8 @@
 //! every size from 0 to `N`, smaller databases first, and the first `sat` is the row's `NEQ`, its
 //! `bound` the most rows a table holds in it. `unsat` for them all is `BOUNDED`, with `bound: N`:
 //! no database that small tells the two queries apart, which is no proof. `UNKNOWN`'s `bound` is the
-//! largest size every database up to which was `unsat`. Bags only.
+//! largest size every database up to which was `unsat`; one that ran out of `--timeout-ms` before
+//! the bound is `killed`, wherever the clock stopped. Bags only.
 //!
 //! `--plan` takes one `Input` JSON instead of a jobs file and prints the row to stdout.
 
@@ -460,6 +461,13 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
             row.verdict = "UNKNOWN";
             row.unknown = Some(why);
             row.bound = checked;
+        }
+        // Out of time wherever the clock stopped, on the cap or just short of it.
+        Done::Bounded(Ok(Bounded::Timeout { checked })) => {
+            row.verdict = "UNKNOWN";
+            row.unknown = Some("TIMEOUT".into());
+            row.bound = checked;
+            row.killed = true;
         }
     }
     (row, false)

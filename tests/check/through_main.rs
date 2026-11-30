@@ -305,6 +305,9 @@ fn setup_errors_exit_2() {
         (vec!["--expect", "pinned", "--bless", "--axes", "fuzz", "--fuzz-bin", &fz, "--fuzz-seed", "1"], &f.case),
         (vec!["--expect", "pinned", "--axes", "fuzz", "--fuzz-bin", &fz, "--fuzz-seed", "1"], &f.case),
         (vec!["--expect", "report-only", "--axes", "fuzz", "--fuzz-bin", &fz, "--fuzz-seed", "minus one"], &f.case),
+        // Likewise cvc5-bounded's pins are answers at the default bound.
+        (vec!["--expect", "pinned", "--bless", "--axes", "frontend,cvc5-bounded", "--cvc5-bound", "1"], &f.case),
+        (vec!["--expect", "pinned", "--axes", "frontend,cvc5-bounded", "--cvc5-bound", "2"], &f.case),
         (vec!["--sqleq-solver", "--sqlsolver-jvm"], &f.case),
         // The JVM fork takes sqleq-solver's place, and never decides `--expect equivalent`.
         (vec!["--sqlsolver-jvm"], &f.case),
@@ -330,6 +333,13 @@ fn setup_errors_exit_2() {
     let report = seeded("report-only");
     assert_eq!(report.code, 0, "{}{}", report.out, report.err);
     assert!(report.out.contains("trials at seed 1"), "{}", report.out);
+    let bound: Vec<String> = ["--expect", "pinned", "--axes", "frontend,cvc5-bounded", "--cvc5-bound", "1"]
+        .iter()
+        .map(|x| s(x))
+        .chain([s("--frontend"), f.frontend.to_string_lossy().into_owned(), f.case.to_string_lossy().into_owned()])
+        .collect();
+    let bounded = r.raw(f.path(), &bound);
+    assert!(bounded.err.contains("the bound its pins were blessed at"), "{}", bounded.err);
 }
 
 #[test]

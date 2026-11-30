@@ -330,15 +330,16 @@ pub struct Args {
     pub cvc5_timeout: Option<u64>,
 
     /// Also ask cvc5 for a small database on which the two queries differ: sqleq-cvc5 --bound,
-    /// every table a bag of at most --cvc5-bound symbolic rows, tried from 1 row up. Its `model`
+    /// every table a bag of at most --cvc5-bound symbolic rows, tried from 0 rows up. Its `model`
     /// is the cvc5 axis's, a refutation of the plan; `no-model` (none that small) is no proof. It
     /// shares --cvc5-bin, --cvc5-opt, --cvc5-timeout and --cvc5-mem-gib, and always encodes under
     /// bags. The same as adding `cvc5-bounded` to --axes. See docs/CVC5.md.
     #[arg(long)]
     pub cvc5_bounded: bool,
 
-    /// The most rows a table holds under cvc5-bounded.
-    #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
+    /// The most rows a table holds under cvc5-bounded. Not with --expect pinned: the pins are
+    /// answers at the default bound.
+    #[arg(long, value_name = "N", default_value_t = crate::check::axes::cvc5::DEFAULT_BOUND, value_parser = clap::value_parser!(u32).range(1..))]
     pub cvc5_bound: u32,
 
     /// Also run the Lean axis (sqleq-lean) over the .sql cases and corpus rows: INSERT ... VALUES
