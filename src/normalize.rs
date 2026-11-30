@@ -56,6 +56,28 @@
 //!
 //! Explicit parentheses are safe: sqlparser keeps them as [`Expr::Nested`], so
 //! `a IS DISTINCT FROM (1 AND b)` and `(a IS DISTINCT FROM b) IS NULL` are left alone.
+//!
+//! ### The regular-expression operators
+//!
+//! PostgreSQL gives `~`, `~*`, `!~`, `!~*` and the symbol forms of `LIKE` (`~~` and its three
+//! siblings) the precedence of "any other operator": the level of `||` and the JSON operators,
+//! above `LIKE`, `BETWEEN` and `IN`, which are above the comparisons. sqlparser's Postgres dialect
+//! lists that level's operators and leaves these eight out, so they fall to its default, the
+//! comparisons' level, two below (#325). Both associate to the left, so the two readings part
+//! wherever one of these stands beside an operator of a level in between:
+//!
+//! ```text
+//! s ~ r || 'a'      sqlparser  s ~ (r || 'a')        Postgres  (s ~ r) || 'a'
+//! a ~ b LIKE c      sqlparser  a ~ (b LIKE c)        Postgres  (a ~ b) LIKE c
+//! a = b ~ c         sqlparser  (a = b) ~ c           Postgres  a = (b ~ c)
+//! a LIKE b ~ c      sqlparser  (a LIKE b) ~ c        Postgres  a LIKE (b ~ c)
+//! ```
+//!
+//! The first is a text to Postgres, `true` or `false` with an `a` appended, and both readings
+//! type-check, so the bare spelling and the parenthesised one were one plan. [`fix_precedence`]
+//! refuses each of these shapes: one of the eight whose right operand is, without parentheses, an
+//! operator of the levels between, or whose left operand is a comparison or a pattern match. The
+//! operands both parsers group alike stay: `a || b ~ c`, `a ~ b = c`, `a ~ b + c`, `NOT a ~ b`.
 
 use core::ops::ControlFlow;
 
@@ -114,6 +136,15 @@ impl Visitor for PrecedenceGuard {
             | Expr::IsNotFalse(x)
             | Expr::IsUnknown(x)
             | Expr::IsNotUnknown(x) => is_is_operator(x).then_some(CHAINED_IS),
+            Expr::BinaryOp { left, op, right } if is_tilde_operator(op) => {
+                (binds_between_on_the_right(right) || binds_between_on_the_left(left)).then_some(TILDE)
+            }
+            // `a = b ~ ANY(xs)` is `(a = b) ~ ANY(xs)` to sqlparser, in the same way.
+            Expr::AnyOp { left, compare_op, .. } | Expr::AllOp { left, compare_op, .. }
+                if is_tilde_operator(compare_op) =>
+            {
+                binds_between_on_the_left(left).then_some(TILDE)
+            }
             _ => None,
         };
         match reason {
@@ -121,6 +152,80 @@ impl Visitor for PrecedenceGuard {
             None => ControlFlow::Continue(()),
         }
     }
+}
+
+const TILDE: &str = "a regular-expression operator (`~`, `~*`, `!~`, `!~*`) beside an operator it groups \
+                     with differently in Postgres, where it binds as tightly as `||` and tighter than LIKE and \
+                     the comparisons; the frontend's parser gives it the comparisons' precedence (parenthesise \
+                     the operand)";
+
+/// The operators PostgreSQL parses at the level of any other operator and sqlparser's Postgres
+/// dialect at the comparisons': the regular-expression matches and the symbol forms of `LIKE`.
+fn is_tilde_operator(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::PGRegexMatch
+            | BinaryOperator::PGRegexIMatch
+            | BinaryOperator::PGRegexNotMatch
+            | BinaryOperator::PGRegexNotIMatch
+            | BinaryOperator::PGLikeMatch
+            | BinaryOperator::PGILikeMatch
+            | BinaryOperator::PGNotLikeMatch
+            | BinaryOperator::PGNotILikeMatch
+    )
+}
+
+/// Whether `right`, the unparenthesised right operand of one of the [`is_tilde_operator`]s, is
+/// something sqlparser bound into the operand and PostgreSQL applies to the match: an operator of
+/// PostgreSQL's any-other-operator level, or a `LIKE`, `BETWEEN` or `IN`.
+///
+/// Written by what is safe and not by what is not. The arithmetic operators bind tighter than a
+/// match to both parsers, and every other operator sqlparser can put here it puts at a level it
+/// ranks above the match and PostgreSQL does not. A binary operator a later sqlparser adds is
+/// refused until it is listed.
+fn binds_between_on_the_right(right: &Expr) -> bool {
+    match right {
+        Expr::BinaryOp { op, .. } => !matches!(
+            op,
+            BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo
+                | BinaryOperator::PGExp
+        ),
+        Expr::UnaryOp { op: UnaryOperator::PGPostfixFactorial, .. } => true,
+        other => is_pattern_or_range_test(other) || matches!(other, Expr::In { .. } | Expr::MemberOf(_)),
+    }
+}
+
+/// Whether `left`, the unparenthesised left operand of one of the [`is_tilde_operator`]s, is
+/// something sqlparser closed before the match and PostgreSQL does not: a comparison, which
+/// PostgreSQL ranks below the match, or a `LIKE` or `BETWEEN`, whose last operand takes the match
+/// into it. (`a IN (..) ~ b` ends in a parenthesis, and both read the match over the `IN`.)
+fn binds_between_on_the_left(left: &Expr) -> bool {
+    match left {
+        Expr::BinaryOp { op, .. } => matches!(
+            op,
+            BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::Spaceship
+        ),
+        other => is_pattern_or_range_test(other),
+    }
+}
+
+/// `LIKE`, `ILIKE`, `SIMILAR TO`, `RLIKE` and `BETWEEN`: the tests PostgreSQL parses one level
+/// below the regular-expression operators, and sqlparser one above.
+fn is_pattern_or_range_test(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Like { .. } | Expr::ILike { .. } | Expr::SimilarTo { .. } | Expr::RLike { .. } | Expr::Between { .. }
+    )
 }
 
 /// Whether `e` is, unparenthesised, one of the operators PostgreSQL parses at `IS` precedence.
@@ -1998,6 +2103,67 @@ mod tests {
     #[test]
     fn a_not_operand_is_refused() {
         assert!(err("a IS DISTINCT FROM NOT b").contains("NOT"));
+    }
+
+    /// #325: sqlparser ranks the regular-expression operators with the comparisons, Postgres with
+    /// `||`. Every shape where the two readings part is refused, on either side of the operator.
+    #[test]
+    fn a_regex_operator_beside_an_operator_postgres_groups_otherwise_is_refused() {
+        for sql in [
+            // An operator of Postgres's any-other-operator level on the right.
+            "s ~ r || 'a'",
+            "s !~ r || 'a'",
+            "s ~* r || 'a'",
+            "s !~* r || 'a'",
+            "s ~ r || 'a' || 'b'",
+            "s ~ j ->> 'k'",
+            "s ~ j -> 'k'",
+            "s ~ x @> y",
+            "s ~ x && y",
+            "s ~ x | y",
+            "s ~ x & y",
+            "s ~ x << 1",
+            // A test of the level between, on the right.
+            "s ~ r LIKE 'a'",
+            "s ~ r NOT ILIKE 'a'",
+            "s ~ r SIMILAR TO 'a'",
+            "s ~ r BETWEEN 'a' AND 'b'",
+            "s ~ r IN ('a')",
+            // A comparison, or such a test, on the left.
+            "p = s ~ r",
+            "p <> s ~ r",
+            "p < s ~* r",
+            "p >= s !~ r",
+            "p LIKE s ~ r",
+            "p BETWEEN 'a' AND s ~ r",
+            "p = s ~ ANY(xs)",
+            "p LIKE s ~ ALL(xs)",
+        ] {
+            assert!(err(sql).contains("regular-expression operator"), "{sql}");
+        }
+        // Inside a larger tree, and in a select list.
+        assert!(err("a = 1 AND s ~ r || 'a'").contains("regular-expression operator"));
+        let mut st = Parser::parse_sql(&crate::DIALECT, "SELECT s ~ r || 'a' FROM t").expect("parses");
+        assert!(fix_precedence(&mut st).is_err());
+    }
+
+    /// The shapes both parsers group alike are not refused, and neither is one in parentheses.
+    #[test]
+    fn a_regex_operator_grouped_as_postgres_groups_it_is_left_alone() {
+        assert_eq!(fixed("s || 'x' ~ r"), "((s || 'x') ~ r)");
+        assert_eq!(fixed("s ~ r = p"), "((s ~ r) = p)");
+        assert_eq!(fixed("s ~ r + 1"), "(s ~ (r + 1))");
+        assert_eq!(fixed("s ~ r * 2 - 1"), "(s ~ ((r * 2) - 1))");
+        assert_eq!(fixed("s ~ r ~ 'a'"), "((s ~ r) ~ 'a')");
+        assert_eq!(fixed("a = 1 AND s ~ r"), "((a = 1) AND (s ~ r))");
+        assert_eq!(fixed("NOT s ~ r"), "NOT s ~ r");
+        assert_eq!(fixed("s ~ r IS NULL"), "s ~ r IS NULL");
+        assert_eq!(fixed("s ~ (r || 'a')"), "(s ~ [(r || 'a')])");
+        assert_eq!(fixed("(s ~ r) || 'a'"), "([(s ~ r)] || 'a')");
+        assert_eq!(fixed("p = (s ~ r)"), "(p = [(s ~ r)])");
+        assert_eq!(fixed("s ~ r::text"), "(s ~ r::TEXT)");
+        assert_eq!(fixed("s IN ('a') ~ r"), "(s IN ('a') ~ r)");
+        assert_eq!(fixed("s ~ ANY(xs)"), "s ~ ANY(xs)");
     }
 
     /// The 0.62 tree, built by hand because no parser in use produces it any more: without this the

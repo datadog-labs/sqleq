@@ -518,6 +518,7 @@ fn parse_statements(src: &str) -> Result<(HashMap<String, FnDecl>, Vec<sqlparser
         .tokenize_with_location()
         .map(read_isnull)
         .map_err(|e| FrontendError::Parse(ParserError::from(e).to_string()))?;
+    refuse_double_equals(&tokens)?;
     // The default nesting limit (50) is below what generated SQL reaches; the parser's own recursion
     // is stack-protected, and the lowering walks an `AND`/`OR` chain iteratively.
     let mut statements = Parser::new(&DIALECT)
@@ -531,6 +532,21 @@ fn parse_statements(src: &str) -> Result<(HashMap<String, FnDecl>, Vec<sqlparser
     refuse_only_as_a_table_name(&statements)?;
     refuse_unread_labels(&statements, &tokens)?;
     Ok((fns, statements))
+}
+
+/// Refuse the operator `==` (#325).
+///
+/// PostgreSQL has no `==` of its own. The text names an operator a schema may define, with whatever
+/// meaning it gives it, and is an error where none does. sqlparser reads it as `=`, so `a == b`
+/// was one plan with `a = b`.
+fn refuse_double_equals(tokens: &[sqlparser::tokenizer::TokenWithSpan]) -> Result<()> {
+    if tokens.iter().any(|t| t.token == sqlparser::tokenizer::Token::DoubleEq) {
+        return Err(error::unsupported(
+            "the operator `==`: Postgres has none of its own and reads one the schema defines, where the \
+             frontend's parser reads `=`",
+        ));
+    }
+    Ok(())
 }
 
 /// The words PostgreSQL does not read as a column label unless `AS` stands before them: the

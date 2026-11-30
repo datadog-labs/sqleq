@@ -113,7 +113,11 @@ precedence rather than the output. A third kind is a word the parser does not kn
 something else: it has `NOTNULL` and no `ISNULL`, which after a select item it took for an alias,
 so `SELECT q ISNULL` was `SELECT q`. The frontend now hands it `ISNULL` as `IS NULL`, and refuses
 any alias written without `AS` that Postgres's own keyword list rules out
-(`refuse_unread_labels`).
+(`refuse_unread_labels`). A fourth is precedence again: the Postgres dialect ranks the
+regular-expression operators (`~`, `~*`, `!~`, `!~*`) with the comparisons, where Postgres ranks
+them with `||`, so `s ~ r || 'a'` was grouped as `s ~ (r || 'a')` and was one plan with it, though
+it is the text `(s ~ r) || 'a'`. `normalize::fix_precedence` refuses every shape where the two
+groupings part, and `==`, which the parser reads as `=` and Postgres as an operator of that name.
 
 **In our own normalizations.** `strip_in_exists_distinct` removed `DISTINCT` inside `IN`/`EXISTS`
 unconditionally. That is sound only in the absence of `LIMIT`/`OFFSET`: de-duplication changes which
