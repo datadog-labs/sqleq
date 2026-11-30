@@ -31,6 +31,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`upper(r) IS NULL` over a range column is no longer proved the filter `r IS NULL`** (#321).
+  `sqleq-solver` and `sqleq-cvc5` read a few functions as `NULL` exactly when an argument is, by
+  name. `upper` and `lower` of a range are its bounds, `NULL` where it has none or is empty, and
+  `to_char` of a timestamp or a date is `NULL` for an infinite one and for an empty format. Each
+  name is now read so only over the operand types it is such a function for: `upper` and `lower`
+  of a string, `to_char` of a number, `substring` with integer positions.
 - **`SELECT q ISNULL FROM t` is no longer one plan with `SELECT q FROM t`** (#324). The parser read
   Postgres's postfix `ISNULL` after a select item as an alias. The frontend now reads it as the
   `IS NULL` it is, in a select list and everywhere else, so a pair that writes `x ISNULL` in a
