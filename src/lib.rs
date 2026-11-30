@@ -508,20 +508,147 @@ type ParsedInput = (
 /// of the split would be two things to keep in step, and the whole point of the reflexivity check is
 /// that it sees the same tree the shipping path sees.
 fn parse_statements(src: &str) -> Result<(HashMap<String, FnDecl>, Vec<sqlparser::ast::Statement>)> {
+    use sqlparser::parser::ParserError;
+    use sqlparser::tokenizer::Tokenizer;
     let (fns, sql) = split_declares(src);
     check_number_spellings(&sql)?;
+    // The parser's own tokens, so that the two passes below read the text it reads: one that hands
+    // it `ISNULL` as the test it is, and one that looks at what stands before an alias.
+    let tokens = Tokenizer::new(&DIALECT, &sql)
+        .tokenize_with_location()
+        .map(read_isnull)
+        .map_err(|e| FrontendError::Parse(ParserError::from(e).to_string()))?;
     // The default nesting limit (50) is below what generated SQL reaches; the parser's own recursion
     // is stack-protected, and the lowering walks an `AND`/`OR` chain iteratively.
     let mut statements = Parser::new(&DIALECT)
         .with_recursion_limit(depth::MAX_DEPTH)
-        .try_with_sql(&sql)
-        .and_then(|mut p| p.parse_statements())
+        .with_tokens_with_locations(tokens.clone())
+        .parse_statements()
         .map_err(|e| FrontendError::Parse(e.to_string()))?;
     // Before any pass that recurses on the tree: a loop in the parser can build one deeper than its
     // recursion limit.
     depth::check(&mut statements)?;
     refuse_only_as_a_table_name(&statements)?;
+    refuse_unread_labels(&statements, &tokens)?;
     Ok((fns, statements))
+}
+
+/// The words PostgreSQL does not read as a column label unless `AS` stands before them: the
+/// keywords its list marks `AS_LABEL` (`src/include/parser/kwlist.h`, PostgreSQL 17), lower case.
+/// After a select item each of them begins or continues something else there: a clause (`FROM`,
+/// `WHERE`, `UNION`), a test (`ISNULL`, `NOTNULL`), an operator (`OVERLAPS`), a call's tail
+/// (`FILTER`, `OVER`, `WITHIN`), or the rest of a type's name (`VARYING`, `PRECISION`, `YEAR`).
+const NOT_BARE_LABELS: [&str; 39] = [
+    "array", "as", "char", "character", "create", "day", "except", "fetch", "filter", "for", "from", "grant", "group",
+    "having", "hour", "intersect", "into", "isnull", "limit", "minute", "month", "notnull", "offset", "on", "order",
+    "over", "overlaps", "precision", "returning", "second", "to", "union", "varying", "where", "window", "with",
+    "within", "without", "year",
+];
+
+/// Hand the parser PostgreSQL's postfix `ISNULL` as the `IS NULL` it is (#324).
+///
+/// `x ISNULL` is `x IS NULL` to PostgreSQL, and `ISNULL`, `NOTNULL` and `IS` share one
+/// non-associative level of its grammar, so the two spellings group alike wherever they stand:
+/// `p AND q ISNULL` is `p AND (q IS NULL)`, written either way. sqlparser knows `NOTNULL` and not
+/// `ISNULL`, which it takes for a name, and after a select item for an alias: `SELECT q ISNULL` was
+/// `SELECT q AS isnull`, one plan with `SELECT q`. So the unquoted word becomes the two keywords,
+/// in the token stream, where no offset moves.
+///
+/// Left as the name it is where PostgreSQL reads one: after `AS` (a label, or a cast's target), after
+/// `.` (a column of that name) or `::` (a type), and before `(` (a function, which a keyword of its
+/// kind may name). Anywhere else PostgreSQL reads the test or rejects the text, and the parser then
+/// reads the test or fails, which the lowering refuses as syntax it does not read.
+fn read_isnull(tokens: Vec<sqlparser::tokenizer::TokenWithSpan>) -> Vec<sqlparser::tokenizer::TokenWithSpan> {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::{Token, TokenWithSpan};
+    let blank = |t: &TokenWithSpan| matches!(t.token, Token::Whitespace(_));
+    let mut out = Vec::with_capacity(tokens.len() + 1);
+    for (i, t) in tokens.iter().enumerate() {
+        let isnull = matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("isnull"));
+        let a_name = isnull
+            && (tokens[..i].iter().rev().find(|p| !blank(p)).is_some_and(|p| match &p.token {
+                Token::Word(w) => w.keyword == Keyword::AS,
+                other => matches!(other, Token::Period | Token::DoubleColon),
+            }) || tokens[i + 1..].iter().find(|n| !blank(n)).is_some_and(|n| n.token == Token::LParen));
+        if isnull && !a_name {
+            out.push(TokenWithSpan { token: Token::make_keyword("IS"), span: t.span });
+            out.push(TokenWithSpan { token: Token::make_keyword("NULL"), span: t.span });
+        } else {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+/// SOUNDNESS GUARD (#324): refuse an alias that PostgreSQL cannot have read as one.
+///
+/// sqlparser takes a word after a select item for its alias unless it knows the word for something
+/// else. PostgreSQL takes it for one only if the word may be a bare label, which its
+/// [`NOT_BARE_LABELS`] may not: there the word is the start of something the parser did not read,
+/// and the item is another expression, or the same one at another type. `a::nchar varying` is a
+/// cast to `varchar`, which keeps the string; read as `a::nchar AS varying` it keeps one character.
+/// Written after `AS`, any word is a label to both, so what decides is the token before the alias,
+/// in the stream the parser was given. A `RETURNING` list is read by the same rule.
+fn refuse_unread_labels(
+    statements: &[sqlparser::ast::Statement],
+    tokens: &[sqlparser::tokenizer::TokenWithSpan],
+) -> Result<()> {
+    use sqlparser::ast::{Ident, Select, SelectItem, Statement, Visit, Visitor};
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::Token;
+    use std::ops::ControlFlow;
+    struct Labels<'a>(&'a [sqlparser::tokenizer::TokenWithSpan]);
+    impl Labels<'_> {
+        /// Whether `alias` is one of the words, with no `AS` before it. An alias the token stream
+        /// does not hold is not one the text spells, and is refused with the rest.
+        fn unread(&self, alias: &Ident) -> bool {
+            if alias.quote_style.is_some() || !NOT_BARE_LABELS.iter().any(|w| alias.value.eq_ignore_ascii_case(w)) {
+                return false;
+            }
+            let Some(at) = self.0.iter().position(|t| t.span.start == alias.span.start) else {
+                return true;
+            };
+            !self.0[..at]
+                .iter()
+                .rev()
+                .find(|t| !matches!(t.token, Token::Whitespace(_)))
+                .is_some_and(|t| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::AS))
+        }
+        fn check(&self, items: &[SelectItem]) -> ControlFlow<String> {
+            for item in items {
+                if let SelectItem::ExprWithAlias { alias, .. } = item {
+                    if self.unread(alias) {
+                        return ControlFlow::Break(alias.value.clone());
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    impl Visitor for Labels<'_> {
+        type Break = String;
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<String> {
+            self.check(&select.projection)
+        }
+        fn pre_visit_statement(&mut self, st: &Statement) -> ControlFlow<String> {
+            let returning = match st {
+                Statement::Insert(i) => i.returning.as_deref(),
+                Statement::Update(u) => u.returning.as_deref(),
+                Statement::Delete(d) => d.returning.as_deref(),
+                _ => None,
+            };
+            self.check(returning.unwrap_or_default())
+        }
+    }
+    for st in statements {
+        if let ControlFlow::Break(word) = st.visit(&mut Labels(tokens)) {
+            return Err(error::unsupported(format!(
+                "`{word}` after a select item with no AS before it: the frontend's parser reads an alias there, and \
+                 Postgres never does, since the word is a keyword that cannot be a bare column label"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// SOUNDNESS GUARD (#190): refuse a relation named by the unquoted word `ONLY`.

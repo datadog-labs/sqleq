@@ -109,7 +109,11 @@ up later in JSON extraction. The first is fixed in `sqlparser` 0.63, which this 
 the frontend still refuses the shapes the mis-parse produced rather than trust the fix
 (`normalize::fix_precedence`). The second is avoided by parsing with the Postgres dialect, which
 gives the JSON operators their Postgres precedence. Both are pinned by tests that assert the
-precedence rather than the output.
+precedence rather than the output. A third kind is a word the parser does not know and reads as
+something else: it has `NOTNULL` and no `ISNULL`, which after a select item it took for an alias,
+so `SELECT q ISNULL` was `SELECT q`. The frontend now hands it `ISNULL` as `IS NULL`, and refuses
+any alias written without `AS` that Postgres's own keyword list rules out
+(`refuse_unread_labels`).
 
 **In our own normalizations.** `strip_in_exists_distinct` removed `DISTINCT` inside `IN`/`EXISTS`
 unconditionally. That is sound only in the absence of `LIMIT`/`OFFSET`: de-duplication changes which
