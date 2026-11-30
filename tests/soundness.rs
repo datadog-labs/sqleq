@@ -218,3 +218,103 @@ SELECT "a" FROM "t";"#;
     let v = lower_with(alter, CatalogSource::Declared).unwrap_or_else(|e| panic!("expected Ok, got {e}"));
     assert_eq!(v["schemas"][0]["key"], serde_json::json!([[0]]), "{v}");
 }
+
+#[test]
+fn isnull_is_the_null_test_and_never_an_alias() {
+    // sqlparser has no `ISNULL`: after a select item it read the word as an alias, so
+    // `SELECT q ISNULL` was `SELECT q AS isnull`, one plan with `SELECT q` (#324).
+    let ddl = r#"create table "t" ("a" INTEGER, "p" BOOLEAN, "q" BOOLEAN);"#;
+    let modes = [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred];
+    let two = [
+        (r#"SELECT "q" ISNULL FROM "t""#, r#"SELECT "q" FROM "t""#),
+        (r#"SELECT "a" isnull FROM "t""#, r#"SELECT "a" FROM "t""#),
+        (r#"SELECT "p" AND "q" ISNULL FROM "t""#, r#"SELECT "p" AND "q" FROM "t""#),
+        (r#"SELECT DISTINCT "q" ISNULL FROM "t""#, r#"SELECT DISTINCT "q" FROM "t""#),
+        (
+            r#"SELECT "x" FROM (SELECT "q" ISNULL FROM "t") AS "s"("x")"#,
+            r#"SELECT "x" FROM (SELECT "q" FROM "t") AS "s"("x")"#,
+        ),
+    ];
+    for (a, b) in two {
+        let src = format!("{ddl}\n{a};\n{b};");
+        for mode in modes {
+            let v = lower_with(&src, mode).unwrap_or_else(|e| panic!("{a} ({mode:?}): expected Ok, got {e}"));
+            assert_ne!(v["queries"][0], v["queries"][1], "{a} ({mode:?}): one plan");
+        }
+        assert!(!sqleq::reflexive(&src), "{a}: reflexive");
+    }
+    // It is the test `IS NULL` is, wherever Postgres reads it: one plan with that spelling.
+    let one = [
+        (r#"SELECT "q" ISNULL FROM "t""#, r#"SELECT "q" IS NULL FROM "t""#),
+        (r#"SELECT "a" FROM "t" WHERE "p" AND "q" ISNULL"#, r#"SELECT "a" FROM "t" WHERE "p" AND "q" IS NULL"#),
+        (
+            r#"SELECT "a" FROM "t" WHERE ("a" = 1 AND "q" isnull)"#,
+            r#"SELECT "a" FROM "t" WHERE ("a" = 1 AND "q" IS NULL)"#,
+        ),
+        (r#"SELECT coalesce("q" ISNULL, false) FROM "t""#, r#"SELECT coalesce("q" IS NULL, false) FROM "t""#),
+    ];
+    for (a, b) in one {
+        let src = format!("{ddl}\n{a};\n{b};");
+        for mode in modes {
+            let v = lower_with(&src, mode).unwrap_or_else(|e| panic!("{a} ({mode:?}): expected Ok, got {e}"));
+            assert_eq!(v["queries"][0], v["queries"][1], "{a} ({mode:?}): two plans");
+        }
+        assert!(sqleq::reflexive(&src), "{a}: not reflexive");
+    }
+    // `ISNULL`, `NOTNULL` and `IS` share one level of Postgres's grammar, which does not associate:
+    // one directly over another is not Postgres, and is refused as two `IS` are.
+    let chained = format!("{ddl}\nSELECT \"q\" NOTNULL ISNULL FROM \"t\";\nSELECT \"q\" NOTNULL FROM \"t\";");
+    assert!(matches!(lower_with(&chained, CatalogSource::Inferred), Err(FrontendError::Unsupported(_))));
+    assert!(!sqleq::reflexive(&chained));
+    // Where Postgres reads a name, it stays one: a label after `AS`, a column after a dot, a name
+    // in quotes. A function of that name is a call.
+    let named = r#"create table "t" ("a" INTEGER, "isnull" INTEGER);
+SELECT "a" AS isnull, "t".isnull, "isnull" FROM "t";
+SELECT "a" AS "isnull", "t"."isnull", "isnull" FROM "t";"#;
+    let v = lower_with(named, CatalogSource::Declared).unwrap_or_else(|e| panic!("expected Ok, got {e}"));
+    assert_eq!(v["queries"][0], v["queries"][1], "{v}");
+    let call = format!("{ddl}\nSELECT isnull(\"a\") FROM \"t\";\nSELECT \"a\" IS NULL FROM \"t\";");
+    let v = lower_with(&call, CatalogSource::Declared).unwrap_or_else(|e| panic!("expected Ok, got {e}"));
+    assert_ne!(v["queries"][0], v["queries"][1], "{v}");
+}
+
+#[test]
+fn a_keyword_postgres_does_not_take_for_a_label_is_never_an_alias() {
+    // After a select item sqlparser takes any word it does not know there for an alias. Postgres
+    // takes one of these for the rest of the expression: `nchar varying` is `varchar`, which keeps
+    // the string, and `"s"::nchar` keeps its first character (#324).
+    let ddl = r#"create table "t" ("a" INTEGER, "s" TEXT);"#;
+    for (a, b, word) in [
+        (r#"SELECT "s"::nchar varying FROM "t""#, r#"SELECT "s"::nchar FROM "t""#, "varying"),
+        (r#"SELECT "s"::nchar VARYING FROM "t""#, r#"SELECT "s"::nchar FROM "t""#, "VARYING"),
+        (
+            r#"SELECT "a" FROM (SELECT "s"::nchar varying FROM "t") AS "x"("a")"#,
+            r#"SELECT "a" FROM (SELECT "s"::nchar FROM "t") AS "x"("a")"#,
+            "varying",
+        ),
+        (r#"DELETE FROM "t" RETURNING "s"::nchar varying"#, r#"DELETE FROM "t" RETURNING "s"::nchar"#, "varying"),
+    ] {
+        let src = format!("{ddl}\n{a};\n{b};");
+        for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred] {
+            match lower_with(&src, mode) {
+                Err(FrontendError::Unsupported(m)) => {
+                    assert!(m.contains(&format!("`{word}` after a select item with no AS")), "{a}: {m}")
+                }
+                other => panic!("{a} ({mode:?}): expected the label refusal, got {other:?}"),
+            }
+        }
+        assert!(!sqleq::reflexive(&src), "{a}: reflexive");
+    }
+    // Controls. After `AS` each of the words is a label, to Postgres too; in quotes it is a name;
+    // and a word that may be a bare label is one.
+    for q in [
+        r#"SELECT "a" AS year, "a" AS varying, "a" AS filter, "a" AS "over" FROM "t""#,
+        r#"SELECT "a" "year", "a" name, "a" value FROM "t""#,
+        r#"UPDATE "t" SET "a" = 1 RETURNING "a" AS day"#,
+    ] {
+        let src = format!("{ddl}\n{q};\n{q};");
+        for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded] {
+            assert!(lower_with(&src, mode).is_ok(), "{q} ({mode:?}): {:?}", lower_with(&src, mode));
+        }
+    }
+}
