@@ -7,6 +7,36 @@ the command line, the IR or the library's API.
 
 ## [Unreleased]
 
+### Added
+
+- **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
+  other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
+  unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but
+  0, the one the pins were blessed at.
+
+### Changed
+
+- **The `duckdb` feature links DuckDB 2.0.1,** where it linked 1.5.6 (the `duckdb` crate, now
+  1.20001). A verdict from `--engine duckdb` is a claim about the engine's own semantics, and
+  names the version. The build puts the library in `target/<profile>/`, beside the binaries, where
+  it was under `deps/`.
+- **The cvc5 axis needs a cvc5 where an empty table has no group** (cvc5/cvc5#13151), and
+  `tools/build_cvc5.sh` builds one, `28dd0643` on `bags-algebra-partition`. `GROUP BY` is now a
+  bare `table.aggr`, and an aggregate without it a fold, one row also over an empty table. On the
+  previous cvc5 this encoding gives false proofs, so `cargo build --features cvc5` refuses a cvc5
+  the script installed at another commit: run the script again after a pull that moves the pin.
+  The axis's answers are not comparable with the previous pin's: the pinned pairs
+  `joins/self_join_on_a_key_is_not_distinct_from`, `windows/rank_partitioned` and
+  `windows/rank_two_keys` are no longer proved.
+
+### Fixed
+
+- **A build from a checkout with cargo 1.100 or later finds the PostgreSQL it fetched.** Cargo
+  1.100 changed where a build script's output goes, and the build script counted directories up
+  from it: the PostgreSQL landed under `target/<profile>/build/`, where `sqleq-fuzz` and its tests
+  did not look, so they fell back to the one on `PATH` or reported none. The `duckdb` feature did
+  not build on that cargo at all before the move to DuckDB 2.0 above.
+
 ## [0.1.0] - 2026-11-13
 
 The first release, published on crates.io as `sqleq`: `cargo install --locked sqleq`.
