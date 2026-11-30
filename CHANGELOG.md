@@ -31,6 +31,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`upper(r) IS NULL` over a range column is no longer proved the filter `r IS NULL`** (#321).
+  `sqleq-solver` and `sqleq-cvc5` read a few functions as `NULL` exactly when an argument is, by
+  name. `upper` and `lower` of a range are its bounds, `NULL` where it has none or is empty, and
+  `to_char` of a timestamp or a date is `NULL` for an infinite one and for an empty format. Each
+  name is now read so only over the operand types it is such a function for: `upper` and `lower`
+  of a string, `to_char` of a number, `substring` with integer positions.
 - **A build from a checkout with cargo 1.100 or later finds the PostgreSQL it fetched.** Cargo
   1.100 changed where a build script's output goes, and the build script counted directories up
   from it: the PostgreSQL landed under `target/<profile>/build/`, where `sqleq-fuzz` and its tests
