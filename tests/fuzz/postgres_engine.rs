@@ -23,15 +23,20 @@ const CFG: Config = Config {
     seed: 0,
 };
 
-fn outcome(a: &str, b: &str, ddl: &str) -> Option<Outcome> {
-    let server = match Server::start(1) {
-        Ok(s) => s,
+/// A private cluster, or `None` when no Postgres is there to start and none is required.
+fn server() -> Option<Server> {
+    match Server::start(1) {
+        Ok(s) => Some(s),
         Err(e) if std::env::var_os("SQLEQ_PG_REQUIRED").is_none() => {
             eprintln!("skipped, no PostgreSQL {}: {e}", sqleq::fuzz::pg::MAJOR);
-            return None;
+            None
         }
         Err(e) => panic!("{e}"),
-    };
+    }
+}
+
+fn outcome(a: &str, b: &str, ddl: &str) -> Option<Outcome> {
+    let server = server()?;
     let mut client = server.worker(0).expect("connect");
     Some(test_pair_pg(&mut client, a, b, ddl, CFG))
 }
@@ -58,6 +63,40 @@ macro_rules! assert_kind {
 }
 
 const T: &str = r#"create table "t" ("id" INTEGER PRIMARY KEY, "a" INTEGER, "j" JSONB)"#;
+
+// -- The frontend's list of set-returning functions, against the catalog ------------------------
+
+/// Issue #322. The frontend refuses a set-returning function in an expression by its name, from a
+/// list (`sqleq::SET_RETURNING_FUNCTIONS`). The list was fourteen names where this catalog marks
+/// eighty-three, so it is checked against the catalog a pair runs on: a function a later
+/// PostgreSQL adds fails here, rather than lowering as a scalar.
+#[test]
+fn every_set_returning_function_of_the_catalog_is_on_the_frontends_list() {
+    let Some(server) = server() else { return };
+    let mut client = server.worker(0).expect("connect");
+    let rows = client
+        .query(
+            "SELECT DISTINCT p.proname::text FROM pg_proc p \
+             JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'pg_catalog' AND p.proretset ORDER BY 1",
+            &[],
+        )
+        .expect("pg_proc");
+    let names: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    assert!(names.len() >= 83, "{} set-returning names in pg_catalog", names.len());
+    let missing: Vec<&String> = names.iter().filter(|f| !sqleq::is_set_returning(f)).collect();
+    assert!(missing.is_empty(), "set-returning in pg_catalog, and not on SET_RETURNING_FUNCTIONS: {missing:?}");
+    // A name is set-returning in every overload or in none, which is what lets the name decide.
+    let mixed = client
+        .query(
+            "SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'pg_catalog' GROUP BY p.proname \
+             HAVING bool_and(p.proretset) <> bool_or(p.proretset)",
+            &[],
+        )
+        .expect("pg_proc");
+    assert!(mixed.is_empty(), "{:?}", mixed.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>());
+}
 
 // -- Constraints the DuckDB engine does not enforce --------------------------------------------
 

@@ -607,7 +607,12 @@ what it is or refused:
   are refused, and so is an `INTERVAL` with a field qualifier, which changes how its string is read.
 - **A quantified pattern is not a pattern.** `s LIKE ALL($1)` is refused: `NULL LIKE ALL('{}')` is
   TRUE, so it is not a strict `LIKE` against one opaque pattern.
-- **A set-returning function is not a scalar** in any position, over aggregates included.
+- **A set-returning function is not a scalar** in any position, over aggregates included. Which
+  functions those are is read off Postgres's catalog (`SET_RETURNING_FUNCTIONS`): every function
+  `pg_catalog` marks as returning a set, 83 names in PostgreSQL 17, the ones of the extensions it
+  ships, and Spark's. A call of one in an expression is refused wherever it stands, whether or not
+  the lowering reads that expression. A set-returning function a user defines is a name like any
+  other, as a volatile one is.
 - **A constant says its value and nothing more.** A prover reads a constant's value off its name,
   so a string spelled `null` in any case, which a prover would read as SQL NULL, is emitted as a
   concatenation (`'n' || 'ull'`). A numeric literal has Postgres's type — `1e-5` and an integer past
@@ -830,6 +835,14 @@ anything (`reflexive`), and stripping an `ORDER BY` nothing reads is one of thos
 over `numeric`, and keeps every subquery's `ORDER BY` wherever any of the constructs above appears.
 The outermost query's own `ORDER BY` has nothing above it: it is dead, and dropped on both paths,
 unless that query takes a slice or `DISTINCT ON`.
+
+Dead means that it only orders, and two kinds of key do more. A set-returning function in a key
+returns a row for each value it yields, so `ORDER BY unnest(a)` multiplies the rows. An aggregate in
+a key makes a query that has no other an aggregate query: `SELECT 1 FROM t ORDER BY count(*)` is one
+row. A pair with such a key is refused, and `reflexive` leaves the `ORDER BY` in place, so two sides
+that differ in it are two queries (`lower::order_by_changes_rows`). Where the select list, a
+`GROUP BY` or a `HAVING` aggregates already, an aggregate in the `ORDER BY` orders the groups, and
+is dropped with it as before.
 
 ## A row slice is taken as deterministic
 

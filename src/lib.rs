@@ -129,7 +129,7 @@ use sqlparser::parser::Parser;
 
 use catalog::{parse_declare, FnDecl};
 pub use error::{FrontendError, Result};
-pub use lower::{is_volatile, VOLATILE_FUNCTIONS};
+pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
 
 /// The dialect every parse in this crate goes through, named once because the choice is load-bearing
 /// rather than a default.
@@ -245,10 +245,17 @@ fn lower_inner(
 ) -> Result<Value> {
     // 1-2. Split out the `declare ... function` DSL lines, parse, build the declared catalog, reduce
     //      the DML, collect the two queries.
-    let (fns, declared, queries, seen, stores) = parse_input(src, ddl_catalog, source.seeds_declared())?;
+    let (fns, declared, queries, seen, stores, unread) =
+        parse_input(src, ddl_catalog, source.seeds_declared())?;
     // 3-5. Infer, apply what inference concluded, and lower.
     let (input, misaligned) = pipeline(queries, &fns, &declared, &stores, source, Align::Check(&seen))?;
-    // 6. The pair lowers, so anything left is a statement about the *question* rather than about a
+    // 6. The pair lowers, and the plan may not hold everything the queries compute: a call or an
+    //    `ORDER BY` key that changes the rows, in a place the lowering does not read (see
+    //    `parse_input`). Raised here, so that a pair refused for something else keeps its reason.
+    if let Some(e) = unread {
+        return Err(e);
+    }
+    // 7. Anything left is a statement about the *question* rather than about a
     //    construct: the two queries' `$N` do not correspond, and index binding is not what the caller
     //    means. Raised here so the reason counts only rows nothing else refused.
     if let Some(e) = misaligned {
@@ -494,12 +501,18 @@ fn lowers_with_split_params(
 ///
 /// The last is separate from the queries on purpose — see [`params::mentioned`] — because by the time the
 /// pipeline has the trees, a strip may already have deleted a placeholder from one side.
+///
+/// And what the trees held, before the rewrites erased it, that changes a query's rows from a place
+/// the lowering does not read: a set-returning call in an expression, or an `ORDER BY` key that
+/// multiplies or collapses the rows (`lower::set_returning_call`, `lower::order_by_changes_rows`).
+/// Held as the refusal it is, for [`lower_inner`] to raise once the pair has otherwise lowered.
 type ParsedInput = (
     HashMap<String, FnDecl>,
     catalog::Catalog,
     Vec<sqlparser::ast::Query>,
     Vec<BTreeSet<u32>>,
     [dml::Stores; 2],
+    Option<FrontendError>,
 );
 
 /// The head of [`parse_input`]: the `declare ... function` DSL lines split off, the rest parsed.
@@ -906,7 +919,7 @@ fn normalized_pair(
     src: &str,
     rewrites: Rewrites,
 ) -> Option<(sqlparser::ast::Statement, sqlparser::ast::Statement)> {
-    let Ok((_, mut statements)) = parse_statements(src) else {
+    let Ok((fns, mut statements)) = parse_statements(src) else {
         return None;
     };
     // As in `parse_input`: an identifier spelled like one of the rewrites' own could be read as it,
@@ -976,7 +989,12 @@ fn normalized_pair(
     if rewrites.has(Rewrites::STRIP_IDENTICAL_PAGINATION) {
         normalize::strip_identical_pagination(&mut queries);
     }
-    if rewrites.has(Rewrites::STRIP_DEAD_ORDER_BY) {
+    // Not where an `ORDER BY` has a key that changes its query's rows, a set-returning call or a
+    // lone aggregate: such an `ORDER BY` is not dead, and stays, so two sides that differ in it are
+    // two queries (`lower::order_by_changes_rows`).
+    if rewrites.has(Rewrites::STRIP_DEAD_ORDER_BY)
+        && !queries.iter().any(|q| lower::order_by_changes_rows(&fns, q).is_some())
+    {
         normalize::strip_dead_order_by(&mut queries);
     }
     if rewrites.has(Rewrites::STRIP_SCHEMA) {
@@ -1172,6 +1190,17 @@ fn parse_input(
     // `$1::uuid::uuid` differently from the inner.
     normalize::collapse_repeated_casts(&mut statements);
     let mut queries = catalog::collect_queries(statements)?;
+    // What changes a query's rows from a place the lowering does not read, asked of the trees before
+    // the strips below erase it: a set-returning call left in an expression (an `ORDER BY` key
+    // nothing takes a slice of is dropped unread), and an `ORDER BY` key that holds the query's only
+    // aggregate. Not raised here: `lower_inner` raises it once the pair has otherwise lowered, so a
+    // pair refused for another reason keeps that reason.
+    let unread = queries
+        .iter()
+        .find_map(lower::set_returning_call)
+        .map(|name| format!("set-returning function {name} in scalar position"))
+        .or_else(|| queries.iter().find_map(|q| lower::order_by_changes_rows(&fns, q)))
+        .map(error::unsupported);
     // The `$N` each query mentions, read here and not later: the pair is decided (the DML is reduced,
     // the two queries separated) and no rewrite below has yet been able to delete a placeholder. Every
     // strip after this point can, and `params::mentioned` documents what that cost when the check read
@@ -1206,5 +1235,5 @@ fn parse_input(
     // Last, so it reads the trees lowering will actually see. After the DML reduction on purpose: an
     // `UPDATE`'s projection is the declared table shape, not the widened one.
     catalog::add_system_columns(&mut catalog, &queries);
-    Ok((fns, catalog, queries, seen, stores))
+    Ok((fns, catalog, queries, seen, stores, unread))
 }
