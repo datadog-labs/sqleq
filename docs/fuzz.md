@@ -93,6 +93,9 @@ How the Postgres engine differs from the DuckDB one:
   one size whose text differs are compared again in Postgres, so `1.0` and `1.00` are one value
   while their text is not. A column whose type has no `=` (`json`, `xml`, `point`, ...) is compared
   by its text, since no two such values are one under `=`: `true` and `1` are two `json` values.
+  Each value is read back whole: a `char(n)` result as a `bpchar` and a `bit(n)` one as a
+  `varbit`, since the type's own name with no length is `character(1)` or `bit(1)` to a cast, and
+  would keep one character or one bit of it. `char(n)`'s `=` still ignores trailing spaces.
 - **The clock is an input of each trial.** Every read of it, in both statements and in the DDL's
   column defaults, reads one instant the trial sets: in turn, one before every generated date and
   timestamp (1970), one among them (a generated timestamp, read off the generator's domain), and

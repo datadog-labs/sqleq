@@ -37,6 +37,11 @@ the command line, the IR or the library's API.
   Such a call is now refused, and so is a call of a function named `trim_both`, `trim_leading`,
   `trim_trailing` or `qcast<n>`, the names the frontend gives `TRIM` and the casts it keeps:
   `sqleq-cvc5` read a schema's `trim_both` as PostgreSQL's `TRIM`.
+- **`sqleq-fuzz` compares a `char(n)` or `bit(n)` result whole** (#331). Where two results print
+  differently it reads each value back and compares under PostgreSQL's `=`, through a cast to the
+  column's type. A result's type comes with no length, and `character` and `bit` so named are
+  `character(1)` and `bit(1)` as a cast's target, so each value was compared by its first
+  character, or its first bit: two queries that differ after it got `no-counterexample`.
 - **A set-returning function is refused whichever one it is** (#322). The frontend's list of them
   had fourteen names, and every other was lowered as a scalar, one value for each row:
   `regexp_matches`, `string_to_table`, `json_each`, `json_object_keys`. The list is now every
