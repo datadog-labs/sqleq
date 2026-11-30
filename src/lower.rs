@@ -486,15 +486,37 @@ fn reject_quantifier_call(full: &str, bare: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether a call with the upper-cased bare name `bare` would lower to an operator the provers
-/// interpret: a name with punctuation or a space in it (`<`, `||`, `IS NULL`), one of
-/// [`RESERVED_CALL_NAMES`], or one of the frontend's own symbols, `QP<n>` (parameter `$n`) and the
-/// `Q_` family that `casts.rs` and `normalize.rs` write.
-fn is_reserved_call_name(bare: &str) -> bool {
+/// The names the lowering gives the three `TRIM`s, which the parser reads as a node of its own.
+/// Postgres has no function of these names, so a call of one is a function the schema defines, and
+/// lowered by its name it would be the `TRIM` (#328).
+///
+/// `SUBSTRING` is not here: `"substring"(s, 1, 2)` is how `pg_get_viewdef` writes the function
+/// `SUBSTRING(s FROM 1 FOR 2)` calls, and a schema's views are full of it. It lowers as a call, of
+/// that name, and the provers read the name as the positional function over integer positions
+/// only, so `"substring"(s, 'x')`, the pattern form, is a function they know nothing of (#321).
+const FORM_CALL_NAMES: &[&str] = &["TRIM_BOTH", "TRIM_LEADING", "TRIM_TRAILING"];
+
+/// The forms Postgres's grammar reads by keyword and the provers by name. Unquoted, a call of one
+/// is the form, and is lowered as it. In quotes it is a function of that name: one the schema
+/// defines, with whatever meaning it gives it, or an error (#328).
+const KEYWORD_FORM_NAMES: &[&str] = &["COALESCE", "NULLIF", "GREATEST", "LEAST"];
+
+/// Whether a call with the upper-cased bare name `bare`, written in quotes or not, would lower to
+/// an operator the provers interpret or the frontend writes: a name with punctuation or a space in
+/// it (`<`, `||`, `IS NULL`), one of [`RESERVED_CALL_NAMES`] or [`FORM_CALL_NAMES`], one of
+/// [`KEYWORD_FORM_NAMES`] in quotes, or one of the frontend's own symbols: `QP<n>` (parameter
+/// `$n`), `QCAST<n>` (a cast `casts.rs` keeps) and the `Q_` family that `casts.rs` and
+/// `normalize.rs` write.
+fn is_reserved_call_name(bare: &str, quoted: bool) -> bool {
+    let numbered =
+        |prefix: &str| bare.strip_prefix(prefix).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
     bare.bytes().any(|b| b.is_ascii() && !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
         || RESERVED_CALL_NAMES.contains(&bare)
+        || FORM_CALL_NAMES.contains(&bare)
+        || (quoted && KEYWORD_FORM_NAMES.contains(&bare))
         || bare.starts_with("Q_")
-        || bare.strip_prefix("QP").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        || numbered("QP")
+        || numbered("QCAST")
 }
 
 /// SOUNDNESS GUARD (#163): a call is lowered as an operator named after it, `{"operator": NAME}`,
@@ -502,13 +524,15 @@ fn is_reserved_call_name(bare: &str) -> bool {
 /// declare, but lowered by its name it is the comparison `a < 1`; `qp1()` would be parameter `$1`.
 /// Run on the parsed input before any rewrite, since the rewrites write `Q_` and `QP` calls of
 /// their own. Postgres's operators and syntax never parse as calls, so refusing these names costs
-/// nothing a query could otherwise mean.
+/// nothing a query could otherwise mean. A name in quotes is never Postgres's keyword form, so
+/// `"coalesce"(a, b)` is refused where `coalesce(a, b)` is the form it has always been.
 pub(crate) fn refuse_reserved_call_names(statements: &[sqlparser::ast::Statement]) -> Result<()> {
     for st in statements {
         let found = visit_expressions(st, |e| match e {
             Expr::Function(f) => {
                 let (full, bare) = fn_names(f);
-                if is_reserved_call_name(&bare) { ControlFlow::Break(full) } else { ControlFlow::Continue(()) }
+                let quoted = f.name.0.last().and_then(|p| p.as_ident()).is_some_and(|id| id.quote_style.is_some());
+                if is_reserved_call_name(&bare, quoted) { ControlFlow::Break(full) } else { ControlFlow::Continue(()) }
             }
             _ => ControlFlow::Continue(()),
         });
