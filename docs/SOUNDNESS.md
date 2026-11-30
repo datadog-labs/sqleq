@@ -632,6 +632,16 @@ what it is or refused:
   to a decimal type that the cast would round the same way. A number run into a name, `0b101` or
   `1x`, is refused: Postgres reads it as one token, an integer in base 2, 8 or 16 or a syntax error,
   where the parser reads a number and an alias.
+- **A word after a select item is an alias only where Postgres reads one.** The parser takes a word
+  it does not know there for the item's alias. Postgres takes one for a label without `AS` only if
+  the word may be a bare label, which 39 of its keywords may not (`ISNULL`, `NOTNULL`, `VARYING`,
+  `YEAR`, `FILTER`, `OVER` and the rest its keyword list marks `AS_LABEL`): there each begins or
+  continues something else. So `q ISNULL`, Postgres's postfix `q IS NULL`, was read as
+  `q AS isnull`, one plan with `q`, and `a::nchar varying`, a cast to `varchar`, as a cast to
+  `nchar` that keeps one character. `ISNULL` is handed to the parser as `IS NULL`, which sits at
+  the same level of Postgres's grammar, so it is read wherever Postgres reads it. An alias spelled
+  as any of the 39 with no `AS` before it is refused: the text is something the parser did not
+  read.
 - **Integer division truncates.** Postgres rounds `-7 / 2` toward zero and gives `-7 % 2` the sign
   of the dividend; a prover's integer division is Euclidean. So `/` and `%` on integers are
   functions named after their operand types (`q_arith_div_integer_integer`), never the native
