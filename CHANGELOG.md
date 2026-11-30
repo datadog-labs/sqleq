@@ -37,6 +37,14 @@ the command line, the IR or the library's API.
   Such a call is now refused, and so is a call of a function named `trim_both`, `trim_leading`,
   `trim_trailing` or `qcast<n>`, the names the frontend gives `TRIM` and the casts it keeps:
   `sqleq-cvc5` read a schema's `trim_both` as PostgreSQL's `TRIM`.
+- **A set-returning function is refused whichever one it is** (#322). The frontend's list of them
+  had fourteen names, and every other was lowered as a scalar, one value for each row:
+  `regexp_matches`, `string_to_table`, `json_each`, `json_object_keys`. The list is now every
+  function PostgreSQL 17 marks as returning a set, with those of the extensions it ships
+  (`sqleq::SET_RETURNING_FUNCTIONS`). And an `ORDER BY` key that changes its query's rows is no
+  longer dropped as ordering only: `ORDER BY unnest(a)` returns a row for each element, and
+  `ORDER BY count(*)` makes a query with no other aggregate one row. Both were one plan with the
+  query without the `ORDER BY`.
 - **`to_hex(a)` and `to_hex(b)` are no longer proved equal under `a = b`** for an `integer` and a
   `bigint` column (#320). The IR has one type for every integer width, and PostgreSQL prints a
   negative number at the width of its type: `ffffffff` and `ffffffffffffffff` for `-1`. A call of

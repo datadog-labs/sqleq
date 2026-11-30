@@ -1016,8 +1016,8 @@ fn sole_unnest_arg(q: &Query) -> Option<&Expr> {
         return None;
     };
     let Expr::Function(f) = proj else { return None };
-    // The *bare* name, as `lower`'s `SET_RETURNING` check does it: `pg_catalog.unnest(x)` is still
-    // unnest, and the refusal this replaces was keyed the same way.
+    // The *bare* name, as `lower`'s `SET_RETURNING_FUNCTIONS` check does it: `pg_catalog.unnest(x)`
+    // is still unnest, and the refusal this replaces was keyed the same way.
     if !f.name.0.last()?.as_ident()?.value.eq_ignore_ascii_case("unnest") {
         return None;
     }
@@ -2380,7 +2380,7 @@ mod tests {
     }
 
     /// An alias is not observable through `IN`, and a qualified name is still unnest — matched on
-    /// the bare name, as `lower`'s own `SET_RETURNING` guard is.
+    /// the bare name, as `lower`'s own `SET_RETURNING_FUNCTIONS` guard is.
     #[test]
     fn alias_and_qualification_do_not_block_it() {
         assert_eq!(
