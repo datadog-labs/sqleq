@@ -31,6 +31,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`a::char` is no longer one plan with `a::bpchar`** (#327). PostgreSQL reads a bare `char`,
+  `character` or `nchar` as `character(1)`, which keeps the first character, and `bpchar` is the
+  type with no length, which keeps the string. Both are one type to the IR, and the two casts
+  were one `CAST` to it. A bare `char` is now the cast `char(1)` is, over a date or a timestamp
+  too, and a cast to `char(n)`, `citext`, `box`, `circle`, `lseg` or `line`, or to an array of
+  one, is named after its target: `a::bpchar[]` was one plan with `a::bpchar`.
 - **`sqleq-fuzz` compares a `char(n)` or `bit(n)` result whole** (#331). Where two results print
   differently it reads each value back and compares under PostgreSQL's `=`, through a cast to the
   column's type. A result's type comes with no length, and `character` and `bit` so named are

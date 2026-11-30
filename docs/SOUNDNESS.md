@@ -483,7 +483,12 @@ what it is or refused:
   are one function to a prover and one plan to the frontend, so the name keeps what tells two
   targets apart and nothing else. An unquoted `bit` is `bit(1)`: `c::bit` is the function
   `c::bit(1)` is, and not the one `c::"bit"` is, which names the type with no length and changes
-  nothing. A quoted name keeps its case, so `"Mood"` and `mood` are two types, and loses its
+  nothing. An unquoted `char`, `character` or `nchar` is `character(1)` in the same way: `s::char`
+  keeps the first character and is the function `s::char(1)` is, where `s::bpchar`, the type with
+  no length, keeps the string. And a cast to `char(n)`, `citext` or one of the geometric types
+  whose `=` is no equivalence is always such a function: the IR has one name for the type and for
+  an array of it, so `s::bpchar[]`, which parses `s` as an array, would be `s::bpchar` under it.
+  A quoted name keeps its case, so `"Mood"` and `mood` are two types, and loses its
   quotes only where the unquoted word names the same type (`"mood"`, `"uuid"`). The same holds of
   an array's element, under either catalog. sqleq-lean reads a bare `bit` the same way: as a
   cast's target it truncates, so `unnest($2::bit[])` is not what `VALUES ($1, $2)` stores.
