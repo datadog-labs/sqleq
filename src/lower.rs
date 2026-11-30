@@ -370,6 +370,35 @@ const SET_RETURNING: [&str; 14] = [
     "REGEXP_SPLIT_TO_TABLE",
 ];
 
+/// The functions whose result is read off the *type* of their argument, and not off its value
+/// alone (#320).
+///
+/// An unknown function is lowered as an uninterpreted one, which is faithful where equal arguments
+/// give equal results. To the IR an `integer` and a `bigint` are one type, INTEGER, and `a = b`
+/// makes the two columns one value; a cast between them is a cast between equal types, the
+/// identity to a prover; and a column that `USING` merges from the two is either one. Postgres
+/// keeps the width, and these read it:
+///
+/// * `to_hex`, `to_bin` and `to_oct` print a negative number in two's complement at the width of
+///   its type: `to_hex(-1)` is `ffffffff` for an `integer` and `ffffffffffffffff` for a `bigint`;
+/// * `pg_typeof`, `pg_collation_for`, `pg_column_size`, `pg_column_compression` and
+///   `pg_column_toast_chunk_id` return the type, the collation, or how the value is stored. The
+///   type is also what an expression makes of it: `pg_typeof(a + 0)` over a `smallint` is
+///   `integer`.
+///
+/// So a call of one is refused, and where the two queries are one plan too: `to_hex(a)` over the
+/// merged column of `USING (a)` and `to_hex(t.a)` are one plan, and two functions.
+const TYPE_READERS: [&str; 8] = [
+    "TO_HEX",
+    "TO_BIN",
+    "TO_OCT",
+    "PG_TYPEOF",
+    "PG_COLLATION_FOR",
+    "PG_COLUMN_SIZE",
+    "PG_COLUMN_COMPRESSION",
+    "PG_COLUMN_TOAST_CHUNK_ID",
+];
+
 /// The result type assumed for a call nobody declared.
 ///
 /// `VARBINARY` is opaque here ([`is_builtin`] is false for it), so [`common_type`] lets it win a
@@ -608,6 +637,39 @@ fn reject_order_sensitive_agg(full: &str, bare: &str) -> Result<()> {
 fn reject_unmodelled_agg(full: &str, bare: &str) -> Result<()> {
     if UNMODELLED_AGGS.contains(&bare) {
         return Err(unsupported(format!("unmodelled aggregate {full}")));
+    }
+    Ok(())
+}
+
+/// SOUNDNESS GUARD (#320): see [`TYPE_READERS`]. Bare-name matched, as
+/// [`reject_nondeterministic`] is: `pg_catalog.to_hex` is still `to_hex`.
+fn reject_type_reader(full: &str, bare: &str) -> Result<()> {
+    if TYPE_READERS.contains(&bare) {
+        return Err(unsupported(format!(
+            "{full} reads the type of its argument, which the IR does not keep: an integer and a \
+             bigint are one type to it, and Postgres gives the function a result for each"
+        )));
+    }
+    Ok(())
+}
+
+/// Every refusal the name of a scalar call decides, for the two places one is lowered: over the
+/// columns of a row ([`lower_expr`]) and over the keys and aggregates of a group
+/// ([`AggCtx::lower_post`]). One list, so a guard added for one position holds in the other.
+///
+/// The last is a SOUNDNESS GUARD of its own: see [`SET_RETURNING`]. Such a function is not a
+/// scalar, over columns or over aggregates, and lowering it as one would understate the row count.
+/// It is matched on the *bare* name: `public.unnest(x)` is still `unnest`, and widening a refusal
+/// can only ever cost completeness.
+fn reject_call_by_name(full: &str, bare: &str) -> Result<()> {
+    reject_quantifier_call(full, bare)?;
+    reject_qualified_builtin_agg(full, bare)?;
+    reject_nondeterministic(full, bare)?;
+    reject_order_sensitive_agg(full, bare)?;
+    reject_unmodelled_agg(full, bare)?;
+    reject_type_reader(full, bare)?;
+    if SET_RETURNING.contains(&bare) {
+        return Err(unsupported(format!("set-returning function {full} in scalar position")));
     }
     Ok(())
 }
@@ -3579,17 +3641,8 @@ impl AggCtx<'_> {
                 }
                 // a scalar function over keys/aggregates (is_agg_call already returned false)
                 let (name, bare) = fn_names(f);
-                reject_quantifier_call(&name, &bare)?;
-                reject_qualified_builtin_agg(&name, &bare)?;
-                reject_nondeterministic(&name, &bare)?;
-                reject_order_sensitive_agg(&name, &bare)?;
-                reject_unmodelled_agg(&name, &bare)?;
-                // SOUNDNESS GUARD, the same as `lower_expr`'s: a set-returning function over
-                // aggregates is no more a scalar than one over columns, and lowering it as one
-                // understates the row count.
-                if SET_RETURNING.contains(&bare.as_str()) {
-                    return Err(unsupported(format!("set-returning function {name} in scalar position")));
-                }
+                // SOUNDNESS GUARD, the same as `lower_expr`'s.
+                reject_call_by_name(&name, &bare)?;
                 let operand =
                     scalar_args(f, &name)?.into_iter().map(|e| self.lower_post(e)).collect::<Result<Vec<_>>>()?;
                 let ret = crate::equality::call_type(&name, &operand, fn_ret(self.fns, &name, &bare));
@@ -4105,17 +4158,8 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
                 return Err(unsupported(format!("aggregate {name} in scalar position")));
             }
             let (name, bare) = fn_names(f);
-            reject_quantifier_call(&name, &bare)?;
-            reject_qualified_builtin_agg(&name, &bare)?;
-            reject_nondeterministic(&name, &bare)?;
-            reject_order_sensitive_agg(&name, &bare)?;
-            reject_unmodelled_agg(&name, &bare)?;
-            // SOUNDNESS GUARD: see [`SET_RETURNING`] — these are not scalars and lowering them as
-            // one would understate the row count. Matched on the *bare* name: `public.unnest(x)` is
-            // still `unnest`, and widening a refusal can only ever cost completeness.
-            if SET_RETURNING.contains(&bare.as_str()) {
-                return Err(unsupported(format!("set-returning function {name} in scalar position")));
-            }
+            // SOUNDNESS GUARD: every refusal the call's name decides.
+            reject_call_by_name(&name, &bare)?;
             let operand = scalar_args(f, &name)?
                 .into_iter()
                 .map(|e| lower_expr(cat, scope, fns, e))
