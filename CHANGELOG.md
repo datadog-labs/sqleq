@@ -36,6 +36,12 @@ the command line, the IR or the library's API.
   column's type. A result's type comes with no length, and `character` and `bit` so named are
   `character(1)` and `bit(1)` as a cast's target, so each value was compared by its first
   character, or its first bit: two queries that differ after it got `no-counterexample`.
+- **`to_hex(a)` and `to_hex(b)` are no longer proved equal under `a = b`** for an `integer` and a
+  `bigint` column (#320). The IR has one type for every integer width, and PostgreSQL prints a
+  negative number at the width of its type: `ffffffff` and `ffffffffffffffff` for `-1`. A call of
+  a function that reads its argument's type is now refused: `to_hex`, `to_bin`, `to_oct`,
+  `pg_typeof`, `pg_collation_for`, `pg_column_size`, `pg_column_compression` and
+  `pg_column_toast_chunk_id`.
 - **`upper(r) IS NULL` over a range column is no longer proved the filter `r IS NULL`** (#321).
   `sqleq-solver` and `sqleq-cvc5` read a few functions as `NULL` exactly when an argument is, by
   name. `upper` and `lower` of a range are its bounds, `NULL` where it has none or is empty, and
