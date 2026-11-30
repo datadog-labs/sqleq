@@ -9,6 +9,14 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The cvc5 axis asserts a table's `CHECK` and `FOREIGN KEY` constraints.** The plan carries
+  them as two optional fields of a scanned table's schema, `violations` and `references`, which
+  only `sqleq-cvc5` reads, and only those Postgres holds every row to at the query: not `NOT VALID`,
+  `NOT ENFORCED` or `DEFERRABLE`, none under `--catalog inferred`, no `CHECK` that reads the clock,
+  a non-ISO date or time literal or a setting, and no reference whose parent lost a key since, or
+  from or to a table with a trigger, disabled triggers or row security (`docs/SOUNDNESS.md`). The
+  pairs in `tests/pairs/constraints/` that are equivalent only under one move from `model` to
+  `proved`.
 - **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
   unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but

@@ -169,22 +169,38 @@ so only what Postgres holds every row to after every statement is carried, and a
 out, which costs proofs and nothing more.
 
 - A `CHECK (c)` is the condition of `SELECT 1 FROM t WHERE NOT (c)`, lowered through the whole
-  pipeline after the pair's own DDL, and no row meets it. Postgres refuses a row on which `c` is
+  pipeline against the pair's catalog, and no row meets it. Postgres refuses a row on which `c` is
   false and takes one on which it is NULL, which are exactly the rows that query returns and those
-  it does not: a `CHECK (a > 0)` over a nullable `a` admits a NULL. Left out: a `CHECK` added
-  `NOT VALID`, which the rows before it may break; one that does not lower; and one that reads a
-  subquery, a function outside a short list Postgres marks `IMMUTABLE`, a cast to anything but a
-  number or a boolean, `||`, or a `timestamptz` column. Postgres checks a row when it is written,
-  under that session's clock and settings: `CHECK (d >= CURRENT_DATE)` held of a row then, not at the
-  query, and `CHECK (z > '2020-01-01')` over a `timestamptz` read the literal in that session's
-  `TimeZone`.
+  it does not: a `CHECK (a > 0)` over a nullable `a` admits a NULL. Only a table the pair scans
+  carries its `CHECK`s, and none does under `--catalog inferred`, whose schemas hold only the
+  columns the queries read, so the declared table's column positions are not the plan's. Left out:
+  a `CHECK` added `NOT VALID`, which the rows before it may break; one that does not lower; and one
+  that reads a subquery, a function outside a short list Postgres marks `IMMUTABLE`, a cast to
+  anything but a number, a boolean or a date, time or timestamp without a zone, `||`, or a
+  `timestamptz` column. Postgres checks a row when it is written, under that session's clock and
+  settings: `CHECK (d >= CURRENT_DATE)` held of a row then, not at the query, and
+  `CHECK (z > '2020-01-01')` over a `timestamptz` read the literal in that session's `TimeZone`.
+  A literal is read once, when the constraint is made: `CHECK (d > 'today')` is stored as the day
+  it was made, and `CHECK (d > '01/02/2020')` as January or February by that session's
+  `DateStyle`. So a `CHECK` is left out when any text it reads as a date, a time or a timestamp is
+  not a literal of the plain ISO form, `2020-01-02` or `2020-01-02 10:30:00`, with no zone and no
+  special word (`'today'`, `'now'`, `'tomorrow'`), typed (`DATE 'today'`) or not.
 - A `FOREIGN KEY` is read as `MATCH SIMPLE`, the default: a row whose referencing columns are all
   non-NULL has a parent row holding those values. `MATCH FULL` holds a row to more, so this holds of
-  it too. Left out: a `DEFERRABLE` one, checked at commit, so a query inside the transaction can read
-  a row with no parent; one added `NOT VALID`; one whose parent no longer has a key on exactly the
-  referenced columns, since dropping the key `CASCADE`s to the reference; one whose parent the reader
-  does not read; and one between columns not of one type whose `=` is identity under the default
-  collation (integers, booleans, dates, times, timestamps and text).
+  it too. Its referenced columns, and the key on them that Postgres requires, are read at the
+  statement that makes it, as Postgres reads them; with no column list, they are the parent's
+  primary key then. Left out: a `DEFERRABLE` one, checked at commit, so a query inside the
+  transaction can read a row with no parent; one added `NOT VALID`; one whose parent lost a key
+  after it was made, since Postgres drops a reference with the key it depends on (`DROP ... CASCADE`)
+  and a key made again later does not bring it back, and the reader does not know which of two keys
+  on the columns it depends on; one whose parent the reader does not read; one between columns not
+  of one declared type whose `=` is identity under the default collation (integers, booleans, dates,
+  times, timestamps and text: a `timestamp` against a `timestamptz` matches under the writer's
+  `TimeZone`); and one from or to a table where Postgres may not hold it: a table with a trigger or
+  a rule (a `BEFORE DELETE` trigger that returns NULL keeps a row `ON DELETE CASCADE` would remove),
+  one whose triggers were disabled at any point (`DISABLE TRIGGER ALL` turns off the reference's own
+  triggers, and enabling them checks nothing), and one under row security (a query may read a child
+  row and not its parent).
 - Neither is read on a table another inherits from, whose scans read its children's rows.
 
 ### Dates and timestamps are not one integer

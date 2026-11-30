@@ -475,6 +475,10 @@ fn a_check_reaches_the_plan_as_the_rows_it_rejects() {
          ALTER TABLE t RENAME CONSTRAINT p TO r; ALTER TABLE t DROP CONSTRAINT q;",
         // an immutable function, and a cast to a number
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (abs(a) > 0 AND a::numeric > 0));",
+        // a date in the ISO form, which every DateStyle reads alike, as text or typed
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d > '2020-01-01'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d > DATE '2020-01-01'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, ts TIMESTAMP CHECK (ts >= '2020-01-01 10:30:00'));",
     ] {
         let (violations, references) = constraints(ddl, "t");
         assert_eq!(violations.as_array().map(Vec::len), Some(1), "{ddl}");
@@ -505,8 +509,51 @@ fn a_check_postgres_may_not_hold_at_the_query_is_left_out() {
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (public.abs(a) > 0));",
         // a table another inherits from reads its children's rows, which a NO INHERIT one does not hold
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0) NO INHERIT); CREATE TABLE c () INHERITS (t);",
+        // a literal Postgres read when the constraint was made: the day, the clock, the DateStyle,
+        // the TimeZone of then
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d > 'today'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d < 'tomorrow'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, ts TIMESTAMP CHECK (ts < 'now'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, h TIME CHECK (h < 'now'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d > '01/02/2020'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d >= DATE 'today'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, ts TIMESTAMP CHECK (ts >= TIMESTAMPTZ '2020-01-01 00:00:00'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, h TIMETZ CHECK (h <> '10:00'));",
+        // a cast to a type whose name only begins as a number's does
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, s VARCHAR CHECK (s::interval > '1 day'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, s VARCHAR CHECK (s::int4range <> 'empty'));",
+        // a unique index of the CHECK's name is no constraint, so DROP CONSTRAINT drops the CHECK
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, CONSTRAINT pos CHECK (a > 0));
+         CREATE UNIQUE INDEX pos ON t (a); ALTER TABLE t DROP CONSTRAINT pos;",
     ] {
         assert_eq!(constraints(ddl, "t").0, Value::Null, "{ddl}");
+    }
+    // ... and keeps the index
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, CONSTRAINT pos CHECK (a > 0));
+               CREATE UNIQUE INDEX pos ON t (a); ALTER TABLE t DROP CONSTRAINT pos;";
+    assert_eq!(keys_and_nullable(ddl).0, json!([[0], [1]]), "{ddl}");
+}
+
+#[test]
+fn a_check_is_carried_only_where_the_plan_has_the_declared_columns_and_scans_the_table() {
+    // Under an inferred catalog, `t` holds only the column the queries read, `id`: the CHECK's
+    // column 0 would be it.
+    let src = "CREATE TABLE t (id INTEGER, a INTEGER CHECK (a > 0));
+               SELECT id FROM t WHERE id <= 0;
+               SELECT id FROM t WHERE false;";
+    let inferred = lower_with(src, CatalogSource::Inferred).unwrap();
+    assert_eq!(schema(&inferred, "t")["types"], json!(["INTEGER"]));
+    assert_eq!(schema(&inferred, "t")["violations"], Value::Null);
+    // Seeded, the schema is the declared one, and the CHECK is carried.
+    let seeded = lower_with(src, CatalogSource::InferredSeeded).unwrap();
+    assert_eq!(schema(&seeded, "t")["violations"].as_array().map(Vec::len), Some(1));
+    // A table the queries do not scan gets none: sqleq-cvc5 would not assert it.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0));
+               CREATE TABLE u (id INTEGER PRIMARY KEY, b INTEGER CHECK (b > 0));";
+    let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
+    for v in [v, w] {
+        assert_eq!(schema(&v, "t")["violations"].as_array().map(Vec::len), Some(1));
+        assert_eq!(schema(&v, "u")["violations"], Value::Null);
     }
 }
 
@@ -524,6 +571,12 @@ fn a_foreign_key_reaches_the_plan_as_columns_of_the_parent() {
         // the parent renamed: the reference follows it, whatever takes the old name
         "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
          ALTER TABLE p RENAME TO q; CREATE TABLE p (k INTEGER PRIMARY KEY);",
+        // row security turned on and off again: a query reads every row
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE p ENABLE ROW LEVEL SECURITY; ALTER TABLE p DISABLE ROW LEVEL SECURITY;",
+        // a key added to the parent afterwards changes nothing
+        "CREATE TABLE p (k INTEGER PRIMARY KEY, j INTEGER); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE p ADD CONSTRAINT j_key UNIQUE (j);",
     ] {
         let [v, _] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
         let refs = &schema(&v, "t")["references"];
@@ -562,7 +615,41 @@ fn a_foreign_key_postgres_may_not_hold_is_left_out() {
         // a table another inherits from: its children's rows hold no reference
         "CREATE TABLE p (k INTEGER PRIMARY KEY);
          CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); CREATE TABLE c () INHERITS (t);",
+        // the parent's key dropped and made again: Postgres dropped the reference with the key
+        "CREATE TABLE p (k INTEGER NOT NULL, CONSTRAINT pk PRIMARY KEY (k));
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE p DROP CONSTRAINT pk CASCADE; ALTER TABLE p ADD CONSTRAINT pk PRIMARY KEY (k);",
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         DROP INDEX pix CASCADE; CREATE UNIQUE INDEX pix ON p (k);",
+        // one of two keys on the columns dropped: the reader does not know which it depended on
+        "CREATE TABLE p (k INTEGER NOT NULL, CONSTRAINT u UNIQUE (k)); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE p DROP CONSTRAINT u CASCADE;",
+        // no column list: the primary key when the reference was made, which went with its key
+        "CREATE TABLE p (k INTEGER NOT NULL, j INTEGER NOT NULL, CONSTRAINT pk PRIMARY KEY (k));
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p);
+         ALTER TABLE p DROP CONSTRAINT pk CASCADE; ALTER TABLE p ADD CONSTRAINT pk2 PRIMARY KEY (j);",
+        // triggers off, even for a while, let rows in that no reference checked
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE t DISABLE TRIGGER ALL;",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE p DISABLE TRIGGER ALL; ALTER TABLE p ENABLE TRIGGER ALL;",
+        // a trigger that keeps a row ON DELETE CASCADE would remove
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON DELETE CASCADE);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep();",
+        // row security on the parent: a query may see the child row and not its parent
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p ENABLE ROW LEVEL SECURITY;",
     ] {
         assert_eq!(constraints(ddl, "t").1, Value::Null, "{ddl}");
     }
+    // A TIMESTAMP column and a TIMESTAMPTZ one, both emitted as TIMESTAMP, which Postgres matches
+    // under the writer's TimeZone.
+    let ddl = "CREATE TABLE p (k TIMESTAMPTZ PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a TIMESTAMP REFERENCES p (k));";
+    let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE id > 1");
+    assert_eq!(schema(&v, "t")["references"], Value::Null);
+    assert_eq!(schema(&w, "t")["references"], Value::Null);
 }
