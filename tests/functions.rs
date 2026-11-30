@@ -379,6 +379,74 @@ mod call_parts {
     }
 }
 
+/// Issue #320. An `integer` and a `bigint` are one type to the IR, and a cast between them is the
+/// identity. Postgres keeps the width, and a few functions read it: `to_hex(-1)` is `ffffffff` for
+/// one and `ffffffffffffffff` for the other. Lowered as uninterpreted functions they were one
+/// function of the value, so `to_hex(a)` and `to_hex(b)` were proved equal under `a = b`.
+mod type_readers {
+    use super::*;
+
+    const WHY: &str = "reads the type of its argument";
+
+    const CALLS: [&str; 11] = [
+        r#"to_hex("a")"#,
+        r#"to_bin("a")"#,
+        r#"to_oct("a")"#,
+        r#"pg_typeof("a")"#,
+        r#"pg_typeof("a" + 0)"#,
+        r#"pg_column_size("a")"#,
+        r#"pg_collation_for("b")"#,
+        r#"pg_column_compression("b")"#,
+        r#"pg_column_toast_chunk_id("b")"#,
+        r#"pg_catalog.to_hex("a")"#,
+        r#"TO_HEX("a"::bigint)"#,
+    ];
+
+    #[test]
+    fn a_function_that_reads_its_arguments_type_is_refused() {
+        for call in CALLS {
+            // In the select list, in a filter, and as the argument of another call.
+            refused(&same(&format!(r#"SELECT {call} FROM "t""#)), WHY);
+            refused(&same(&format!(r#"SELECT "a" FROM "t" WHERE {call}::text = 'x'"#)), WHY);
+            refused(&same(&format!(r#"SELECT upper({call}::text) FROM "t""#)), WHY);
+        }
+    }
+
+    #[test]
+    fn and_over_a_group_as_over_a_row() {
+        for call in CALLS {
+            // Over a group's key, which is lowered where a group's outputs are.
+            refused(&same(&format!(r#"SELECT {call}, count(*) FROM "t" GROUP BY "a", "b""#)), WHY);
+        }
+        // Over an aggregate.
+        refused(&same(r#"SELECT to_hex(max("a")) FROM "t""#), WHY);
+        refused(&same(r#"SELECT pg_typeof(sum("a")) FROM "t" GROUP BY "b""#), WHY);
+        refused(&same(r#"SELECT "b" FROM "t" GROUP BY "b" HAVING to_hex(max("a")) = 'ff'"#), WHY);
+    }
+
+    #[test]
+    fn one_plan_is_refused_too() {
+        // The merged column of `USING ("a")` over an `integer` and a `bigint` is a `bigint`, and
+        // `"t"."a"` the `integer`: one column to the IR, so the pair was one plan.
+        let ddl = r#"create table "t" ("a" INTEGER); create table "w" ("a" BIGINT);"#;
+        refused(
+            &format!(
+                r#"{ddl}
+SELECT to_hex("a") FROM "t" JOIN "w" USING ("a");
+SELECT to_hex("t"."a") FROM "t" JOIN "w" USING ("a");"#
+            ),
+            WHY,
+        );
+    }
+
+    #[test]
+    fn a_function_of_the_value_alone_still_lowers() {
+        for call in [r#"abs("a")"#, r#"to_char("a", '999')"#, r#"md5("b")"#, r#"hex("a")"#, r#"typeof("a")"#] {
+            ok(&same(&format!(r#"SELECT {call} FROM "t""#)));
+        }
+    }
+}
+
 mod select_into {
     use super::*;
 
