@@ -281,7 +281,11 @@ Each difference is there for soundness:
   INTEGER `1e-5`) is refused.
 * **Functions are not assumed strict.** Only functions known to be `NULL` exactly when an argument
   is derive their nullness; any other function — parameter carriers included, since a parameter
-  may be bound to `NULL` — gets an uninterpreted nullness of its own.
+  may be bound to `NULL` — gets an uninterpreted nullness of its own. A name is such a function
+  only over the operand types it is one for: `upper` and `lower` of a string (of a range they are
+  its bounds, `NULL` where it has none), `to_char` of a number (of a timestamp it is `NULL` for an
+  infinite one), `substring` with integer positions (with a pattern it is `NULL` where nothing
+  matches).
 * **Rules that are unsound as written in the fork are left out**, and sums compare as true
   multisets (`UAdd.equals` is a one-way set comparison under which `a + a` equals `a + b`).
 

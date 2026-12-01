@@ -235,3 +235,38 @@ fn strings_are_not_ordered_by_bytes() {
     let lt = || pred("<", vec![s(), lit("a", "VARCHAR")]);
     assert!(proved(&pair(t_with("VARCHAR"), ids(pred("AND", vec![is_b(), lt()])), ids(pred("AND", vec![lt(), is_b()])))));
 }
+
+/// `SELECT id FROM t WHERE <op>(a, <rest>) IS NULL` against `SELECT id FROM t WHERE a IS NULL`,
+/// over `t(id INTEGER, a <ty>)`: whether `op` over an `a` of that type is NULL exactly when `a` is.
+fn null_exactly_when_its_argument_is(op: &str, ty: &str, rest: Vec<Value>) -> bool {
+    let mut operand = vec![a(ty)];
+    operand.extend(rest);
+    let ids = |x: Value| select_where(vec![col(0, "INTEGER")], pred("IS NULL", vec![x]));
+    proved(&pair(t_with(ty), ids(call(op, "VARBINARY", operand)), ids(a(ty))))
+}
+
+#[test]
+fn a_function_is_null_only_on_null_over_the_types_it_is_such_a_function_for() {
+    // #321. `upper` of a range is its upper bound, NULL for `[1,)` and for an empty range, and a
+    // range is a VARBINARY like every other opaque value. Of a string it is never NULL.
+    for op in ["UPPER", "LOWER"] {
+        assert!(null_exactly_when_its_argument_is(op, "VARCHAR", vec![]), "{op} of a string");
+        assert!(!null_exactly_when_its_argument_is(op, "VARBINARY", vec![]), "{op} of an opaque value");
+    }
+    // `to_char` of an infinite timestamp is NULL, and of any timestamp with an empty format.
+    let format = || vec![lit("YYYY", "VARCHAR")];
+    for ty in ["INTEGER", "REAL"] {
+        assert!(null_exactly_when_its_argument_is("TO_CHAR", ty, format()), "TO_CHAR of a {ty}");
+    }
+    for ty in ["TIMESTAMP", "DATE", "INTERVAL", "VARBINARY"] {
+        assert!(!null_exactly_when_its_argument_is("TO_CHAR", ty, format()), "TO_CHAR of a {ty}");
+    }
+    // `substring(s, 'x')` is the pattern form, NULL where nothing matches. The frontend lowers the
+    // positional form under this name, and refuses a position that is not an integer.
+    let positions = vec![lit("1", "INTEGER"), lit("2", "INTEGER")];
+    assert!(null_exactly_when_its_argument_is("SUBSTRING", "VARCHAR", positions));
+    assert!(!null_exactly_when_its_argument_is("SUBSTRING", "VARCHAR", vec![lit("x", "VARCHAR")]));
+    // The rest of the list is such a function over every type Postgres has it for.
+    assert!(null_exactly_when_its_argument_is("ABS", "INTEGER", vec![]));
+    assert!(null_exactly_when_its_argument_is("CARDINALITY", "VARBINARY", vec![]));
+}

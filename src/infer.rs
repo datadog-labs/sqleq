@@ -1742,7 +1742,7 @@ pub fn build_inferred(
             collations: vec![crate::collation::Collation::Default; n],
         });
     }
-    Ok(Catalog { tables, unread: Vec::new() })
+    Ok(Catalog { tables, unread: Vec::new(), row_types: Default::default() })
 }
 
 #[cfg(test)]

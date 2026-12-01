@@ -8,9 +8,10 @@
 use std::collections::HashMap;
 
 use sqlparser::ast::{
-    visit_expressions, AlterColumnOperation, AlterIndexOperation, AlterTable, AlterTableOperation, ColumnDef,
-    ColumnOption, ConstraintCharacteristics, CreateIndex, CreateTable, DataType, DeferrableInitial, Expr,
-    FunctionArguments, GeneratedAs, IndexColumn, ObjectName, ObjectNamePart, ObjectType, Query, RenameTableNameKind, Statement, TableConstraint,
+    visit_expressions, AlterColumnOperation, AlterIndexOperation, AlterTable, AlterTableOperation, ArrayElemTypeDef,
+    ColumnDef, ColumnOption, ConstraintCharacteristics, CreateIndex, CreateTable, DataType, DeferrableInitial, Expr,
+    FunctionArguments, GeneratedAs, IndexColumn, ObjectName, ObjectNamePart, ObjectType, Query, RenameTableNameKind,
+    Statement, TableConstraint, UserDefinedTypeRepresentation,
 };
 
 use crate::collation::Collation;
@@ -160,6 +161,8 @@ pub struct Catalog {
     /// A query over one is refused, and the name still takes its place in resolving a reference, so
     /// that `FROM t` with a view `t` and a table `s.t` is not read as `s.t`.
     pub unread: Vec<Vec<String>>,
+    /// The row types the DDL declares (`RowTypes`): what a cast's target is asked against.
+    pub row_types: RowTypes,
 }
 
 /// A function declared by the `declare ... function` DSL: its return type, and whether it is an
@@ -442,6 +445,91 @@ fn domain_key(name: &ObjectName) -> String {
     obj_name(name).rsplit('.').next().unwrap_or_default().to_lowercase()
 }
 
+/// The row types a DDL declares, each by the key a column's type or a cast's target spells it with
+/// ([`domain_key`]): a composite type (`CREATE TYPE pt AS (x int, y int)`), and every table and view,
+/// whose rows have a type of the relation's own name.
+///
+/// A value of one is a row, and a row's null tests are not a scalar's
+/// ([`crate::types::RECORD`]). So a column declared as one, or as an array of one, is typed `RECORD`
+/// where it would be an opaque value of a type the frontend does not know, and a cast to one is
+/// refused (`lower::row_typed_cast`).
+///
+/// Read off the whole DDL, as the domains are, and on the side that refuses more: a name two
+/// schemas declare, one of them as a row type, is one. Not a name Postgres predefines a type under
+/// ([`PG_CATALOG_TYPES`]), which it resolves to `pg_catalog`'s type first. A `CREATE TYPE` the
+/// parser rejected is read off its words: `CREATE TYPE name AS (`.
+#[derive(Clone, Debug, Default)]
+pub struct RowTypes(Vec<String>);
+
+impl RowTypes {
+    fn of(ddl: &[Ddl]) -> RowTypes {
+        let mut keys: Vec<String> = Vec::new();
+        for d in ddl {
+            match d {
+                Ddl::Parsed(Statement::CreateType {
+                    name,
+                    representation: Some(UserDefinedTypeRepresentation::Composite { .. }),
+                }) => keys.push(domain_key(name)),
+                Ddl::Parsed(Statement::CreateTable(ct)) => keys.push(domain_key(&ct.name)),
+                Ddl::Parsed(Statement::CreateView(v)) => keys.push(domain_key(&v.name)),
+                Ddl::Parsed(_) => {}
+                Ddl::Rejected(sql) => {
+                    keys.extend(rejected_row_type(sql));
+                    keys.extend(crate::rejected_ddl::read(sql).into_iter().filter_map(|r| match r {
+                        Rejection::Created(name) => Some(domain_key(&name)),
+                        _ => None,
+                    }));
+                }
+            }
+        }
+        keys.retain(|k| !k.is_empty() && !PG_CATALOG_TYPES.contains(&k.as_str()));
+        keys.sort();
+        keys.dedup();
+        RowTypes(keys)
+    }
+
+    /// Whether `dt`, a column's declared type or a cast's target, is a row type or an array of one.
+    pub fn names(&self, dt: &DataType) -> bool {
+        match dt {
+            DataType::Custom(name, modifiers) => modifiers.is_empty() && self.0.contains(&domain_key(name)),
+            DataType::Array(
+                ArrayElemTypeDef::SquareBracket(elem, _)
+                | ArrayElemTypeDef::AngleBracket(elem)
+                | ArrayElemTypeDef::Parenthesis(elem),
+            ) => self.names(elem),
+            _ => false,
+        }
+    }
+
+    /// The same for a type spelled as text, as a declared function's return type is: its last part,
+    /// unquoted and in lower case, an array's element included.
+    pub fn names_spelled(&self, spelled: &str) -> bool {
+        let elem = spelled.trim().trim_end_matches("[]").trim();
+        let last = elem.rsplit('.').next().unwrap_or(elem).trim_matches('"').to_lowercase();
+        self.0.contains(&last)
+    }
+}
+
+/// The key of the composite type a statement the parser rejected creates, read off its words:
+/// `CREATE TYPE name AS (`. An enum, a range and a shell type are not row types.
+fn rejected_row_type(sql: &str) -> Option<String> {
+    let mut words = sql.split_whitespace();
+    if !(words.next()?.eq_ignore_ascii_case("create") && words.next()?.eq_ignore_ascii_case("type")) {
+        return None;
+    }
+    let rest = words.collect::<Vec<_>>().join(" ");
+    let (name, after) = match rest.split_once(|c: char| c.is_whitespace()) {
+        Some((n, a)) => (n, a.trim_start()),
+        None => return None,
+    };
+    let body = after.strip_prefix("AS").or_else(|| after.strip_prefix("as")).or_else(|| after.strip_prefix("As"))?;
+    if !body.trim_start().starts_with('(') {
+        return None;
+    }
+    let last = name.rsplit('.').next().unwrap_or(name).trim_matches('"').to_lowercase();
+    Some(last)
+}
+
 impl Domains {
     /// The domains `statements` create.
     pub fn of<'a>(statements: impl IntoIterator<Item = &'a Statement>) -> Domains {
@@ -592,7 +680,8 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
         }
     }
     let created = crate::collation::created(parsed.iter().copied());
-    let mut b = Builder { rels: Vec::new(), created, domains };
+    let rows = RowTypes::of(ddl);
+    let mut b = Builder { rels: Vec::new(), created, domains, rows };
     for (d, losses) in ddl.iter().zip(rejected) {
         match d {
             Ddl::Parsed(st) => b.statement(st),
@@ -663,6 +752,7 @@ struct Builder {
     rels: Vec<Rel>,
     created: crate::collation::Created,
     domains: Domains,
+    rows: RowTypes,
 }
 
 impl Builder {
@@ -830,7 +920,13 @@ impl Builder {
             let cname = crate::dml::fold_ident(&c.name);
             let data_type = self.domains.resolve(&c.data_type);
             let rendered = data_type.to_string();
-            let (cty, collation) = crate::collation::column(&c.options, column_type(data_type), &self.created);
+            // A row type of the DDL's own, or an array of one, is a row and not a value of a type
+            // the frontend does not know ([`RowTypes`]).
+            let ty = match self.rows.names(data_type) {
+                true => crate::types::RECORD.to_string(),
+                false => column_type(data_type),
+            };
+            let (cty, collation) = crate::collation::column(&c.options, ty, &self.created);
             let idx = b.table.cols.len();
             // A collated column is `COLLATED`, never identity, and an opaque name that records a
             // coarse `=` (`types::COARSE_OPAQUE`) is not `IDENTITY_OPAQUE` either. The list
@@ -1064,7 +1160,7 @@ impl Builder {
                 None => unread.push(r.path),
             }
         }
-        Catalog { tables, unread }
+        Catalog { tables, unread, row_types: self.rows }
     }
 }
 

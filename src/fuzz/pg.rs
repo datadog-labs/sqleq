@@ -1341,9 +1341,10 @@ fn tells_apart(code: Option<&str>) -> bool {
     }
 }
 
-/// A type as Postgres names a parameter's type, made safe to cast a value to: `character` and `bit`
-/// with no length are `char(1)` and `bit(1)` written as a type, which a parameter of those types is
-/// not, so they become `bpchar` and `varbit`.
+/// A type as Postgres names it with no length (a parameter's type, a result column's), made safe
+/// to cast a value to: `character` and `bit` with no length are `char(1)` and `bit(1)` written as
+/// a type, which a value of those types is not, so they become `bpchar` and `varbit`. A cast to
+/// the name as it stands keeps the first character, or the first bit, of the value.
 fn param_type(t: &str) -> String {
     match t.strip_suffix("[]") {
         Some(elem) => format!("{}[]", param_type(elem)),
@@ -1570,6 +1571,11 @@ fn as_text(types: &mut [String], t: &str) -> bool {
 }
 
 /// [`same_under_eq`] with the types as given: `Err` also when one of them has no `=`.
+///
+/// Each cell is read back as a value of its column's type, and the type is named as a value of it
+/// can be cast to ([`param_type`]): a result column's type comes with no length, and a cast to
+/// `character` or `bit` so named would keep one character, or one bit, of each value, and compare
+/// two columns by that alone.
 fn compare_under_eq(
     db: &mut Db,
     a: &Bag,
@@ -1588,9 +1594,12 @@ fn compare_under_eq(
                 let cells = r
                     .iter()
                     .zip(types)
-                    .map(|(c, t)| match c {
-                        Some(s) => format!("CAST({} AS {t})", ql(s)),
-                        None => format!("CAST(NULL AS {t})"),
+                    .map(|(c, t)| {
+                        let t = param_type(t);
+                        match c {
+                            Some(s) => format!("CAST({} AS {t})", ql(s)),
+                            None => format!("CAST(NULL AS {t})"),
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join(", ");

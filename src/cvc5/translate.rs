@@ -2371,7 +2371,7 @@ impl Encoder {
                 }
                 _ => self.strict_fun(op, ty, operand, &args),
             },
-            _ if strict_function(op) => self.strict_fun(op, ty, operand, &args),
+            _ if strict_function(op) && never_null_on_non_null(op, operand) => self.strict_fun(op, ty, operand, &args),
             _ => self.opaque_fun(op, ty, operand, &args),
         }
     }
@@ -3044,9 +3044,25 @@ fn is_true(e: &Expr) -> bool {
     matches!(e, Expr::Literal { value, ty: Type::Boolean } if value.eq_ignore_ascii_case("true"))
 }
 
-/// The functions the encoding does not interpret but knows to be null exactly when an argument is
-/// (strict, and total on non-null input), as `sqleq-solver` lists them: the frontend's named
-/// conversions, casts and temporal operators, and a handful of Postgres functions.
+/// Whether `op`, one of the [`strict_function`]s, is also never null on arguments that are not, over
+/// `operand`'s types. A name says so only for the types it is such a function for (#321), as
+/// `sqleq-solver` reads them: `upper` and `lower` of a string (of a range they are its bounds, null
+/// where it has none), `to_char` of a number (of a timestamp it is null for an infinite one and for
+/// an empty format), and `substring` with integer positions (with a pattern it is null where
+/// nothing matches). A range is a `VARBINARY`, like every other opaque value.
+fn never_null_on_non_null(op: &str, operand: &[Expr]) -> bool {
+    match op {
+        "UPPER" | "LOWER" => operand.iter().all(|e| e.ty() == Type::Varchar),
+        "TO_CHAR" => matches!(operand.first().map(Expr::ty), Some(Type::Integer | Type::Real)),
+        "SUBSTRING" => operand.iter().skip(1).all(|e| e.ty() == Type::Integer),
+        _ => true,
+    }
+}
+
+/// The functions the encoding does not interpret but knows to be strict: null as soon as an
+/// argument is. With [`never_null_on_non_null`] they are null exactly then, as `sqleq-solver`
+/// lists them: the frontend's named conversions, casts and temporal operators, and a handful of
+/// Postgres functions.
 fn strict_function(op: &str) -> bool {
     matches!(
         op,
@@ -3165,6 +3181,31 @@ mod tests {
         assert!(!strict_function("QCAST"));
         assert!(!strict_function("POWER"));
         assert!(!strict_function("QP1"));
+    }
+
+    /// #321: a name is null exactly on a null argument only over the types it is such a function
+    /// for. `upper` of a range, `to_char` of a timestamp and `substring` with a pattern are not.
+    #[test]
+    fn a_strict_name_is_total_only_over_its_own_operand_types() {
+        let col = |ty: Type| Expr::Column { index: 0, ty };
+        let lit = |value: &str, ty: Type| Expr::Literal { value: value.into(), ty };
+        for op in ["UPPER", "LOWER"] {
+            assert!(strict_function(op));
+            assert!(never_null_on_non_null(op, &[col(Type::Varchar)]), "{op}");
+            assert!(!never_null_on_non_null(op, &[col(Type::Varbinary)]), "{op}");
+        }
+        let format = lit("YYYY", Type::Varchar);
+        assert!(never_null_on_non_null("TO_CHAR", &[col(Type::Integer), format.clone()]));
+        assert!(never_null_on_non_null("TO_CHAR", &[col(Type::Real), format.clone()]));
+        for ty in [Type::Timestamp, Type::Date, Type::Interval, Type::Varbinary] {
+            assert!(!never_null_on_non_null("TO_CHAR", &[col(ty), format.clone()]), "{ty:?}");
+        }
+        let one = lit("1", Type::Integer);
+        assert!(never_null_on_non_null("SUBSTRING", &[col(Type::Varchar), one.clone(), one]));
+        assert!(!never_null_on_non_null("SUBSTRING", &[col(Type::Varchar), lit("x", Type::Varchar)]));
+        // Every other strict name is such a function over whatever it is given.
+        assert!(never_null_on_non_null("ABS", &[col(Type::Varbinary)]));
+        assert!(never_null_on_non_null("q_cast_varchar_20", &[col(Type::Varbinary)]));
     }
 
     #[test]

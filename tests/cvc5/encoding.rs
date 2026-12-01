@@ -49,9 +49,23 @@ fn opts(sem: Semantics) -> Options {
     Options { semantics: sem, timeout_ms: Some(20_000), ..Options::default() }
 }
 
+/// One solver at a time, in this process. The harness runs these tests on several threads, and
+/// two cvc5 solvers alive at once are not safe everywhere: on some CI runners the test binary was
+/// aborted by the allocator, `double free or corruption (out)`, a few tests in (#335). Nothing in
+/// the tests' answers changes: each still builds its own term manager and solver. `sqleq-cvc5`
+/// answers one row at a time.
+static ONE_SOLVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f`, which drives cvc5, while no other test does. A test that failed while it held the lock
+/// leaves nothing of cvc5's behind it, so the next takes the lock all the same.
+fn solo<T>(f: impl FnOnce() -> T) -> T {
+    let _held = ONE_SOLVER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    f()
+}
+
 fn run(sem: Semantics, schemas: Vec<Value>, a: Value, b: Value) -> Result<Outcome, Failure> {
     let input = Input::parse(&json!({ "schemas": schemas, "queries": [a, b] })).expect("well-formed");
-    check(&input, &opts(sem))
+    solo(|| check(&input, &opts(sem)))
 }
 
 fn both(schemas: Vec<Value>, a: Value, b: Value) -> [Result<Outcome, Failure>; 2] {
@@ -212,7 +226,7 @@ fn a_date_is_never_equal_to_a_number() {
     let input = Input::parse(&json!({ "schemas": t(), "queries": [date, project(scan(0), vec![lit("1", "INTEGER")])] }))
         .expect("well-formed");
     let bounded = Options { bound: Some(2), ..opts(Semantics::Bags) };
-    assert!(matches!(check_bounded(&input, &bounded), Ok(Bounded::Incomparable(_))));
+    assert!(matches!(solo(|| check_bounded(&input, &bounded)), Ok(Bounded::Incomparable(_))));
     // A column NULL in every row is the NULL of any type: a NULL date and a NULL integer are one
     // cell, as before.
     let null_date = project(scan(0), vec![lit("NULL", "DATE")]);
@@ -307,7 +321,8 @@ fn a_correlated_subquery_is_encoded() {
 #[test]
 fn the_smt2_text_names_the_table_and_the_option() {
     let input = Input::parse(&json!({ "schemas": t(), "queries": [scan(0), scan(0)] })).unwrap();
-    let text = smt2(&input, &Options { cvc5_options: vec![("dag-thresh".into(), "0".into())], ..opts(Semantics::Bags) }).unwrap();
+    let options = Options { cvc5_options: vec![("dag-thresh".into(), "0".into())], ..opts(Semantics::Bags) };
+    let text = solo(|| smt2(&input, &options)).unwrap();
     assert!(text.contains("(set-option :dag-thresh 0)"), "{text}");
     assert!(text.contains("(declare-const t (Bag (Tuple (Nullable Int) (Nullable String))))"), "{text}");
     assert!(text.trim_end().ends_with("(get-model)"), "{text}");
@@ -362,7 +377,7 @@ fn min_over_strings_is_the_default_collations_order_not_code_point() {
     let min_b = |src: Value| group(src, vec![], vec![agg("MIN", "VARCHAR", vec![col(1, "VARCHAR")])]);
     let below_x = filter(scan(0), pred("<", vec![col(1, "VARCHAR"), lit("x", "VARCHAR")]));
     let input = Input::parse(&json!({ "schemas": t(), "queries": [min_b(scan(0)), min_b(below_x)] })).unwrap();
-    let text = smt2(&input, &opts(Semantics::Bags)).unwrap();
+    let text = solo(|| smt2(&input, &opts(Semantics::Bags))).unwrap();
     assert!(text.contains("str_lt:default"), "{text}");
     assert!(text.contains("str.<"), "{text}");
     // `MIN` over `('a'), ('B')` against `'B'`, which code point order proved: no proof now.
@@ -397,7 +412,7 @@ fn a_scalar_subquery_is_encoded_only_where_its_shape_bounds_it_to_one_row() {
     }
     let bounded = Input::parse(&json!({ "schemas": t(), "queries": [project(scan(0), vec![scalar(one)]), plain] })).unwrap();
     for sem in [Semantics::Bags, Semantics::Sets] {
-        let text = smt2(&bounded, &opts(sem)).unwrap();
+        let text = solo(|| smt2(&bounded, &opts(sem))).unwrap();
         assert!(!text.contains("at most one row"), "{text}");
     }
 }
@@ -499,7 +514,7 @@ fn an_aggregate_without_group_by_has_one_row_over_an_empty_table_and_one_by_a_ke
 
 fn bounded(schemas: Vec<Value>, a: Value, b: Value, bound: u32) -> Result<Bounded, Failure> {
     let input = Input::parse(&json!({ "schemas": schemas, "queries": [a, b] })).expect("well-formed");
-    check_bounded(&input, &Options { bound: Some(bound), ..opts(Semantics::Bags) })
+    solo(|| check_bounded(&input, &Options { bound: Some(bound), ..opts(Semantics::Bags) }))
 }
 
 /// The smallest database comes first: `COUNT(*)` and `COUNT(a)` part on one row with a null `a`,

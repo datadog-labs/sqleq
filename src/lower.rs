@@ -48,7 +48,7 @@ const BUILTIN_AGGS: [&str; 5] = ["COUNT", "SUM", "AVG", "MIN", "MAX"];
 /// SOUNDNESS GUARD. An aggregate on none of the lists here matches nothing: [`is_agg_call`] says no,
 /// the query never takes the Group path, and the call is lowered as an ordinary per-row scalar. That
 /// turns the one row an aggregate without `GROUP BY` returns into one row per input row — a
-/// cardinality mis-lowering of the same class as [`SET_RETURNING`], reached from the other side — and
+/// cardinality mis-lowering of the same class as [`SET_RETURNING_FUNCTIONS`], reached from the other side — and
 /// it is a false-proof channel: `SELECT count(*) FROM (SELECT var_pop(a) FROM t) q` returns 1 on an
 /// empty `t`, and `SELECT count(*) FROM t` returns 0, yet the per-row reading made the two one query.
 ///
@@ -353,21 +353,84 @@ pub const VOLATILE_FUNCTIONS: &[&str] = &[
 /// invisible when both sides use it identically but not otherwise (`SELECT DISTINCT EXPLODE(a)`
 /// against `SELECT EXPLODE(a)` would come out equal on a one-row table and are not), so they are
 /// refused in scalar position rather than mis-modelled.
-const SET_RETURNING: [&str; 14] = [
-    "EXPLODE",
-    "EXPLODE_OUTER",
-    "POSEXPLODE",
-    "POSEXPLODE_OUTER",
-    "INLINE",
-    "INLINE_OUTER",
-    "UNNEST",
-    "GENERATE_SERIES",
-    "GENERATE_SUBSCRIPTS",
-    "JSON_ARRAY_ELEMENTS",
-    "JSON_ARRAY_ELEMENTS_TEXT",
-    "JSONB_ARRAY_ELEMENTS",
-    "JSONB_ARRAY_ELEMENTS_TEXT",
-    "REGEXP_SPLIT_TO_TABLE",
+///
+/// The list is every function PostgreSQL 17's `pg_catalog` marks as returning a set (`proretset`,
+/// 83 names, read off a live catalog and checked against one by `tests/fuzz/postgres_engine.rs`),
+/// the set-returning functions of the extensions it ships (`hstore`'s `each`, `skeys` and `svals`,
+/// `tablefunc`, `dblink`, the inspection modules), and Spark's (`explode`, `posexplode`, `inline`).
+/// It was fourteen names, and every other one was a scalar: `regexp_matches`, `string_to_table`,
+/// `json_each`, `json_object_keys` (#322). No name is set-returning in one overload of the core
+/// catalog and a scalar in another. It is matched on a call's unqualified name in any case, which
+/// can only refuse more than Postgres would, and it is a denylist all the same: a set-returning
+/// function a user defines is a name nobody can tell from any other.
+///
+/// Public, lower case and sorted, as [`VOLATILE_FUNCTIONS`] is.
+pub const SET_RETURNING_FUNCTIONS: &[&str] = &[
+    "aclexplode", "brin_page_items", "brin_revmap_data", "bt_multi_page_stats", "bt_page_items",
+    "connectby", "crosstab", "crosstab2", "crosstab3", "crosstab4", "dblink", "dblink_fetch",
+    "dblink_get_notify", "dblink_get_pkey", "dblink_get_result", "each", "explode",
+    "explode_outer", "generate_series", "generate_subscripts", "gin_leafpage_items",
+    "gist_page_items", "gist_page_items_bytea", "hash_bitmap_info", "hash_page_items",
+    "heap_page_item_attrs", "heap_page_items", "inline", "inline_outer", "int_array_enum",
+    "json_array_elements", "json_array_elements_text", "json_each", "json_each_text",
+    "json_object_keys", "json_populate_recordset", "json_to_recordset", "jsonb_array_elements",
+    "jsonb_array_elements_text", "jsonb_each", "jsonb_each_text", "jsonb_object_keys",
+    "jsonb_path_query", "jsonb_path_query_tz", "jsonb_populate_recordset", "jsonb_to_recordset",
+    "normal_rand", "pg_available_extension_versions", "pg_available_extensions",
+    "pg_available_wal_summaries", "pg_buffercache_pages", "pg_buffercache_usage_counts",
+    "pg_check_frozen", "pg_check_visible", "pg_config", "pg_cursor",
+    "pg_event_trigger_ddl_commands", "pg_event_trigger_dropped_objects",
+    "pg_extension_update_paths", "pg_freespace", "pg_get_backend_memory_contexts",
+    "pg_get_catalog_foreign_keys", "pg_get_keywords", "pg_get_multixact_members",
+    "pg_get_publication_tables", "pg_get_replication_slots", "pg_get_shmem_allocations",
+    "pg_get_wait_events", "pg_get_wal_block_info", "pg_get_wal_records_info",
+    "pg_get_wal_resource_managers", "pg_get_wal_stats", "pg_hba_file_rules",
+    "pg_ident_file_mappings", "pg_listening_channels", "pg_lock_status",
+    "pg_logical_slot_get_binary_changes", "pg_logical_slot_get_changes",
+    "pg_logical_slot_peek_binary_changes", "pg_logical_slot_peek_changes",
+    "pg_ls_archive_statusdir", "pg_ls_dir", "pg_ls_logdir", "pg_ls_logicalmapdir",
+    "pg_ls_logicalsnapdir", "pg_ls_replslotdir", "pg_ls_tmpdir", "pg_ls_waldir",
+    "pg_mcv_list_items", "pg_options_to_table", "pg_partition_ancestors", "pg_partition_tree",
+    "pg_prepared_statement", "pg_prepared_xact", "pg_show_all_file_settings",
+    "pg_show_all_settings", "pg_show_replication_origin_status", "pg_snapshot_xip",
+    "pg_stat_get_activity", "pg_stat_get_backend_idset", "pg_stat_get_io",
+    "pg_stat_get_progress_info", "pg_stat_get_recovery_prefetch", "pg_stat_get_slru",
+    "pg_stat_get_subscription", "pg_stat_get_wal_senders", "pg_stat_statements",
+    "pg_tablespace_databases", "pg_timezone_abbrevs", "pg_timezone_names", "pg_visibility",
+    "pg_visibility_map", "pg_wal_summary_contents", "pgp_armor_headers", "pgrowlocks",
+    "posexplode", "posexplode_outer", "postgres_fdw_get_connections", "regexp_matches",
+    "regexp_split_to_table", "skeys", "ssl_extension_info", "string_to_table", "svals",
+    "ts_debug", "ts_parse", "ts_stat", "ts_token_type", "txid_snapshot_xip", "unnest",
+    "verify_heapam", "xpath_table",
+];
+
+/// The functions whose result is read off the *type* of their argument, and not off its value
+/// alone (#320).
+///
+/// An unknown function is lowered as an uninterpreted one, which is faithful where equal arguments
+/// give equal results. To the IR an `integer` and a `bigint` are one type, INTEGER, and `a = b`
+/// makes the two columns one value; a cast between them is a cast between equal types, the
+/// identity to a prover; and a column that `USING` merges from the two is either one. Postgres
+/// keeps the width, and these read it:
+///
+/// * `to_hex`, `to_bin` and `to_oct` print a negative number in two's complement at the width of
+///   its type: `to_hex(-1)` is `ffffffff` for an `integer` and `ffffffffffffffff` for a `bigint`;
+/// * `pg_typeof`, `pg_collation_for`, `pg_column_size`, `pg_column_compression` and
+///   `pg_column_toast_chunk_id` return the type, the collation, or how the value is stored. The
+///   type is also what an expression makes of it: `pg_typeof(a + 0)` over a `smallint` is
+///   `integer`.
+///
+/// So a call of one is refused, and where the two queries are one plan too: `to_hex(a)` over the
+/// merged column of `USING (a)` and `to_hex(t.a)` are one plan, and two functions.
+const TYPE_READERS: [&str; 8] = [
+    "TO_HEX",
+    "TO_BIN",
+    "TO_OCT",
+    "PG_TYPEOF",
+    "PG_COLLATION_FOR",
+    "PG_COLUMN_SIZE",
+    "PG_COLUMN_COMPRESSION",
+    "PG_COLUMN_TOAST_CHUNK_ID",
 ];
 
 /// The result type assumed for a call nobody declared.
@@ -462,6 +525,11 @@ pub fn is_volatile(name: &str) -> bool {
     VOLATILE_FUNCTIONS.iter().any(|v| v.eq_ignore_ascii_case(name))
 }
 
+/// Whether `name`, a function's unqualified name in any case, is on [`SET_RETURNING_FUNCTIONS`].
+pub fn is_set_returning(name: &str) -> bool {
+    SET_RETURNING_FUNCTIONS.iter().any(|v| v.eq_ignore_ascii_case(name))
+}
+
 /// Names the provers read as operators of their own, which a call must not lower to. See
 /// [`refuse_reserved_call_names`].
 const RESERVED_CALL_NAMES: &[&str] = &[
@@ -486,15 +554,37 @@ fn reject_quantifier_call(full: &str, bare: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether a call with the upper-cased bare name `bare` would lower to an operator the provers
-/// interpret: a name with punctuation or a space in it (`<`, `||`, `IS NULL`), one of
-/// [`RESERVED_CALL_NAMES`], or one of the frontend's own symbols, `QP<n>` (parameter `$n`) and the
-/// `Q_` family that `casts.rs` and `normalize.rs` write.
-fn is_reserved_call_name(bare: &str) -> bool {
+/// The names the lowering gives the three `TRIM`s, which the parser reads as a node of its own.
+/// Postgres has no function of these names, so a call of one is a function the schema defines, and
+/// lowered by its name it would be the `TRIM` (#328).
+///
+/// `SUBSTRING` is not here: `"substring"(s, 1, 2)` is how `pg_get_viewdef` writes the function
+/// `SUBSTRING(s FROM 1 FOR 2)` calls, and a schema's views are full of it. It lowers as a call, of
+/// that name, and the provers read the name as the positional function over integer positions
+/// only, so `"substring"(s, 'x')`, the pattern form, is a function they know nothing of (#321).
+const FORM_CALL_NAMES: &[&str] = &["TRIM_BOTH", "TRIM_LEADING", "TRIM_TRAILING"];
+
+/// The forms Postgres's grammar reads by keyword and the provers by name. Unquoted, a call of one
+/// is the form, and is lowered as it. In quotes it is a function of that name: one the schema
+/// defines, with whatever meaning it gives it, or an error (#328).
+const KEYWORD_FORM_NAMES: &[&str] = &["COALESCE", "NULLIF", "GREATEST", "LEAST"];
+
+/// Whether a call with the upper-cased bare name `bare`, written in quotes or not, would lower to
+/// an operator the provers interpret or the frontend writes: a name with punctuation or a space in
+/// it (`<`, `||`, `IS NULL`), one of [`RESERVED_CALL_NAMES`] or [`FORM_CALL_NAMES`], one of
+/// [`KEYWORD_FORM_NAMES`] in quotes, or one of the frontend's own symbols: `QP<n>` (parameter
+/// `$n`), `QCAST<n>` (a cast `casts.rs` keeps) and the `Q_` family that `casts.rs` and
+/// `normalize.rs` write.
+fn is_reserved_call_name(bare: &str, quoted: bool) -> bool {
+    let numbered =
+        |prefix: &str| bare.strip_prefix(prefix).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
     bare.bytes().any(|b| b.is_ascii() && !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
         || RESERVED_CALL_NAMES.contains(&bare)
+        || FORM_CALL_NAMES.contains(&bare)
+        || (quoted && KEYWORD_FORM_NAMES.contains(&bare))
         || bare.starts_with("Q_")
-        || bare.strip_prefix("QP").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        || numbered("QP")
+        || numbered("QCAST")
 }
 
 /// SOUNDNESS GUARD (#163): a call is lowered as an operator named after it, `{"operator": NAME}`,
@@ -502,13 +592,15 @@ fn is_reserved_call_name(bare: &str) -> bool {
 /// declare, but lowered by its name it is the comparison `a < 1`; `qp1()` would be parameter `$1`.
 /// Run on the parsed input before any rewrite, since the rewrites write `Q_` and `QP` calls of
 /// their own. Postgres's operators and syntax never parse as calls, so refusing these names costs
-/// nothing a query could otherwise mean.
+/// nothing a query could otherwise mean. A name in quotes is never Postgres's keyword form, so
+/// `"coalesce"(a, b)` is refused where `coalesce(a, b)` is the form it has always been.
 pub(crate) fn refuse_reserved_call_names(statements: &[sqlparser::ast::Statement]) -> Result<()> {
     for st in statements {
         let found = visit_expressions(st, |e| match e {
             Expr::Function(f) => {
                 let (full, bare) = fn_names(f);
-                if is_reserved_call_name(&bare) { ControlFlow::Break(full) } else { ControlFlow::Continue(()) }
+                let quoted = f.name.0.last().and_then(|p| p.as_ident()).is_some_and(|id| id.quote_style.is_some());
+                if is_reserved_call_name(&bare, quoted) { ControlFlow::Break(full) } else { ControlFlow::Continue(()) }
             }
             _ => ControlFlow::Continue(()),
         });
@@ -588,6 +680,55 @@ fn reject_unmodelled_agg(full: &str, bare: &str) -> Result<()> {
     Ok(())
 }
 
+/// SOUNDNESS GUARD (#320): see [`TYPE_READERS`]. Bare-name matched, as
+/// [`reject_nondeterministic`] is: `pg_catalog.to_hex` is still `to_hex`.
+fn reject_type_reader(full: &str, bare: &str) -> Result<()> {
+    if TYPE_READERS.contains(&bare) {
+        return Err(unsupported(format!(
+            "{full} reads the type of its argument, which the IR does not keep: an integer and a \
+             bigint are one type to it, and Postgres gives the function a result for each"
+        )));
+    }
+    Ok(())
+}
+
+/// Every refusal the name of a scalar call decides, for the two places one is lowered: over the
+/// columns of a row ([`lower_expr`]) and over the keys and aggregates of a group
+/// ([`AggCtx::lower_post`]). One list, so a guard added for one position holds in the other.
+///
+/// The last is a SOUNDNESS GUARD of its own: see [`SET_RETURNING_FUNCTIONS`]. Such a function is not a
+/// scalar, over columns or over aggregates, and lowering it as one would understate the row count.
+/// It is matched on the *bare* name: `public.unnest(x)` is still `unnest`, and widening a refusal
+/// can only ever cost completeness.
+fn reject_call_by_name(full: &str, bare: &str) -> Result<()> {
+    reject_quantifier_call(full, bare)?;
+    reject_qualified_builtin_agg(full, bare)?;
+    reject_nondeterministic(full, bare)?;
+    reject_order_sensitive_agg(full, bare)?;
+    reject_unmodelled_agg(full, bare)?;
+    reject_type_reader(full, bare)?;
+    if is_set_returning(bare) {
+        return Err(unsupported(format!("set-returning function {full} in scalar position")));
+    }
+    reject_row_call(full, bare)?;
+    Ok(())
+}
+
+/// SOUNDNESS GUARD (#323): a call named `ROW` that is still a call. `normalize` reads `ROW(a, b)`
+/// as the tuple it is, where the keyword is unquoted and the row has two plain fields or more.
+/// What is left is `ROW(a)`, `ROW()` and `ROW(t.*)`, rows the tree has no node for, and a quoted
+/// `"row"(..)`, a function of the schema's. Lowered by its name each would be a scalar, whose null
+/// tests are not a row's.
+fn reject_row_call(full: &str, bare: &str) -> Result<()> {
+    if bare == "ROW" {
+        return Err(unsupported(format!(
+            "a call of {full} the frontend does not read as a row of two fields or more: a row is \
+             not a scalar, and its IS NULL and IS NOT NULL read each of its fields"
+        )));
+    }
+    Ok(())
+}
+
 /// SOUNDNESS GUARD: see [`FLOAT_SUMMING_AGGS`] and [`FLOAT_ONLY_AGGS`]. `args` are the lowered
 /// arguments, whose types say whether one is a float -- a float column, or a value computed from one,
 /// such as `coalesce(f, 0)` or `f * 2` ([`COARSE_OPAQUE`]).
@@ -599,6 +740,148 @@ fn reject_float_summing(name: &str, args: &[Value]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// SOUNDNESS GUARD (#322): the first call of a [`SET_RETURNING_FUNCTIONS`] name in an expression
+/// of `q`, by its qualified name, or `None`.
+///
+/// [`reject_call_by_name`] refuses such a call where it is lowered, and not every expression is.
+/// A query's `ORDER BY` is dropped where nothing takes a slice of its rows, before the lowering
+/// and by it, so `ORDER BY unnest(a)` was no `ORDER BY`, though it returns a row for each element
+/// ([`order_by_changes_rows`] says so for the side that compares two queries unlowered). The trees
+/// are asked for every expression all the same, whatever the lowering reads of them today, once
+/// `normalize::unnest_in_to_any` has rewritten the one shape the frontend reads.
+///
+/// A call in `FROM` is not an expression, and is not found: the lowering reads every `FROM` item,
+/// and refuses the ones it has no relation for.
+pub(crate) fn set_returning_call(q: &Query) -> Option<String> {
+    let found = visit_expressions(q, |e| match e {
+        Expr::Function(f) => {
+            let (full, bare) = fn_names(f);
+            if is_set_returning(&bare) { ControlFlow::Break(full) } else { ControlFlow::Continue(()) }
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    match found {
+        ControlFlow::Break(name) => Some(name),
+        ControlFlow::Continue(()) => None,
+    }
+}
+
+/// SOUNDNESS GUARD (#323): the target of the first cast in `q` to a row type of the DDL's
+/// (`catalog::RowTypes`), as written, or `None`.
+///
+/// A cast's target is typed by its name ([`crate::types::map_type`]), and a name the frontend does
+/// not know is a type whose values are opaque scalars. A row type's are rows, whose null tests are
+/// not a scalar's: `'(1,)'::pt IS NOT NULL` is false, and so is `'(1,)'::pt IS NULL`. The catalog
+/// knows which names the DDL declares as row types, so the trees are asked against it.
+pub(crate) fn row_typed_cast(cat: &Catalog, q: &Query) -> Option<String> {
+    let found = visit_expressions(q, |e| match e {
+        Expr::Cast { data_type, .. } if cat.row_types.names(data_type) => ControlFlow::Break(data_type.to_string()),
+        _ => ControlFlow::Continue(()),
+    });
+    match found {
+        ControlFlow::Break(target) => Some(target),
+        ControlFlow::Continue(()) => None,
+    }
+}
+
+/// SOUNDNESS GUARD (#322): why an `ORDER BY` of `q`, or of a query inside it, cannot be dropped,
+/// where a key of it changes the rows its query returns; `None` where every `ORDER BY` only orders.
+///
+/// An `ORDER BY` nothing takes a slice of is dropped, by `normalize::strip_dead_order_by` and by
+/// [`apply_pagination`], on the ground that it only orders the rows. Two kinds of key do more:
+///
+/// * a call of a set-returning function, which returns a row for each value it yields;
+/// * an aggregate, in a query that has none elsewhere: it makes the query an aggregate one, so
+///   `SELECT 1 FROM t ORDER BY count(*)` is one row, and `SELECT 1 FROM t` a row for each of `t`.
+///   Where the select list, a `GROUP BY` or a `HAVING` aggregates already ([`is_aggregated`]), the
+///   key orders the groups and no more.
+///
+/// A key is read at its own level: a call inside a subquery of the key belongs to that subquery,
+/// which the walk visits in its own right. Any name of an aggregate counts, the ones the lowering
+/// refuses included, which can only refuse more.
+pub(crate) fn order_by_changes_rows(fns: &Fns, q: &Query) -> Option<String> {
+    use sqlparser::ast::{OrderByKind, Visit, Visitor};
+
+    /// The first call in an expression, outside any subquery of it, that `pick` names.
+    struct Level<F> {
+        depth: usize,
+        pick: F,
+    }
+    impl<F: Fn(&sqlparser::ast::Function) -> Option<String>> Visitor for Level<F> {
+        type Break = String;
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<String> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<String> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+            match e {
+                Expr::Function(f) if self.depth == 0 => match (self.pick)(f) {
+                    Some(name) => ControlFlow::Break(name),
+                    None => ControlFlow::Continue(()),
+                },
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    fn call<F: Fn(&sqlparser::ast::Function) -> Option<String>>(e: &Expr, pick: F) -> Option<String> {
+        match e.visit(&mut Level { depth: 0, pick }) {
+            ControlFlow::Break(name) => Some(name),
+            ControlFlow::Continue(()) => None,
+        }
+    }
+
+    struct Find<'a> {
+        fns: &'a Fns,
+    }
+    impl Visitor for Find<'_> {
+        type Break = String;
+
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<String> {
+            let Some(OrderByKind::Expressions(keys)) = q.order_by.as_ref().map(|o| &o.kind) else {
+                return ControlFlow::Continue(());
+            };
+            let aggregated = matches!(q.body.as_ref(), SetExpr::Select(s) if is_aggregated(self.fns, s));
+            for key in keys {
+                let srf = call(&key.expr, |f| {
+                    let (full, bare) = fn_names(f);
+                    is_set_returning(&bare).then_some(full)
+                });
+                if let Some(name) = srf {
+                    return ControlFlow::Break(format!(
+                        "an ORDER BY key that calls the set-returning function {name}: it returns a row \
+                         for each value, where the lowering reads an ORDER BY as ordering only"
+                    ));
+                }
+                let agg = call(&key.expr, |f| {
+                    let (full, bare) = fn_names(f);
+                    let named = is_known_agg(&full)
+                        || is_known_agg(&bare)
+                        || ORDER_SENSITIVE_AGGS.contains(&bare.as_str())
+                        || UNMODELLED_AGGS.contains(&bare.as_str())
+                        || fn_decl(self.fns, &full, &bare).is_some_and(|d| d.aggregate);
+                    (f.over.is_none() && named).then_some(full)
+                });
+                if let Some(name) = agg.filter(|_| !aggregated) {
+                    return ControlFlow::Break(format!(
+                        "an ORDER BY key that holds the aggregate {name} in a query with no other: it \
+                         makes the query one row, where the lowering reads an ORDER BY as ordering only"
+                    ));
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    match q.visit(&mut Find { fns }) {
+        ControlFlow::Break(why) => Some(why),
+        ControlFlow::Continue(()) => None,
+    }
 }
 
 /// Lower a top-level query to a `Relation` Value, with the type of each of its output columns.
@@ -1645,9 +1928,7 @@ fn lower_select_ctx(
         rel = json!({ "filter": { "condition": cond, "source": rel } });
     }
 
-    let has_agg = s.projection.iter().any(|it| item_expr(it).is_some_and(|e| contains_agg(fns, e)))
-        || s.having.as_ref().is_some_and(|h| contains_agg(fns, h));
-    let aggregated = has_agg || !group_by_empty(s) || s.having.is_some();
+    let aggregated = is_aggregated(fns, s);
     let (result, out_cols) = if aggregated {
         lower_aggregate(cat, &scope, fns, rel, s)?
     } else if is_pure_wildcard(s) && !scope.hides_columns() && scope.merged.is_empty() {
@@ -3092,6 +3373,16 @@ fn group_by_empty(s: &Select) -> bool {
     matches!(&s.group_by, GroupByExpr::Expressions(v, _) if v.is_empty())
 }
 
+/// Whether `s` is an aggregate query: its select list or its `HAVING` holds an aggregate, or it has
+/// a `GROUP BY` or a `HAVING` at all. What the lowering takes to [`lower_aggregate`], and what
+/// [`order_by_changes_rows`] asks before it reads an aggregate in an `ORDER BY` as one that makes
+/// the query so.
+fn is_aggregated(fns: &Fns, s: &Select) -> bool {
+    let has_agg = s.projection.iter().any(|it| item_expr(it).is_some_and(|e| contains_agg(fns, e)))
+        || s.having.as_ref().is_some_and(|h| contains_agg(fns, h));
+    has_agg || !group_by_empty(s) || s.having.is_some()
+}
+
 fn group_by_exprs(s: &Select) -> Result<Vec<&Expr>> {
     match &s.group_by {
         // `GROUP BY (a, b, c)` is a row constructor, and grouping on the row is the same partition
@@ -3555,17 +3846,8 @@ impl AggCtx<'_> {
                 }
                 // a scalar function over keys/aggregates (is_agg_call already returned false)
                 let (name, bare) = fn_names(f);
-                reject_quantifier_call(&name, &bare)?;
-                reject_qualified_builtin_agg(&name, &bare)?;
-                reject_nondeterministic(&name, &bare)?;
-                reject_order_sensitive_agg(&name, &bare)?;
-                reject_unmodelled_agg(&name, &bare)?;
-                // SOUNDNESS GUARD, the same as `lower_expr`'s: a set-returning function over
-                // aggregates is no more a scalar than one over columns, and lowering it as one
-                // understates the row count.
-                if SET_RETURNING.contains(&bare.as_str()) {
-                    return Err(unsupported(format!("set-returning function {name} in scalar position")));
-                }
+                // SOUNDNESS GUARD, the same as `lower_expr`'s.
+                reject_call_by_name(&name, &bare)?;
                 let operand =
                     scalar_args(f, &name)?.into_iter().map(|e| self.lower_post(e)).collect::<Result<Vec<_>>>()?;
                 let ret = crate::equality::call_type(&name, &operand, fn_ret(self.fns, &name, &bare));
@@ -4081,17 +4363,8 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
                 return Err(unsupported(format!("aggregate {name} in scalar position")));
             }
             let (name, bare) = fn_names(f);
-            reject_quantifier_call(&name, &bare)?;
-            reject_qualified_builtin_agg(&name, &bare)?;
-            reject_nondeterministic(&name, &bare)?;
-            reject_order_sensitive_agg(&name, &bare)?;
-            reject_unmodelled_agg(&name, &bare)?;
-            // SOUNDNESS GUARD: see [`SET_RETURNING`] — these are not scalars and lowering them as
-            // one would understate the row count. Matched on the *bare* name: `public.unnest(x)` is
-            // still `unnest`, and widening a refusal can only ever cost completeness.
-            if SET_RETURNING.contains(&bare.as_str()) {
-                return Err(unsupported(format!("set-returning function {name} in scalar position")));
-            }
+            // SOUNDNESS GUARD: every refusal the call's name decides.
+            reject_call_by_name(&name, &bare)?;
             let operand = scalar_args(f, &name)?
                 .into_iter()
                 .map(|e| lower_expr(cat, scope, fns, e))
@@ -4414,6 +4687,14 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
             let ty = string_function_type("TRIM", &operand[0])?;
             Ok(json!({ "operator": format!("TRIM_{side}"), "operand": operand, "type": ty }))
         }
+        // A row the query writes out, `(a, b)` or `ROW(a, b)`, anywhere but the comparisons above
+        // that read it field by field. Its null tests, a `count` of it and a `COALESCE` over it do
+        // not read it as a scalar is read (#323).
+        Expr::Tuple(fields) => Err(unsupported(format!(
+            "a row of {} fields where the frontend reads one value: it reads a row in `=`, `<>` and \
+             IN against another row, field by field, and nowhere else",
+            fields.len()
+        ))),
         other => Err(unsupported(format!("expr: {other:?}"))),
     }
 }
