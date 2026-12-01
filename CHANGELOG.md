@@ -31,6 +31,14 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A temporary table is no longer read as the table of its name** (#350). In the session that
+  made it, PostgreSQL reads a temporary relation in place of another of that name. The frontend
+  did not tell the two apart. A table, a view or a `CREATE TABLE … AS` made under `pg_temp` was a
+  relation of a schema named `pg_temp`, so a bare `p` was the permanent table, with its key. And
+  after `CREATE TEMP TABLE p (id INTEGER PRIMARY KEY)` beside a keyless `p`, `DROP TABLE p` left
+  the temporary table's key on the permanent one. Where a temporary relation and another share a
+  bare name, a pair that reads the name is now refused, whatever a later statement drops or
+  renames. A temporary relation alone is read by its bare name, however it was made temporary.
 - **An index renamed with `ALTER TABLE <index> RENAME TO` is renamed** (#348). PostgreSQL takes
   `ALTER TABLE` on an index's name. The frontend looked the name up among the tables, found none
   and changed nothing, so the key kept its old name, a `DROP INDEX` of the new one left it, and

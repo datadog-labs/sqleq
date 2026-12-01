@@ -476,7 +476,7 @@ impl RowTypes {
                 Ddl::Rejected(sql) => {
                     keys.extend(rejected_row_type(sql));
                     keys.extend(crate::rejected_ddl::read(sql).into_iter().filter_map(|r| match r {
-                        Rejection::Created(name) => Some(domain_key(&name)),
+                        Rejection::Created(name) | Rejection::CreatedTemp(name) => Some(domain_key(&name)),
                         _ => None,
                     }));
                 }
@@ -757,6 +757,9 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 /// * A table whose columns are not all in its `CREATE TABLE` (`()`, `AS SELECT`, `LIKE`, `PARTITION
 ///   OF`, `INHERITS`) is not read, and neither is a view: each is [unread][Catalog::unread], and a
 ///   query over it is refused rather than lowered over the wrong columns.
+/// * A temporary relation (`TEMP`, or made under `pg_temp`, or a view over one) is found by its
+///   bare name, as Postgres finds it before any other. Where it meets another relation of that
+///   name, neither is read, whatever a later statement drops or renames there.
 /// * A column's declared type is kept with its domain resolved, which is what an assignment to it
 ///   converts to (`dml::Store`).
 /// * Two spellings of one key (a column's `UNIQUE` also named in a table constraint) are one key.
@@ -821,7 +824,7 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     }
     let created = crate::collation::created(parsed.iter().copied());
     let rows = RowTypes::of(ddl);
-    let mut b = Builder { rels: Vec::new(), created, domains, rows };
+    let mut b = Builder { rels: Vec::new(), created, domains, rows, clashed: Vec::new() };
     for (d, losses) in ddl.iter().zip(rejected) {
         match d {
             Ddl::Parsed(st) => b.statement(st),
@@ -835,11 +838,35 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     b.finish()
 }
 
+/// Whether `schema`, a path's part, is the session's temporary schema: `pg_temp`, or the
+/// `pg_temp_<n>` that name stands for.
+fn temp_schema(schema: &str) -> bool {
+    schema == "pg_temp"
+        || schema.strip_prefix("pg_temp_").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The path a `CREATE` of `name` makes a relation at, and whether the relation is temporary: one
+/// its statement says is (`temporary`), or one it puts under the temporary schema. Postgres finds
+/// a temporary relation by its bare name before any other, so its path is the bare name, and that
+/// is also where a later statement about `pg_temp.name` finds it ([`resolve`]). `None` for a name
+/// with a part that is not an identifier.
+fn created_at(name: &ObjectName, temporary: bool) -> Option<(Vec<String>, bool)> {
+    let mut path = rel_path(name)?;
+    let n = path.len();
+    if n > 1 && temp_schema(&path[n - 2]) {
+        return Some((path.split_off(n - 1), true));
+    }
+    Some((path, temporary))
+}
+
 /// A relation the DDL creates, while [`build`] reads it: its path ([`Table::path`]), and its table,
 /// if its columns are read.
 struct Rel {
     path: Vec<String>,
     table: Option<Building>,
+    /// A temporary relation ([`created_at`]): Postgres keeps it beside a relation of its name
+    /// that is not, and reads it in that one's place.
+    temp: bool,
 }
 
 /// A table while [`build`] reads the statements about it: a [`Table`] whose nullability, keys and
@@ -957,6 +984,12 @@ struct Builder {
     created: crate::collation::Created,
     domains: Domains,
     rows: RowTypes,
+    /// The paths at which two relations have met that Postgres keeps apart: a temporary one and
+    /// one that is not, or two tables. Which of the two a later statement about the name is
+    /// about, and which a query reads, is the session's to say (the temporary one, in the session
+    /// that made it). So nothing at such a path is read ([`Builder::finish`]), whatever a later
+    /// statement drops or renames there.
+    clashed: Vec<Vec<String>>,
 }
 
 impl Builder {
@@ -1008,7 +1041,7 @@ impl Builder {
     fn statement(&mut self, st: &Statement) {
         match st {
             Statement::CreateTable(ct) => self.create_table(ct),
-            Statement::CreateView(v) => self.create_unread(&v.name),
+            Statement::CreateView(v) => self.create_unread(&v.name, v.temporary || self.reads_temporary(&v.query)),
             Statement::CreateIndex(ci) => self.create_index(ci),
             Statement::CreateTrigger(tr) => self.triggered(&tr.table_name),
             Statement::AlterTable(at) => self.alter_table(at),
@@ -1042,19 +1075,51 @@ impl Builder {
         crate::rejected_ddl::read(&st.to_string()).into_iter().for_each(|r| self.rejected(r));
     }
 
-    /// A relation named `name` whose columns are not known. One already of that exact name is the
-    /// one Postgres refused to create twice, or the one `OR REPLACE` replaced: it is unread too.
-    fn create_unread(&mut self, name: &ObjectName) {
-        let Some(path) = rel_path(name) else { return self.unread_all() };
+    fn is_clashed(&self, path: &[String]) -> bool {
+        self.clashed.iter().any(|p| p == path)
+    }
+
+    /// Two relations have met at `path` ([`Builder::clashed`]).
+    fn clash(&mut self, path: &[String]) {
+        if !self.is_clashed(path) {
+            self.clashed.push(path.to_vec());
+        }
+    }
+
+    /// Whether `query` reads a temporary relation. A view over one is temporary itself, whatever
+    /// its statement says: Postgres makes it so.
+    fn reads_temporary(&self, query: &Query) -> bool {
+        let mut temp = false;
+        let _ = sqlparser::ast::visit_relations(query, |n| {
+            temp |= self.resolve(n).is_some_and(|i| self.rels[i].temp);
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        temp
+    }
+
+    /// A relation named `name` whose columns are not known, a temporary one where its statement
+    /// says so (`temporary`) or puts it under the temporary schema. One already of that exact name
+    /// is unread too: it is the one Postgres refused to create twice, or the one `OR REPLACE`
+    /// replaced, or, where the two differ in persistence, one that now stands beside this one
+    /// ([`Builder::clashed`]).
+    fn create_unread(&mut self, name: &ObjectName, temporary: bool) {
+        let Some((path, temp)) = created_at(name, temporary) else { return self.unread_all() };
         match self.rels.iter().position(|r| r.path == path) {
-            Some(i) => self.unread(i),
-            None => self.rels.push(Rel { path, table: None }),
+            Some(i) => {
+                if self.rels[i].temp != temp {
+                    self.clash(&path);
+                }
+                self.unread(i)
+            }
+            None => self.rels.push(Rel { path, table: None, temp }),
         }
     }
 
     fn create_table(&mut self, ct: &CreateTable) {
-        let Some(path) = rel_path(&ct.name) else { return self.unread_all() };
-        if ct.if_not_exists && self.rels.iter().any(|r| r.path == path) {
+        let Some((path, temp)) = created_at(&ct.name, ct.temporary) else { return self.unread_all() };
+        // `IF NOT EXISTS` makes nothing where a relation of the name is, and Postgres looks for one
+        // where the new table would go: among the temporary relations, for a temporary table.
+        if ct.if_not_exists && self.rels.iter().any(|r| r.path == path && r.temp == temp) {
             return;
         }
         for parent in ct.inherits.iter().flatten() {
@@ -1070,14 +1135,19 @@ impl Builder {
             && ct.inherits.is_none()
             && ct.partition_of.is_none()
             && ct.query.is_none();
-        if !complete {
-            return self.create_unread(&ct.name);
+        if !complete || self.is_clashed(&path) {
+            return self.create_unread(&ct.name, ct.temporary);
         }
         let table = self.read_create_table(ct, path.clone());
+        // What stands at the path already is another relation: one of the other persistence, which
+        // Postgres keeps beside this table, or a table, which it would have refused to make again.
+        if self.rels.iter().any(|r| r.path == path && (r.temp != temp || r.table.is_some())) {
+            self.clash(&path);
+        }
         // A name read again replaces an unread one. A table declared twice is kept twice, so that
         // `Catalog::check_case_collisions` refuses it.
         self.rels.retain(|r| r.path != path || r.table.is_some());
-        self.rels.push(Rel { path, table: Some(table) });
+        self.rels.push(Rel { path, table: Some(table), temp });
     }
 
     fn read_create_table(&self, ct: &CreateTable, path: Vec<String>) -> Building {
@@ -1264,10 +1334,29 @@ impl Builder {
                     self.unread(i);
                     continue;
                 };
-                let rel = &mut self.rels[i];
-                if let Some(last) = rel.path.last_mut() {
+                let old = self.rels[i].path.clone();
+                let mut renamed = old.clone();
+                if let Some(last) = renamed.last_mut() {
                     *last = new;
                 }
+                // Where two relations met at the old name, which of them is renamed is not known:
+                // neither name is read from here on.
+                if self.is_clashed(&old) {
+                    let temp = self.rels[i].temp;
+                    self.unread(i);
+                    self.clash(&renamed);
+                    if !self.rels.iter().any(|r| r.path == renamed) {
+                        self.rels.push(Rel { path: renamed, table: None, temp });
+                    }
+                    continue;
+                }
+                // A relation already at the new name is another one, which Postgres keeps beside
+                // this one where the two differ in persistence.
+                if self.rels.iter().enumerate().any(|(j, r)| j != i && r.path == renamed) {
+                    self.clash(&renamed);
+                }
+                let rel = &mut self.rels[i];
+                rel.path = renamed;
                 if let Some(t) = &mut rel.table {
                     t.table.name = label(&rel.path);
                     t.table.path = rel.path.clone();
@@ -1343,6 +1432,9 @@ impl Builder {
     /// name may be, and is left unread.
     fn drop_relation(&mut self, name: &ObjectName) {
         match self.resolve(name) {
+            // Where two relations met, which of them the statement drops is not known: the name
+            // stays, unread.
+            Some(i) if self.is_clashed(&self.rels[i].path) => self.unread(i),
             Some(i) => {
                 self.rels.remove(i);
             }
@@ -1376,7 +1468,8 @@ impl Builder {
     /// A loss of facts read off a statement the parser rejected.
     fn rejected(&mut self, r: Rejection) {
         match r {
-            Rejection::Created(n) => self.create_unread(&n),
+            Rejection::Created(n) => self.create_unread(&n, false),
+            Rejection::CreatedTemp(n) => self.create_unread(&n, true),
             Rejection::Altered(n) => {
                 let targets = self.targets(&n);
                 // No relation of the name: the statement may have been about an index, which
@@ -1408,7 +1501,16 @@ impl Builder {
         }
     }
 
-    fn finish(self) -> Catalog {
+    fn finish(mut self) -> Catalog {
+        // Nothing is read at a path where two relations met ([`Builder::clashed`]). Two tables
+        // that both still stand there are left as they are: `Catalog::check_case_collisions`
+        // refuses them, as it always has two tables of one name.
+        for path in std::mem::take(&mut self.clashed) {
+            let tables = self.rels.iter().filter(|r| r.path == path && r.table.is_some()).count();
+            if tables < 2 {
+                self.rels.iter_mut().filter(|r| r.path == path).for_each(|r| r.table = None);
+            }
+        }
         let mut tables = Vec::new();
         let mut unread = Vec::new();
         for r in self.rels {

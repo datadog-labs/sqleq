@@ -766,13 +766,25 @@ what it is or refused:
   adds would lower that relation against the DDL. What it costs is refusals of tables Postgres
   would find: a user's table named `pg_*` read bare (read through its schema, `public.pg_x`, it
   lowers), a temporary table of such a name (the session's temporary schema is searched first), a
-  table a DDL creates as `pg_temp.t`, a new table a superuser adds to `information_schema`, and a
+  temporary table read as `pg_temp.t` (read by its bare name, it lowers), a new table a superuser
+  adds to `information_schema`, and a
   query over the catalog under an inferred catalog, which
   would type the catalog's columns from the query rather than from Postgres. A `WITH` binding named
   like a catalog relation is the binding, as in Postgres. Relations no input creates, a temporary
   table or one an extension installs into `pg_catalog`, stay outside the model, as everywhere: the
   DDL is taken as the tables there are. A `search_path` that names `pg_catalog` after the user's
   schemas would let a bare `pg_*` name reach the DDL's table, and no input states one (#91).
+- **A temporary relation is read in place of another of its name.** Postgres keeps a temporary
+  table or view beside a relation of that name that is not temporary, and in the session that made
+  it a bare name reads the temporary one. A relation is temporary where its statement says `TEMP`,
+  where it is made under `pg_temp`, and, for a view, where it reads a temporary relation. Alone, it
+  is read by its bare name. Beside another relation declared under that bare name, neither is
+  read, and a pair that reads the name is refused: which session a query runs in is not the
+  input's to say, and nor is which of the two a later `DROP TABLE` or `RENAME TO` is about. So
+  the refusal stands whatever follows. After `CREATE TABLE p (id INTEGER NOT NULL); CREATE TEMP
+  TABLE p (id INTEGER PRIMARY KEY); DROP TABLE p;` Postgres has the first table, and the catalog
+  read what it had left as that table, with the second one's key (#350). Beside a table declared
+  under its schema (`public.p`) the two have two names, and each is read.
 - **`ONLY` is a keyword.** In `FROM ONLY t`, `UPDATE ONLY t` or `DELETE FROM ONLY t` it leaves `t`'s
   inheritance children out. The parser reads it only in `TRUNCATE`, `ALTER TABLE` and `LOCK`, and
   elsewhere takes it as a table named `ONLY` with the alias `t`, which would resolve to a table or CTE
