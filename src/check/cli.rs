@@ -337,8 +337,9 @@ pub struct Args {
     #[arg(long)]
     pub cvc5_bounded: bool,
 
-    /// The most rows a table holds under cvc5-bounded. Not with --expect pinned: the pins are
-    /// answers at the default bound.
+    /// The most rows a table holds under cvc5-bounded. Under --expect pinned a pair whose header
+    /// has a `cvc5-bound:` line is asked at that bound instead, the one its pin was blessed at, and
+    /// --bless writes the line beside the pin.
     #[arg(long, value_name = "N", default_value_t = crate::check::axes::cvc5::DEFAULT_BOUND, value_parser = clap::value_parser!(u32).range(1..))]
     pub cvc5_bound: u32,
 

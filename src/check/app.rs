@@ -82,16 +82,6 @@ pub fn setup(args: &Args) -> Result<Env, String> {
             args.fuzz_seed
         ));
     }
-    // And cvc5-bounded's bound: a pin is its answer at the default one, and a `no-model` blessed at
-    // a smaller bound is a `model` at the default.
-    if pinned && axes.contains(&"cvc5-bounded") && args.cvc5_bound != crate::check::axes::cvc5::DEFAULT_BOUND {
-        return Err(format!(
-            "error: --expect pinned checks the cvc5-bounded axis at bound {}, the bound its pins were \
-             blessed at; run --cvc5-bound {} with --expect report-only",
-            crate::check::axes::cvc5::DEFAULT_BOUND,
-            args.cvc5_bound
-        ));
-    }
     if pinned && args.corpus.is_some() {
         return Err("error: --expect pinned reads each case's header, and a corpus row has none; pin pair files".into());
     }
@@ -685,6 +675,13 @@ pub fn main(args: Args) -> i32 {
         }
     }
 
+    // Under --expect pinned each pair is asked at the bound its `cvc5-bound:` line names, the one
+    // its cvc5-bounded pin was blessed at; --cvc5-bound is for a pair whose header names none.
+    if pinned_mode && env.cvc5_bounded.is_some() {
+        for x in cases.iter_mut() {
+            x.cvc5_bound = std::fs::read_to_string(&x.path).ok().and_then(|t| crate::check::suite::parse_header(&t).cvc5_bound());
+        }
+    }
     // The cvc5 axes, over the plans packaged for them: one driver per case, in parallel, each within
     // its own budget -- timed apart from the passes above for the same reason. cvc5 first, then
     // cvc5-bounded over the same jobs.
@@ -807,7 +804,7 @@ pub fn main(args: Args) -> i32 {
     if pinned_mode {
         pinned = pinned::judge_cases(&cases, &axes);
         if args.bless {
-            blessed = match pinned::bless(&pinned, &cases) {
+            blessed = match pinned::bless(&pinned, &cases, env.cvc5_bounded.as_ref().and_then(|d| d.bound)) {
                 Ok(b) => b,
                 Err(e) => {
                     eprintln!("error: {e}");

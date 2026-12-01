@@ -73,8 +73,9 @@ pub const NO_MODEL: &str = "no-model";
 /// cvc5-bounded: `unknown` before the bound was reached, a candidate model under uninterpreted
 /// symbols, or rows the encoding cannot compare.
 pub const UNKNOWN: &str = "unknown";
-/// The most rows a table holds under cvc5-bounded unless `--cvc5-bound` says otherwise, the bound
-/// its pins were blessed at: a `no-model` is only true of one bound.
+/// The most rows a table holds under cvc5-bounded unless `--cvc5-bound` says otherwise. Under
+/// `--expect pinned` a pair's `cvc5-bound:` line says it instead: a `no-model` is only true of one
+/// bound.
 pub const DEFAULT_BOUND: u32 = 3;
 pub const BOUNDED_ORDER: [&str; 8] = [PROVED_LITERAL, MODEL, NO_MODEL, UNKNOWN, UNSUPPORTED, TIMEOUT, ERROR, MISSING];
 
@@ -324,7 +325,9 @@ pub fn run_cvc5(
                 let mut c = slot.lock().unwrap_or_else(|e| e.into_inner());
                 let job = dir.join(format!("{}.job.jsonl", ss_slug(&c.name)));
                 let out = results_path(dir, &c.name, driver);
-                let a = cvc5_one(driver, &c.name, &job, &out, cap_ms, timeout_s);
+                // The bound the case's own header names, under `--expect pinned`.
+                let own = c.cvc5_bound.filter(|_| bounded).map(|n| Cvc5Driver { bound: Some(n), ..driver.clone() });
+                let a = cvc5_one(own.as_ref().unwrap_or(driver), &c.name, &job, &out, cap_ms, timeout_s);
                 settle(&mut c, a, driver);
                 done(&c);
             });

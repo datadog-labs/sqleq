@@ -190,8 +190,9 @@ sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 
 
 `unsupported`, `timeout` and `error` are the cvc5 axis's; a search that runs out of time before
 the bound is a `timeout`, wherever its clock stopped, with the note saying up to which size every
-database was `unsat`. A `no-model` is true of one bound only, so the pins are answers at the
-default bound, 3, and `--expect pinned` refuses another `--cvc5-bound`. The axis shares `--cvc5-bin`,
+database was `unsat`. A `no-model` is true of one bound only, so a pair's pin carries its bound
+on a line of its own, `-- cvc5-bound: N`, which `--bless` writes and `--expect pinned` asks the pair
+at. The axis shares `--cvc5-bin`,
 `--cvc5-opt`, `--cvc5-timeout` and `--cvc5-mem-gib` with it, always encodes under bags, and reads
 the same job: under `--portfolio` both run beside the other backends on each case. Like the cvc5
 axis it decides no verdict alone: a pair only it refutes is `undecided`.
@@ -329,8 +330,9 @@ every `DateStyle` reads alike, the encoding writes the day it names, counted fro
 ```
 
 So `d >= '2019-07-01'` and `d > '2019-06-30'` are proved equivalent, and a model of a pair that
-differs on a date is a database, not a candidate. The year must be 1 or later: Postgres has no
-year 0, so `'0000-01-01'` stays uninterpreted.
+differs on a date is a database, not a candidate. A literal of that form that names no day is one
+Postgres refuses, so the query does not run, and the pair is `unsupported`: `'0000-01-01'` (there is
+no year 0), `'2019-02-29'`, `'2019-13-01'`.
 
 A day is an integer to cvc5, as is a time or a timestamp, each in its own unit, so the sorts alone
 would compare a date with a number. Postgres does not: it returns a `date` beside an `integer`, and

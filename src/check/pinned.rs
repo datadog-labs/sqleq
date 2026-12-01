@@ -114,8 +114,9 @@ pub fn judge_cases(cases: &[Case], axes: &[&str]) -> Vec<Pinned> {
         .collect()
 }
 
-/// Rewrite the `expect` lines of every lint-clean case; the names of the files changed.
-pub fn bless(pinned: &[Pinned], cases: &[Case]) -> Result<Vec<String>, String> {
+/// Rewrite the `expect` lines of every lint-clean case; the names of the files changed. `bound` is
+/// the run's `--cvc5-bound`, for a case whose header names none ([`Case::cvc5_bound`]).
+pub fn bless(pinned: &[Pinned], cases: &[Case], bound: Option<u32>) -> Result<Vec<String>, String> {
     let mut changed = Vec::new();
     for p in pinned {
         if !p.lint.is_empty() {
@@ -124,7 +125,7 @@ pub fn bless(pinned: &[Pinned], cases: &[Case]) -> Result<Vec<String>, String> {
         let x = &cases[p.case];
         let path = Path::new(&x.path);
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let new = suite::bless_text(&text, &p.header, &p.judgements);
+        let new = suite::bless_text(&text, &p.header, &p.judgements, x.cvc5_bound.or(bound));
         if suite::write_if_changed(path, &new).map_err(|e| format!("{}: {e}", path.display()))? {
             changed.push(x.name.clone());
         }

@@ -2351,12 +2351,17 @@ impl Encoder {
             // A date literal: the frontend spells `'2019-07-27'` read as a DATE as the conversion of
             // its text, and a DATE is a count of days, so the literal is the day it names, counted
             // from 1970-01-01. Only the ISO form, which every DateStyle reads alike; any other text,
-            // and any text that is not a literal, stays the uninterpreted conversion.
+            // and any text that is not a literal, stays the uninterpreted conversion. An ISO literal
+            // that names no day (`'0000-01-01'`, `'2019-02-29'`) is one Postgres refuses, and so the
+            // query does not run: the pair is refused.
             ("q_conv_varchar_date", 1) if ty == Type::Date => match &operand[0] {
-                Expr::Literal { value, ty: Type::Varchar } if iso_day(value).is_some() => {
-                    let day = self.tm.mk_integer(iso_day(value).unwrap_or_default());
-                    self.some(day)
-                }
+                Expr::Literal { value, ty: Type::Varchar } if iso_day(value).is_some() => match iso_day(value).flatten() {
+                    Some(day) => {
+                        let day = self.tm.mk_integer(day);
+                        self.some(day)
+                    }
+                    None => Err(unsupported(format!("a date literal Postgres refuses: '{value}'"))),
+                },
                 _ => self.strict_fun(op, ty, operand, &args),
             },
             ("LIKE", 2) => match (&operand[1], self.all_strings(&args)?) {
@@ -3077,10 +3082,10 @@ fn temporal_mismatch(input: &Input) -> Option<String> {
 }
 
 /// The day an ISO date `Y-M-D` names (a four-digit year, a month and a day of one or two digits),
-/// counted from 1970-01-01, in the proleptic Gregorian calendar Postgres uses; `None` for any other
-/// text, for the year 0, which Postgres has not, and for a day that does not exist, which it
-/// refuses too.
-fn iso_day(text: &str) -> Option<i64> {
+/// counted from 1970-01-01, in the proleptic Gregorian calendar Postgres uses. `None` for text of
+/// any other form, and `Some(None)` for one of this form that names no day, which Postgres refuses:
+/// the year 0, which it has not, `2019-02-29` or `2019-13-01`.
+fn iso_day(text: &str) -> Option<Option<i64>> {
     let mut parts = text.split('-');
     let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
     let digits = |p: &str, lo: usize, hi: usize| (lo..=hi).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
@@ -3088,13 +3093,10 @@ fn iso_day(text: &str) -> Option<i64> {
         return None;
     }
     let (y, m, d): (i64, i64, i64) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
-    if y < 1 {
-        return None;
-    }
     let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
     let days_in_month = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if !(1..=12).contains(&m) || d < 1 || d > days_in_month[(m - 1) as usize] {
-        return None;
+    if y < 1 || !(1..=12).contains(&m) || d < 1 || d > days_in_month[(m - 1) as usize] {
+        return Some(None);
     }
     // days from civil (Howard Hinnant): the year starts in March, so the leap day ends it
     let y = if m <= 2 { y - 1 } else { y };
@@ -3103,7 +3105,7 @@ fn iso_day(text: &str) -> Option<i64> {
     let mp = (m + 9) % 12;
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    Some(Some(era * 146_097 + doe - 719_468))
 }
 
 /// The name of an uninterpreted symbol for `op` over `operand`'s IR types, with result type `ty`:
@@ -3167,16 +3169,18 @@ mod tests {
 
     #[test]
     fn an_iso_date_is_the_day_it_names() {
-        assert_eq!(iso_day("1970-01-01"), Some(0));
-        assert_eq!(iso_day("2019-07-27"), Some(18104));
+        assert_eq!(iso_day("1970-01-01"), Some(Some(0)));
+        assert_eq!(iso_day("2019-07-27"), Some(Some(18104)));
         assert_eq!(iso_day("2019-7-5"), iso_day("2019-07-05"));
-        assert_eq!(iso_day("2000-02-29"), Some(11016));
-        assert_eq!(iso_day("1969-12-31"), Some(-1));
-        // not a day, or not the ISO form: left to the uninterpreted conversion
-        assert_eq!(iso_day("0001-01-01"), Some(-719_162));
-        for t in ["2019-02-29", "1900-02-29", "2019-13-01", "2019-00-10", "2019-07-32", " 2019-07-27",
-                  "2019-07-27 10:00", "19-07-27", "2019/07/27", "today", "infinity", "+2019-07-27",
-                  "0000-01-01", "0000-12-31"] {
+        assert_eq!(iso_day("2000-02-29"), Some(Some(11016)));
+        assert_eq!(iso_day("1969-12-31"), Some(Some(-1)));
+        assert_eq!(iso_day("0001-01-01"), Some(Some(-719_162)));
+        // the ISO form, but no day: Postgres refuses the literal, and the encoding the pair
+        for t in ["2019-02-29", "1900-02-29", "2019-13-01", "2019-00-10", "2019-07-32", "0000-01-01", "0000-12-31"] {
+            assert_eq!(iso_day(t), Some(None), "{t}");
+        }
+        // not the ISO form: left to the uninterpreted conversion
+        for t in [" 2019-07-27", "2019-07-27 10:00", "19-07-27", "2019/07/27", "today", "infinity", "+2019-07-27"] {
             assert_eq!(iso_day(t), None, "{t}");
         }
     }

@@ -98,6 +98,10 @@ pub struct Case {
     pub b_verdict: Option<String>,
     pub b_ms: Option<Value>,
     pub b_note: String,
+    /// Under `--expect pinned`, the bound the pair's `cvc5-bound:` line names, at which the
+    /// cvc5-bounded axis is asked about it in place of `--cvc5-bound` ([`crate::check::suite::CVC5_BOUND`]).
+    #[serde(skip)]
+    pub cvc5_bound: Option<u32>,
     // The Lean axis, only when it is asked: sqleq-lean's own verdict on the pair file (it reads the
     // .sql itself, so it answers whatever the frontend did).
     pub l_verdict: Option<String>,
@@ -184,6 +188,7 @@ impl Case {
             b_verdict: None,
             b_ms: None,
             b_note: String::new(),
+            cvc5_bound: None,
             l_verdict: None,
             l_reason: String::new(),
             l_shape: String::new(),

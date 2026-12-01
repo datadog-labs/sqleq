@@ -175,6 +175,12 @@ fn a_date_literal_is_the_day_it_names() {
         run(Semantics::Bags, s.clone(), on("=", "2019-07-05"), on("=", "2019-07-06")),
         Ok(Outcome::Different { exact: true, .. })
     ));
+    // An ISO literal that names no day is one Postgres refuses, so the query does not run, and the
+    // pair is refused: there is no year 0.
+    match run(Semantics::Bags, s.clone(), on(">", "0000-12-31"), on(">=", "0001-01-01")) {
+        Err(Failure::Refused(Refusal::Unsupported(m))) => assert!(m.contains("'0000-12-31'"), "{m}"),
+        other => panic!("{other:?}"),
+    }
     // Text in any other form stays the uninterpreted conversion: no proof, and no exact model.
     match run(Semantics::Bags, s, on("=", "July 5, 2019"), on("=", "2019-07-05")) {
         Ok(Outcome::Different { exact: false, .. }) | Ok(Outcome::Unknown(_)) => {}
