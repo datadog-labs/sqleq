@@ -639,11 +639,13 @@ pub enum Ddl<'a> {
 ///   makes a column an identity column, drops a constraint, and renames a constraint or the table.
 ///   Any other operation, one that changes the columns (`ADD`, `DROP` or `RENAME COLUMN`, `TYPE`)
 ///   included, leaves the table unread. An `ALTER TABLE` whose table does not resolve (a bare name
-///   two schemas declare) leaves each table of that name unread, unless it only adds facts.
+///   two schemas declare) leaves each table of that name unread, unless it only adds facts. Of a
+///   table that is already unread, a rename is still followed: it keeps its place under its name.
 /// * `CREATE UNIQUE INDEX` adds a key over plain columns, unless it is partial or `IF NOT EXISTS`.
 /// * `DROP TABLE` drops a table or view, and `DROP INDEX` the key an index of that name gave.
 /// * A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other
-///   table's rows, which neither binds.
+///   table's rows, which neither binds. `ALTER TABLE … INHERIT` is read wherever it is written:
+///   beside the statement's other operations, and on a table that does not resolve or is unread.
 /// * A key added to a partitioned table alone (`ALTER TABLE ONLY`) is not read: the partitions,
 ///   whose rows the table reads, need not have it.
 /// * A table a trigger or rule names is marked ([`Table::has_trigger`]), and no DML on it is reduced;
@@ -866,11 +868,7 @@ impl Builder {
             return;
         }
         for parent in ct.inherits.iter().flatten() {
-            for i in self.targets(parent) {
-                if let Some(t) = self.table(i) {
-                    t.inherited = true;
-                }
-            }
+            self.inherited_from(parent);
         }
         // Columns the statement does not list: a `LIKE` (which sqlparser reads, after a column, as a
         // column named `LIKE`; unquoted, the word is reserved and names no column), an `INHERITS`
@@ -987,7 +985,26 @@ impl Builder {
         }
     }
 
+    /// `parent` is a table another inherits from: each table the name may be keeps no key and no
+    /// `NOT NULL` from here on.
+    fn inherited_from(&mut self, parent: &ObjectName) {
+        for i in self.targets(parent) {
+            if let Some(t) = self.table(i) {
+                t.inherited = true;
+            }
+        }
+    }
+
     fn alter_table(&mut self, at: &AlterTable) {
+        use AlterTableOperation as Op;
+        // `INHERIT` is about the parent, whose scans read the altered table's rows from then on.
+        // So it is read first and on its own: whether the altered table resolves, whether its
+        // columns are still read, and whatever the statement's other operations are.
+        for op in &at.operations {
+            if let Op::Inherit { parent } = op {
+                self.inherited_from(parent);
+            }
+        }
         let Some(i) = self.resolve(&at.name) else {
             if !at.operations.iter().all(only_adds_facts) {
                 for i in self.targets(&at.name) {
@@ -1000,8 +1017,29 @@ impl Builder {
         // Set by an operation with no arm below, which may have changed more than this table.
         let mut unmodeled = false;
         for op in &at.operations {
-            let Some(t) = self.table(i) else { break };
-            use AlterTableOperation as Op;
+            // A rename is of the relation, its columns read or not. One left under its old name
+            // would leave the new name to whichever other relation answers to it.
+            if let Op::RenameTable { table_name: RenameTableNameKind::To(n) | RenameTableNameKind::As(n) } = op {
+                // The new name is in the table's schema; a name already taken is one Postgres
+                // refuses. Folded as Postgres folds it, as a key's name is: `RENAME TO "U"` names
+                // `"U"`, which an unquoted `u` does not read. Only the last part is replaced, so
+                // the table stays in its schema.
+                let Some(new) = n.0.last().and_then(|p| p.as_ident()).map(crate::dml::fold_ident) else {
+                    self.unread(i);
+                    continue;
+                };
+                let rel = &mut self.rels[i];
+                if let Some(last) = rel.path.last_mut() {
+                    *last = new;
+                }
+                if let Some(t) = &mut rel.table {
+                    t.table.name = label(&rel.path);
+                    t.table.path = rel.path.clone();
+                }
+                continue;
+            }
+            // Nothing else is read of a table whose columns are not: it has no fact left to lose.
+            let Some(t) = self.table(i) else { continue };
             match op {
                 // A key added to a partitioned table alone is not on its partitions.
                 Op::AddConstraint { constraint, .. } if !(at.only && t.partitioned) => t.add_constraint(constraint),
@@ -1051,25 +1089,6 @@ impl Builder {
                     }
                     for o in t.others.iter_mut().filter(|o| **o == old) {
                         *o = new.clone();
-                    }
-                }
-                // The new name is in the table's schema; a name already taken is one Postgres
-                // refuses.
-                Op::RenameTable { table_name: RenameTableNameKind::To(n) | RenameTableNameKind::As(n) } => {
-                    // Folded as Postgres folds it, as a key's name is: `RENAME TO "U"` names `"U"`,
-                    // which an unquoted `u` does not read. Only the last part is replaced, so the
-                    // table stays in its schema.
-                    let Some(new) = n.0.last().and_then(|p| p.as_ident()).map(crate::dml::fold_ident) else {
-                        self.unread(i);
-                        continue;
-                    };
-                    let rel = &mut self.rels[i];
-                    if let Some(last) = rel.path.last_mut() {
-                        *last = new;
-                    }
-                    if let Some(t) = &mut rel.table {
-                        t.table.name = label(&rel.path);
-                        t.table.path = rel.path.clone();
                     }
                 }
                 op if changes_nothing_read(op) => {}
@@ -1133,13 +1152,7 @@ impl Builder {
                     }
                 }
             }
-            Rejection::Inherited(n) => {
-                for i in self.targets(&n) {
-                    if let Some(t) = self.table(i) {
-                        t.inherited = true;
-                    }
-                }
-            }
+            Rejection::Inherited(n) => self.inherited_from(&n),
             Rejection::Dropped(n) => self.drop_relation(&n),
             Rejection::Trigger(n) => self.triggered(&n),
             Rejection::AnyTrigger => self.tables().for_each(|t| t.table.has_trigger = true),
