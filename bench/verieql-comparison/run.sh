@@ -1,0 +1,79 @@
+#!/bin/sh
+# Unless explicitly stated otherwise all files in this repository are licensed under the
+# Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-Present Datadog, Inc.
+
+# run.sh: the whole comparison on VeriEQL's three sets, after setup.sh. Every step resumes, so
+# run it again after an interruption.
+#
+#   sh run.sh                          # 10 s a pair, 16 at once, all pairs (~10 h, 2.5 of them VeriEQL's)
+#   SAMPLE=2000 sh run.sh              # LeetCode on a random sample of 2,000 pairs (~1 h in all)
+#   SETS=literature T=5 J=8 sh run.sh  # a quick look
+#
+# A work directory ($WORK) holds one LeetCode run, the full set or one sample: run.sh stops rather
+# than mix them. For another sample, or the full set after a sample, use another WORK.
+#
+# Solvers run one at a time: every limit is wall clock, so two at once would cost each other answers.
+set -eu
+BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
+stamp() { echo "$(date '+%H:%M:%S') $*"; }
+mkdir -p "$RUNS" "$DATA"
+
+# 1. VeriEQL's published pairs and answers, as sqleq case files (downloaded, never committed)
+for set in $SETS; do
+  [ -s "$CASES_ROOT/$set/manifest.jsonl" ] || python3 -I "$BENCH/make_cases.py" "$set"
+done
+# 2. the LeetCode sample, if asked for; never mixed with another sample or the full set
+if echo " $SETS " | grep -q " leetcode "; then
+  L=$RUNS/leetcode
+  start_over="use another WORK, or delete $L to start over"
+  want=${SAMPLE:+a sample of $SAMPLE (seed $SEED)}; want=${want:-the full set}
+  if [ -s "$L/sample.positions" ]; then
+    n=$(wc -l < "$L/sample.positions" | tr -d ' ')
+    s=$(cat "$L/sample.seed" 2>/dev/null || echo "$SEED")
+    if [ "$SAMPLE" != "$n" ] || [ "$SEED" != "$s" ]; then
+      echo "run.sh: $WORK already holds a LeetCode sample of $n (seed $s), not $want; $start_over" >&2
+      exit 2
+    fi
+  elif [ -n "$SAMPLE" ]; then
+    for f in "$L"/*.jsonl "$L"/*.csv "$L"/verieql.out*; do
+      if [ -e "$f" ]; then
+        echo "run.sh: $WORK already holds LeetCode results of the full set, not $want; $start_over" >&2
+        exit 2
+      fi
+    done
+    python3 -I "$BENCH/make_sample.py" leetcode "$SAMPLE" "$SEED"
+  fi
+fi
+
+for set in $SETS; do
+  C=$CASES_ROOT/$set/cases
+  unset REPLAY_CASES
+  if [ -s "$RUNS/$set/sample.positions" ]; then
+    C=$CASES_ROOT/$set-sample/cases; export REPLAY_CASES=$RUNS/$set/sample.txt
+  fi
+  export CASES=$C
+  # 3. the truth's counterexamples: sqleq-fuzz on Postgres
+  stamp "fuzz $set"; sh "$BENCH/run_sqleq.sh" "$set" fuzz
+  # 4. the seven solvers
+  for ax in sqleq-solver qed cvc5 cvc5-bounded; do stamp "$ax $set"; sh "$BENCH/run_sqleq.sh" "$set" "$ax"; done
+  stamp "sqlsolver_original $set"; sh "$BENCH/run_sqlsolver.sh" "$set"
+  stamp "qed_original $set"; python3 -I "$BENCH/qed_original.py" "$set" "$T" "$J" > "$RUNS/$set/qed_original.log" 2>&1
+  stamp "verieql $set"; sh "$BENCH/verieql_run.sh" "$set"
+  # 5. every counterexample replayed on Postgres under the pair's schema and constraints
+  P=$CASES_ROOT/$set/$set.out   # VeriEQL's published run, 600 s a pair
+  python3 -I "$BENCH/replay_cex.py" "$set" verieql "$RUNS/$set/verieql.out" "$RUNS/$set/replay-verieql.jsonl"
+  python3 -I "$BENCH/replay_cex.py" "$set" verieql "$P" "$RUNS/$set/replay-verieql-600.jsonl"
+  python3 -I "$BENCH/replay_cex.py" "$set" c "$RUNS/$set/cvc5.jsonl" "$RUNS/$set/replay-cvc5.jsonl"
+  python3 -I "$BENCH/replay_cex.py" "$set" b "$RUNS/$set/cvc5-bounded.jsonl" "$RUNS/$set/replay-cvc5-bounded.jsonl"
+  # the pairs no replay can check: a query Postgres rejects even on empty tables
+  python3 -I "$BENCH/pg_accepts.py" "$set" "$RUNS/$set/cvc5.jsonl" "$RUNS/$set/pg-rejects.jsonl"
+done
+unset CASES REPLAY_CASES
+
+# 6. tables, cactus plots, the page
+python3 -I "$BENCH/compare.py" "$T" > "$DATA/summary.txt"
+python3 -I "$BENCH/gen_report.py"
+cat "$DATA/summary.txt"
+stamp "done: $REPORT/index.html"

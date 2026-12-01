@@ -1,0 +1,88 @@
+# VeriEQL comparison
+
+Seven solvers on VeriEQL's three benchmark sets. Result: a page with an answer table per set
+(proved, refuted, no counterexample up to k rows, gave up, timeout, unsupported, error, wrong
+proofs) and cactus plots, unsat and sat apart.
+
+```sh
+sh bench/verieql-comparison/setup.sh              # once: every tool at its pin, under target/verieql-comparison/tools
+SAMPLE=2000 sh bench/verieql-comparison/run.sh    # LeetCode on 2,000 random pairs: ~1 h on 18 cores
+open target/verieql-comparison/report/index.html
+```
+
+Without `SAMPLE`, all 23,994 LeetCode pairs: ~10 h (VeriEQL 2.5 h, sqleq-fuzz ~3 h, SQLSolver 1.5 h,
+each cvc5 axis 1 h).
+
+`setup.sh` repeats the steps that built the original run's tools on macOS arm64. It has not yet
+run on a clean machine, and its Linux downloads are untested. Tools you already have go in
+`config.local.sh` (below): setup builds nothing that is there, and leaves their checkouts as they are.
+
+## The solvers
+
+| name | what |
+|---|---|
+| `sqlsolver_original` | SQLSolver (Java), its own Calcite front end, with `patches/sqlsolver-sqleq-input.patch` to read the case files |
+| `sqleq_sqlsolver` | `sqleq-solver`, sqleq's rewrite of SQLSolver's prover, on sqleq's frontend |
+| `qed_original` | QED's prover with its own parser |
+| `sqleq_qed` | the same QED prover (`$QED_PROVER`) on sqleq's frontend |
+| `sqleq_cvc5` | cvc5 (pinned by `tools/build_cvc5.sh`), a proof over tables of any size |
+| `sqleq_cvc5_bounded` | cvc5 looking for a counterexample of at most k rows a table, k = 0, 1, 2, … until the time is up |
+| `verieql` | VeriEQL in its own timeout mode: bound 1, 2, 3, … until the time is up |
+
+All get the same seconds per pair (`T`, default 10), and the same pairs at once (`J`, default 16).
+They run one after the other: every limit is wall clock, so two at once would cost each other answers.
+
+## What `run.sh` does
+
+1. `make_cases.py SET`: downloads VeriEQL's published results for the set (pinned commit, checked
+   digest) and writes each pair as a case file, `cases/<problem>/<index>.sql`.
+2. `make_sample.py leetcode N SEED`, if `SAMPLE=N`.
+3. `run_sqleq.sh SET fuzz`: sqleq-fuzz's counterexamples, for the truth.
+4. The seven solvers: `run_sqleq.sh SET <axis>`, `run_sqlsolver.sh`, `qed_original.py`, `verieql_run.sh`.
+5. `replay_cex.py`: every counterexample (VeriEQL's, this run's and its published 600 s run's;
+   cvc5's) runs on PostgreSQL 17 under the pair's schema, keys and constraints. Foreign keys are
+   checked once every row is in, so rows may come in any order.
+   `pg_accepts.py`: the pairs with a query Postgres rejects even on empty tables. Nothing here can
+   refute those, so their proofs count as unchecked.
+6. `compare.py`, then `gen_report.py`.
+
+Every step resumes: run `run.sh` again after an interruption.
+
+Truth: a pair differs if sqleq-fuzz or a replayed counterexample shows it. It is equivalent if some
+solver proves it and nothing shows it differs. A proof of a pair that differs is a wrong proof.
+
+## Settings
+
+All in `config.sh`, each one overridable from the environment:
+
+```sh
+SETS=literature T=5 J=8 sh run.sh             # a quick look
+WORK=/data/cmp SAMPLE=500 SEED=7 sh run.sh   # elsewhere, another sample
+```
+
+A `WORK` holds one LeetCode run: the full set, or one sample. `run.sh` stops rather than mix
+them, so a new sample, or the full set after a sample, needs another `WORK`.
+
+Tools built somewhere else go in `config.local.sh` (not committed), for example:
+
+```sh
+VERIEQL_DIR=$HOME/VeriEQL
+QED_PROVER=$HOME/qed/target/release/qed-prover
+```
+
+## Outputs, under `$WORK` (default `target/verieql-comparison`)
+
+| path | what |
+|---|---|
+| `verieql/SET/` | the case files, `manifest.jsonl`, VeriEQL's published `SET.out` |
+| `runs/SET/` | one file per solver (`cvc5.jsonl`, `sqlsolver_original.csv`, `verieql.jsonl`, …) and the replays |
+| `data/summary.txt` | the tables as text; `summary.json` and `cactus.json` as data |
+| `report/index.html` | the page, with `report/cactus.json` |
+
+## Licenses
+
+| what | license | here |
+|---|---|---|
+| VeriEQL, its code and its benchmarks | CC BY-NC-SA 4.0 (non-commercial) | downloaded at run time, never committed; the page names pairs by case file only |
+| SQLSolver | Apache-2.0 | cloned by `setup.sh`; `patches/` is our reader for sqleq's case files |
+| QED's prover and parser | MIT | cloned by `setup.sh` |
