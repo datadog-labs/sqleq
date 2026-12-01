@@ -1710,6 +1710,7 @@ mod tests {
                 references: Vec::new(),
             }],
             unread: Vec::new(),
+            row_types: Default::default(),
         }
     }
 

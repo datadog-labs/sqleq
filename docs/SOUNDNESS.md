@@ -318,6 +318,30 @@ type's. Both provers read REAL as exact rational arithmetic and any type's `=` a
   them (`box(point, point)`, `circle(point, double precision)`, `lseg`, `line`, `bound_box` and the
   rest of `pg_proc`'s list), whether or not the input declares it. A function a user defines that
   returns one is a name like any other.
+- **A row is not a scalar.** `r IS NULL` holds of a row where every field is NULL and `r IS NOT
+  NULL` where none is, so over `(1, NULL)` both are false, and neither is the negation of the
+  other. `count(r)` counts a row whose fields are all NULL, `COALESCE(r, s)` returns it, and
+  `r IS NOT DISTINCT FROM NULL` is false of it. A prover reads each of those as a scalar's. So a
+  row is read where its meaning is its fields' and refused everywhere else:
+  - `ROW(a, b)` is the row `(a, b)` is, and both are read in `=`, `<>` and `IN` against another
+    row, field by field, which is what Postgres computes, a NULL field included. Any other use is
+    refused: a null test, `count`, `COALESCE`, an output column, an ordering comparison. So is
+    `ROW(a)`, `ROW()` and `ROW(t.*)`, which the tree has no row for. One use is kept as it was: a
+    `ROW(..)` that is the operand of a cast, `md5(ROW(a, b)::text)`. Nothing reads that row as a
+    row, and what it gives the cast is a function of its fields, so it is lowered as one;
+  - a column of a row type is a row: a composite type the DDL creates (`CREATE TYPE pt AS (..)`),
+    a table's or a view's own row type, a domain over one, an array of one. A query that reads
+    such a column is refused, and where the two queries lower to one plan too: what is misread is
+    the null test, which the lowering itself reads as a scalar's. A column no query reads costs
+    nothing;
+  - a cast to such a type is refused, and so is a call of a core function that returns a row
+    (`json_to_record`, `jsonb_populate_record`, `pg_input_error_info` and the rest of `pg_proc`'s
+    list).
+
+  Which types are row types is what the pair's DDL says. A type no DDL declares is a name like
+  any other, read as a scalar, and so is every type where the catalog is inferred from the
+  queries alone (`--infer`), which reads no DDL. A function a user defines that returns a row is a
+  name like any other too.
 - **`avg` and `sum` over an integer are `numeric`s.** Postgres's `avg` over `smallint`, `integer` or `bigint`
   returns `numeric`, so its result is REAL, not the integer its operand is: the mean of `{0, 1}` is
   `0.5`, and an integer mean would make `avg(a) = 0` the same filter as `avg(a) < 1 AND avg(a) > -1`.
@@ -521,6 +545,18 @@ that stores such a value in a column that can tell equal values apart, a text co
 in place from values whose `=` is identity, the same value is read through its spelling and still
 proved: `CAST(round(i, 1) AS TEXT)` over `i = j`.
 
+An integer is such a value in one respect: it has a width, and the IR does not keep it. `smallint`,
+`integer` and `bigint` are one INTEGER, `a = b` across two of them makes the two columns one value,
+and a cast from one to another is a cast between equal types, the identity to a prover. Nearly
+every function gives one result for one number whatever its width. A few read the width, or the type. `to_hex`, `to_bin` and
+`to_oct` print a negative number in two's complement at the width of its type, so `to_hex(-1)` is
+`ffffffff` for an `integer` and `ffffffffffffffff` for a `bigint`. `pg_typeof`, `pg_collation_for`,
+`pg_column_size`, `pg_column_compression` and `pg_column_toast_chunk_id` return the type, its
+collation, or how the value is stored. A call of one of these is refused (`lower::TYPE_READERS`),
+and here too wherever the two sides lower to one plan: over the merged column of `USING (a)`, an
+`integer` on one side of the join and a `bigint` on the other, `to_hex(a)` and `to_hex(t.a)` are one
+plan, and Postgres computes the first over a `bigint`.
+
 ### Shapes that look like something simpler
 
 A few constructs read like a simpler one and compute something else, and each is either lowered as
@@ -534,7 +570,12 @@ what it is or refused:
   are one function to a prover and one plan to the frontend, so the name keeps what tells two
   targets apart and nothing else. An unquoted `bit` is `bit(1)`: `c::bit` is the function
   `c::bit(1)` is, and not the one `c::"bit"` is, which names the type with no length and changes
-  nothing. A quoted name keeps its case, so `"Mood"` and `mood` are two types, and loses its
+  nothing. An unquoted `char`, `character` or `nchar` is `character(1)` in the same way: `s::char`
+  keeps the first character and is the function `s::char(1)` is, where `s::bpchar`, the type with
+  no length, keeps the string. And a cast to `char(n)`, `citext` or one of the geometric types
+  whose `=` is no equivalence is always such a function: the IR has one name for the type and for
+  an array of it, so `s::bpchar[]`, which parses `s` as an array, would be `s::bpchar` under it.
+  A quoted name keeps its case, so `"Mood"` and `mood` are two types, and loses its
   quotes only where the unquoted word names the same type (`"mood"`, `"uuid"`). The same holds of
   an array's element, under either catalog. sqleq-lean reads a bare `bit` the same way: as a
   cast's target it truncates, so `unnest($2::bit[])` is not what `VALUES ($1, $2)` stores.
@@ -658,7 +699,12 @@ what it is or refused:
   are refused, and so is an `INTERVAL` with a field qualifier, which changes how its string is read.
 - **A quantified pattern is not a pattern.** `s LIKE ALL($1)` is refused: `NULL LIKE ALL('{}')` is
   TRUE, so it is not a strict `LIKE` against one opaque pattern.
-- **A set-returning function is not a scalar** in any position, over aggregates included.
+- **A set-returning function is not a scalar** in any position, over aggregates included. Which
+  functions those are is read off Postgres's catalog (`SET_RETURNING_FUNCTIONS`): every function
+  `pg_catalog` marks as returning a set, 83 names in PostgreSQL 17, the ones of the extensions it
+  ships, and Spark's. A call of one in an expression is refused wherever it stands, whether or not
+  the lowering reads that expression. A set-returning function a user defines is a name like any
+  other, as a volatile one is.
 - **A constant says its value and nothing more.** A prover reads a constant's value off its name,
   so a string spelled `null` in any case, which a prover would read as SQL NULL, is emitted as a
   concatenation (`'n' || 'ull'`). A numeric literal has Postgres's type — `1e-5` and an integer past
@@ -678,6 +724,14 @@ what it is or refused:
   the same level of Postgres's grammar, so it is read wherever Postgres reads it. An alias spelled
   as any of the 39 with no `AS` before it is refused: the text is something the parser did not
   read.
+- **A regular-expression match binds as tightly as `||`.** Postgres gives `~`, `~*`, `!~` and `!~*`
+  the precedence of any other operator, above `LIKE` and the comparisons. The parser gives them the
+  comparisons', so it read `s ~ r || 'a'` as `s ~ (r || 'a')`, where Postgres reads the text
+  `(s ~ r) || 'a'`, and `p = s ~ r` as `(p = s) ~ r`. Each shape where the two groupings part is
+  refused (`normalize::fix_precedence`): a match whose right operand is, without parentheses, an
+  operator of that level or a `LIKE`, `BETWEEN` or `IN`, or whose left operand is a comparison, a
+  `LIKE` or a `BETWEEN`. Written with parentheses, either grouping is lowered. `==` is refused
+  too: Postgres has no such operator of its own, and the parser reads `=`.
 - **Integer division truncates.** Postgres rounds `-7 / 2` toward zero and gives `-7 % 2` the sign
   of the dividend; a prover's integer division is Euclidean. So `/` and `%` on integers are
   functions named after their operand types (`q_arith_div_integer_integer`), never the native
@@ -881,6 +935,14 @@ anything (`reflexive`), and stripping an `ORDER BY` nothing reads is one of thos
 over `numeric`, and keeps every subquery's `ORDER BY` wherever any of the constructs above appears.
 The outermost query's own `ORDER BY` has nothing above it: it is dead, and dropped on both paths,
 unless that query takes a slice or `DISTINCT ON`.
+
+Dead means that it only orders, and two kinds of key do more. A set-returning function in a key
+returns a row for each value it yields, so `ORDER BY unnest(a)` multiplies the rows. An aggregate in
+a key makes a query that has no other an aggregate query: `SELECT 1 FROM t ORDER BY count(*)` is one
+row. A pair with such a key is refused, and `reflexive` leaves the `ORDER BY` in place, so two sides
+that differ in it are two queries (`lower::order_by_changes_rows`). Where the select list, a
+`GROUP BY` or a `HAVING` aggregates already, an aggregate in the `ORDER BY` orders the groups, and
+is dropped with it as before.
 
 ## A row slice is taken as deterministic
 

@@ -1744,7 +1744,7 @@ pub fn build_inferred(
             references: Vec::new(),
         });
     }
-    Ok(Catalog { tables, unread: Vec::new() })
+    Ok(Catalog { tables, unread: Vec::new(), row_types: Default::default() })
 }
 
 #[cfg(test)]

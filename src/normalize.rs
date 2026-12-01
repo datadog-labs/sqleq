@@ -56,6 +56,28 @@
 //!
 //! Explicit parentheses are safe: sqlparser keeps them as [`Expr::Nested`], so
 //! `a IS DISTINCT FROM (1 AND b)` and `(a IS DISTINCT FROM b) IS NULL` are left alone.
+//!
+//! ### The regular-expression operators
+//!
+//! PostgreSQL gives `~`, `~*`, `!~`, `!~*` and the symbol forms of `LIKE` (`~~` and its three
+//! siblings) the precedence of "any other operator": the level of `||` and the JSON operators,
+//! above `LIKE`, `BETWEEN` and `IN`, which are above the comparisons. sqlparser's Postgres dialect
+//! lists that level's operators and leaves these eight out, so they fall to its default, the
+//! comparisons' level, two below (#325). Both associate to the left, so the two readings part
+//! wherever one of these stands beside an operator of a level in between:
+//!
+//! ```text
+//! s ~ r || 'a'      sqlparser  s ~ (r || 'a')        Postgres  (s ~ r) || 'a'
+//! a ~ b LIKE c      sqlparser  a ~ (b LIKE c)        Postgres  (a ~ b) LIKE c
+//! a = b ~ c         sqlparser  (a = b) ~ c           Postgres  a = (b ~ c)
+//! a LIKE b ~ c      sqlparser  (a LIKE b) ~ c        Postgres  a LIKE (b ~ c)
+//! ```
+//!
+//! The first is a text to Postgres, `true` or `false` with an `a` appended, and both readings
+//! type-check, so the bare spelling and the parenthesised one were one plan. [`fix_precedence`]
+//! refuses each of these shapes: one of the eight whose right operand is, without parentheses, an
+//! operator of the levels between, or whose left operand is a comparison or a pattern match. The
+//! operands both parsers group alike stay: `a || b ~ c`, `a ~ b = c`, `a ~ b + c`, `NOT a ~ b`.
 
 use core::ops::ControlFlow;
 
@@ -114,6 +136,15 @@ impl Visitor for PrecedenceGuard {
             | Expr::IsNotFalse(x)
             | Expr::IsUnknown(x)
             | Expr::IsNotUnknown(x) => is_is_operator(x).then_some(CHAINED_IS),
+            Expr::BinaryOp { left, op, right } if is_tilde_operator(op) => {
+                (binds_between_on_the_right(right) || binds_between_on_the_left(left)).then_some(TILDE)
+            }
+            // `a = b ~ ANY(xs)` is `(a = b) ~ ANY(xs)` to sqlparser, in the same way.
+            Expr::AnyOp { left, compare_op, .. } | Expr::AllOp { left, compare_op, .. }
+                if is_tilde_operator(compare_op) =>
+            {
+                binds_between_on_the_left(left).then_some(TILDE)
+            }
             _ => None,
         };
         match reason {
@@ -121,6 +152,80 @@ impl Visitor for PrecedenceGuard {
             None => ControlFlow::Continue(()),
         }
     }
+}
+
+const TILDE: &str = "a regular-expression operator (`~`, `~*`, `!~`, `!~*`) beside an operator it groups \
+                     with differently in Postgres, where it binds as tightly as `||` and tighter than LIKE and \
+                     the comparisons; the frontend's parser gives it the comparisons' precedence (parenthesise \
+                     the operand)";
+
+/// The operators PostgreSQL parses at the level of any other operator and sqlparser's Postgres
+/// dialect at the comparisons': the regular-expression matches and the symbol forms of `LIKE`.
+fn is_tilde_operator(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::PGRegexMatch
+            | BinaryOperator::PGRegexIMatch
+            | BinaryOperator::PGRegexNotMatch
+            | BinaryOperator::PGRegexNotIMatch
+            | BinaryOperator::PGLikeMatch
+            | BinaryOperator::PGILikeMatch
+            | BinaryOperator::PGNotLikeMatch
+            | BinaryOperator::PGNotILikeMatch
+    )
+}
+
+/// Whether `right`, the unparenthesised right operand of one of the [`is_tilde_operator`]s, is
+/// something sqlparser bound into the operand and PostgreSQL applies to the match: an operator of
+/// PostgreSQL's any-other-operator level, or a `LIKE`, `BETWEEN` or `IN`.
+///
+/// Written by what is safe and not by what is not. The arithmetic operators bind tighter than a
+/// match to both parsers, and every other operator sqlparser can put here it puts at a level it
+/// ranks above the match and PostgreSQL does not. A binary operator a later sqlparser adds is
+/// refused until it is listed.
+fn binds_between_on_the_right(right: &Expr) -> bool {
+    match right {
+        Expr::BinaryOp { op, .. } => !matches!(
+            op,
+            BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo
+                | BinaryOperator::PGExp
+        ),
+        Expr::UnaryOp { op: UnaryOperator::PGPostfixFactorial, .. } => true,
+        other => is_pattern_or_range_test(other) || matches!(other, Expr::In { .. } | Expr::MemberOf(_)),
+    }
+}
+
+/// Whether `left`, the unparenthesised left operand of one of the [`is_tilde_operator`]s, is
+/// something sqlparser closed before the match and PostgreSQL does not: a comparison, which
+/// PostgreSQL ranks below the match, or a `LIKE` or `BETWEEN`, whose last operand takes the match
+/// into it. (`a IN (..) ~ b` ends in a parenthesis, and both read the match over the `IN`.)
+fn binds_between_on_the_left(left: &Expr) -> bool {
+    match left {
+        Expr::BinaryOp { op, .. } => matches!(
+            op,
+            BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::Spaceship
+        ),
+        other => is_pattern_or_range_test(other),
+    }
+}
+
+/// `LIKE`, `ILIKE`, `SIMILAR TO`, `RLIKE` and `BETWEEN`: the tests PostgreSQL parses one level
+/// below the regular-expression operators, and sqlparser one above.
+fn is_pattern_or_range_test(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Like { .. } | Expr::ILike { .. } | Expr::SimilarTo { .. } | Expr::RLike { .. } | Expr::Between { .. }
+    )
 }
 
 /// Whether `e` is, unparenthesised, one of the operators PostgreSQL parses at `IS` precedence.
@@ -173,6 +278,23 @@ struct Desugar;
 impl VisitorMut for Desugar {
     type Break = ();
 
+    /// Before the fields of a `ROW(..)` are visited and the call becomes a tuple: a row that is
+    /// the operand of a cast stays a call, under a name of the frontend's own ([`ROW_UNDER_CAST`]).
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Cast { expr, .. } = e {
+            let mut operand = &mut **expr;
+            while let Expr::Nested(inner) = operand {
+                operand = &mut **inner;
+            }
+            if let Expr::Function(f) = operand {
+                if row_fields(f).is_some() {
+                    f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(ROW_UNDER_CAST))]);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
         let literal = |v: &Value| matches!(v, Value::SingleQuotedString(_) | Value::Placeholder(_));
         let plain = |k: &CeilFloorKind| matches!(k, CeilFloorKind::DateTimeField(DateTimeField::NoDateTime));
@@ -214,7 +336,7 @@ impl VisitorMut for Desugar {
                         *id = Ident::new("ceil");
                     }
                 }
-                None
+                row_fields(f).map(Expr::Tuple)
             }
             _ => None,
         };
@@ -224,6 +346,64 @@ impl VisitorMut for Desugar {
         ControlFlow::Continue(())
     }
 }
+
+/// The fields of `f` where it is the row constructor `ROW(e1, .., en)` with two fields or more:
+/// the keyword unquoted and unqualified, and plain expressions for arguments.
+///
+/// `ROW(a, b)` is the row `(a, b)` is, by Postgres's grammar, and sqlparser reads the first as a
+/// call of a function named `ROW` and the second as a tuple. A call nobody declared is lowered as
+/// an uninterpreted scalar, and a row is no scalar: `ROW(a, b) IS NULL` holds where every field is
+/// NULL and `IS NOT NULL` where none is, so over `(1, NULL)` both are false, and the provers proved
+/// one the negation of the other (#323). As a tuple the row takes the arms the lowering has for
+/// one, `=`, `<>` and `IN` field by field, and is refused everywhere else, a null test included.
+///
+/// Not `ROW(a)` or `ROW()`: a tuple of one is a parenthesised expression to every reader of the
+/// tree. Nor `ROW(t.*)`, nor a quoted `"row"(..)`, which is a function of the schema's. Each stays
+/// a call, which `lower` refuses by its name.
+///
+/// And not a `ROW(..)` that is the operand of a cast, `md5(ROW(a, b)::text)`: see
+/// [`ROW_UNDER_CAST`].
+fn row_fields(f: &Function) -> Option<Vec<Expr>> {
+    let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return None };
+    if id.quote_style.is_some() || !id.value.eq_ignore_ascii_case("row") {
+        return None;
+    }
+    if f.uses_odbc_syntax
+        || f.filter.is_some()
+        || f.over.is_some()
+        || f.null_treatment.is_some()
+        || !f.within_group.is_empty()
+        || !matches!(f.parameters, FunctionArguments::None)
+    {
+        return None;
+    }
+    let FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args, clauses }) = &f.args else {
+        return None;
+    };
+    if !clauses.is_empty() || args.len() < 2 {
+        return None;
+    }
+    args.iter()
+        .map(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The name a `ROW(e1, .., en)` is given where it is the operand of a cast, `ROW(a, b)::text`.
+///
+/// Nothing reads such a row as a row. The cast takes it whole and gives a value of its own type,
+/// and what the row adds to that is a function of its fields: equal fields, equal text. So it is
+/// lowered as the uninterpreted function of its fields a `ROW(..)` call always was, and the cast
+/// over it as any cast over a value of a type the frontend does not know, which
+/// [`crate::equality`] lets through only where it can say nothing two equal values would differ
+/// by. A null test of the cast's result is a text's: `ROW(a, b)::text` is never the row.
+///
+/// The name begins with the prefix the frontend reserves for itself, so no call of the input's
+/// can be taken for it (`lower::refuse_reserved_identifiers`). A cast to a row type of the DDL's
+/// is refused whatever its operand (`lower::row_typed_cast`).
+const ROW_UNDER_CAST: &str = "__sqleq_row";
 
 /// `expr::data_type`, in the spelling Postgres users write, so a desugared literal renders like the
 /// cast a hand-written side would have.
@@ -911,8 +1091,8 @@ fn sole_unnest_arg(q: &Query) -> Option<&Expr> {
         return None;
     };
     let Expr::Function(f) = proj else { return None };
-    // The *bare* name, as `lower`'s `SET_RETURNING` check does it: `pg_catalog.unnest(x)` is still
-    // unnest, and the refusal this replaces was keyed the same way.
+    // The *bare* name, as `lower`'s `SET_RETURNING_FUNCTIONS` check does it: `pg_catalog.unnest(x)`
+    // is still unnest, and the refusal this replaces was keyed the same way.
     if !f.name.0.last()?.as_ident()?.value.eq_ignore_ascii_case("unnest") {
         return None;
     }
@@ -2000,6 +2180,67 @@ mod tests {
         assert!(err("a IS DISTINCT FROM NOT b").contains("NOT"));
     }
 
+    /// #325: sqlparser ranks the regular-expression operators with the comparisons, Postgres with
+    /// `||`. Every shape where the two readings part is refused, on either side of the operator.
+    #[test]
+    fn a_regex_operator_beside_an_operator_postgres_groups_otherwise_is_refused() {
+        for sql in [
+            // An operator of Postgres's any-other-operator level on the right.
+            "s ~ r || 'a'",
+            "s !~ r || 'a'",
+            "s ~* r || 'a'",
+            "s !~* r || 'a'",
+            "s ~ r || 'a' || 'b'",
+            "s ~ j ->> 'k'",
+            "s ~ j -> 'k'",
+            "s ~ x @> y",
+            "s ~ x && y",
+            "s ~ x | y",
+            "s ~ x & y",
+            "s ~ x << 1",
+            // A test of the level between, on the right.
+            "s ~ r LIKE 'a'",
+            "s ~ r NOT ILIKE 'a'",
+            "s ~ r SIMILAR TO 'a'",
+            "s ~ r BETWEEN 'a' AND 'b'",
+            "s ~ r IN ('a')",
+            // A comparison, or such a test, on the left.
+            "p = s ~ r",
+            "p <> s ~ r",
+            "p < s ~* r",
+            "p >= s !~ r",
+            "p LIKE s ~ r",
+            "p BETWEEN 'a' AND s ~ r",
+            "p = s ~ ANY(xs)",
+            "p LIKE s ~ ALL(xs)",
+        ] {
+            assert!(err(sql).contains("regular-expression operator"), "{sql}");
+        }
+        // Inside a larger tree, and in a select list.
+        assert!(err("a = 1 AND s ~ r || 'a'").contains("regular-expression operator"));
+        let mut st = Parser::parse_sql(&crate::DIALECT, "SELECT s ~ r || 'a' FROM t").expect("parses");
+        assert!(fix_precedence(&mut st).is_err());
+    }
+
+    /// The shapes both parsers group alike are not refused, and neither is one in parentheses.
+    #[test]
+    fn a_regex_operator_grouped_as_postgres_groups_it_is_left_alone() {
+        assert_eq!(fixed("s || 'x' ~ r"), "((s || 'x') ~ r)");
+        assert_eq!(fixed("s ~ r = p"), "((s ~ r) = p)");
+        assert_eq!(fixed("s ~ r + 1"), "(s ~ (r + 1))");
+        assert_eq!(fixed("s ~ r * 2 - 1"), "(s ~ ((r * 2) - 1))");
+        assert_eq!(fixed("s ~ r ~ 'a'"), "((s ~ r) ~ 'a')");
+        assert_eq!(fixed("a = 1 AND s ~ r"), "((a = 1) AND (s ~ r))");
+        assert_eq!(fixed("NOT s ~ r"), "NOT s ~ r");
+        assert_eq!(fixed("s ~ r IS NULL"), "s ~ r IS NULL");
+        assert_eq!(fixed("s ~ (r || 'a')"), "(s ~ [(r || 'a')])");
+        assert_eq!(fixed("(s ~ r) || 'a'"), "([(s ~ r)] || 'a')");
+        assert_eq!(fixed("p = (s ~ r)"), "(p = [(s ~ r)])");
+        assert_eq!(fixed("s ~ r::text"), "(s ~ r::TEXT)");
+        assert_eq!(fixed("s IN ('a') ~ r"), "(s IN ('a') ~ r)");
+        assert_eq!(fixed("s ~ ANY(xs)"), "s ~ ANY(xs)");
+    }
+
     /// The 0.62 tree, built by hand because no parser in use produces it any more: without this the
     /// guard's first branch would have no test that can fail.
     #[test]
@@ -2214,7 +2455,7 @@ mod tests {
     }
 
     /// An alias is not observable through `IN`, and a qualified name is still unnest — matched on
-    /// the bare name, as `lower`'s own `SET_RETURNING` guard is.
+    /// the bare name, as `lower`'s own `SET_RETURNING_FUNCTIONS` guard is.
     #[test]
     fn alias_and_qualification_do_not_block_it() {
         assert_eq!(

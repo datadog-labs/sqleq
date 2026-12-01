@@ -58,12 +58,63 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`a::char` is no longer one plan with `a::bpchar`** (#327). PostgreSQL reads a bare `char`,
+  `character` or `nchar` as `character(1)`, which keeps the first character, and `bpchar` is the
+  type with no length, which keeps the string. Both are one type to the IR, and the two casts
+  were one `CAST` to it. A bare `char` is now the cast `char(1)` is, over a date or a timestamp
+  too, and a cast to `char(n)`, `citext`, `box`, `circle`, `lseg` or `line`, or to an array of
+  one, is named after its target: `a::bpchar[]` was one plan with `a::bpchar`.
+- **`ROW(a, b) IS NOT NULL` is no longer proved the negation of `ROW(a, b) IS NULL`** (#323). A
+  row is NULL where every field is and NOT NULL where none is, so a row with one NULL field is
+  neither, and the provers read both tests as a scalar's. `ROW(a, b)` is now the row `(a, b)` is:
+  read in `=`, `<>` and `IN` against another row, field by field, and refused everywhere else but
+  as the operand of a cast (`ROW(a, b)::text`), which reads it whole. A
+  column of a row type the DDL declares (a composite type, a table's row type, a domain over one,
+  an array of one) is a row too, where it was a value of a type the frontend does not know: a
+  query that reads one is refused, and so is a cast to such a type and a call of a function that
+  returns a row. A pair over a composite column passed every axis, the fuzz included.
+- **`"coalesce"(a, 0)`, the name in quotes, is no longer read as `COALESCE(a, 0)`** (#328).
+  PostgreSQL reads `COALESCE`, `NULLIF`, `GREATEST` and `LEAST` as forms by keyword, so in quotes
+  each is a function the schema defines, with whatever meaning it gives it. The pair was one plan.
+  Such a call is now refused, and so is a call of a function named `trim_both`, `trim_leading`,
+  `trim_trailing` or `qcast<n>`, the names the frontend gives `TRIM` and the casts it keeps:
+  `sqleq-cvc5` read a schema's `trim_both` as PostgreSQL's `TRIM`.
+- **`sqleq-fuzz` compares a `char(n)` or `bit(n)` result whole** (#331). Where two results print
+  differently it reads each value back and compares under PostgreSQL's `=`, through a cast to the
+  column's type. A result's type comes with no length, and `character` and `bit` so named are
+  `character(1)` and `bit(1)` as a cast's target, so each value was compared by its first
+  character, or its first bit: two queries that differ after it got `no-counterexample`.
+- **A set-returning function is refused whichever one it is** (#322). The frontend's list of them
+  had fourteen names, and every other was lowered as a scalar, one value for each row:
+  `regexp_matches`, `string_to_table`, `json_each`, `json_object_keys`. The list is now every
+  function PostgreSQL 17 marks as returning a set, with those of the extensions it ships
+  (`sqleq::SET_RETURNING_FUNCTIONS`). And an `ORDER BY` key that changes its query's rows is no
+  longer dropped as ordering only: `ORDER BY unnest(a)` returns a row for each element, and
+  `ORDER BY count(*)` makes a query with no other aggregate one row. Both were one plan with the
+  query without the `ORDER BY`.
+- **`to_hex(a)` and `to_hex(b)` are no longer proved equal under `a = b`** for an `integer` and a
+  `bigint` column (#320). The IR has one type for every integer width, and PostgreSQL prints a
+  negative number at the width of its type: `ffffffff` and `ffffffffffffffff` for `-1`. A call of
+  a function that reads its argument's type is now refused: `to_hex`, `to_bin`, `to_oct`,
+  `pg_typeof`, `pg_collation_for`, `pg_column_size`, `pg_column_compression` and
+  `pg_column_toast_chunk_id`.
+- **`upper(r) IS NULL` over a range column is no longer proved the filter `r IS NULL`** (#321).
+  `sqleq-solver` and `sqleq-cvc5` read a few functions as `NULL` exactly when an argument is, by
+  name. `upper` and `lower` of a range are its bounds, `NULL` where it has none or is empty, and
+  `to_char` of a timestamp or a date is `NULL` for an infinite one and for an empty format. Each
+  name is now read so only over the operand types it is such a function for: `upper` and `lower`
+  of a string, `to_char` of a number, `substring` with integer positions.
 - **`SELECT q ISNULL FROM t` is no longer one plan with `SELECT q FROM t`** (#324). The parser read
   Postgres's postfix `ISNULL` after a select item as an alias. The frontend now reads it as the
   `IS NULL` it is, in a select list and everywhere else, so a pair that writes `x ISNULL` in a
   `WHERE` is lowered where it was refused. An alias written without `AS` that Postgres cannot
   read as one, because the word is a keyword it does not take for a bare column label, is refused:
   `a::nchar varying`, a cast to `varchar`, was read as `a::nchar AS varying`.
+- **`s ~ r || 'a'` is no longer one plan with `s ~ (r || 'a')`** (#325). Postgres ranks the
+  regular-expression operators with `||`, so the bare spelling is the text `(s ~ r) || 'a'`; the
+  parser ranks them with the comparisons. A match beside an operator the two group differently
+  is refused, on either side (`p = s ~ r` is `p = (s ~ r)` to Postgres, and was `(p = s) ~ r`).
+  Parenthesised, either grouping is lowered. `a == b` is refused where it was read as `a = b`.
 - **A build from a checkout with cargo 1.100 or later finds the PostgreSQL it fetched.** Cargo
   1.100 changed where a build script's output goes, and the build script counted directories up
   from it: the PostgreSQL landed under `target/<profile>/build/`, where `sqleq-fuzz` and its tests

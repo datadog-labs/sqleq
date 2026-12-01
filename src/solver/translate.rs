@@ -340,8 +340,24 @@ fn column_value(v: UVar) -> Value {
 /// on non-NULL input. Only these may derive their nullness from their arguments; everything else goes
 /// through [`Translator::opaque_value`]. `QCASTk` are the frontend's uninterpreted casts
 /// (`src/casts.rs`), and a cast of a non-NULL value is never NULL.
-fn is_null_exactly_on_null_input(op: &str) -> bool {
-    matches!(op, "UPPER" | "LOWER" | "ABS" | "SUBSTRING" | "DATE" | "DATE_TRUNC" | "TO_CHAR" | "TO_TIMESTAMP" | "CARDINALITY" | "NLEVEL")
+///
+/// A name is such a function only over the operand types it is one for, so `operand` decides
+/// where Postgres has the name for others (#321):
+///
+/// * `upper` and `lower` of a string. Of a range they are its bounds, NULL where the range has
+///   none or is empty, and a range is a `VARBINARY` like every other opaque value.
+/// * `to_char` of a number. Of a timestamp or a date it is NULL for an infinite one, and for an
+///   empty format.
+/// * `substring` with integer positions, the form the frontend lowers under this name. With a
+///   pattern it is NULL where nothing matches.
+fn is_null_exactly_on_null_input(op: &str, operand: &[Type]) -> bool {
+    match op {
+        "UPPER" | "LOWER" => return operand.iter().all(|t| *t == Type::Varchar),
+        "TO_CHAR" => return matches!(operand.first(), Some(Type::Integer | Type::Real)),
+        "SUBSTRING" => return operand.iter().skip(1).all(|t| *t == Type::Integer),
+        _ => {}
+    }
+    matches!(op, "ABS" | "DATE" | "DATE_TRUNC" | "TO_TIMESTAMP" | "CARDINALITY" | "NLEVEL")
         || op.strip_prefix("QCAST").is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
         // The frontend's temporal conversions and temporal operators: Postgres casts and the
         // date/time operators are all strict.
@@ -1085,7 +1101,7 @@ impl<'s> Translator<'s> {
                 Ok(Value { is_null: mk_or(a.is_null, mk_mul([both_nonnull, eq])), value: a.value })
             }
             "||" if operand.len() == 2 => self.strict_value(&typed_symbol("concat", &types_of(operand), ty), operand, scope),
-            _ if is_null_exactly_on_null_input(operator) => {
+            _ if is_null_exactly_on_null_input(operator, &types_of(operand)) => {
                 self.strict_value(&typed_symbol(&operator.to_lowercase(), &types_of(operand), ty), operand, scope)
             }
             _ => self.opaque_value(&typed_symbol(operator, &types_of(operand), ty), operand, scope),

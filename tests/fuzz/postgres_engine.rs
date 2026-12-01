@@ -23,15 +23,20 @@ const CFG: Config = Config {
     seed: 0,
 };
 
-fn outcome(a: &str, b: &str, ddl: &str) -> Option<Outcome> {
-    let server = match Server::start(1) {
-        Ok(s) => s,
+/// A private cluster, or `None` when no Postgres is there to start and none is required.
+fn server() -> Option<Server> {
+    match Server::start(1) {
+        Ok(s) => Some(s),
         Err(e) if std::env::var_os("SQLEQ_PG_REQUIRED").is_none() => {
             eprintln!("skipped, no PostgreSQL {}: {e}", sqleq::fuzz::pg::MAJOR);
-            return None;
+            None
         }
         Err(e) => panic!("{e}"),
-    };
+    }
+}
+
+fn outcome(a: &str, b: &str, ddl: &str) -> Option<Outcome> {
+    let server = server()?;
     let mut client = server.worker(0).expect("connect");
     Some(test_pair_pg(&mut client, a, b, ddl, CFG))
 }
@@ -58,6 +63,40 @@ macro_rules! assert_kind {
 }
 
 const T: &str = r#"create table "t" ("id" INTEGER PRIMARY KEY, "a" INTEGER, "j" JSONB)"#;
+
+// -- The frontend's list of set-returning functions, against the catalog ------------------------
+
+/// Issue #322. The frontend refuses a set-returning function in an expression by its name, from a
+/// list (`sqleq::SET_RETURNING_FUNCTIONS`). The list was fourteen names where this catalog marks
+/// eighty-three, so it is checked against the catalog a pair runs on: a function a later
+/// PostgreSQL adds fails here, rather than lowering as a scalar.
+#[test]
+fn every_set_returning_function_of_the_catalog_is_on_the_frontends_list() {
+    let Some(server) = server() else { return };
+    let mut client = server.worker(0).expect("connect");
+    let rows = client
+        .query(
+            "SELECT DISTINCT p.proname::text FROM pg_proc p \
+             JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'pg_catalog' AND p.proretset ORDER BY 1",
+            &[],
+        )
+        .expect("pg_proc");
+    let names: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    assert!(names.len() >= 83, "{} set-returning names in pg_catalog", names.len());
+    let missing: Vec<&String> = names.iter().filter(|f| !sqleq::is_set_returning(f)).collect();
+    assert!(missing.is_empty(), "set-returning in pg_catalog, and not on SET_RETURNING_FUNCTIONS: {missing:?}");
+    // A name is set-returning in every overload or in none, which is what lets the name decide.
+    let mixed = client
+        .query(
+            "SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'pg_catalog' GROUP BY p.proname \
+             HAVING bool_and(p.proretset) <> bool_or(p.proretset)",
+            &[],
+        )
+        .expect("pg_proc");
+    assert!(mixed.is_empty(), "{:?}", mixed.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>());
+}
 
 // -- Constraints the DuckDB engine does not enforce --------------------------------------------
 
@@ -118,6 +157,49 @@ fn values_equal_under_equality_are_the_same_rows() {
         r#"SELECT CAST(CAST("a" AS NUMERIC(10,1)) AS TEXT) FROM "t""#,
         T,
         "NOT-EQUIVALENT"
+    );
+}
+
+#[test]
+fn a_char_or_bit_value_is_compared_whole() {
+    // A result column's type comes with no length, and `character` and `bit` so named are
+    // `character(1)` and `bit(1)` as the target of a cast. Each value was read back by its first
+    // character, or its first bit, so two columns that agree on that much were the same rows.
+    assert_kind!(
+        r#"SELECT ("a"::text || 'x')::bpchar FROM "t""#,
+        r#"SELECT "a"::text::bpchar FROM "t""#,
+        r#"create table "t" ("id" INTEGER PRIMARY KEY, "a" INTEGER NOT NULL)"#,
+        "NOT-EQUIVALENT"
+    );
+    // Over a `char(5)` column. The empty string is left out: there the two differ in their first
+    // character, which the comparison did read.
+    let ddl = r#"create table "t" ("id" INTEGER PRIMARY KEY, "a" INTEGER NOT NULL, "c" CHAR(5) NOT NULL)"#;
+    assert_kind!(
+        r#"SELECT "c" FROM "t" WHERE "c" <> ''"#,
+        r#"SELECT ("c" || 'x')::char(5) FROM "t" WHERE "c" <> ''"#,
+        ddl,
+        "NOT-EQUIVALENT"
+    );
+    // `~b # B'1000'` keeps the first bit of `b` and flips the other three.
+    assert_kind!(
+        r#"SELECT "a"::bit(4) FROM "t""#,
+        r#"SELECT ~("a"::bit(4)) # B'1000' FROM "t""#,
+        ddl,
+        "NOT-EQUIVALENT"
+    );
+    // An array of either is read back the same way.
+    assert_kind!(
+        r#"SELECT ARRAY["c"] FROM "t" WHERE "c" <> ''"#,
+        r#"SELECT ARRAY[("c" || 'x')::char(5)] FROM "t" WHERE "c" <> ''"#,
+        ddl,
+        "NOT-EQUIVALENT"
+    );
+    // The comparison is still `char(n)`'s own, which ignores trailing spaces.
+    assert_kind!(
+        r#"SELECT "c" FROM "t""#,
+        r#"SELECT ("c" || '  ')::bpchar FROM "t""#,
+        ddl,
+        "NO-COUNTEREXAMPLE"
     );
 }
 
