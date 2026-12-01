@@ -641,6 +641,8 @@ pub enum Ddl<'a> {
 ///   included, leaves the table unread. An `ALTER TABLE` whose table does not resolve (a bare name
 ///   two schemas declare) leaves each table of that name unread, unless it only adds facts. Of a
 ///   table that is already unread, a rename is still followed: it keeps its place under its name.
+/// * The key declarations of one `CREATE TABLE` over the same columns are one key, named as
+///   Postgres names the one constraint it makes of them (`fold_declared_keys`).
 /// * `CREATE UNIQUE INDEX` adds a key over plain columns, unless it is partial or `IF NOT EXISTS`.
 /// * `DROP TABLE` drops a table or view, and `DROP INDEX` the key an index of that name gave.
 /// * A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other

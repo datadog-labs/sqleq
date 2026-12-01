@@ -31,6 +31,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **Two key declarations of one `CREATE TABLE` over the same columns are one key** (#345).
+  PostgreSQL makes one constraint and one index of them: `CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)`
+  is a primary key named `u`. The frontend kept two keys, so after `DROP CONSTRAINT u` the table
+  still had one, and `SELECT DISTINCT k FROM p` was proved to be `SELECT k FROM p`. They are now
+  folded as PostgreSQL folds them, with its name for the result. The keys of an `ALTER TABLE` are
+  not folded, as PostgreSQL makes an index for each.
 - **`ALTER TABLE c INHERIT p` leaves `p` no key wherever it is written** (#347). A scan of `p`
   reads `c`'s rows from then on, so `p`'s key says nothing of what it reads. The statement was
   read only where `INHERIT` was its one operation and the reader still read `c`'s columns. With
