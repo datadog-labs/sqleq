@@ -79,7 +79,8 @@ pub fn read(sql: &str) -> Vec<Rejection> {
         Err(_) => return any_of_kind(sql),
     };
     let mut r = Reader { toks: &toks, i: 0 };
-    let read = if r.words(&["ALTER", "TABLE"]) {
+    // `ALTER FOREIGN TABLE` takes `ALTER TABLE`'s operations, `INHERIT` among them.
+    let read = if r.words(&["ALTER", "TABLE"]) || r.words(&["ALTER", "FOREIGN", "TABLE"]) {
         r.alter_table()
     } else if r.words(&["DROP", "TABLE"]) {
         r.skip(&["IF", "EXISTS"]);
@@ -195,6 +196,30 @@ impl Reader<'_> {
         false
     }
 
+    /// The parent of each `INHERIT` among an `ALTER TABLE`'s operations, from the first operation
+    /// on: the word where an operation starts, so neither `NO INHERIT` nor a column of that name.
+    /// `None` for a parent whose name is not readable.
+    fn inherit_parents(&mut self) -> Option<Vec<ObjectName>> {
+        let mut parents = Vec::new();
+        let (mut depth, mut starts) = (0i32, true);
+        while self.i < self.toks.len() {
+            if starts && self.words(&["INHERIT"]) {
+                parents.push(self.name()?);
+                starts = false;
+                continue;
+            }
+            starts = false;
+            match &self.toks[self.i] {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Comma if depth == 0 => starts = true,
+                _ => {}
+            }
+            self.i += 1;
+        }
+        Some(parents)
+    }
+
     /// `ALTER TABLE`, after its first two words. `None` for a table name that is not readable.
     fn alter_table(&mut self) -> Option<Vec<Rejection>> {
         self.skip(&["IF", "EXISTS"]);
@@ -205,7 +230,12 @@ impl Reader<'_> {
         }
         let altered = || Some(vec![Rejection::Altered(table.clone())]);
         if self.more_than_one() {
-            return altered();
+            // The operations are not read one by one: the table is altered. An `INHERIT` among them
+            // is about another table, the parent, and is read wherever it stands.
+            let parents = self.inherit_parents()?;
+            return Some(
+                std::iter::once(Rejection::Altered(table)).chain(parents.into_iter().map(Rejection::Inherited)).collect(),
+            );
         }
         if self.words(&["ALTER"]) {
             self.skip(&["COLUMN"]);
@@ -407,6 +437,24 @@ mod tests {
     #[test]
     fn inheritance_and_drops_are_read_by_name() {
         assert_eq!(read("ALTER TABLE c INHERIT s.p"), [Rejection::Inherited(name("s.p"))]);
+        // Among several operations: the table is altered, and each parent is still read.
+        assert_eq!(
+            read("ALTER TABLE c INHERIT s.p, ALTER COLUMN a TYPE int"),
+            [Rejection::Altered(name("c")), Rejection::Inherited(name("s.p"))]
+        );
+        assert_eq!(
+            read("ALTER TABLE c ALTER COLUMN a TYPE numeric(4, 2), INHERIT p, INHERIT q"),
+            [Rejection::Altered(name("c")), Rejection::Inherited(name("p")), Rejection::Inherited(name("q"))]
+        );
+        // Only where an operation starts: not `NO INHERIT`, nor a column of that name.
+        assert_eq!(
+            read("ALTER TABLE c NO INHERIT p, INHERIT q"),
+            [Rejection::Altered(name("c")), Rejection::Inherited(name("q"))]
+        );
+        assert_eq!(read("ALTER TABLE c ALTER COLUMN inherit TYPE int, DROP COLUMN b"), [Rejection::Altered(name("c"))]);
+        // A foreign table inherits as a table does.
+        assert_eq!(read("ALTER FOREIGN TABLE f INHERIT p"), [Rejection::Inherited(name("p"))]);
+        assert_eq!(read("ALTER FOREIGN TABLE f OPTIONS (ADD x 'y')"), [Rejection::Altered(name("f"))]);
         assert_eq!(
             read("CREATE TABLE c (LIKE o INCLUDING ALL, b int) INHERITS (p, s.q)"),
             [

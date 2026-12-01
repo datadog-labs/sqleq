@@ -168,6 +168,63 @@ fn a_constraint_name_the_reader_does_not_know_takes_every_key_and_not_null() {
 }
 
 #[test]
+fn the_key_declarations_of_one_create_table_that_are_one_index_are_one_key() {
+    // #345. Postgres makes one constraint of the declarations of one `CREATE TABLE` that would be
+    // the same index: a primary key if one of them is, named as the primary key is, or else by the
+    // first name among them. Dropping that one name leaves no key. Each row is what Postgres 17
+    // makes of the declarations, and the name it gives the one constraint.
+    let table = |declared: &str| format!("CREATE TABLE t (id integer NOT NULL, a integer, {declared})");
+    let no_key = |ddl: String| assert_eq!(keys_and_nullable(&ddl).0, json!([]), "{ddl}");
+    for (declared, name) in [
+        ("CONSTRAINT u UNIQUE (id), PRIMARY KEY (id)", "u"),
+        ("PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)", "u"),
+        ("CONSTRAINT pk PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)", "pk"),
+        ("CONSTRAINT u1 UNIQUE (id), CONSTRAINT u2 UNIQUE (id)", "u1"),
+        ("UNIQUE (id), CONSTRAINT w UNIQUE (id), CONSTRAINT x UNIQUE (id)", "w"),
+    ] {
+        no_key(format!("{}; ALTER TABLE t DROP CONSTRAINT {name};", table(declared)));
+        // It is renamed as one, too.
+        no_key(format!(
+            "{}; ALTER TABLE t RENAME CONSTRAINT {name} TO v; ALTER TABLE t DROP CONSTRAINT v;",
+            table(declared)
+        ));
+    }
+    // A column's own constraints fold with each other and with the table's.
+    no_key(
+        "CREATE TABLE t (id integer NOT NULL UNIQUE, a integer, CONSTRAINT u2 UNIQUE (id)); \
+         ALTER TABLE t DROP CONSTRAINT u2;"
+            .into(),
+    );
+    no_key(
+        "CREATE TABLE t (id integer CONSTRAINT x UNIQUE CONSTRAINT y PRIMARY KEY, a integer, CONSTRAINT z UNIQUE (id)); \
+         ALTER TABLE t DROP CONSTRAINT y;"
+            .into(),
+    );
+    // A name Postgres folded away is one the reader does not know, which takes every key and
+    // `NOT NULL`. So does either name where a column's and the table's are both named, and which
+    // was written first is not known.
+    for ddl in [
+        format!("{}; ALTER TABLE t DROP CONSTRAINT u;", table("CONSTRAINT pk PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)")),
+        "CREATE TABLE t (id integer NOT NULL CONSTRAINT x UNIQUE, a integer, CONSTRAINT z UNIQUE (id)); \
+         ALTER TABLE t DROP CONSTRAINT x;"
+            .into(),
+    ] {
+        assert_eq!(keys_and_nullable(&ddl), (json!([]), json!([true, true])), "{ddl}");
+    }
+    // Not folded: declarations that differ in column order or in deferrability, and the keys of
+    // an `ALTER TABLE`, each of which Postgres makes an index for.
+    let key = |ddl: String| assert_eq!(keys_and_nullable(&ddl).0, json!([[0]]), "{ddl}");
+    key(format!("{}; ALTER TABLE t DROP CONSTRAINT d;", table("CONSTRAINT d UNIQUE (id) DEFERRABLE, CONSTRAINT u UNIQUE (id)")));
+    key(format!("{}; ALTER TABLE t ADD CONSTRAINT u UNIQUE (id); ALTER TABLE t DROP CONSTRAINT u;", table("PRIMARY KEY (id)")));
+    key("CREATE TABLE t (id integer NOT NULL, a integer); \
+         ALTER TABLE t ADD CONSTRAINT u UNIQUE (id), ADD PRIMARY KEY (id); ALTER TABLE t DROP CONSTRAINT u;"
+        .into());
+    let ddl = "CREATE TABLE t (id integer NOT NULL, a integer NOT NULL, CONSTRAINT u UNIQUE (id, a), PRIMARY KEY (a, id)); \
+               ALTER TABLE t DROP CONSTRAINT u;";
+    assert_eq!(keys_and_nullable(ddl).0, json!([[1, 0]]));
+}
+
+#[test]
 fn a_default_set_after_create_table_reaches_the_insert_reduction() {
     let table = "CREATE SEQUENCE s; CREATE TABLE t (id integer NOT NULL, a integer)";
     let [q0, q1] = INSERT;
@@ -275,6 +332,71 @@ fn a_table_another_inherits_from_keeps_no_key_and_the_inheriting_one_is_unread()
         assert_eq!(schema(&v, "p")["nullable"], json!([true, true]));
     }
     refused(ddl, "SELECT x FROM c", "SELECT x FROM c WHERE x > 1", UNREAD);
+}
+
+#[test]
+fn inherit_is_read_wherever_an_alter_table_writes_it() {
+    // #347. `INHERIT` is about the parent, whose scans read the altered table's rows from then on.
+    // So the parent keeps no key and no `NOT NULL` whatever else the statement does, and whatever
+    // the reader makes of the table that inherits.
+    let parent = "CREATE TABLE p (id integer PRIMARY KEY, a integer NOT NULL)";
+    let plain = "CREATE TABLE c (id integer NOT NULL, a integer NOT NULL)";
+    let q = ["SELECT id FROM p", "SELECT id FROM p WHERE a > 1"];
+    let keyless = |ddl: &str, table: &str| {
+        for v in lowered(ddl, q[0], q[1]) {
+            assert_eq!(schema(&v, table)["key"], json!([]), "{table} in\n{ddl}");
+            assert_eq!(schema(&v, table)["nullable"], json!([true, true]), "{table} in\n{ddl}");
+        }
+    };
+    for alter in [
+        "ALTER TABLE c INHERIT p",
+        // With another operation, on either side of it.
+        "ALTER TABLE c INHERIT p, ALTER COLUMN id SET NOT NULL",
+        "ALTER TABLE c ALTER COLUMN id SET NOT NULL, INHERIT p",
+        "ALTER TABLE ONLY c INHERIT p, ALTER COLUMN id SET NOT NULL",
+        // After an operation that left `c` unread.
+        "ALTER TABLE c ADD COLUMN x integer; ALTER TABLE c INHERIT p",
+    ] {
+        keyless(&format!("{parent}; {plain}; {alter};"), "p");
+    }
+    // A table whose columns were never read: made from another table, from a query, as another
+    // table's child, or as a foreign table.
+    for child in [
+        "CREATE TABLE c (LIKE p)",
+        "CREATE TABLE c AS SELECT 1 AS id, 2 AS a",
+        "CREATE TABLE o (id integer NOT NULL, a integer NOT NULL); CREATE TABLE c () INHERITS (o)",
+        "CREATE FOREIGN TABLE c (id integer NOT NULL, a integer NOT NULL) SERVER s",
+    ] {
+        keyless(&format!("{parent}; {child}; ALTER TABLE c INHERIT p;"), "p");
+    }
+    let foreign = "CREATE FOREIGN TABLE c (id integer NOT NULL, a integer NOT NULL) SERVER s";
+    keyless(&format!("{parent}; {foreign}; ALTER FOREIGN TABLE c INHERIT p;"), "p");
+    // Two parents in one statement: both.
+    let other = "CREATE TABLE r (id integer PRIMARY KEY, a integer NOT NULL)";
+    let ddl = format!("{parent}; {other}; {plain}; ALTER TABLE c INHERIT r, INHERIT p;");
+    keyless(&ddl, "p");
+    for v in lowered(&ddl, "SELECT id FROM r", "SELECT id FROM r WHERE a > 1") {
+        assert_eq!(schema(&v, "r")["key"], json!([]));
+    }
+    // Controls: `NO INHERIT` adds no child, and an operation on another table leaves `p` alone.
+    for alter in ["ALTER TABLE c NO INHERIT o", "ALTER TABLE c ADD COLUMN x integer, ALTER COLUMN id SET NOT NULL"] {
+        for v in lowered(&format!("{parent}; {plain}; {alter};"), q[0], q[1]) {
+            assert_eq!(schema(&v, "p")["key"], json!([[0]]), "{alter}");
+        }
+    }
+}
+
+#[test]
+fn a_rename_is_followed_for_a_table_whose_columns_are_not_read() {
+    // The table keeps its place under its new name. Left under the old one, it would leave the new
+    // name to another schema's table, which a bare reference would then read.
+    let ddl = "CREATE TABLE q (id integer, a integer); ALTER TABLE q ADD COLUMN x integer; \
+               ALTER TABLE q RENAME TO t; CREATE TABLE s.t (id integer PRIMARY KEY, a integer);";
+    refused(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1", UNREAD);
+    // And the old name is free again.
+    let ddl = "CREATE TABLE q (id integer, a integer); ALTER TABLE q ADD COLUMN x integer; \
+               ALTER TABLE q RENAME TO r; CREATE TABLE t (id integer PRIMARY KEY, a integer);";
+    assert_eq!(keys_and_nullable(ddl).0, json!([[0]]));
 }
 
 #[test]
@@ -483,6 +605,11 @@ fn a_rejected_statement_is_read_as_a_loss_of_what_it_names() {
     // A rejected `INHERIT` makes the parent keep no key.
     let ddl = format!("{table}; CREATE TABLE c (id integer, a integer); ALTER TABLE c INHERIT t;");
     assert_eq!(schema(&raw(&ddl, q[0], q[1]).unwrap(), "t")["key"], json!([]));
+    // So does one among several operations, of a statement the parser rejects for another of them.
+    for alter in ["ALTER TABLE c INHERIT t, CLUSTER ON c_idx", "ALTER TABLE c CLUSTER ON c_idx, INHERIT t"] {
+        let ddl = format!("{table}; CREATE TABLE c (id integer, a integer); {alter};");
+        assert_eq!(schema(&raw(&ddl, q[0], q[1]).unwrap(), "t")["key"], json!([]), "{alter}");
+    }
     // A rejected `CREATE TABLE` takes its name from another schema's table.
     let ddl = "CREATE TABLE s.t (id integer PRIMARY KEY, a integer); CREATE TABLE o (id integer); \
                CREATE TABLE t (LIKE o INCLUDING ALL, a integer);";

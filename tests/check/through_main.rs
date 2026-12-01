@@ -206,6 +206,23 @@ fn bless_round_trip() {
     assert!(ran.out.contains("blessed 0 file(s)"), "{}", ran.out);
 }
 
+/// #346. One run that pins an axis that had no line and re-pins a later axis whose answer moved:
+/// the new line goes in above the stale one, which is then rewritten where it now stands. It was
+/// rewritten where it had stood, over the new line, and the header was left with two lines for
+/// the later axis, which every later run refused.
+#[test]
+fn bless_pins_a_missing_axis_and_repins_a_later_one_in_one_run() {
+    let f = Fakes::new();
+    let r = Run { f: &f, ss: "NEQ", fuzz: "NO-COUNTEREXAMPLE" };
+    std::fs::write(&f.case, pair(&NEQ_OK, &["-- expect sqleq-solver: unsupported"])).unwrap();
+    let ran = r.main(&["--bless"], FE_SS);
+    assert_eq!(ran.code, 0, "{}", ran.out);
+    let blessed = read(&f.case);
+    assert!(blessed.contains("-- expect frontend: emit\n-- expect sqleq-solver: no-proof\n"), "{blessed}");
+    assert!(!blessed.contains("unsupported"), "{blessed}");
+    assert_eq!(r.main(&[], FE_SS).code, 0);
+}
+
 #[test]
 fn an_improvement_fails_until_blessed() {
     let f = Fakes::new();

@@ -130,7 +130,10 @@ covers, or says `IF NOT EXISTS`, under which Postgres creates nothing if the nam
 followed by its constraint's or index's name as Postgres compares names, an unquoted one folded to
 lower case and a quoted one as written, since reading `"Ix"` and `ix` as one name makes a rename of
 one rename both and a drop of the other miss. A rename that names indexes in two schemas drops
-both keys. `SERIAL` and an identity column are `NOT NULL`. And a key reaches a prover
+both keys. Two key declarations of one `CREATE TABLE` over the same columns in the same order are
+one key, as they are one constraint and one index in Postgres (`CONSTRAINT u UNIQUE (k), PRIMARY KEY
+(k)` is a primary key named `u`): read as two, a drop of the one name would leave the other.
+`SERIAL` and an identity column are `NOT NULL`. And a key reaches a prover
 only when every one of its columns is `NOT NULL`: a prover reads a key as "two rows agreeing on these
 columns are one row", and Postgres admits any number of rows whose `UNIQUE` column is NULL, so
 `SELECT u` and `SELECT DISTINCT u` over a nullable unique `u` are not one query. Nor is a key read
@@ -151,7 +154,10 @@ is the unsound direction, so what the reader cannot follow loses facts rather th
 - A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other
   table's rows, which neither binds. The inheriting table, whose columns are partly its parent's,
   is unread, and a key added to a partitioned table alone (`ALTER TABLE ONLY`), which its partitions
-  need not have, is not read.
+  need not have, is not read. `ALTER TABLE … INHERIT` is read wherever it is written: beside the
+  statement's other operations, on a foreign table, and on a table that is already unread. Such a
+  table is also still renamed by a `RENAME TO`, so that its new name is not read as another
+  schema's table.
 - In raw DDL, which is parsed a statement at a time, a statement the parser rejects is read off its
   first words, as a loss of what it names (`rejected_ddl`). An `ALTER TABLE` that may change
   columns leaves the table unread, pg_dump's `ALTER COLUMN … ADD GENERATED … (SEQUENCE NAME …)`
