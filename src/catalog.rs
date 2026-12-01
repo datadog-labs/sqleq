@@ -824,7 +824,7 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     }
     let created = crate::collation::created(parsed.iter().copied());
     let rows = RowTypes::of(ddl);
-    let mut b = Builder { rels: Vec::new(), created, domains, rows, clashed: Vec::new() };
+    let mut b = Builder { rels: Vec::new(), created, domains, rows, clashed: Vec::new(), search_path: false };
     for (d, losses) in ddl.iter().zip(rejected) {
         match d {
             Ddl::Parsed(st) => b.statement(st),
@@ -990,6 +990,11 @@ struct Builder {
     /// that made it). So nothing at such a path is read ([`Builder::finish`]), whatever a later
     /// statement drops or renames there.
     clashed: Vec<Vec<String>>,
+    /// The DDL has set a search path (`Rejection::SearchPath`). Postgres then looks a bare name up
+    /// along that path, which this reader does not follow: so from that statement on, a name that
+    /// more than one relation answers to is no relation's ([`Builder::resolve`],
+    /// [`Builder::finish`]). A name only one relation has is that relation, whatever the path.
+    search_path: bool,
 }
 
 impl Builder {
@@ -999,8 +1004,19 @@ impl Builder {
 
     /// The relation `name` names, as a query's reference would find it: by path, so a statement
     /// about `"T"` does not touch a declared `t`.
+    ///
+    /// Once the DDL has set a search path ([`Builder::search_path`]), a name several relations
+    /// answer to is not resolved, unless it is written with its schema as one of them is
+    /// declared: which of them Postgres means is the path's to say.
     fn resolve(&self, name: &ObjectName) -> Option<usize> {
-        resolve(self.paths(), &rel_path(name)?)
+        let path = rel_path(name)?;
+        if self.search_path && !(path.len() > 1 && self.paths().any(|p| p == path.as_slice())) {
+            let last = path.last()?;
+            if self.rels.iter().filter(|r| r.path.last() == Some(last)).count() > 1 {
+                return None;
+            }
+        }
+        resolve(self.paths(), &path)
     }
 
     /// The relations a statement about `name` may have touched: the one it resolves to, else each of
@@ -1498,6 +1514,7 @@ impl Builder {
             // A constraint's index is dropped only with the constraint.
             Rejection::AnyIndex => self.tables().for_each(|t| t.keys.retain(|k| !k.index)),
             Rejection::Domain(_) | Rejection::AnyDomain => {}
+            Rejection::SearchPath => self.search_path = true,
         }
     }
 
@@ -1509,6 +1526,21 @@ impl Builder {
             let tables = self.rels.iter().filter(|r| r.path == path && r.table.is_some()).count();
             if tables < 2 {
                 self.rels.iter_mut().filter(|r| r.path == path).for_each(|r| r.table = None);
+            }
+        }
+        // After a search path was set, a bare name that several relations answer to names none of
+        // them to a query either: the bare path is declared, and not read. Each is still read by
+        // its schema, as declared.
+        if self.search_path {
+            let mut answering: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            for last in self.rels.iter().filter_map(|r| r.path.last()) {
+                *answering.entry(last.clone()).or_default() += 1;
+            }
+            for bare in answering.into_iter().filter(|(_, n)| *n > 1).map(|(name, _)| vec![name]) {
+                match self.rels.iter_mut().find(|r| r.path == bare) {
+                    Some(r) => r.table = None,
+                    None => self.rels.push(Rel { path: bare, table: None, temp: false }),
+                }
             }
         }
         let mut tables = Vec::new();

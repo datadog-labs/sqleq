@@ -749,7 +749,16 @@ what it is or refused:
   assumes the session's search path finds that table. A bare name two schemas declare, with no bare
   or `public` table of the name, is refused. A view, or a table whose columns the catalog does not
   read, keeps its name in this: `FROM t` with a view `t` and a table `s.t` is refused, not read as
-  `s.t`.
+  `s.t`. That order is the default path's, `public` first. Where the DDL sets a search path (`SET
+  search_path`, `SET SCHEMA`, `SET ROLE`, `ALTER ROLE … SET search_path`, a `set_config` of it),
+  Postgres looks a bare name up along that path, which the reader does not follow. From that
+  statement on, a bare name that more than one declared relation answers to is no relation's: a
+  query that reads it is refused, and a later DDL statement about it leaves each of them unread
+  (#351). With `p` and `s.p` declared, `SET search_path = s, public` makes a bare `p` the second,
+  and an `ALTER TABLE p ADD PRIMARY KEY (id)` after it gives the key to the second. A name only
+  one relation has is that relation whatever the path, and each is still read by its schema. One
+  path is not the input's to state: the default one starts with the schema named after the
+  session's user, so a schema of that name is searched before `public`.
   An `INSERT`'s target is replaced by its source, so it is put through the same check beside the
   relations the two sources read.
 - **A system relation is not the DDL's table.** Postgres searches `pg_catalog` before the search
