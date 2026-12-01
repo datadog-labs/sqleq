@@ -63,6 +63,9 @@ pub struct Normalizer {
     lift: bool,
     /// Whether a lift has moved a factor that mentions a var ([`Normalizer::lifted_open`]).
     lifted_open: std::cell::Cell<bool>,
+    /// Whether a round that outgrows the size budget ends the normalization with the term the
+    /// round before it gave ([`Normalizer::keeping_the_last_round`]).
+    keep_last_round: bool,
 }
 
 impl Normalizer {
@@ -76,12 +79,27 @@ impl Normalizer {
             deadline: None,
             lift: false,
             lifted_open: std::cell::Cell::new(false),
+            keep_last_round: false,
         }
     }
 
     /// Stops rewriting at `deadline`, keeping the rounds done so far.
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    /// A round that outgrows the size budget ends the normalization with the term the round
+    /// before it gave, where one has finished, and not with [`NormalizeError::TooLarge`].
+    ///
+    /// For a normalization that a deadline may stop between two rounds
+    /// ([`Normalizer::with_deadline`]). Whether the deadline passes before a round starts or
+    /// during it is a matter of how fast the rounds before it ran. Without this, the first gives
+    /// the term those rounds left and the second, if that round outgrows the budget, gives
+    /// nothing, so the answer depends on the machine. With it both give the same term: that
+    /// round is taken not to have started.
+    pub fn keeping_the_last_round(mut self) -> Self {
+        self.keep_last_round = true;
         self
     }
 
@@ -135,20 +153,41 @@ impl Normalizer {
             return Err(NormalizeError::TooLarge);
         }
         let mut cur = self.rename_apart(&t);
+        // What a round that outgrows the budget is undone to: the state the round before it left,
+        // once one has finished.
+        let mut before = None;
         for _ in 0..MAX_ROUNDS {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(cur);
             }
             let next = self.round(&cur);
             if self.over_budget(&next) {
-                return Err(NormalizeError::TooLarge);
+                return match before {
+                    Some(state) => {
+                        self.back_to(state);
+                        Ok(cur)
+                    }
+                    None => Err(NormalizeError::TooLarge),
+                };
             }
             if next == cur {
                 return Ok(next);
             }
             cur = next;
+            if self.keep_last_round {
+                before = Some((self.widths.clone(), self.lifted_open.get()));
+            }
         }
         Ok(cur)
+    }
+
+    /// Back to the state a round left, for a later round that is taken not to have started
+    /// ([`Normalizer::keeping_the_last_round`]): the vars there were then, whether a lift had
+    /// moved an open factor by then, and no memory of a term past the budget.
+    fn back_to(&mut self, (widths, lifted_open): (HashMap<u32, usize>, bool)) {
+        self.widths = widths;
+        self.lifted_open.set(lifted_open);
+        self.too_large.set(false);
     }
 
     /// One round: local rules, bound-var elimination, renaming apart. Public so tooling can trace
@@ -2185,6 +2224,62 @@ mod tests {
             let t = sum_of_products(200, 50);
             let widths = HashMap::from([(OUT_VAR_ID, 1)]);
             assert!(Normalizer::new(widths, 1_000_000).normalize(&t).is_ok());
+        }
+
+        /// A term whose first round leaves 37 nodes and whose second leaves 117:
+        /// `Σx t(x)·¬(Σy u(y)·‖[y.0 = 1] + [y.0 = 2] + [y.0 = 3]‖·¬(Σz t(z)·‖[z.0 = 1] + …‖·[z.1 = y.1]))·[out.0 = x.0]`.
+        fn grows_in_its_second_round() -> (UTerm, HashMap<u32, usize>) {
+            let in_list = |c: UTerm| UTerm::Squash(Rc::new(UTerm::Add((1..=3).map(|k| Rc::new(eq(c.clone(), int(k)))).collect())));
+            let inner = sum(&[2], mul(vec![scan("t", 2), in_list(col(0, 2)), eq(col(1, 2), col(1, 1))]));
+            let outer = sum(&[1], mul(vec![scan("u", 1), in_list(col(0, 1)), not(inner)]));
+            let t = sum(&[0], mul(vec![scan("t", 0), not(outer), eq(col(0, OUT_VAR_ID), col(0, 0))]));
+            (t, HashMap::from([(0, 2), (1, 2), (2, 2), (OUT_VAR_ID, 1)]))
+        }
+
+        #[test]
+        fn a_round_that_outgrows_the_budget_is_taken_not_to_have_started_where_the_last_round_is_kept() {
+            // A normalization a deadline may stop between two rounds must give one term whichever
+            // side of the round's start the deadline falls on. Here the budget holds the first
+            // round's term and not the second's.
+            let (t, widths) = grows_in_its_second_round();
+            let budget = 100;
+            // The first round, as `normalize` runs it: what a deadline before the second leaves.
+            let mut one = Normalizer::new(widths.clone(), budget);
+            let start = one.rename_apart(&t);
+            let first = one.round(&start);
+            assert_ne!(first, start);
+            assert!(!one.over_budget(&first), "the first round is within the budget");
+            let second = one.round(&first);
+            assert!(second.tree_size(usize::MAX) > budget, "the second round is not: {}", second.tree_size(usize::MAX));
+            let mut stopped = Normalizer::new(widths.clone(), budget);
+            let before_the_second = stopped.round(&start);
+            // Left to start the second round, the normalization has nothing to give.
+            assert_eq!(Normalizer::new(widths.clone(), budget).normalize(&t), Err(NormalizeError::TooLarge));
+            // Keeping the last round, it gives the first round's term, with the vars it had then.
+            let mut kept = Normalizer::new(widths.clone(), budget).keeping_the_last_round();
+            assert_eq!(kept.normalize(&t), Ok(before_the_second));
+            assert_eq!(kept.widths, stopped.widths);
+            // And a term that fits is normalized as it is without the option.
+            let plain = Normalizer::new(widths.clone(), 1_000_000).normalize(&t);
+            assert!(plain.is_ok());
+            assert_eq!(Normalizer::new(widths, 1_000_000).keeping_the_last_round().normalize(&t), plain);
+        }
+
+        #[test]
+        fn a_first_round_that_outgrows_the_budget_has_no_round_to_fall_back_to() {
+            // `(s0 + … + s9)·x0·x1·x2·x3`: the first pass distributes the product over the sum, into
+            // ten products of five atoms, from an input of 16 nodes.
+            let sum = UTerm::Add((0..10).map(|i| Rc::new(atom(format!("s{i}")))).collect());
+            let t = UTerm::Mul([sum].into_iter().chain((0..4).map(|i| atom(format!("x{i}")))).map(Rc::new).collect());
+            let widths = HashMap::from([(OUT_VAR_ID, 1)]);
+            let budget = 40;
+            assert!(t.tree_size(usize::MAX) <= budget);
+            let mut one = Normalizer::new(widths.clone(), budget);
+            let start = one.rename_apart(&t);
+            let first = one.round(&start);
+            assert!(one.over_budget(&first), "the first round is past the budget");
+            let mut n = Normalizer::new(widths, budget).keeping_the_last_round();
+            assert_eq!(n.normalize(&t), Err(NormalizeError::TooLarge));
         }
     }
 }

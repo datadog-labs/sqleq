@@ -39,6 +39,11 @@ pub const NORMALIZE_BUDGET: Duration = Duration::from_secs(25);
 /// [`NORMALIZE_BUDGET`]. The terms the lift proves (a filtered `GROUP BY`, a key filter moved past
 /// an aggregate) normalize in a fraction of it; a term that takes longer is one whose plain
 /// normalization was long already, and doing it again with the lift is all the extra time costs.
+///
+/// The time is read between rounds, so which round is the last depends on how fast the machine
+/// is. The answer must not: a round that outgrows the size budget is taken not to have started
+/// (`Normalizer::keeping_the_last_round`), and the rungs compare the term the round before it
+/// left, which is the term they are given when the time is up before that round.
 pub const LIFT_BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +182,8 @@ fn decide(l: &Query, r: &Query, ics: &Ics, facts: &Facts) -> Verdict {
 }
 
 /// Both sides normalized with `ics`, and with the squash lift when `lift`, with the widths each
-/// normalizer ended with. `None` when a side outgrows the size budget.
+/// normalizer ended with. `None` when a side outgrows the size budget: in any round without the
+/// lift, and with it in its first, a later round that does being taken not to have started.
 struct Sides {
     l: (UTerm, std::collections::HashMap<u32, usize>),
     r: (UTerm, std::collections::HashMap<u32, usize>),
@@ -194,7 +200,7 @@ impl Sides {
 fn normalize_pair(l: &Query, r: &Query, ics: &Ics, normalize_by: Instant, lift: bool) -> Option<Sides> {
     let side = |q: &Query| {
         let n = Normalizer::new(q.widths.clone(), MAX_TREE_SIZE).with_ics(ics.clone()).with_deadline(normalize_by);
-        let mut n = if lift { n.with_squash_lift() } else { n };
+        let mut n = if lift { n.with_squash_lift().keeping_the_last_round() } else { n };
         let t = n.normalize(&q.term).ok()?;
         Some((t, n.lifted_open(), n.widths))
     };

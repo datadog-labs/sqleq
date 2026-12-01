@@ -163,6 +163,11 @@ What it rewrites, in the order the ladder runs it:
   * **What the attempt costs.** It runs only where it moved a factor that mentions a var. Its
     normalization gets a second of its own (`prove::LIFT_BUDGET`), and only the rungs that compare
     normal forms, not the bag rung's search.
+  * **Which term it compares.** The second is read between rounds, so how many rounds run depends
+    on how fast the machine is. The answer must not depend on it more than that. A round that
+    outgrows the size budget is taken not to have started: the rungs compare the term the round
+    before it left, which is the term they are given when the second runs out before that round.
+    Only a first round that outgrows the budget leaves the attempt nothing to compare.
 
   A correlated subquery reads the row of the query it sits in: its term is an ordinary
   term with a free var, bound by the sum that encloses it, the way an uncorrelated `IN` already

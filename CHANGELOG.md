@@ -31,6 +31,13 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A proof by `sqleq-solver`'s lifted attempt no longer depends on how fast a round ran** (#360).
+  The attempt normalizes with the squash lift for a second, read between rounds, and compares the
+  term it has then. A round that began inside the second and outgrew the size budget dropped the
+  attempt, with the term the round before it had left. So `SELECT DISTINCT g, max(a) FROM t WHERE
+  a IN (…) GROUP BY g` against the same without `DISTINCT` was proved for a list of 16 constants,
+  whose first round ends as the second does, and not for one of 32, whose first round is faster.
+  Such a round is now taken not to have started, and the term before it is compared.
 - **`SELECT … INTO p` among raw DDL's statements makes a table** (#352). PostgreSQL creates `p`
   from the query's columns, as `CREATE TABLE p AS` does. The frontend did not read the statement,
   so with a keyed `s.p` declared a bare `p` was read as `s.p`, and `SELECT DISTINCT id FROM p`
