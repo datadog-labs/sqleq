@@ -31,11 +31,6 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
-- **An index renamed with `ALTER TABLE <index> RENAME TO` is renamed** (#348). PostgreSQL takes
-  `ALTER TABLE` on an index's name. The frontend looked the name up among the tables, found none
-  and changed nothing, so the key kept its old name, a `DROP INDEX` of the new one left it, and
-  `SELECT DISTINCT id FROM p` was proved to be `SELECT id FROM p`. The rename is now followed as
-  `ALTER INDEX … RENAME TO` is.
 - **`ALTER TABLE c INHERIT p` leaves `p` no key wherever it is written** (#347). A scan of `p`
   reads `c`'s rows from then on, so `p`'s key says nothing of what it reads. The statement was
   read only where `INHERIT` was its one operation and the reader still read `c`'s columns. With
