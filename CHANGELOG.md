@@ -31,12 +31,6 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
-- **Two key declarations of one `CREATE TABLE` over the same columns are one key** (#345).
-  PostgreSQL makes one constraint and one index of them: `CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)`
-  is a primary key named `u`. The frontend kept two keys, so after `DROP CONSTRAINT u` the table
-  still had one, and `SELECT DISTINCT k FROM p` was proved to be `SELECT k FROM p`. They are now
-  folded as PostgreSQL folds them, with its name for the result. The keys of an `ALTER TABLE` are
-  not folded, as PostgreSQL makes an index for each.
 - **`a::char` is no longer one plan with `a::bpchar`** (#327). PostgreSQL reads a bare `char`,
   `character` or `nchar` as `character(1)`, which keeps the first character, and `bpchar` is the
   type with no length, which keeps the string. Both are one type to the IR, and the two casts
