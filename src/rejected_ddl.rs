@@ -26,6 +26,9 @@ use sqlparser::tokenizer::{Span, Token, Tokenizer};
 pub enum Rejection {
     /// `CREATE TABLE` or `CREATE VIEW` of this name: a relation whose columns are not known.
     Created(ObjectName),
+    /// The same, of a `TEMP` or `TEMPORARY` one: a relation the session finds by its bare name
+    /// before any other of that name.
+    CreatedTemp(ObjectName),
     /// `ALTER TABLE` of this table in a way that may change its columns: they are not known.
     Altered(ObjectName),
     /// `ALTER TABLE … ALTER COLUMN c ADD GENERATED` or `SET DEFAULT`: the column's default may be a
@@ -347,7 +350,9 @@ impl Reader<'_> {
     /// `CREATE`, after its first word: a table or view whose columns are not known, and the tables
     /// it inherits from. `None` for such a statement whose name is not readable.
     fn create(&mut self) -> Option<Vec<Rejection>> {
+        let mut temporary = false;
         while CREATE_MODIFIERS.iter().any(|k| self.at(k)) {
+            temporary |= self.at("TEMP") || self.at("TEMPORARY");
             self.i += 1;
         }
         if self.words(&["TRIGGER"]) {
@@ -360,7 +365,8 @@ impl Reader<'_> {
             return Some(Vec::new());
         }
         self.skip(&["IF", "NOT", "EXISTS"]);
-        let mut out = vec![Rejection::Created(self.name()?)];
+        let name = self.name()?;
+        let mut out = vec![if temporary { Rejection::CreatedTemp(name) } else { Rejection::Created(name) }];
         let mut depth = 0i32;
         while self.i < self.toks.len() {
             match &self.toks[self.i] {
@@ -470,6 +476,10 @@ mod tests {
         assert_eq!(read("ALTER INDEX public.i ATTACH PARTITION public.j"), [Rejection::Index(name("public.i"))]);
         assert_eq!(read("ALTER DOMAIN d SET DEFAULT nextval('s')"), [Rejection::Domain(name("d"))]);
         assert_eq!(read("CREATE FOREIGN TABLE f (a int) SERVER s"), [Rejection::Created(name("f"))]);
+        // A temporary relation is told apart: Postgres keeps it beside another of its name.
+        assert_eq!(read("CREATE TEMP TABLE c (LIKE o INCLUDING ALL)"), [Rejection::CreatedTemp(name("c"))]);
+        assert_eq!(read("CREATE OR REPLACE TEMPORARY VIEW v AS SELECT 1 !!"), [Rejection::CreatedTemp(name("v"))]);
+        assert_eq!(read("CREATE UNLOGGED TABLE c (LIKE o INCLUDING ALL)"), [Rejection::Created(name("c"))]);
         assert_eq!(read("CREATE SEQUENCE s AS integer START WITH 1 INCREMENT BY 1"), []);
         assert_eq!(read("ALTER SEQUENCE s OWNED BY t.id"), []);
     }

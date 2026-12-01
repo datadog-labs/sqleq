@@ -400,6 +400,88 @@ fn a_rename_is_followed_for_a_table_whose_columns_are_not_read() {
 }
 
 #[test]
+fn a_temporary_relation_beside_another_of_its_name_leaves_the_name_unread() {
+    // #350. Postgres keeps a temporary relation beside a relation of its name that is not, and a
+    // bare name reads the temporary one in the session that made it. The reader cannot say which
+    // session a query runs in, nor which of the two a later statement is about: neither is read.
+    let keyed = "CREATE TABLE t (id integer PRIMARY KEY, a integer)";
+    let cols = "(id integer, a integer)";
+    let query = "AS SELECT 1 AS id, 2 AS a";
+    let q = ["SELECT id FROM t", "SELECT id FROM t WHERE a > 1"];
+    let shadowed = |ddl: String| {
+        for r in both(&ddl, q[0], q[1]) {
+            match r {
+                // Two tables that both stand are refused as two tables of one name always were.
+                Err(FrontendError::Unsupported(m) | FrontendError::Schema(m)) => {
+                    assert!(m.contains(UNREAD) || m.contains("two tables named t"), "refused for {m:?}\n{ddl}")
+                }
+                other => panic!("expected a refusal, got {other:?}\n{ddl}"),
+            }
+        }
+    };
+    for ddl in [
+        // Made under the temporary schema, after the table: a table, a view, a table from a query.
+        format!("{keyed}; CREATE TABLE pg_temp.t {cols};"),
+        format!("{keyed}; CREATE TEMPORARY TABLE pg_temp.t {cols};"),
+        format!("{keyed}; CREATE TABLE pg_temp_3.t {cols};"),
+        format!("{keyed}; CREATE VIEW pg_temp.t {query};"),
+        format!("{keyed}; CREATE TABLE pg_temp.t {query};"),
+        // Made temporary by the statement's own word.
+        format!("{keyed}; CREATE TEMP TABLE t {cols};"),
+        format!("{keyed}; CREATE TEMP VIEW t {query};"),
+        format!("{keyed}; CREATE TEMP TABLE t {query};"),
+        // `IF NOT EXISTS` looks among the temporary relations, and finds none.
+        format!("{keyed}; CREATE TEMP TABLE IF NOT EXISTS t {cols};"),
+        // The temporary one first.
+        format!("CREATE TABLE pg_temp.t {cols}; {keyed};"),
+        format!("CREATE TEMP TABLE t {query}; {keyed};"),
+        format!("CREATE VIEW pg_temp.t {query}; {keyed};"),
+        // A view over a temporary table is temporary, whatever its statement says.
+        format!("CREATE TEMP TABLE o {cols}; CREATE VIEW t AS SELECT id, a FROM o; {keyed};"),
+        // Whatever a later statement drops or renames: Postgres drops the temporary one, and the
+        // reader does not know which of the two it has left.
+        format!("CREATE TABLE t {cols}; CREATE TEMP TABLE t (id integer PRIMARY KEY, a integer); DROP TABLE t;"),
+        format!("{keyed}; CREATE TEMP TABLE t {cols}; DROP TABLE t;"),
+        format!("{keyed}; CREATE TEMP TABLE t {cols}; ALTER TABLE t RENAME TO u;"),
+        format!("{keyed}; CREATE TEMP TABLE t {cols}; DROP TABLE t; CREATE TEMP TABLE t {cols}; DROP TABLE t;"),
+        // A temporary table renamed onto the table's name.
+        format!("{keyed}; CREATE TEMP TABLE u {query}; ALTER TABLE u RENAME TO t;"),
+    ] {
+        shadowed(ddl);
+    }
+    // The other name of a rename out of such a pair is not read either.
+    let ddl = format!("{keyed}; CREATE TEMP TABLE t {cols}; ALTER TABLE t RENAME TO u;");
+    refused(&ddl, "SELECT id FROM u", "SELECT id FROM u WHERE a > 1", UNREAD);
+
+    // A temporary table alone is read by its bare name, however it was made temporary, and a
+    // statement about `pg_temp.t` is about it.
+    for ddl in [
+        "CREATE TEMP TABLE t (id integer PRIMARY KEY, a integer);",
+        "CREATE TABLE pg_temp.t (id integer PRIMARY KEY, a integer);",
+        "CREATE TEMP TABLE t (id integer NOT NULL, a integer); ALTER TABLE pg_temp.t ADD PRIMARY KEY (id);",
+        "CREATE TEMP TABLE t (id integer PRIMARY KEY, a integer); CREATE TEMP TABLE IF NOT EXISTS t (id integer, a integer);",
+    ] {
+        assert_eq!(keys_and_nullable(ddl).0, json!([[0]]), "{ddl}");
+    }
+    // Beside a table declared under its schema the two have two paths, and each is read: the bare
+    // name is the temporary table, as it is to Postgres.
+    let ddl = "CREATE TABLE public.t (id integer PRIMARY KEY, a integer); CREATE TEMP TABLE t (id integer, a integer);";
+    assert_eq!(keys_and_nullable(ddl).0, json!([]));
+    for v in lowered(ddl, "SELECT id FROM public.t", "SELECT id FROM public.t WHERE a > 1") {
+        assert_eq!(schema(&v, "public.t")["key"], json!([[0]]));
+    }
+    // Not two relations: a table made again after its drop, `IF NOT EXISTS` over the table, and a
+    // table made where a relation stood whose drop the reader does not follow.
+    for ddl in [
+        "CREATE TABLE t (id integer, a integer); DROP TABLE t; CREATE TABLE t (id integer PRIMARY KEY, a integer);",
+        "CREATE TABLE t (id integer PRIMARY KEY, a integer); CREATE TABLE IF NOT EXISTS t (id integer, a integer);",
+        "CREATE FOREIGN TABLE t (id integer) SERVER s; DROP FOREIGN TABLE t; CREATE TABLE t (id integer PRIMARY KEY, a integer);",
+    ] {
+        assert_eq!(keys_and_nullable(ddl).0, json!([[0]]), "{ddl}");
+    }
+}
+
+#[test]
 fn a_key_added_to_a_partitioned_table_alone_is_not_read() {
     let table = "CREATE TABLE t (id integer NOT NULL, a integer) PARTITION BY RANGE (id)";
     assert_eq!(keys_and_nullable(&format!("{table}; ALTER TABLE ONLY t ADD PRIMARY KEY (id);")).0, json!([]));
@@ -631,6 +713,10 @@ fn a_rejected_statement_is_read_as_a_loss_of_what_it_names() {
     let ddl = "CREATE TABLE s.t (id integer PRIMARY KEY, a integer); CREATE TABLE o (id integer); \
                CREATE TABLE t (LIKE o INCLUDING ALL, a integer);";
     expect_refusal(raw(ddl, q[0], q[1]), UNREAD, ddl);
+    // A rejected `CREATE TEMP TABLE` is a temporary relation, which the table made after it under
+    // the same name does not replace: the session reads the temporary one.
+    let ddl = format!("CREATE TABLE o (id integer); CREATE TEMP TABLE t (LIKE o INCLUDING ALL, a integer); {table};");
+    expect_refusal(raw(&ddl, q[0], q[1]), UNREAD, &ddl);
     // A rejected `ALTER DOMAIN` may have given the domain a sequence default.
     let ddl = "CREATE DOMAIN d AS integer; CREATE TABLE t (id d, a integer); ALTER DOMAIN d SET DEFAULT nextval('s');";
     let [q0, q1] = INSERT;
