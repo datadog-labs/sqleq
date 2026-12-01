@@ -482,6 +482,58 @@ fn a_temporary_relation_beside_another_of_its_name_leaves_the_name_unread() {
 }
 
 #[test]
+fn after_a_search_path_is_set_a_name_several_relations_answer_to_is_no_ones() {
+    // #351. Postgres looks a bare name up along the search path. Once the DDL has set one, the
+    // reader's own order (the table declared bare, then `public`'s) says nothing: a bare `t` is
+    // `s.t` under `s, public`.
+    let two = "CREATE TABLE t (id integer PRIMARY KEY, a integer); CREATE TABLE s.t (id integer, a integer)";
+    let q = ["SELECT id FROM t", "SELECT id FROM t WHERE a > 1"];
+    let qs = ["SELECT id FROM s.t", "SELECT id FROM s.t WHERE a > 1"];
+    for set in [
+        "SET search_path = s, public",
+        "SET search_path TO s, public",
+        "SET SESSION search_path = s, public",
+        "SET LOCAL search_path = s, public",
+        // The path starts with the schema named after the user.
+        "SET ROLE s",
+        "SET SESSION AUTHORIZATION s",
+    ] {
+        let ddl = format!("{two}; {set};");
+        refused(&ddl, q[0], q[1], UNREAD);
+        // Written with its schema, each is still the table it is.
+        for v in lowered(&ddl, qs[0], qs[1]) {
+            assert_eq!(schema(&v, "s.t")["key"], json!([]), "{set}");
+        }
+    }
+    // The DDL's own statements look names up along the path too. After the `SET`, the key goes to
+    // `s.t`: the reader gives it to neither, and a bare `t` stays no one's when the path is set back.
+    let pair = "CREATE TABLE t (id integer NOT NULL, a integer); CREATE TABLE s.t (id integer NOT NULL, a integer)";
+    for keyed in ["ALTER TABLE t ADD PRIMARY KEY (id)", "CREATE UNIQUE INDEX i ON t (id)"] {
+        let ddl = format!("{pair}; SET search_path = s, public; {keyed}; SET search_path = public;");
+        refused(&ddl, q[0], q[1], UNREAD);
+        for v in lowered(&ddl, qs[0], qs[1]) {
+            assert_eq!(schema(&v, "s.t")["key"], json!([]), "{keyed}");
+        }
+    }
+    // A statement that may lose facts leaves each table of the name unread.
+    let ddl = format!("{two}; SET search_path = s, public; DROP TABLE t;");
+    refused(&ddl, qs[0], qs[1], UNREAD);
+    // A name only one relation has is that relation whatever the path, and without a `SET` two
+    // schemas are read as they were: the bare name is the table declared bare.
+    for ddl in [
+        "CREATE TABLE t (id integer PRIMARY KEY, a integer); CREATE TABLE s.u (x integer); SET search_path = s, public;".to_string(),
+        format!("{two};"),
+        // What a session resets is its own.
+        format!("{two}; RESET search_path;"),
+    ] {
+        assert_eq!(keys_and_nullable(&ddl).0, json!([[0]]), "{ddl}");
+    }
+    for v in lowered("CREATE TABLE s.t (id integer PRIMARY KEY, a integer); SET search_path = s;", q[0], q[1]) {
+        assert_eq!(schema(&v, "s.t")["key"], json!([[0]]));
+    }
+}
+
+#[test]
 fn a_key_added_to_a_partitioned_table_alone_is_not_read() {
     let table = "CREATE TABLE t (id integer NOT NULL, a integer) PARTITION BY RANGE (id)";
     assert_eq!(keys_and_nullable(&format!("{table}; ALTER TABLE ONLY t ADD PRIMARY KEY (id);")).0, json!([]));
@@ -721,6 +773,31 @@ fn a_rejected_statement_is_read_as_a_loss_of_what_it_names() {
     let ddl = "CREATE DOMAIN d AS integer; CREATE TABLE t (id d, a integer); ALTER DOMAIN d SET DEFAULT nextval('s');";
     let [q0, q1] = INSERT;
     expect_refusal(raw(ddl, q0, q1), VOLATILE, ddl);
+}
+
+#[test]
+fn a_search_path_set_by_a_statement_the_parser_rejects_is_read_off_its_words() {
+    let two = "CREATE TABLE t (id integer PRIMARY KEY, a integer); CREATE TABLE s.t (id integer, a integer)";
+    let q = ["SELECT id FROM t", "SELECT id FROM t WHERE a > 1"];
+    for set in [
+        "SET SCHEMA 's'",
+        "ALTER ROLE r SET search_path = s, public",
+        "ALTER DATABASE d SET search_path = s, public",
+        "SELECT pg_catalog.set_config('search_path', 's, public', false)",
+    ] {
+        let ddl = format!("{two}; {set};");
+        expect_refusal(raw(&ddl, q[0], q[1]), UNREAD, &ddl);
+    }
+    // Not the session's path: a function's own, and pg_dump's empty one, under which no bare name
+    // is found at all.
+    for other in [
+        "ALTER FUNCTION f() SET search_path = s",
+        "SELECT pg_catalog.set_config('search_path', '', false)",
+        "SET statement_timeout = 0",
+    ] {
+        let ddl = format!("{two}; {other};");
+        assert_eq!(schema(&raw(&ddl, q[0], q[1]).unwrap(), "t")["key"], json!([[0]]), "{other}");
+    }
 }
 
 #[test]

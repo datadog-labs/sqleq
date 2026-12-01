@@ -52,6 +52,9 @@ pub enum Rejection {
     AnyIndex,
     AnyDomain,
     AnyTrigger,
+    /// A statement that sets the search path, or the role whose schema leads it: from here on a
+    /// bare name is looked up in an order this reader does not follow.
+    SearchPath,
 }
 
 /// The first two words of `sql`, a statement the parser rejected, upper-cased: what kind of
@@ -99,6 +102,8 @@ pub fn read(sql: &str) -> Vec<Rejection> {
         Some(vec![r.name().map_or(Rejection::AnyDomain, Rejection::Domain)])
     } else if r.words(&["CREATE"]) {
         r.create()
+    } else if r.sets_search_path() {
+        Some(vec![Rejection::SearchPath])
     } else {
         Some(Vec::new())
     };
@@ -345,6 +350,33 @@ impl Reader<'_> {
         }
         let table = self.name()?;
         Some(vec![if select { Rejection::Altered(table) } else { Rejection::Trigger(table) }])
+    }
+
+    /// Whether the statement changes the order a bare name is looked up in: `SET [SESSION | LOCAL]
+    /// search_path` or `SCHEMA`; `SET ROLE` and `SET SESSION AUTHORIZATION`, since the path starts
+    /// with the schema named after the user; `ALTER ROLE`, `USER`, `DATABASE` or `SYSTEM … SET
+    /// search_path`, which later sessions start with; and `set_config('search_path', …)`. Not
+    /// `ALTER FUNCTION … SET search_path`, which is the function's own, nor a `set_config` to the
+    /// empty path, pg_dump's: under it no bare name is found at all, so none changes its meaning.
+    fn sets_search_path(&mut self) -> bool {
+        let word = |t: &Token, k: &str| is_word(Some(t), k);
+        if self.words(&["SET"]) {
+            self.skip(&["SESSION"]);
+            self.skip(&["LOCAL"]);
+            return ["search_path", "SCHEMA", "ROLE", "AUTHORIZATION"].iter().any(|k| self.at(k));
+        }
+        if self.words(&["ALTER"]) {
+            return ["ROLE", "USER", "DATABASE", "SYSTEM"].iter().any(|k| self.at(k))
+                && self.toks[self.i..].iter().any(|t| word(t, "search_path"));
+        }
+        self.at("SELECT")
+            && self.toks.windows(5).any(|w| {
+                word(&w[0], "set_config")
+                    && w[1] == Token::LParen
+                    && matches!(&w[2], Token::SingleQuotedString(s) if s.eq_ignore_ascii_case("search_path"))
+                    && w[3] == Token::Comma
+                    && !matches!(&w[4], Token::SingleQuotedString(path) if path.trim().is_empty())
+            })
     }
 
     /// `CREATE`, after its first word: a table or view whose columns are not known, and the tables

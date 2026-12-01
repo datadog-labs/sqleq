@@ -31,6 +31,13 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A search path the DDL sets is no longer ignored** (#351). With `p` and `s.p` declared, `SET
+  search_path = s, public` makes a bare `p` the table `s.p` to PostgreSQL. The frontend did not
+  read the statement and took the bare name for the table declared bare, with its key, and it
+  gave that table the key of an `ALTER TABLE p ADD PRIMARY KEY (id)` that came after the `SET`.
+  Once the DDL sets a search path, a bare name that more than one declared relation answers to
+  is now refused in a query, and a later DDL statement about it leaves each of them unread. A
+  name only one relation has, and a name written with its schema, are read as before.
 - **A temporary table is no longer read as the table of its name** (#350). In the session that
   made it, PostgreSQL reads a temporary relation in place of another of that name. The frontend
   did not tell the two apart. A table, a view or a `CREATE TABLE … AS` made under `pg_temp` was a
