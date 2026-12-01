@@ -278,6 +278,23 @@ struct Desugar;
 impl VisitorMut for Desugar {
     type Break = ();
 
+    /// Before the fields of a `ROW(..)` are visited and the call becomes a tuple: a row that is
+    /// the operand of a cast stays a call, under a name of the frontend's own ([`ROW_UNDER_CAST`]).
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Cast { expr, .. } = e {
+            let mut operand = &mut **expr;
+            while let Expr::Nested(inner) = operand {
+                operand = &mut **inner;
+            }
+            if let Expr::Function(f) = operand {
+                if row_fields(f).is_some() {
+                    f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(ROW_UNDER_CAST))]);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
         let literal = |v: &Value| matches!(v, Value::SingleQuotedString(_) | Value::Placeholder(_));
         let plain = |k: &CeilFloorKind| matches!(k, CeilFloorKind::DateTimeField(DateTimeField::NoDateTime));
@@ -319,7 +336,7 @@ impl VisitorMut for Desugar {
                         *id = Ident::new("ceil");
                     }
                 }
-                None
+                row_fields(f).map(Expr::Tuple)
             }
             _ => None,
         };
@@ -329,6 +346,64 @@ impl VisitorMut for Desugar {
         ControlFlow::Continue(())
     }
 }
+
+/// The fields of `f` where it is the row constructor `ROW(e1, .., en)` with two fields or more:
+/// the keyword unquoted and unqualified, and plain expressions for arguments.
+///
+/// `ROW(a, b)` is the row `(a, b)` is, by Postgres's grammar, and sqlparser reads the first as a
+/// call of a function named `ROW` and the second as a tuple. A call nobody declared is lowered as
+/// an uninterpreted scalar, and a row is no scalar: `ROW(a, b) IS NULL` holds where every field is
+/// NULL and `IS NOT NULL` where none is, so over `(1, NULL)` both are false, and the provers proved
+/// one the negation of the other (#323). As a tuple the row takes the arms the lowering has for
+/// one, `=`, `<>` and `IN` field by field, and is refused everywhere else, a null test included.
+///
+/// Not `ROW(a)` or `ROW()`: a tuple of one is a parenthesised expression to every reader of the
+/// tree. Nor `ROW(t.*)`, nor a quoted `"row"(..)`, which is a function of the schema's. Each stays
+/// a call, which `lower` refuses by its name.
+///
+/// And not a `ROW(..)` that is the operand of a cast, `md5(ROW(a, b)::text)`: see
+/// [`ROW_UNDER_CAST`].
+fn row_fields(f: &Function) -> Option<Vec<Expr>> {
+    let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return None };
+    if id.quote_style.is_some() || !id.value.eq_ignore_ascii_case("row") {
+        return None;
+    }
+    if f.uses_odbc_syntax
+        || f.filter.is_some()
+        || f.over.is_some()
+        || f.null_treatment.is_some()
+        || !f.within_group.is_empty()
+        || !matches!(f.parameters, FunctionArguments::None)
+    {
+        return None;
+    }
+    let FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args, clauses }) = &f.args else {
+        return None;
+    };
+    if !clauses.is_empty() || args.len() < 2 {
+        return None;
+    }
+    args.iter()
+        .map(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The name a `ROW(e1, .., en)` is given where it is the operand of a cast, `ROW(a, b)::text`.
+///
+/// Nothing reads such a row as a row. The cast takes it whole and gives a value of its own type,
+/// and what the row adds to that is a function of its fields: equal fields, equal text. So it is
+/// lowered as the uninterpreted function of its fields a `ROW(..)` call always was, and the cast
+/// over it as any cast over a value of a type the frontend does not know, which
+/// [`crate::equality`] lets through only where it can say nothing two equal values would differ
+/// by. A null test of the cast's result is a text's: `ROW(a, b)::text` is never the row.
+///
+/// The name begins with the prefix the frontend reserves for itself, so no call of the input's
+/// can be taken for it (`lower::refuse_reserved_identifiers`). A cast to a row type of the DDL's
+/// is refused whatever its operand (`lower::row_typed_cast`).
+const ROW_UNDER_CAST: &str = "__sqleq_row";
 
 /// `expr::data_type`, in the spelling Postgres users write, so a desugared literal renders like the
 /// cast a hand-written side would have.

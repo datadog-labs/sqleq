@@ -1157,7 +1157,7 @@ fn parse_input(
 ) -> Result<ParsedInput> {
     postgres_parses(src)?;
     // Postgres parses the text, so if sqlparser does not, that is a gap in this frontend's parser.
-    let (fns, mut statements) = parse_statements(src).map_err(|e| match e {
+    let (mut fns, mut statements) = parse_statements(src).map_err(|e| match e {
         FrontendError::Parse(m) => {
             error::unsupported(format!("Postgres syntax the frontend's parser does not read: {m}"))
         }
@@ -1186,6 +1186,14 @@ fn parse_input(
     // before every rewrite below it, so that nothing downstream of here has to know DML exists.
     let mut catalog = ddl_catalog.unwrap_or_else(|| catalog::scan_ddl(&statements));
     catalog.check_case_collisions()?;
+    // A function declared to return a row type of the DDL's returns a row, which is refused where a
+    // plan carries one (`types::RECORD`). Its declaration names the type, and only the catalog says
+    // the name is a row type.
+    for decl in fns.values_mut() {
+        if catalog.row_types.names_spelled(&decl.ret) {
+            decl.ret = types::RECORD.to_string();
+        }
+    }
     let stores = dml::reduce(&catalog, &mut statements)?;
     // Then the normalizations, which are rewrites of a correct tree rather than repairs of a
     // wrong one — so each carries its equivalence argument and that argument's guards.
@@ -1216,6 +1224,16 @@ fn parse_input(
         .find_map(lower::set_returning_call)
         .map(|name| format!("set-returning function {name} in scalar position"))
         .or_else(|| queries.iter().find_map(|q| lower::order_by_changes_rows(&fns, q)))
+        .or_else(|| {
+            // A cast to a row type the DDL declares, which the lowering would read as a cast to a
+            // type it does not know, a scalar's.
+            queries.iter().find_map(|q| lower::row_typed_cast(&catalog, q)).map(|target| {
+                format!(
+                    "a cast to {target}, a row type: a row is NULL where every field is and NOT NULL \
+                     where none is, which no prover's null test does"
+                )
+            })
+        })
         .map(error::unsupported);
     // The `$N` each query mentions, read here and not later: the pair is decided (the DML is reduced,
     // the two queries separated) and no rewrite below has yet been able to delete a placeholder. Every
