@@ -278,6 +278,31 @@ pub fn parse_statements_reporting(raw: &str) -> (Vec<(Statement, bool)>, Vec<Rej
     (statements, errors)
 }
 
+/// [`parse_statements_reporting`] of the statements in effect when the DDL ends, the ones a
+/// `ROLLBACK` undid left out, as the catalog reads them (`catalog::in_effect`). The last `bool`
+/// says the DDL has a transaction that is not followed, and then nothing of it may be relied on.
+pub fn parse_statements_in_effect(raw: &str) -> (Vec<(Statement, bool)>, Vec<Rejected>, bool) {
+    let parsed = parse_in_order(raw);
+    let ddl: Vec<Ddl> = parsed
+        .iter()
+        .map(|p| match p {
+            Parsed::Statement(st, _) => Ddl::Parsed(st),
+            Parsed::Rejected(r) => Ddl::Rejected(&r.statement),
+        })
+        .collect();
+    let (kept, unfollowed) = crate::catalog::in_effect(&ddl);
+    let mut in_effect = vec![false; parsed.len()];
+    kept.into_iter().for_each(|i| in_effect[i] = true);
+    let (mut statements, mut errors) = (Vec::new(), Vec::new());
+    for (p, _) in parsed.into_iter().zip(in_effect).filter(|(_, kept)| *kept) {
+        match p {
+            Parsed::Statement(st, retried) => statements.push((*st, retried)),
+            Parsed::Rejected(r) => errors.push(r),
+        }
+    }
+    (statements, errors, unfollowed)
+}
+
 /// One statement of raw DDL: parsed, with whether only the retry parsed it, or rejected.
 enum Parsed {
     Statement(Box<Statement>, bool),

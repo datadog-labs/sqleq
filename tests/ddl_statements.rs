@@ -84,6 +84,79 @@ fn a_later_statement_undoes_an_earlier_one() {
 }
 
 #[test]
+fn a_statement_a_rollback_undid_is_not_read() {
+    // #349. A key added in a transaction that was rolled back is not one the table has.
+    let table = "CREATE TABLE t (id integer NOT NULL, a integer)";
+    let add = "ALTER TABLE t ADD PRIMARY KEY (id)";
+    let key = |ddl: String| keys_and_nullable(&ddl).0;
+    for undone in [
+        format!("BEGIN; {add}; ROLLBACK"),
+        format!("START TRANSACTION; {add}; ROLLBACK"),
+        format!("BEGIN; {add}; ABORT"),
+        format!("BEGIN ISOLATION LEVEL SERIALIZABLE; {add}; ROLLBACK"),
+        format!("BEGIN; {add}; ROLLBACK AND CHAIN; COMMIT"),
+        "BEGIN; CREATE UNIQUE INDEX i ON t (id); ROLLBACK".into(),
+        // To a savepoint: by either spelling, to the last of a name, and past one released since.
+        format!("BEGIN; SAVEPOINT s; {add}; ROLLBACK TO SAVEPOINT s; COMMIT"),
+        format!("BEGIN; SAVEPOINT s; {add}; ROLLBACK TO s; COMMIT"),
+        format!("BEGIN; SAVEPOINT s; SAVEPOINT s; {add}; ROLLBACK TO s; COMMIT"),
+        format!("BEGIN; SAVEPOINT s; SAVEPOINT r; {add}; RELEASE SAVEPOINT r; ROLLBACK TO s; COMMIT"),
+        // A second `BEGIN` opens no second transaction.
+        format!("BEGIN; BEGIN; {add}; ROLLBACK"),
+    ] {
+        assert_eq!(key(format!("{table}; {undone};")), json!([]), "{undone}");
+    }
+    // The table made again in a transaction that was rolled back is the one made before it.
+    assert_eq!(
+        key(format!("{table}; BEGIN; DROP TABLE t; CREATE TABLE t (id integer PRIMARY KEY, a integer); ROLLBACK;")),
+        json!([])
+    );
+    // What a transaction keeps is read.
+    for kept in [
+        format!("BEGIN; {add}; COMMIT"),
+        format!("START TRANSACTION; {add}; END"),
+        format!("BEGIN; SAVEPOINT s; {add}; RELEASE SAVEPOINT s; COMMIT"),
+        format!("BEGIN; {add}; COMMIT AND CHAIN; ALTER TABLE t ALTER COLUMN id DROP NOT NULL; ROLLBACK"),
+        // A transaction the DDL leaves open is what the session that ran it reads.
+        format!("BEGIN; {add}"),
+        // Outside a transaction a `ROLLBACK` undoes nothing, and a `SAVEPOINT` marks nothing.
+        format!("{add}; ROLLBACK"),
+        format!("SAVEPOINT s; {add}; ROLLBACK TO s"),
+    ] {
+        assert_eq!(key(format!("{table}; {kept};")), json!([[0]]), "{kept}");
+    }
+    // Only what follows the savepoint is undone: the key stays, the `NOT NULL` goes.
+    let ddl = format!("{table}; BEGIN; {add}; SAVEPOINT s; ALTER TABLE t ALTER COLUMN a SET NOT NULL; ROLLBACK TO s; COMMIT;");
+    assert_eq!(keys_and_nullable(&ddl), (json!([[0]]), json!([false, true])));
+    // A drop that was rolled back leaves the key, as it does in Postgres.
+    let ddl = "CREATE TABLE t (id integer, a integer, CONSTRAINT k PRIMARY KEY (id)); \
+               BEGIN; ALTER TABLE t DROP CONSTRAINT k; ROLLBACK;";
+    assert_eq!(keys_and_nullable(ddl).0, json!([[0]]));
+}
+
+#[test]
+fn a_transaction_the_reader_cannot_follow_leaves_every_table_unread() {
+    let table = "CREATE TABLE t (id integer NOT NULL, a integer)";
+    let add = "ALTER TABLE t ADD PRIMARY KEY (id)";
+    let q = ["SELECT id FROM t", "SELECT id FROM t WHERE a > 1"];
+    // A savepoint the transaction does not have: Postgres aborts the transaction there.
+    for lost in ["ROLLBACK TO nosuch", "RELEASE SAVEPOINT nosuch"] {
+        refused(&format!("{table}; BEGIN; {add}; {lost}; COMMIT;"), q[0], q[1], UNREAD);
+    }
+    // In a pair file the pair may stand inside the transaction: it ran before the `ROLLBACK`,
+    // against the key the `ROLLBACK` then undid.
+    let file = format!("{table}; BEGIN; {add}; {}; {}; ROLLBACK;", q[0], q[1]);
+    expect_refusal(lower_with(&file, CatalogSource::Declared), UNREAD, &file);
+    // In raw DDL, which is parsed a statement at a time: a two-phase transaction, which the parser
+    // rejects, and whose outcome a later statement decides.
+    let ddl = format!("{table}; BEGIN; {add}; PREPARE TRANSACTION 'x'; ROLLBACK PREPARED 'x';");
+    expect_refusal(raw(&ddl, q[0], q[1]), UNREAD, &ddl);
+    // A `BEGIN` the parser rejects still opens a transaction.
+    let ddl = format!("{table}; BEGIN NOT DEFERRABLE, READ WRITE, NO SUCH MODE; {add}; ROLLBACK;");
+    assert_eq!(schema(&raw(&ddl, q[0], q[1]).unwrap(), "t")["key"], json!([]));
+}
+
+#[test]
 fn a_constraint_name_the_reader_does_not_know_takes_every_key_and_not_null() {
     let ddl = "CREATE TABLE t (id integer PRIMARY KEY, a integer NOT NULL UNIQUE, CONSTRAINT c CHECK (a > 0))";
     assert_eq!(keys_and_nullable(&format!("{ddl}; ALTER TABLE t DROP CONSTRAINT c;")).0, json!([[0], [1]]));
