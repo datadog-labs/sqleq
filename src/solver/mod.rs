@@ -51,7 +51,7 @@ pub mod uterm;
 mod smoke_tests {
     use std::time::{Duration, Instant};
     use z3::ast::Int;
-    use z3::{Params, SatResult, Solver};
+    use z3::{SatResult, Solver};
 
     /// Z3 links and answers a trivial query.
     #[test]
@@ -76,12 +76,12 @@ mod smoke_tests {
     /// The solver's `timeout` param, which is how `setsolver` bounds each query, is wired up and
     /// doesn't hang the process. This is a smoke test of the mechanism, not a proof it always bites
     /// in time; the driver's per-row cap is the backstop.
+    ///
+    /// It is also where a Z3 that refuses the time limit or the seed is seen: the two rungs that
+    /// ask Z3 then prove nothing, quietly, and this fails.
     #[test]
     fn timeout_param_does_not_hang() {
-        let solver = Solver::new();
-        let mut params = Params::new();
-        params.set_u32("timeout", 1);
-        solver.set_params(&params);
+        let solver = super::setsolver::solver(1).expect("Z3 takes the time limit and the seed");
 
         let x = Int::new_const("x");
         let y = Int::new_const("y");

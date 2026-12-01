@@ -25,6 +25,22 @@ use crate::solver::uterm::{UConst, UTerm, UVar};
 /// Z3's own per-query limit. Running out is "not proved", which is sound.
 pub const TIMEOUT_MS: u32 = 3_000;
 
+/// A solver that gives up a check after `timeout_ms` and draws from a fixed seed, as this rung and
+/// the bag solver ask it; `None` if Z3 refuses either setting, which the binding reports and leaves
+/// the solver without. A check with no limit is one nothing here bounds, so the callers ask none
+/// and report no proof.
+///
+/// Terms live in the calling thread's Z3 context, which the binding creates implicitly, so the time
+/// limit and seed are set on the solver rather than on a context.
+pub fn solver(timeout_ms: u32) -> Option<Solver> {
+    let solver = Solver::new();
+    let mut params = Params::new();
+    params.set_u32("timeout", timeout_ms);
+    params.set_u32("random_seed", 9876);
+    solver.set_params(&params).ok()?;
+    Some(solver)
+}
+
 /// Whether rung 3 applies: every `Sum` in a multiplicity position sits under a `Squash`/`Neg`, and
 /// no `Sum` sits in a value position (an aggregate or scalar-subquery value).
 pub fn applicable(t: &UTerm) -> bool {
@@ -51,11 +67,8 @@ pub fn applicable(t: &UTerm) -> bool {
 }
 
 /// `Some(true)` when Z3 shows the two terms equal on every database; `Some(false)` when it does not
-/// (a counter-model, a timeout, or `unknown` -- never a disproof); `None` when the rung does not
-/// apply to one of them.
-///
-/// Terms live in the calling thread's Z3 context, which the binding creates implicitly, so the time
-/// limit and seed are set on the solver rather than on a context.
+/// (a counter-model, a timeout, `unknown`, or a solver that would not take its time limit -- never
+/// a disproof); `None` when the rung does not apply to one of them.
 pub fn prove(a: &UTerm, widths_a: &HashMap<u32, usize>, b: &UTerm, widths_b: &HashMap<u32, usize>) -> Option<bool> {
     if !applicable(a) || !applicable(b) {
         return None;
@@ -63,11 +76,7 @@ pub fn prove(a: &UTerm, widths_a: &HashMap<u32, usize>, b: &UTerm, widths_b: &Ha
     let mut enc = Encoder::new();
     let ea = enc.count(a, Side::A, widths_a)?;
     let eb = enc.count(b, Side::B, widths_b)?;
-    let solver = Solver::new();
-    let mut params = Params::new();
-    params.set_u32("timeout", TIMEOUT_MS);
-    params.set_u32("random_seed", 9876);
-    solver.set_params(&params);
+    let Some(solver) = solver(TIMEOUT_MS) else { return Some(false) };
     for fact in enc.background() {
         solver.assert(&fact);
     }

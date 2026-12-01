@@ -37,10 +37,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use z3::ast::Bool;
-use z3::{Params, SatResult, Solver};
+use z3::SatResult;
 
 use crate::solver::normalize::is_zero_one;
-use crate::solver::setsolver::TIMEOUT_MS;
+use crate::solver::setsolver::{solver, TIMEOUT_MS};
 use crate::solver::smt::{free_columns, Encoder, Facts, Side, ValueSums};
 use crate::solver::translate::OUT_VAR_ID;
 use crate::solver::uterm::{UConst, UTerm, UVar};
@@ -385,11 +385,7 @@ impl Congruence<'_> {
         if left == 0 {
             return false;
         }
-        let solver = Solver::new();
-        let mut params = Params::new();
-        params.set_u32("timeout", left);
-        params.set_u32("random_seed", 9876);
-        solver.set_params(&params);
+        let Some(solver) = solver(left) else { return false };
         for fact in enc.background() {
             solver.assert(&fact);
         }
