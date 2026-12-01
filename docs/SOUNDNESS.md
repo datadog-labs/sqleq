@@ -129,10 +129,12 @@ INDEX` gives a key unless it is partial (`WHERE`), which makes it unique only ov
 covers, or says `IF NOT EXISTS`, under which Postgres creates nothing if the name is taken. A key is
 followed by its constraint's or index's name as Postgres compares names, an unquoted one folded to
 lower case and a quoted one as written, since reading `"Ix"` and `ix` as one name makes a rename of
-one rename both and a drop of the other miss. A rename that names indexes in two schemas drops
-both keys. Two key declarations of one `CREATE TABLE` over the same columns in the same order are
-one key, as they are one constraint and one index in Postgres (`CONSTRAINT u UNIQUE (k), PRIMARY KEY
-(k)` is a primary key named `u`): read as two, a drop of the one name would leave the other.
+one rename both and a drop of the other miss. An index's rename is followed whichever statement
+makes it, `ALTER INDEX` or an `ALTER TABLE` of the index's name, which Postgres also takes. A rename
+that names indexes in two schemas drops both keys. Two key declarations of one `CREATE TABLE` over
+the same columns in the same order are one key, as they are one constraint and one index in Postgres
+(`CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)` is a primary key named `u`): read as two, a drop of the
+one name would leave the other.
 `SERIAL` and an identity column are `NOT NULL`. And a key reaches a prover
 only when every one of its columns is `NOT NULL`: a prover reads a key as "two rows agreeing on these
 columns are one row", and Postgres admits any number of rows whose `UNIQUE` column is NULL, so

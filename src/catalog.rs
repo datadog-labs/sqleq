@@ -773,7 +773,8 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 /// * The key declarations of one `CREATE TABLE` over the same columns are one key, named as
 ///   Postgres names the one constraint it makes of them (`fold_declared_keys`).
 /// * `CREATE UNIQUE INDEX` adds a key over plain columns, unless it is partial or `IF NOT EXISTS`.
-/// * `DROP TABLE` drops a table or view, and `DROP INDEX` the key an index of that name gave.
+/// * `DROP TABLE` drops a table or view, and `DROP INDEX` the key an index of that name gave. An
+///   index's rename is followed, by `ALTER INDEX` or by an `ALTER TABLE` of the index's name.
 /// * A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other
 ///   table's rows, which neither binds. `ALTER TABLE … INHERIT` is read wherever it is written:
 ///   beside the statement's other operations, and on a table that does not resolve or is unread.
@@ -1018,20 +1019,8 @@ impl Builder {
                 ObjectType::Index => names.iter().for_each(|n| self.drop_index(n)),
                 _ => {}
             },
-            // An index's name is its schema's, and keys are matched on the bare name, so two
-            // schemas' indexes can answer to one. Renaming both would leave the other's key under a
-            // name a later `DROP INDEX` of it misses: so the rename is followed when one key has the
-            // name, and drops every key that has it otherwise.
             Statement::AlterIndex { name, operation: AlterIndexOperation::RenameIndex { index_name } } => {
-                let (old, new) = (last_name(name), last_name(index_name));
-                let named = self.tables().flat_map(|t| t.keys.iter()).filter(|k| k.name == old).count();
-                for t in self.tables() {
-                    if named == 1 {
-                        t.keys.iter_mut().filter(|k| k.name == old).for_each(|k| k.name = new.clone());
-                    } else {
-                        t.keys.retain(|k| k.name != old);
-                    }
-                }
+                self.rename_index(name, index_name)
             }
             // Any other statement is read as one the parser rejected is ([`Builder::read_as_rejected`]).
             other => self.read_as_rejected(other),
@@ -1199,6 +1188,34 @@ impl Builder {
         }
     }
 
+    /// The index `old` renamed to `new`: its key is followed under the new name. That is `ALTER
+    /// INDEX … RENAME TO`, and `ALTER TABLE … RENAME TO` too, which Postgres takes on an index's
+    /// name. A constraint's index is renamed with the constraint, and a key has the one name.
+    ///
+    /// An index's name is its schema's, and keys are matched on the bare name, so two schemas'
+    /// indexes can answer to one. Renaming both would leave the other's key under a name a later
+    /// `DROP INDEX` of it misses: so the rename is followed when one key has the name, and drops
+    /// every key that has it otherwise.
+    fn rename_index(&mut self, old: &ObjectName, new: &ObjectName) {
+        let (old, new) = (last_name(old), last_name(new));
+        let named = self.tables().flat_map(|t| t.keys.iter()).filter(|k| k.name == old).count();
+        for t in self.tables() {
+            if named == 1 {
+                t.keys.iter_mut().filter(|k| k.name == old).for_each(|k| k.name = new.clone());
+            } else {
+                t.keys.retain(|k| k.name != old);
+            }
+        }
+    }
+
+    /// Every key named as `name`'s last part is gone: a statement the reader cannot follow may have
+    /// been about the index of that name. Nothing for a name whose last part is not readable.
+    fn drop_keys_named(&mut self, name: &ObjectName) {
+        if let Some(name) = last_name(name) {
+            self.tables().for_each(|t| t.keys.retain(|k| k.name.as_ref() != Some(&name)));
+        }
+    }
+
     fn alter_table(&mut self, at: &AlterTable) {
         use AlterTableOperation as Op;
         // `INHERIT` is about the parent, whose scans read the altered table's rows from then on.
@@ -1209,7 +1226,16 @@ impl Builder {
                 self.inherited_from(parent);
             }
         }
+        let renamed_to = |op: &'_ AlterTableOperation| match op {
+            Op::RenameTable { table_name: RenameTableNameKind::To(n) | RenameTableNameKind::As(n) } => Some(n.clone()),
+            _ => None,
+        };
         let Some(i) = self.resolve(&at.name) else {
+            // No relation of the name. `ALTER TABLE` takes an index's name as well, to rename the
+            // index: left under its old name, its key would outlive a `DROP INDEX` of the new one.
+            for new in at.operations.iter().filter_map(renamed_to) {
+                self.rename_index(&at.name, &new);
+            }
             if !at.operations.iter().all(only_adds_facts) {
                 for i in self.targets(&at.name) {
                     self.unread(i);
@@ -1218,6 +1244,12 @@ impl Builder {
             }
             return;
         };
+        // A relation found by its bare name alone, under a schema the statement did not write, may
+        // not be the one Postgres renames: an index of that name, in a schema searched first, is.
+        // Its key is not followed under either name.
+        if at.operations.iter().any(|op| renamed_to(op).is_some()) && rel_path(&at.name).as_ref() != Some(&self.rels[i].path) {
+            self.drop_keys_named(&at.name);
+        }
         // Set by an operation with no arm below, which may have changed more than this table.
         let mut unmodeled = false;
         for op in &at.operations {
@@ -1345,7 +1377,15 @@ impl Builder {
     fn rejected(&mut self, r: Rejection) {
         match r {
             Rejection::Created(n) => self.create_unread(&n),
-            Rejection::Altered(n) => self.targets(&n).into_iter().for_each(|i| self.unread(i)),
+            Rejection::Altered(n) => {
+                let targets = self.targets(&n);
+                // No relation of the name: the statement may have been about an index, which
+                // `ALTER TABLE` also takes.
+                if targets.is_empty() {
+                    self.drop_keys_named(&n);
+                }
+                targets.into_iter().for_each(|i| self.unread(i));
+            }
             Rejection::Default(n, col) => {
                 let col = crate::dml::fold_ident(&col);
                 for i in self.targets(&n) {

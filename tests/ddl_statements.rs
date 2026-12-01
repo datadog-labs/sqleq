@@ -462,6 +462,23 @@ fn a_dropped_or_renamed_unique_index_is_followed() {
         // An unnamed index's name is Postgres's to generate, so any DROP INDEX may be of it.
         ("CREATE UNIQUE INDEX ON t (id); DROP INDEX some_other_index", json!([])),
         ("CREATE UNIQUE INDEX i ON t (id); DROP INDEX some_other_index", json!([[0]])),
+        // #348. `ALTER TABLE` takes an index's name too, and renames the index.
+        ("CREATE UNIQUE INDEX i ON t (id); ALTER TABLE i RENAME TO j; DROP INDEX j", json!([])),
+        ("CREATE UNIQUE INDEX i ON t (id); ALTER TABLE IF EXISTS i RENAME TO j; DROP INDEX j", json!([])),
+        ("CREATE UNIQUE INDEX i ON t (id); ALTER TABLE i RENAME TO j; DROP INDEX i", json!([[0]])),
+        // Renamed twice, by either statement.
+        ("CREATE UNIQUE INDEX i ON t (id); ALTER TABLE i RENAME TO j; ALTER INDEX j RENAME TO k; DROP INDEX k", json!([])),
+        // A constraint's index is renamed with the constraint: the other key stays.
+        (
+            "ALTER TABLE t ADD CONSTRAINT c UNIQUE (id); CREATE UNIQUE INDEX i ON t (a); \
+             ALTER TABLE c RENAME TO d; ALTER TABLE t DROP CONSTRAINT d",
+            json!([[1]]),
+        ),
+        // A table of the index's name in another schema is found by the bare name, though Postgres,
+        // which searches `public` first, renames the index: its key is followed under neither name.
+        ("CREATE TABLE s.i (x integer); CREATE UNIQUE INDEX i ON t (id); ALTER TABLE i RENAME TO j; DROP INDEX j", json!([])),
+        // A rename of a table that is one leaves the keys alone.
+        ("CREATE TABLE o (x integer); CREATE UNIQUE INDEX i ON t (id); ALTER TABLE o RENAME TO j; DROP INDEX j", json!([[0]])),
     ] {
         assert_eq!(keys_and_nullable(&format!("{table}; {rest};")).0, key, "{rest}");
     }
@@ -628,6 +645,9 @@ fn a_rejected_index_statement_only_loses_keys() {
     assert_eq!(key(&format!("{table};")), json!([[0]]));
     assert_eq!(key(&format!("{table}; DROP INDEX CONCURRENTLY i;")), json!([]));
     assert_eq!(key(&format!("{table}; ALTER INDEX i SET (fillfactor = 70) AND MORE;")), json!([]));
+    // A rejected `ALTER TABLE` of a name no relation has may be about the index of that name.
+    assert_eq!(key(&format!("{table}; ALTER TABLE i RENAME TO j WITH SOMETHING NEW;")), json!([]));
+    assert_eq!(key(&format!("{table}; ALTER TABLE other RENAME TO j WITH SOMETHING NEW;")), json!([[0]]));
     // An index on a partitioned table alone (`ON ONLY`) is rejected, and gives no key.
     assert_eq!(key("CREATE TABLE t (id integer NOT NULL, a integer); CREATE UNIQUE INDEX i ON ONLY t (id);"), json!([]));
 }
