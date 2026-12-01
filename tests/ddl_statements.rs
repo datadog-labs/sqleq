@@ -95,6 +95,63 @@ fn a_constraint_name_the_reader_does_not_know_takes_every_key_and_not_null() {
 }
 
 #[test]
+fn the_key_declarations_of_one_create_table_that_are_one_index_are_one_key() {
+    // #345. Postgres makes one constraint of the declarations of one `CREATE TABLE` that would be
+    // the same index: a primary key if one of them is, named as the primary key is, or else by the
+    // first name among them. Dropping that one name leaves no key. Each row is what Postgres 17
+    // makes of the declarations, and the name it gives the one constraint.
+    let table = |declared: &str| format!("CREATE TABLE t (id integer NOT NULL, a integer, {declared})");
+    let no_key = |ddl: String| assert_eq!(keys_and_nullable(&ddl).0, json!([]), "{ddl}");
+    for (declared, name) in [
+        ("CONSTRAINT u UNIQUE (id), PRIMARY KEY (id)", "u"),
+        ("PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)", "u"),
+        ("CONSTRAINT pk PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)", "pk"),
+        ("CONSTRAINT u1 UNIQUE (id), CONSTRAINT u2 UNIQUE (id)", "u1"),
+        ("UNIQUE (id), CONSTRAINT w UNIQUE (id), CONSTRAINT x UNIQUE (id)", "w"),
+    ] {
+        no_key(format!("{}; ALTER TABLE t DROP CONSTRAINT {name};", table(declared)));
+        // It is renamed as one, too.
+        no_key(format!(
+            "{}; ALTER TABLE t RENAME CONSTRAINT {name} TO v; ALTER TABLE t DROP CONSTRAINT v;",
+            table(declared)
+        ));
+    }
+    // A column's own constraints fold with each other and with the table's.
+    no_key(
+        "CREATE TABLE t (id integer NOT NULL UNIQUE, a integer, CONSTRAINT u2 UNIQUE (id)); \
+         ALTER TABLE t DROP CONSTRAINT u2;"
+            .into(),
+    );
+    no_key(
+        "CREATE TABLE t (id integer CONSTRAINT x UNIQUE CONSTRAINT y PRIMARY KEY, a integer, CONSTRAINT z UNIQUE (id)); \
+         ALTER TABLE t DROP CONSTRAINT y;"
+            .into(),
+    );
+    // A name Postgres folded away is one the reader does not know, which takes every key and
+    // `NOT NULL`. So does either name where a column's and the table's are both named, and which
+    // was written first is not known.
+    for ddl in [
+        format!("{}; ALTER TABLE t DROP CONSTRAINT u;", table("CONSTRAINT pk PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)")),
+        "CREATE TABLE t (id integer NOT NULL CONSTRAINT x UNIQUE, a integer, CONSTRAINT z UNIQUE (id)); \
+         ALTER TABLE t DROP CONSTRAINT x;"
+            .into(),
+    ] {
+        assert_eq!(keys_and_nullable(&ddl), (json!([]), json!([true, true])), "{ddl}");
+    }
+    // Not folded: declarations that differ in column order or in deferrability, and the keys of
+    // an `ALTER TABLE`, each of which Postgres makes an index for.
+    let key = |ddl: String| assert_eq!(keys_and_nullable(&ddl).0, json!([[0]]), "{ddl}");
+    key(format!("{}; ALTER TABLE t DROP CONSTRAINT d;", table("CONSTRAINT d UNIQUE (id) DEFERRABLE, CONSTRAINT u UNIQUE (id)")));
+    key(format!("{}; ALTER TABLE t ADD CONSTRAINT u UNIQUE (id); ALTER TABLE t DROP CONSTRAINT u;", table("PRIMARY KEY (id)")));
+    key("CREATE TABLE t (id integer NOT NULL, a integer); \
+         ALTER TABLE t ADD CONSTRAINT u UNIQUE (id), ADD PRIMARY KEY (id); ALTER TABLE t DROP CONSTRAINT u;"
+        .into());
+    let ddl = "CREATE TABLE t (id integer NOT NULL, a integer NOT NULL, CONSTRAINT u UNIQUE (id, a), PRIMARY KEY (a, id)); \
+               ALTER TABLE t DROP CONSTRAINT u;";
+    assert_eq!(keys_and_nullable(ddl).0, json!([[1, 0]]));
+}
+
+#[test]
 fn a_default_set_after_create_table_reaches_the_insert_reduction() {
     let table = "CREATE SEQUENCE s; CREATE TABLE t (id integer NOT NULL, a integer)";
     let [q0, q1] = INSERT;
