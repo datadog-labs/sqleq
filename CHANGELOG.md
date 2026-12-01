@@ -37,6 +37,12 @@ the command line, the IR or the library's API.
   were one `CAST` to it. A bare `char` is now the cast `char(1)` is, over a date or a timestamp
   too, and a cast to `char(n)`, `citext`, `box`, `circle`, `lseg` or `line`, or to an array of
   one, is named after its target: `a::bpchar[]` was one plan with `a::bpchar`.
+- **`"coalesce"(a, 0)`, the name in quotes, is no longer read as `COALESCE(a, 0)`** (#328).
+  PostgreSQL reads `COALESCE`, `NULLIF`, `GREATEST` and `LEAST` as forms by keyword, so in quotes
+  each is a function the schema defines, with whatever meaning it gives it. The pair was one plan.
+  Such a call is now refused, and so is a call of a function named `trim_both`, `trim_leading`,
+  `trim_trailing` or `qcast<n>`, the names the frontend gives `TRIM` and the casts it keeps:
+  `sqleq-cvc5` read a schema's `trim_both` as PostgreSQL's `TRIM`.
 - **`sqleq-fuzz` compares a `char(n)` or `bit(n)` result whole** (#331). Where two results print
   differently it reads each value back and compares under PostgreSQL's `=`, through a cast to the
   column's type. A result's type comes with no length, and `character` and `bit` so named are
