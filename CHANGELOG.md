@@ -31,6 +31,10 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-check --bless` no longer overwrites a pin it has just added** (#346). A run that pinned
+  an axis with no `expect` line and re-pinned a later axis whose answer had moved wrote the second
+  where it had stood before the first went in above it. The header was left without the new line
+  and with two lines for the later axis, which every later pinned run refused.
 - **Two key declarations of one `CREATE TABLE` over the same columns are one key** (#345).
   PostgreSQL makes one constraint and one index of them: `CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)`
   is a primary key named `u`. The frontend kept two keys, so after `DROP CONSTRAINT u` the table
