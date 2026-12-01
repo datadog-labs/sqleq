@@ -38,8 +38,10 @@ a database on which the two encodings differ -- a refutation of the plan, which 
 a proof over the same plan, though not of the pair: the plan lacks the constraints the frontend does
 not carry, and `sqleq-fuzz`'s executed counterexample remains the refutation. The axis is
 **experimental**: it links a cvc5 library you build from an unreleased branch, and its proofs are
-not checked, so they are reported and raise alarms but decide no verdict. See
-[`docs/CVC5.md`](docs/CVC5.md).
+not checked, so they are reported and raise alarms but decide no verdict. With `--cvc5-bounded`,
+the same binary looks for a small database instead: every table a bag of 0 to `--cvc5-bound`
+symbolic rows (default 3), the smaller first. Its `model` is the same refutation of the plan, and
+its `no-model` (none that small) is no proof. See [`docs/CVC5.md`](docs/CVC5.md).
 
 The **Lean axis** (`sqleq-lean`) covers one class of `INSERT` pair the other axes cannot even state:
 `INSERT … VALUES` against `INSERT … SELECT * FROM unnest(…)`, where a parameter is a scalar on one
@@ -244,7 +246,7 @@ $CHECK rewrites/
 # Also the QED prover, as a second opinion beside sqleq-solver; the exit code stays sqleq-solver's.
 $CHECK --qed rewrites/
 
-# Name the axes to ask: frontend, fuzz, qed, sqleq-solver, sqlsolver-jvm, cvc5, lean.
+# Name the axes to ask: frontend, fuzz, qed, sqleq-solver, sqlsolver-jvm, cvc5, cvc5-bounded, lean.
 $CHECK --axes frontend,sqleq-solver,qed --expect report-only rewrites/
 
 # The frontend, sqleq-solver, the QED prover and sqleq-fuzz at once on each pair, one combined

@@ -9,14 +9,22 @@ the command line, the IR or the library's API.
 
 ### Added
 
-- **The cvc5 axis asserts a table's `CHECK` and `FOREIGN KEY` constraints.** The plan carries
-  them as two optional fields of a scanned table's schema, `violations` and `references`, which
-  only `sqleq-cvc5` reads, and only those Postgres holds every row to at the query: not `NOT VALID`,
-  `NOT ENFORCED` or `DEFERRABLE`, none under `--catalog inferred`, no `CHECK` that reads the clock,
-  a non-ISO date or time literal or a setting, and no reference whose parent lost a key since, or
-  from or to a table with a trigger, disabled triggers or row security (`docs/SOUNDNESS.md`). The
-  pairs in `tests/pairs/constraints/` that are equivalent only under one move from `model` to
-  `proved`.
+- **The `cvc5-bounded` axis** (`sqleq-check --cvc5-bounded`, `--cvc5-bound N`, default 3): cvc5 as
+  a model finder. `sqleq-cvc5 --bound=N` makes each table a bag of exactly 0 to `N` symbolic rows,
+  the smaller databases first, and reports the first database on which the two encodings differ.
+  `no-model` (none that small) is no proof. Under `--portfolio` it runs beside the cvc5 axis on the
+  same plan; its model is an alarm against a proof, and decides nothing alone. A pin of it carries
+  its bound on a `-- cvc5-bound: N` line, which `--bless` writes and `--expect pinned` asks the pair
+  at. See `docs/CVC5.md`.
+- **The cvc5 axes assert a table's `CHECK` and `FOREIGN KEY` constraints.** The plan carries
+  them as two optional fields of a table's schema, `violations` and `references`, which only
+  `sqleq-cvc5` reads, ordinary and bounded tables alike. Only what Postgres holds every row the
+  queries read to is carried: none under `--catalog inferred`, which reads no DDL; no `CHECK` that
+  reads the clock, a setting or a text other than a plain ISO date, time or timestamp; no reference
+  whose index (the one Postgres ties it to) is gone, whose own triggers were off at any point since
+  it was made, whose cascade a child's `BEFORE` trigger can cancel, or whose parent has row security
+  on (`docs/SOUNDNESS.md`). The pairs in `tests/pairs/constraints/` that are equivalent only under
+  one move from `model` to `proved`.
 - **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
   unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but
@@ -36,6 +44,17 @@ the command line, the IR or the library's API.
   The axis's answers are not comparable with the previous pin's: the pinned pairs
   `joins/self_join_on_a_key_is_not_distinct_from`, `windows/rank_partitioned` and
   `windows/rank_two_keys` are no longer proved.
+- **The cvc5 pin moves to `c445480c`**: `28dd0643` with cvc5/cvc5#13196, whose rewriter writes
+  out the `table.group` and `table.aggr` of a table of known rows, as the cvc5-bounded axis's
+  tables are. Run `tools/build_cvc5.sh` again. The cvc5 axis's pins hold on it unchanged.
+- **An ISO date literal is the day it names on the cvc5 axes** (`'2019-07-27'` read as a `DATE`),
+  where it was an uninterpreted conversion; one that names no day (`'0000-01-01'`, `'2019-02-29'`)
+  makes the pair `unsupported`, as Postgres refuses it. `d >= '2019-07-01'` against
+  `d > '2019-06-30'` moves from `no-proof` to `proved`, and a model that differs on a date is
+  exact, a `model` rather than a candidate: the pinned pairs `literals/off_by_one_date` and
+  `literals/literal_in_a_case_arm` move from `no-proof` to `model`. A column of a date, a time or
+  a timestamp against one of another type is `no-proof`, as Postgres compares no such pair:
+  `SELECT DATE '1970-01-02'` against `SELECT 1` is not proved.
 
 ### Fixed
 

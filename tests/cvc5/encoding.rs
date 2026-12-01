@@ -8,7 +8,7 @@
 //! refuses, and where the two semantics part.
 
 use serde_json::{json, Value};
-use sqleq::cvc5::{check, smt2, Failure, Options, Outcome, Refusal, Semantics};
+use sqleq::cvc5::{check, check_bounded, smt2, Bounded, Failure, Options, Outcome, Refusal, Semantics};
 use sqleq::ir::{Input, TranslateError};
 
 fn table(name: &str, types: &[&str], nullable: &[bool], key: &[&[usize]]) -> Value {
@@ -157,6 +157,68 @@ fn an_uninterpreted_function_proves_but_only_offers_a_candidate_model() {
     let b = project(scan(0), vec![col(1, "VARCHAR")]);
     match run(Semantics::Bags, t(), a, b) {
         Ok(Outcome::Different { exact: false, .. }) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_date_literal_is_the_day_it_names() {
+    // `s(d DATE)`, and a literal read as a DATE, which the frontend spells as the conversion of its
+    // text. An ISO literal is the day it names, so the next day is one more, two spellings of one
+    // day are equal, and a pair that differs on a day has an exact model.
+    let s = vec![table("s", &["DATE"], &[true], &[])];
+    let day = |text: &str| call("q_conv_varchar_date", "DATE", vec![lit(text, "VARCHAR")]);
+    let on = |op: &str, text: &str| filter(scan(0), pred(op, vec![col(0, "DATE"), day(text)]));
+    assert_eq!(run(Semantics::Bags, s.clone(), on(">=", "2019-07-01"), on(">", "2019-06-30")), Ok(Outcome::Equivalent));
+    assert_eq!(run(Semantics::Bags, s.clone(), on("=", "2019-7-5"), on("=", "2019-07-05")), Ok(Outcome::Equivalent));
+    assert!(matches!(
+        run(Semantics::Bags, s.clone(), on("=", "2019-07-05"), on("=", "2019-07-06")),
+        Ok(Outcome::Different { exact: true, .. })
+    ));
+    // An ISO literal that names no day is one Postgres refuses, so the query does not run, and the
+    // pair is refused: there is no year 0.
+    match run(Semantics::Bags, s.clone(), on(">", "0000-12-31"), on(">=", "0001-01-01")) {
+        Err(Failure::Refused(Refusal::Unsupported(m))) => assert!(m.contains("'0000-12-31'"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    // Text in any other form stays the uninterpreted conversion: no proof, and no exact model.
+    match run(Semantics::Bags, s, on("=", "July 5, 2019"), on("=", "2019-07-05")) {
+        Ok(Outcome::Different { exact: false, .. }) | Ok(Outcome::Unknown(_)) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_date_is_never_equal_to_a_number() {
+    // `SELECT DATE '1970-01-02' FROM t` against `SELECT 1 FROM t`: the day is the integer 1, and a
+    // DATE and an INTEGER share the sort Int, but Postgres returns a date and an integer, so the
+    // two are incomparable, not proved. Likewise against `1.0`, and a DATE column against a TIME
+    // or a TIMESTAMP one, each of which counts in its own unit.
+    let day = |text: &str| call("q_conv_varchar_date", "DATE", vec![lit(text, "VARCHAR")]);
+    let date = project(scan(0), vec![day("1970-01-02")]);
+    for other in [lit("1", "INTEGER"), lit("1.0", "REAL")] {
+        match run(Semantics::Bags, t(), date.clone(), project(scan(0), vec![other])) {
+            Ok(Outcome::Incomparable(note)) => assert!(note.contains("differ in type: DATE against"), "{note}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let s = vec![table("s", &["DATE", "TIME", "TIMESTAMP", "INTEGER"], &[true; 4], &[])];
+    for (i, ty) in [(1, "TIME"), (2, "TIMESTAMP"), (3, "INTEGER")] {
+        let a = project(scan(0), vec![col(0, "DATE")]);
+        let b = project(scan(0), vec![col(i, ty)]);
+        assert!(matches!(run(Semantics::Bags, s.clone(), a, b), Ok(Outcome::Incomparable(_))), "DATE against {ty}");
+    }
+    // The bounded search says so too, before any size is tried.
+    let input = Input::parse(&json!({ "schemas": t(), "queries": [date, project(scan(0), vec![lit("1", "INTEGER")])] }))
+        .expect("well-formed");
+    let bounded = Options { bound: Some(2), ..opts(Semantics::Bags) };
+    assert!(matches!(check_bounded(&input, &bounded), Ok(Bounded::Incomparable(_))));
+    // A column NULL in every row is the NULL of any type: a NULL date and a NULL integer are one
+    // cell, as before.
+    let null_date = project(scan(0), vec![lit("NULL", "DATE")]);
+    let null_int = project(scan(0), vec![lit("NULL", "INTEGER")]);
+    match run(Semantics::Bags, t(), null_date, null_int) {
+        Ok(Outcome::Equivalent) => {}
         other => panic!("{other:?}"),
     }
 }
@@ -509,4 +571,52 @@ fn an_aggregate_without_group_by_has_one_row_over_an_empty_table_and_one_by_a_ke
         let keyed = run(sem, schemas.clone(), one(0, vec![col(1, "VARCHAR")]), one(1, vec![col(1, "VARCHAR")]));
         assert!(matches!(keyed, Ok(Outcome::Different { exact: true, .. })), "{sem:?}: {keyed:?}");
     }
+}
+
+fn bounded(schemas: Vec<Value>, a: Value, b: Value, bound: u32) -> Result<Bounded, Failure> {
+    let input = Input::parse(&json!({ "schemas": schemas, "queries": [a, b] })).expect("well-formed");
+    check_bounded(&input, &Options { bound: Some(bound), ..opts(Semantics::Bags) })
+}
+
+/// The smallest database comes first: `COUNT(*)` and `COUNT(a)` part on one row with a null `a`,
+/// which the bounded tables find where the unbounded encoding's fold reasoning may not.
+#[test]
+fn bounded_tables_find_the_smallest_model() {
+    let star = group(scan(0), vec![col(1, "VARCHAR")], vec![agg("COUNT", "INTEGER", vec![])]);
+    let of_a = group(scan(0), vec![col(1, "VARCHAR")], vec![agg("COUNT", "INTEGER", vec![col(0, "INTEGER")])]);
+    match bounded(t(), star, of_a, 3) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => {
+            assert_eq!(model.tables[0].rows.len(), 1, "{}", model.summary());
+            assert!(model.tables[0].rows[0].0[0].is_none(), "{}", model.summary());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `SELECT DISTINCT a` and `SELECT a` part only on two rows with one `a`: no model with one row a
+/// table, which is no proof, and a model with two.
+#[test]
+fn a_bounded_table_repeats_a_row_and_no_model_is_no_proof() {
+    let a = project(scan(0), vec![col(0, "INTEGER")]);
+    let distinct = json!({ "distinct": a.clone() });
+    assert_eq!(bounded(t(), a.clone(), distinct.clone(), 1), Ok(Bounded::NoModel { rows: 1 }));
+    match bounded(t(), a, distinct, 2) {
+        Ok(Bounded::Different { model, exact: true, rows: 2 }) => {
+            let rows = &model.tables[0].rows;
+            let n: u64 = rows.iter().map(|(_, m)| m).sum();
+            assert_eq!(n, 2, "{}", model.summary());
+            assert!(rows.len() == 1 || rows[0].0[0] == rows[1].0[0], "one `a` twice: {}", model.summary());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A key holds row by row: two rows of a keyed table differ on the key, so `DISTINCT` over a key
+/// changes nothing up to the bound.
+#[test]
+fn a_bounded_table_keeps_its_key() {
+    let keyed = vec![table("t", &["INTEGER", "VARCHAR"], &[false, true], &[&[0]])];
+    let a = project(scan(0), vec![col(0, "INTEGER")]);
+    let distinct = json!({ "distinct": a.clone() });
+    assert_eq!(bounded(keyed, a, distinct, 3), Ok(Bounded::NoModel { rows: 3 }));
 }

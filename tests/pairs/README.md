@@ -78,6 +78,7 @@ reads looks exactly like one that holds.
 | `truth:` | a person; `--bless` never writes it | `equivalent` or `not-equivalent` |
 | `expect <axis>:` | `--bless` | what that axis said, as one word from the table below |
 | `binding:` | a person | `index` (the default), `gather` or `gather-generated`: how the truth binds `$N` across the two sides ([below](#the-gather-rule)) |
+| `cvc5-bound:` | `--bless` | beside an `expect cvc5-bounded:` pin, the bound it was answered at: `--expect pinned` asks the pair at that bound |
 | `catalog:` | a person | `declared` (the default), `inferred` or `inferred-seeded`. A pair that uses `$N` needs an inferred catalog: under the declared one the frontend refuses a bare placeholder. |
 | `origin:` | a person; required | why the pair is here — the defect, and the commit or PR that fixed it |
 | `witness:` | a person | for a non-equivalent pair, an instance on which the two sides differ. Required unless the pair pins `expect fuzz: counterexample` under `binding: index`, or `expect fuzz: counterexample-gather` under `binding: gather`. |
@@ -95,6 +96,7 @@ nothing and changing what is refused moves a pin.
 | `qed` | `proved`, `proved-literal` (proved, from the same IR on both sides), `no-proof`, `no-plan` (the frontend produced no plan: it refused, timed out or failed; or the plan has a node QED's IR cannot read, `INTERSECT ALL` or `EXCEPT ALL`, and was not handed to it), `panic`, `error` |
 | `sqleq-solver`, `sqlsolver-jvm` | `proved`, `proved-literal`, `no-proof`, `unsupported` (the bridge could not express the plan), `no-plan`, `error` |
 | `cvc5` | `proved`, `proved-literal`, `model` (a database on which cvc5's encodings of the two plans differ: a refutation of the plan under its own reading, which lacks the constraints the frontend does not carry, so an equivalent pair may carry one), `no-proof`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md). The pins are answers under bag semantics; `--expect pinned` refuses `--cvc5-semantics sets`, whose `proved-sets` and `model-sets` claim and refute nothing. The axis is experimental: its `proved` is reported, and is an alarm against a refutation, but it decides no portfolio verdict and is no evidence for a pair's truth. |
+| `cvc5-bounded` | `proved-literal`, `model` (as `cvc5`'s, with at most the bound's rows a table), `no-model` (no database that small tells the two plans apart: **no proof**), `unknown`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md#the-cvc5-bounded-axis-small-databases). A `no-model` holds of one bound only, so the pin's bound is on a `cvc5-bound:` line beside it. |
 | `lean` | `proved-gather`, `no-witness` (proved, but possibly vacuously), `proved-gather-generated`, `no-witness-generated` (the same, under the weaker claim for generated cells), `unsupported`, `invalid-sql`, `error` — see [LEAN.md](../../docs/LEAN.md) |
 
 `sqleq-solver` is the Rust rewrite of SQLSolver in this repository, and `sqlsolver-jvm` the original,
@@ -190,7 +192,7 @@ drift between reviews. The last time every axis was blessed together:
 * **sqleq-solver**, **frontend**, **fuzz**, **lean** — this tree; the solver on Z3 5.1.0 and Lean on
   the toolchain `lean/lean-toolchain` names, as in CI.
 * **cvc5** — `sqleq-cvc5` of this tree on the `bags-algebra-partition` branch of cvc5 at the commit
-  `tools/build_cvc5.sh` pins (`28dd0643`), under bag semantics, 60 s per case with 8 cases at a
+  `tools/build_cvc5.sh` pins (`c445480c`), under bag semantics, 60 s per case with 8 cases at a
   time. A pair cvc5 answers only past that budget carries no cvc5 pin: a timeout is never pinned,
   and a pin blessed with a longer budget would fail wherever the budget is the default one. Such a
   pair shows `⏱` in every run of `--expect pinned --axes cvc5`, which therefore exits 1 even when

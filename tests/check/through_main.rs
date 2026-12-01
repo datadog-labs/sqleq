@@ -124,6 +124,42 @@ fn the_cvc5_driver_gets_the_plan_under_the_case_name() {
     assert!(line.is_empty() || line.contains("\"ir\""), "{line}");
 }
 
+#[test]
+fn a_cvc5_bounded_pin_is_checked_at_the_bound_its_header_names() {
+    let f = Fakes::new();
+    let r = Run { f: &f, ss: "NEQ", fuzz: "NOT-EQUIVALENT" };
+    std::fs::write(&f.case, pair(&NEQ_OK, &["-- expect frontend: emit"])).unwrap();
+    let argv_log = f.path().join("cvc5.argv");
+    let log = argv_log.to_string_lossy().into_owned();
+    let env = [("FAKE_CVC5", "BOUNDED"), ("FAKE_CVC5_ARGV", log.as_str())];
+    let bounds = || {
+        let argv = std::fs::read_to_string(&argv_log).unwrap_or_default();
+        let _ = std::fs::remove_file(&argv_log);
+        argv.split_whitespace().filter(|a| a.starts_with("--bound=")).map(str::to_string).collect::<Vec<_>>()
+    };
+    // Blessed at bound 2, the pin carries the bound beside it.
+    let ran = r.main_env(&["--bless", "--cvc5-bound", "2"], "frontend,cvc5-bounded", &env);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert!(read(&f.case).contains("-- expect cvc5-bounded: no-model\n-- cvc5-bound: 2\n"), "{}", read(&f.case));
+    assert_eq!(bounds(), ["--bound=2"]);
+    // A pinned run asks at the header's bound, whatever --cvc5-bound says.
+    for extra in [vec![], vec!["--cvc5-bound", "3"]] {
+        let ran = r.main_env(&extra, "frontend,cvc5-bounded", &env);
+        assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+        assert_eq!(bounds(), ["--bound=2"], "{extra:?}");
+    }
+    // Outside pinned mode --cvc5-bound decides.
+    let argv: Vec<String> = ["--expect", "report-only", "--axes", "frontend,cvc5-bounded", "--cvc5-bound", "3"]
+        .iter()
+        .map(|x| s(x))
+        .chain(["--frontend", &f.frontend.to_string_lossy(), "--cvc5-bin", &f.cvc5.to_string_lossy()].iter().map(|x| s(x)))
+        .chain([f.case.to_string_lossy().into_owned()])
+        .collect();
+    let ran = run(f.path(), &argv, &env);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert_eq!(bounds(), ["--bound=3"]);
+}
+
 const FE_SS: &str = "frontend,sqleq-solver";
 
 fn read(p: &Path) -> String {
