@@ -504,6 +504,33 @@ fn a_check_is_asserted_as_the_rows_it_rejects() {
     }
 }
 
+/// A bounded table keeps its CHECKs and references, as an unbounded one does: with `CHECK (a > 0)`,
+/// `WHERE a > 0` changes nothing up to the bound, and with `c.a` referencing `p`, the join keeps
+/// every row of `c`. Without them, one row tells the queries apart.
+#[test]
+fn a_bounded_table_keeps_its_checks_and_references() {
+    let row_t = || table("t", &["INTEGER", "INTEGER"], &[false, false], &[&[0]]);
+    let mut checked = row_t();
+    checked["violations"] = json!([pred("<=", vec![col(1, "INTEGER"), lit("0", "INTEGER")])]);
+    let all = project(scan(0), vec![col(0, "INTEGER")]);
+    let positive =
+        project(filter(scan(0), pred(">", vec![col(1, "INTEGER"), lit("0", "INTEGER")])), vec![col(0, "INTEGER")]);
+    assert_eq!(bounded(vec![checked], positive.clone(), all.clone(), 2), Ok(Bounded::NoModel { rows: 2 }));
+    assert!(matches!(bounded(vec![row_t()], positive, all, 2), Ok(Bounded::Different { exact: true, rows: 1, .. })));
+
+    let p = table("p", &["INTEGER"], &[false], &[&[0]]);
+    let row_c = || table("c", &["INTEGER", "INTEGER"], &[false, false], &[&[0]]);
+    let mut c = row_c();
+    c["references"] = json!([{ "columns": [1], "table": 0, "to": [0] }]);
+    let joined = project(
+        join(scan(1), scan(0), "INNER", pred("=", vec![col(1, "INTEGER"), col(2, "INTEGER")])),
+        vec![col(0, "INTEGER")],
+    );
+    let all_c = project(scan(1), vec![col(0, "INTEGER")]);
+    assert_eq!(bounded(vec![p.clone(), c], joined.clone(), all_c.clone(), 2), Ok(Bounded::NoModel { rows: 2 }));
+    assert!(matches!(bounded(vec![p, row_c()], joined, all_c, 2), Ok(Bounded::Different { exact: true, .. })));
+}
+
 #[test]
 fn a_reference_is_asserted_between_two_scanned_tables() {
     // `p(k)`, a key, and `c(id, a)` whose `a` references it (`Schema::references`)

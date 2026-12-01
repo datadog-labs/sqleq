@@ -170,6 +170,9 @@ proof. Each table the queries read is a bag of exactly so many symbolic rows, ea
              (not (= ((_ tuple.project 0) emp__r2) ((_ tuple.project 0) emp__r1)))))   ; and a key
 ```
 
+Its `CHECK`s and foreign keys are asserted of that bag as of an unbounded table (below), so a
+bounded model breaks none of the constraints a cvc5 proof over the same plan may use.
+
 Each size from 0 to `N` rows a table is tried, the smaller databases first (all empty, then one
 table at 1 row, ...), until one is `sat`. The multiplicities are constants, so cvc5's rewriter
 evaluates the queries over the rows: `GROUP BY .. HAVING COUNT(*) >= 3` over one row of symbolic

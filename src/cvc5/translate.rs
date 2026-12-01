@@ -1204,7 +1204,11 @@ impl Encoder {
         let name = s.name.clone();
         if let Some(&n) = self.sizes.get(i) {
             let t = self.bounded_table(&name, &row, table_sort, n, s)?;
-            self.tables[i] = Some((name, t.clone()));
+            self.tables[i] = Some((name.clone(), t.clone()));
+            // A bounded table keeps its constraints as an unbounded one does: a bounded model that
+            // broke one would be an alarm against a proof that used it.
+            self.assert_checks(&name, &t, s, schemas);
+            self.assert_references(schemas);
             return Ok(Rel { term: t });
         }
         let t = self.tm.mk_const(table_sort.clone(), &name)?;
@@ -1239,9 +1243,15 @@ impl Encoder {
                 ));
             }
         }
-        // A CHECK: no row meets its violation, the condition of `WHERE NOT (c)` (`Schema::violations`),
-        // since Postgres refused every row on which `c` is false. One the encoding cannot read is left
-        // out, which only widens the instances.
+        self.assert_checks(&name, &t, s, schemas);
+        self.assert_references(schemas);
+        Ok(Rel { term: t })
+    }
+
+    /// A CHECK: no row of `t` meets its violation, the condition of `WHERE NOT (c)`
+    /// (`Schema::violations`), since Postgres refused every row on which `c` is false. One the
+    /// encoding cannot read is left out, which only widens the instances.
+    fn assert_checks(&mut self, name: &str, t: &Term, s: &Schema, schemas: &[Schema]) {
         let nonnull: Vec<bool> = s.nullable.iter().map(|n| !n).collect();
         for (k, v) in s.violations.iter().enumerate() {
             let broken = self.filter(v, t.clone(), 0, nonnull.clone(), schemas);
@@ -1249,8 +1259,6 @@ impl Encoder {
                 self.constraints.push((format!("{name}: CHECK {k}: no row breaks it"), none));
             }
         }
-        self.assert_references(schemas);
-        Ok(Rel { term: t })
     }
 
     /// Each `FOREIGN KEY` (`Schema::references`) both of whose tables are scanned, once. A reference
