@@ -158,7 +158,15 @@ is the unsound direction, so what the reader cannot follow loses facts rather th
   makes the column an identity column, a `DROP INDEX` drops the index's key, and an `ALTER DOMAIN`
   makes the domain's default count as a sequence's.
 
-The DDL is taken as what the database ran, every statement in it having succeeded.
+The DDL is taken as what the database ran, every statement in it having succeeded. A statement that
+ran in a transaction that was then rolled back did not happen, and is not read: `BEGIN; ALTER TABLE
+t ADD PRIMARY KEY (id); ROLLBACK;` gives `t` no key. The transaction statements are followed as
+Postgres runs them (`catalog::in_effect`), savepoints included, and a `ROLLBACK` outside a
+transaction undoes nothing. Where one is not followed, no table of the DDL is read: a two-phase
+transaction (`PREPARE TRANSACTION`), a `ROLLBACK TO` a savepoint the transaction does not have, and
+a rolled-back transaction that holds a query or a data-modifying statement, which in a pair file may
+be the pair itself, run against what the `ROLLBACK` then undid. `sqleq-fuzz` does not run a DDL
+that holds a transaction statement: it answers `error`.
 
 ### Dates and timestamps are not one integer
 

@@ -51,6 +51,26 @@ pub enum Rejection {
     AnyTrigger,
 }
 
+/// The first two words of `sql`, a statement the parser rejected, upper-cased: what kind of
+/// statement it is. Comments before and between them are skipped. Of text that does not even
+/// tokenize, the words are the ones blanks cut.
+pub fn head(sql: &str) -> [Option<String>; 2] {
+    let words: Vec<String> = match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() {
+        Ok(toks) => toks
+            .into_iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .take(2)
+            .map_while(|t| match t {
+                Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+                _ => None,
+            })
+            .collect(),
+        Err(_) => sql.split_whitespace().take(2).map(|w| w.trim_end_matches(';').to_ascii_uppercase()).collect(),
+    };
+    let mut words = words.into_iter();
+    [words.next(), words.next()]
+}
+
 /// The losses `sql`, a statement the parser rejected, may have caused.
 pub fn read(sql: &str) -> Vec<Rejection> {
     let toks: Vec<Token> = match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() {
