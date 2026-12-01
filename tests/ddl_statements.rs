@@ -574,9 +574,56 @@ fn a_foreign_key_reaches_the_plan_as_columns_of_the_parent() {
         // row security turned on and off again: a query reads every row
         "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
          ALTER TABLE p ENABLE ROW LEVEL SECURITY; ALTER TABLE p DISABLE ROW LEVEL SECURITY;",
+        // row security on the child: each child row a query sees has its parent in sight
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;",
+        // user triggers off: the foreign key's own still fire
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE t DISABLE TRIGGER USER;",
+        // triggers off and on again before the reference is made, which checks every row
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+         ALTER TABLE t DISABLE TRIGGER ALL; ALTER TABLE t ENABLE TRIGGER ALL;
+         ALTER TABLE t ADD CONSTRAINT r FOREIGN KEY (a) REFERENCES p (k);",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+         SET session_replication_role = replica; SET session_replication_role = origin;
+         ALTER TABLE t ADD CONSTRAINT r FOREIGN KEY (a) REFERENCES p (k);",
+        // a trigger that cannot cancel its cascade: on the parent, AFTER, per statement, or with no
+        // cascade (NO ACTION checks the children), and a rule, whose rewrite Postgres refuses
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON DELETE CASCADE);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep BEFORE DELETE ON p FOR EACH ROW EXECUTE FUNCTION keep();",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON DELETE CASCADE);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep AFTER DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep();",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON DELETE CASCADE);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep BEFORE DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION keep();",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep();",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON DELETE CASCADE);
+         CREATE RULE r AS ON DELETE TO t DO INSTEAD NOTHING;",
         // a key added to the parent afterwards changes nothing
         "CREATE TABLE p (k INTEGER PRIMARY KEY, j INTEGER); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
          ALTER TABLE p ADD CONSTRAINT j_key UNIQUE (j);",
+        // nor does dropping a key on the columns that it is not tied to: the first made is, an
+        // operator class's or a collation's included
+        "CREATE TABLE p (k INTEGER NOT NULL, CONSTRAINT u UNIQUE (k)); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); DROP INDEX pix;",
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX px ON p (k int4_ops); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); DROP INDEX pix;",
+        "CREATE TABLE p (k TEXT NOT NULL); CREATE UNIQUE INDEX pc ON p (k COLLATE \"C\"); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT REFERENCES p (k)); DROP INDEX pix;",
+        // an expression index is never tied to one
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX pe ON p ((k + 0)); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); DROP INDEX pe;",
+        // with no column list, the primary key, though an older unique index is on its columns
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX pix ON p (k); ALTER TABLE p ADD CONSTRAINT pk PRIMARY KEY (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p); DROP INDEX pix;",
     ] {
         let [v, _] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
         let refs = &schema(&v, "t")["references"];
@@ -622,10 +669,30 @@ fn a_foreign_key_postgres_may_not_hold_is_left_out() {
         "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX pix ON p (k);
          CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
          DROP INDEX pix CASCADE; CREATE UNIQUE INDEX pix ON p (k);",
-        // one of two keys on the columns dropped: the reader does not know which it depended on
+        // of two keys on the columns, the first made is the one Postgres ties it to, and it goes
         "CREATE TABLE p (k INTEGER NOT NULL, CONSTRAINT u UNIQUE (k)); CREATE UNIQUE INDEX pix ON p (k);
          CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
          ALTER TABLE p DROP CONSTRAINT u CASCADE;",
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX pix ON p (k); ALTER TABLE p ADD CONSTRAINT u UNIQUE (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         DROP INDEX pix CASCADE;",
+        // in one CREATE TABLE the primary key's index is made first, whatever the order written (and
+        // Postgres makes no index for a UNIQUE on the same columns), so the reference is tied to it
+        "CREATE TABLE p (k INTEGER CONSTRAINT uq UNIQUE, CONSTRAINT pk PRIMARY KEY (k));
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p DROP CONSTRAINT pk CASCADE;",
+        // the first made under an operator class or a collation, which the provers take no key
+        // from, is the one Postgres ties it to
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX px ON p (k int4_ops); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         DROP INDEX px CASCADE;",
+        "CREATE TABLE p (k TEXT NOT NULL); CREATE UNIQUE INDEX pc ON p (k COLLATE \"C\"); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT REFERENCES p (k));
+         DROP INDEX pc CASCADE;",
+        // made IF NOT EXISTS, it is the one Postgres ties it to if it was made, and the next if it
+        // was not (a relation of its name was there): the reference holds only while both are
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX IF NOT EXISTS pi ON p (k); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         DROP INDEX pix;",
         // no column list: the primary key when the reference was made, which went with its key
         "CREATE TABLE p (k INTEGER NOT NULL, j INTEGER NOT NULL, CONSTRAINT pk PRIMARY KEY (k));
          CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p);
@@ -643,6 +710,26 @@ fn a_foreign_key_postgres_may_not_hold_is_left_out() {
         // row security on the parent: a query may see the child row and not its parent
         "CREATE TABLE p (k INTEGER PRIMARY KEY);
          CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p ENABLE ROW LEVEL SECURITY;",
+        // the foreign keys' own triggers off on a replica, or in a session's replication role
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE t ENABLE REPLICA TRIGGER \"RI_ConstraintTrigger_c_16390\";",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         SET session_replication_role = replica; SET session_replication_role = origin;",
+        // a BEFORE UPDATE trigger on the child can cancel ON DELETE SET NULL and ON UPDATE CASCADE
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON DELETE SET NULL);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep();",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON UPDATE CASCADE);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep();",
+        // one there when the reference is made counts, though dropped after
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+         CREATE TRIGGER keep BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep();
+         ALTER TABLE t ADD CONSTRAINT r FOREIGN KEY (a) REFERENCES p (k) ON DELETE CASCADE; DROP TRIGGER keep ON t;",
     ] {
         assert_eq!(constraints(ddl, "t").1, Value::Null, "{ddl}");
     }

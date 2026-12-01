@@ -190,17 +190,37 @@ out, which costs proofs and nothing more.
   it too. Its referenced columns, and the key on them that Postgres requires, are read at the
   statement that makes it, as Postgres reads them; with no column list, they are the parent's
   primary key then. Left out: a `DEFERRABLE` one, checked at commit, so a query inside the
-  transaction can read a row with no parent; one added `NOT VALID`; one whose parent lost a key
-  after it was made, since Postgres drops a reference with the key it depends on (`DROP ... CASCADE`)
-  and a key made again later does not bring it back, and the reader does not know which of two keys
-  on the columns it depends on; one whose parent the reader does not read; one between columns not
+  transaction can read a row with no parent; one added `NOT VALID`; one whose index is gone, since
+  Postgres ties a reference to one unique index of the parent (the primary key's when the reference
+  names no columns, else the first made on exactly its columns, an operator class's or a
+  collation's included, the primary key's first within a `CREATE TABLE`) and drops the reference
+  with that index (`DROP ... CASCADE`), and an index made again later does not bring it back. An
+  index made `IF NOT EXISTS` was not made if a relation of its name was there, which the reader need
+  not know of, so a reference holds only while both it and the next index on the columns are there;
+  one whose parent the reader does not read; one between columns not
   of one declared type whose `=` is identity under the default collation (integers, booleans, dates,
   times, timestamps and text: a `timestamp` against a `timestamptz` matches under the writer's
-  `TimeZone`); and one from or to a table where Postgres may not hold it: a table with a trigger or
-  a rule (a `BEFORE DELETE` trigger that returns NULL keeps a row `ON DELETE CASCADE` would remove),
-  one whose triggers were disabled at any point (`DISABLE TRIGGER ALL` turns off the reference's own
-  triggers, and enabling them checks nothing), and one under row security (a query may read a child
-  row and not its parent).
+  `TimeZone`); and one Postgres may not hold of the rows the queries read:
+  - **its triggers off at any point since it was made.** Postgres checks a foreign key with
+    triggers of its own. `DISABLE TRIGGER ALL` (on the child or the parent), `DISABLE` or
+    `ENABLE REPLICA` of one of its `RI_ConstraintTrigger`s, or `SET session_replication_role =
+    replica` lets rows in unchecked, and turning them back on checks nothing, while Postgres still
+    lists the foreign key as validated. A foreign key made after they are back on holds, since
+    Postgres checks every row then. `DISABLE TRIGGER USER` leaves them on.
+  - **a child trigger that can cancel its cascade, there at any point since it was made**: a
+    row-level `BEFORE DELETE` trigger under `ON DELETE CASCADE`, or a row-level `BEFORE UPDATE`
+    trigger under `ON DELETE SET NULL` or `SET DEFAULT` or an `ON UPDATE` action other than
+    `NO ACTION` or `RESTRICT`. One that returns NULL leaves the child row with no parent. No other
+    trigger can: Postgres checks the final row of every insert and update, refuses a delete under
+    `NO ACTION`, and refuses a cascade a rule rewrote.
+  - **row security on its parent when the queries run**: a policy filters each role's view of the
+    parent, so a query may read a child row and not its parent. On the child it does not matter:
+    every child row a query sees still has its parent in sight.
+
+  The DDL is taken as all that turned a foreign key's triggers off: a session, or a trigger
+  function, that runs `SET session_replication_role = replica` or `ALTER TABLE ... DISABLE
+  TRIGGER ALL` outside it (as `pg_restore --disable-triggers` does) can write rows no foreign key
+  checked, and the reader reads neither sessions nor function bodies.
 - Neither is read on a table another inherits from, whose scans read its children's rows.
 
 ### Dates and timestamps are not one integer
