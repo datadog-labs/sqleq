@@ -40,6 +40,12 @@ the command line, the IR or the library's API.
   an array of one) is a row too, where it was a value of a type the frontend does not know: a
   query that reads one is refused, and so is a cast to such a type and a call of a function that
   returns a row. A pair over a composite column passed every axis, the fuzz included.
+- **`"coalesce"(a, 0)`, the name in quotes, is no longer read as `COALESCE(a, 0)`** (#328).
+  PostgreSQL reads `COALESCE`, `NULLIF`, `GREATEST` and `LEAST` as forms by keyword, so in quotes
+  each is a function the schema defines, with whatever meaning it gives it. The pair was one plan.
+  Such a call is now refused, and so is a call of a function named `trim_both`, `trim_leading`,
+  `trim_trailing` or `qcast<n>`, the names the frontend gives `TRIM` and the casts it keeps:
+  `sqleq-cvc5` read a schema's `trim_both` as PostgreSQL's `TRIM`.
 - **`sqleq-fuzz` compares a `char(n)` or `bit(n)` result whole** (#331). Where two results print
   differently it reads each value back and compares under PostgreSQL's `=`, through a cast to the
   column's type. A result's type comes with no length, and `character` and `bit` so named are
