@@ -809,6 +809,9 @@ fn unquoted_identifier(t: &str) -> bool {
 ///   whatever type the pair's DDL creates under it.
 /// * **An unquoted `bit` with no length is written `bit(1)`**, as itself or as an array's element,
 ///   which is what it is: `x::bit` truncates to one bit, and `x::bit(1)` is the same cast.
+/// * **An unquoted `char`, `character` or `nchar` with no length is written `char(1)`**, likewise
+///   ([`bare_char`]): `x::char` keeps the first character, and is the cast `x::char(1)` is. The
+///   type with no length is `bpchar`, which keeps the string, and the two were one cast (#327).
 ///
 /// A spelling with a doubled quote in it (`"a""b"`) is left as folded.
 pub(crate) fn cast_target_spelling(spelled: &str) -> String {
@@ -821,6 +824,7 @@ pub(crate) fn cast_target_spelling(spelled: &str) -> String {
         for (i, part) in folded.split('"').enumerate() {
             let alike = unquoted_identifier(part)
                 && !matches!(part, "bit" | "char")
+                && !bare_char(part)
                 && (user_type_name(part) || crate::catalog::PG_CATALOG_TYPES.contains(&part));
             match i % 2 {
                 1 if !alike => {
@@ -836,7 +840,18 @@ pub(crate) fn cast_target_spelling(spelled: &str) -> String {
     if elem == "bit" {
         return format!("bit(1){}", &canon[elem.len()..]);
     }
+    if bare_char(elem) {
+        return format!("char(1){}", &canon[elem.len()..]);
+    }
     canon
+}
+
+/// Whether a folded type spelling, an array's element or a type of its own, is one Postgres's
+/// grammar reads as `character(1)`: an unquoted `char`, `character` or `nchar`, or the two-word
+/// `national` forms, with no length. Postgres gives the type with no length one name only,
+/// `bpchar`, and a cast to that keeps the whole string where a cast to these keeps one character.
+pub(crate) fn bare_char(elem: &str) -> bool {
+    matches!(elem, "char" | "character" | "nchar" | "national char" | "national character")
 }
 
 /// `ty` carrying `tag`, as it is: the declared type it stands for where a coercion into it is named
@@ -1235,6 +1250,10 @@ fn cast_qualifier(spelled: &str) -> Option<String> {
 /// [`convert`] call -- including a literal's, so `'2024-01-01'::date` and `'2024-01-01'::timestamp`
 /// are two different terms -- except a cast to the operand's own type with no qualifier, which is the
 /// identity and is dropped.
+///
+/// The qualifier is read off the target as Postgres reads it ([`cast_target_spelling`]), so a bare
+/// `char` has the length it has, one: `d::char` over a date is the first character of its text,
+/// and `d::bpchar` all of it.
 pub fn lower_cast(v: Value, dt: &DataType) -> Value {
     let target = map_type(dt);
     let from = ty_of(&v);
@@ -1244,7 +1263,7 @@ pub fn lower_cast(v: Value, dt: &DataType) -> Value {
         }
         return cast_node(v, &target);
     }
-    let qualifier = cast_qualifier(&format!("{dt}").to_uppercase());
+    let qualifier = cast_qualifier(&cast_target_spelling(&format!("{dt}")).to_uppercase());
     if from == target && qualifier.is_none() {
         return v;
     }
@@ -1259,18 +1278,23 @@ pub fn lower_cast(v: Value, dt: &DataType) -> Value {
 /// type that does not say what the cast computes:
 ///
 /// * a qualified one. A typmod is a computation the IR type does not carry: `varchar(2)` truncates
-///   and `numeric(10,2)` rounds, yet both map to the type an unqualified target maps to;
+///   and `numeric(10,2)` rounds, yet both map to the type an unqualified target maps to. A bare
+///   `char` is one: the grammar reads it as `character(1)`, which truncates to one character;
 /// * an opaque one. VARBINARY carries every array type and the binary ones, so `ys::int[]` over a
-///   `text[]` would read as `ys`, while it parses each element.
+///   `text[]` would read as `ys`, while it parses each element;
+/// * one of the [`UNFAITHFUL`] types. Each carries its arrays under its own name
+///   ([`unfaithful_type`]), so `s::bpchar[]`, which parses `s` as an array, would be the cast
+///   `s::bpchar` is, which keeps the string (#327).
 ///
-/// The spelling is the target's as Postgres reads it ([`cast_target_spelling`]). [`cast_name`] is
+/// The spelling is the target's as Postgres reads it ([`cast_target_spelling`]), and it is that
+/// spelling that says whether the target is qualified. [`cast_name`] is
 /// not one-to-one over a quote, so `cs::"bit"[]`, which leaves each element as it is, would be the
 /// `q_cast_bit_array` that `cs::bit[]` is, which truncates each to one bit. A spelling that keeps a
 /// quote is written out in full instead, as a column's declared type is ([`opaque_cast_name`]).
 fn named_cast(dt: &DataType, target: &str) -> Option<String> {
-    let spelled = format!("{dt}");
-    (spelled.contains('(') || is_opaque(target)).then(|| {
-        let spelled = cast_target_spelling(&spelled);
+    let spelled = cast_target_spelling(&format!("{dt}"));
+    let unfaithful = UNFAITHFUL.iter().any(|(t, _)| *t == target);
+    (spelled.contains('(') || is_opaque(target) || unfaithful).then(|| {
         if spelled.contains('"') {
             escaped_cast_name(&Value::String(spelled))
         } else {
@@ -1926,11 +1950,25 @@ mod tests {
             ("\"bit\"", "\"bit\""),
             ("\"bit\"[]", "\"bit\"[]"),
             ("pg_catalog.bit", "pg_catalog.bit"),
+            // An unquoted `char`, `character` or `nchar` with no length is `character(1)`. The
+            // type with no length is `bpchar`.
+            ("CHAR", "char(1)"),
+            ("character", "char(1)"),
+            ("NCHAR", "char(1)"),
+            ("CHAR[]", "char(1)[]"),
+            ("CHARACTER ARRAY", "char(1) array"),
+            ("CHAR(3)", "char(3)"),
+            ("CHARACTER(3)", "character(3)"),
+            ("BPCHAR", "bpchar"),
+            ("CHARACTER VARYING", "character varying"),
+            ("CHAR VARYING", "char varying"),
             // `"char"` is a type of its own, and so is whatever a pair creates under a word the
             // grammar reads as a class.
             ("\"char\"", "\"char\""),
+            ("\"char\"[]", "\"char\"[]"),
             ("\"int\"", "\"int\""),
             ("\"character\"", "\"character\""),
+            ("\"nchar\"", "\"nchar\""),
             // A quoted name is the unquoted one where it is spelled as Postgres folds it.
             ("\"Mood\"", "\"Mood\""),
             ("\"mood\"", "mood"),
@@ -1963,6 +2001,34 @@ mod tests {
         assert_ne!(name("\"Mood\"[]"), name("mood[]"));
         assert_eq!(name("\"mood\"[]"), name("mood[]"));
         assert_eq!(name("\"uuid\"[]"), "q_cast_uuid_array");
+    }
+
+    /// Issue #327. A bare `char` is `character(1)`, which keeps one character, and `bpchar` is the
+    /// type with no length, which keeps them all. Both are BPCHAR to the IR, so a `CAST` to the IR
+    /// type made the two one cast, and the identity over a `char(n)` column.
+    #[test]
+    fn a_cast_to_a_bare_char_is_the_cast_to_char_1() {
+        use sqlparser::parser::Parser;
+        let dt = |ty: &str| Parser::new(&crate::DIALECT).try_with_sql(ty).unwrap().parse_data_type().unwrap();
+        let op = |v: Value, ty: &str| lower_cast(v, &dt(ty))["operator"].as_str().unwrap().to_string();
+        for from in ["VARCHAR", "BPCHAR", "INTEGER"] {
+            for bare in ["char", "CHAR", "character", "nchar", "char(1)"] {
+                assert_eq!(op(col(0, from), bare), "q_cast_char_1", "{from} to {bare}");
+            }
+            assert_eq!(op(col(0, from), "bpchar"), "q_cast_bpchar", "{from} to bpchar");
+            assert_eq!(op(col(0, from), "char[]"), "q_cast_char_1_array");
+            assert_eq!(op(col(0, from), "char(1)[]"), "q_cast_char_1_array");
+            // An array of one of these types has the type's own name in the IR, and is another cast.
+            assert_eq!(op(col(0, from), "bpchar[]"), "q_cast_bpchar_array");
+            assert_eq!(op(col(0, from), "citext"), "q_cast_citext");
+            assert_eq!(op(col(0, from), "citext[]"), "q_cast_citext_array");
+            assert_eq!(op(col(0, from), "box[]"), "q_cast_box_array");
+        }
+        // Over a date the conversion carries the length, as it does one that is written.
+        assert_eq!(op(col(0, "DATE"), "char"), "q_conv_date_bpchar_p1");
+        assert_eq!(op(col(0, "DATE"), "char(1)"), "q_conv_date_bpchar_p1");
+        assert_eq!(op(col(0, "DATE"), "bpchar"), "q_conv_date_bpchar");
+        assert_eq!(op(col(0, "TIMESTAMP"), "nchar"), "q_conv_timestamp_bpchar_p1");
     }
 
     #[test]

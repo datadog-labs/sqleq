@@ -259,11 +259,13 @@ fn type_name(elem: &str) -> String {
 ///
 /// An unquoted `bit` with no length is `bit(1)` to Postgres's grammar, and truncates like one. The
 /// quoted `"bit"` is the type with no length, and computes nothing
-/// ([`crate::types::cast_target_spelling`] writes the first as `bit(1)`).
+/// ([`crate::types::cast_target_spelling`] writes the first as `bit(1)`). An unquoted `char`,
+/// `character` or `nchar` with no length is `character(1)` in the same way
+/// ([`crate::types::bare_char`]), so `$1::char` keeps one character of the parameter.
 fn has_typmod(txt: &str) -> bool {
     let folded = crate::types::fold_type_name(txt);
     let (elem, _) = array_element(&folded);
-    map_type_name(elem).1 || elem == "bit"
+    map_type_name(elem).1 || elem == "bit" || crate::types::bare_char(elem)
 }
 
 /// What one use of a parameter says of its type.
@@ -1957,10 +1959,16 @@ mod tests {
             "time(0) with time zone", "geometry(Point,4326)", "varchar(3) ARRAY", "interval day",
             // An unquoted `bit` is `bit(1)`, alone or as an array's element.
             "bit", "BIT", "bit[]", "bit ARRAY",
+            // And an unquoted `char`, `character` or `nchar` is `character(1)` (#327).
+            "char", "CHAR", "CHARACTER", "nchar", "char[]", "character ARRAY",
         ] {
             assert!(has_typmod(typmod), "{typmod}");
         }
-        for plain in ["varchar[]", "uuid", "bigint[]", "varbit", "timetz", "\"bit\"", "int ARRAY", "bit varying", "interval"] {
+        for plain in [
+            "varchar[]", "uuid", "bigint[]", "varbit", "timetz", "\"bit\"", "int ARRAY", "bit varying", "interval",
+            // `bpchar` is the character type with no length, `"char"` a one-byte type of its own.
+            "bpchar", "\"char\"", "char varying", "character varying",
+        ] {
             assert!(!has_typmod(plain), "{plain}");
         }
     }

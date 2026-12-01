@@ -31,6 +31,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`a::char` is no longer one plan with `a::bpchar`** (#327). PostgreSQL reads a bare `char`,
+  `character` or `nchar` as `character(1)`, which keeps the first character, and `bpchar` is the
+  type with no length, which keeps the string. Both are one type to the IR, and the two casts
+  were one `CAST` to it. A bare `char` is now the cast `char(1)` is, over a date or a timestamp
+  too, and a cast to `char(n)`, `citext`, `box`, `circle`, `lseg` or `line`, or to an array of
+  one, is named after its target: `a::bpchar[]` was one plan with `a::bpchar`.
 - **`ROW(a, b) IS NOT NULL` is no longer proved the negation of `ROW(a, b) IS NULL`** (#323). A
   row is NULL where every field is and NOT NULL where none is, so a row with one NULL field is
   neither, and the provers read both tests as a scalar's. `ROW(a, b)` is now the row `(a, b)` is:

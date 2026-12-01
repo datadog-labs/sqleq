@@ -102,14 +102,16 @@ pub fn type_key(dt: &DataType) -> TypeKey {
         other => other,
     }
     .to_string();
-    // `char`/`character` without a length is `char(1)`, and a bare `float` is `float8` only by
-    // default precision: treat both as modified rather than guess.
+    // `char`/`character` without a length is `char(1)`, and so is `nchar`, which the parser reads
+    // as a name like any other; a bare `float` is `float8` only by default precision. Treat each
+    // as modified rather than guess.
     //
     // An unquoted `bit` without a length is `bit(1)` as well, and a cast to it truncates:
     // `unnest($2::bit[])` stores one bit of each element where `VALUES ($1, $2)` raises on a longer
     // one. The quoted `"bit"` is the type with no length, and `base` still has its quotes.
     let modded = modded
         || base.eq_ignore_ascii_case("bit")
+        || base.eq_ignore_ascii_case("nchar")
         || matches!(name.as_str(), "char" | "character" | "bpchar" | "float");
     TypeKey { name, modded, array }
 }
@@ -916,6 +918,8 @@ mod tests {
         assert!(key("varchar(10)").modded);
         assert!(key("numeric(10,2)").modded);
         assert!(key("char").modded, "bare char is char(1)");
+        assert!(key("nchar").modded && key("NCHAR[]").modded, "bare nchar is char(1) too");
+        assert!(!key("\"nchar\"").modded, "the quoted nchar is a type of the schema's");
         assert!(key("bit").modded && key("BIT[]").modded, "bare bit is bit(1)");
         assert!(key("bit(4)").modded);
         assert!(!key("\"bit\"").modded && !key("varbit").modded, "the quoted bit has no length");
