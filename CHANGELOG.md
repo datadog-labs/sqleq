@@ -31,6 +31,22 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A statement that a `ROLLBACK` undid is not read** (#349). The DDL's transaction statements
+  were not followed, so `BEGIN; ALTER TABLE p ADD PRIMARY KEY (id); ROLLBACK;` gave `p` a key,
+  and `SELECT DISTINCT id FROM p` was proved to be `SELECT id FROM p`. They are followed now, as
+  PostgreSQL runs them: `START TRANSACTION`, `ABORT`, savepoints with `ROLLBACK TO` and `RELEASE`,
+  `AND CHAIN`. Where a transaction is not followed, as a two-phase one is not, no table of the DDL
+  is read. `sqleq-lean` reads the same statements.
+- **`sqleq-check --bless` no longer overwrites a pin it has just added** (#346). A run that pinned
+  an axis with no `expect` line and re-pinned a later axis whose answer had moved wrote the second
+  where it had stood before the first went in above it. The header was left without the new line
+  and with two lines for the later axis, which every later pinned run refused.
+- **Two key declarations of one `CREATE TABLE` over the same columns are one key** (#345).
+  PostgreSQL makes one constraint and one index of them: `CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)`
+  is a primary key named `u`. The frontend kept two keys, so after `DROP CONSTRAINT u` the table
+  still had one, and `SELECT DISTINCT k FROM p` was proved to be `SELECT k FROM p`. They are now
+  folded as PostgreSQL folds them, with its name for the result. The keys of an `ALTER TABLE` are
+  not folded, as PostgreSQL makes an index for each.
 - **`ALTER TABLE c INHERIT p` leaves `p` no key wherever it is written** (#347). A scan of `p`
   reads `c`'s rows from then on, so `p`'s key says nothing of what it reads. The statement was
   read only where `INHERIT` was its one operation and the reader still read `c`'s columns. With

@@ -620,6 +620,135 @@ pub enum Ddl<'a> {
     Rejected(&'a str),
 }
 
+/// What a statement does to the transaction it runs in, as [`in_effect`] follows it.
+enum Transaction {
+    /// `BEGIN` or `START TRANSACTION`.
+    Begin,
+    /// `COMMIT` or `END`, and whether it says `AND CHAIN`, which opens the next transaction.
+    Commit { chain: bool },
+    /// `ROLLBACK` or `ABORT`, likewise.
+    Rollback { chain: bool },
+    /// `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` of a name, folded as Postgres folds an identifier.
+    Savepoint(String),
+    Release(String),
+    RollbackTo(String),
+    /// A transaction statement that is not followed: a two-phase one, or one the parser rejected
+    /// whose effect its first words do not give.
+    Unfollowed,
+}
+
+/// The transaction statement `d` is, if it is one.
+fn transaction(d: &Ddl) -> Option<Transaction> {
+    use crate::dml::fold_ident;
+    use Transaction as T;
+    match d {
+        Ddl::Parsed(st) => match st {
+            Statement::StartTransaction { .. } => Some(T::Begin),
+            Statement::Commit { chain, .. } => Some(T::Commit { chain: *chain }),
+            Statement::Rollback { chain, savepoint: None } => Some(T::Rollback { chain: *chain }),
+            Statement::Rollback { savepoint: Some(s), .. } => Some(T::RollbackTo(fold_ident(s))),
+            Statement::Savepoint { name } => Some(T::Savepoint(fold_ident(name))),
+            Statement::ReleaseSavepoint { name } => Some(T::Release(fold_ident(name))),
+            _ => None,
+        },
+        // Only its head is read. A `BEGIN` with a mode the parser does not know still opens a
+        // transaction; whether any other one ends it, and how, is not read off two words.
+        Ddl::Rejected(sql) => {
+            let [first, second] = crate::rejected_ddl::head(sql);
+            match (first.as_deref(), second.as_deref()) {
+                (Some("PREPARE"), Some("TRANSACTION")) => Some(T::Unfollowed),
+                (Some("BEGIN"), _) | (Some("START"), Some("TRANSACTION")) => Some(T::Begin),
+                (Some("COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE"), _) => Some(T::Unfollowed),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The statements of a DDL that are in effect when it ends, by position: all but the ones a
+/// `ROLLBACK` undid, and but the transaction statements themselves. The catalog reads these and no
+/// others, so that a constraint added in a transaction that was rolled back is not one the table
+/// has (`BEGIN; ALTER TABLE t ADD PRIMARY KEY (id); ROLLBACK;`).
+///
+/// A transaction is followed as Postgres runs it, each statement its own where none is open:
+/// `BEGIN` or `START TRANSACTION` opens one, `SAVEPOINT s` marks a point in it, `ROLLBACK TO s`
+/// undoes what follows the last point of that name and keeps the point, `RELEASE s` forgets it and
+/// the ones after it, `ROLLBACK` or `ABORT` undoes the transaction, and `COMMIT` or `END` keeps it.
+/// `AND CHAIN` opens the next. Outside a transaction, a `ROLLBACK` undoes nothing and a `SAVEPOINT`
+/// marks nothing, and a transaction the DDL leaves open is in effect for the session that ran it.
+///
+/// The `bool` says the DDL is not followed, and then no relation of it may be read: on a
+/// transaction statement that is not followed ([`Transaction::Unfollowed`]), on a `ROLLBACK TO`
+/// or a `RELEASE` of a savepoint the transaction does not have (which Postgres answers by
+/// aborting it), and where what a `ROLLBACK` undoes holds a query or a data-modifying statement.
+/// In a pair file that statement may be one of the pair, which then ran before the `ROLLBACK`,
+/// against what it undid.
+pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
+    // The open transaction's points: its `BEGIN` first, then its savepoints, each with how many
+    // statements were in effect when it was made.
+    let mut points: Vec<(Option<String>, usize)> = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
+    let mut unfollowed = false;
+    let reads_or_writes = |i: &usize| {
+        matches!(
+            ddl[*i],
+            Ddl::Parsed(
+                Statement::Query(_)
+                    | Statement::Insert(_)
+                    | Statement::Update(_)
+                    | Statement::Delete(_)
+                    | Statement::Merge(_)
+            )
+        )
+    };
+    for (i, d) in ddl.iter().enumerate() {
+        let Some(t) = transaction(d) else {
+            kept.push(i);
+            continue;
+        };
+        let named = |name: &String| points.iter().rposition(|(n, _)| n.as_ref() == Some(name));
+        let undoes = matches!(t, Transaction::Rollback { .. });
+        match t {
+            Transaction::Begin => {
+                if points.is_empty() {
+                    points.push((None, kept.len()));
+                }
+            }
+            Transaction::Savepoint(name) => {
+                if !points.is_empty() {
+                    points.push((Some(name), kept.len()));
+                }
+            }
+            Transaction::Release(name) => match named(&name) {
+                Some(p) => points.truncate(p),
+                None => unfollowed |= !points.is_empty(),
+            },
+            Transaction::RollbackTo(name) => match named(&name) {
+                Some(p) => {
+                    unfollowed |= kept[points[p].1..].iter().any(reads_or_writes);
+                    kept.truncate(points[p].1);
+                    points.truncate(p + 1);
+                }
+                None => unfollowed |= !points.is_empty(),
+            },
+            Transaction::Rollback { chain } | Transaction::Commit { chain } => {
+                if let Some(&(_, began)) = points.first() {
+                    if undoes {
+                        unfollowed |= kept[began..].iter().any(reads_or_writes);
+                        kept.truncate(began);
+                    }
+                    points.clear();
+                    if chain {
+                        points.push((None, kept.len()));
+                    }
+                }
+            }
+            Transaction::Unfollowed => unfollowed = true,
+        }
+    }
+    (kept, unfollowed)
+}
+
 /// Build the catalog from a DDL's statements, for both inputs: the pair file's (through
 /// [`scan_ddl`]) and raw DDL's (through `pgddl::parse_reporting`).
 ///
@@ -641,6 +770,8 @@ pub enum Ddl<'a> {
 ///   included, leaves the table unread. An `ALTER TABLE` whose table does not resolve (a bare name
 ///   two schemas declare) leaves each table of that name unread, unless it only adds facts. Of a
 ///   table that is already unread, a rename is still followed: it keeps its place under its name.
+/// * The key declarations of one `CREATE TABLE` over the same columns are one key, named as
+///   Postgres names the one constraint it makes of them (`fold_declared_keys`).
 /// * `CREATE UNIQUE INDEX` adds a key over plain columns, unless it is partial or `IF NOT EXISTS`.
 /// * `DROP TABLE` drops a table or view, and `DROP INDEX` the key an index of that name gave. An
 ///   index's rename is followed, by `ALTER INDEX` or by an `ALTER TABLE` of the index's name.
@@ -656,8 +787,14 @@ pub enum Ddl<'a> {
 ///   about what it names (`rejected_ddl`).
 ///
 /// The DDL is taken as what the database ran, every statement in it having succeeded. A statement
-/// Postgres would refuse, such as a second `PRIMARY KEY`, is read as if it had taken effect.
+/// Postgres would refuse, such as a second `PRIMARY KEY`, is read as if it had taken effect. A
+/// statement a `ROLLBACK` undid is not read at all (`in_effect`).
 pub fn build(ddl: &[Ddl]) -> Catalog {
+    // Before anything is read, the order-free readers of domains, collations and row types
+    // included: only what no `ROLLBACK` undid.
+    let (kept, unfollowed) = in_effect(ddl);
+    let ddl: Vec<Ddl> = kept.into_iter().map(|i| ddl[i]).collect();
+    let ddl = ddl.as_slice();
     let parsed: Vec<&Statement> = ddl
         .iter()
         .filter_map(|d| match d {
@@ -690,6 +827,10 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
             Ddl::Parsed(st) => b.statement(st),
             Ddl::Rejected(_) => losses.into_iter().for_each(|r| b.rejected(r)),
         }
+    }
+    // A transaction the reader could not follow may have undone any of it.
+    if unfollowed {
+        b.unread_all();
     }
     b.finish()
 }
@@ -749,6 +890,66 @@ struct Key {
     /// A unique index's, rather than a constraint's. An unnamed one's name is the one Postgres
     /// generated, which the reader does not work out, so any `DROP INDEX` may be of it.
     index: bool,
+}
+
+/// The keys one `CREATE TABLE` declares, as Postgres makes them. Declarations that would be the
+/// same index are one constraint there, not two (`transformIndexConstraints`): `CONSTRAINT u UNIQUE
+/// (k), PRIMARY KEY (k)` is a single primary key, named `u`. Read as two keys, a later `DROP
+/// CONSTRAINT u` would leave the table the other one, which Postgres never made.
+///
+/// A primary key is kept in preference to the others, and each other declaration is folded into
+/// the first kept one over the same columns in the same order with the same enforcement
+/// ([`Key::enforced`]). The folded key is a primary key if any of them is. It has the kept
+/// declaration's name if that is a primary key's, else the first name among them. That is
+/// Postgres's rule over what this reader has of a declaration. Postgres also tells two apart by an
+/// `INCLUDE`, by `NULLS NOT DISTINCT` and by `INITIALLY DEFERRED`, so this folds some that it
+/// keeps apart: the reader then has one key where Postgres has two, which only loses the other.
+/// The keys of an `ALTER TABLE` are not folded, with each other or with the table's: Postgres
+/// makes an index for each.
+///
+/// The first `column_level` of `keys` are column constraints and the rest table constraints,
+/// which the parser gives after every column wherever they were written. So where the name would
+/// be the first of several and they are of both kinds, which is first is not known, and the key
+/// is left unnamed. A `DROP CONSTRAINT` of either name then takes every key, as for any name the
+/// reader does not know ([`Building::drop_constraint`]).
+fn fold_declared_keys(keys: Vec<Key>, column_level: usize) -> Vec<Key> {
+    struct Folded {
+        key: Key,
+        /// The key is a primary key that brought its own name: no other is taken.
+        named_primary: bool,
+        /// Whether a column constraint, and a table constraint, among its other declarations is named.
+        named: [bool; 2],
+    }
+    let mut declared: Vec<(Key, bool)> = keys.into_iter().enumerate().map(|(i, k)| (k, i < column_level)).collect();
+    // Stable: the primary keys first, the rest as given.
+    declared.sort_by_key(|(k, _)| !k.primary);
+    let mut folded: Vec<Folded> = Vec::new();
+    for (k, column) in declared {
+        let named = k.name.is_some() && !k.primary;
+        match folded.iter_mut().find(|f| f.key.cols == k.cols && f.key.enforced == k.enforced) {
+            Some(f) => {
+                f.key.primary |= k.primary;
+                if named && !f.named_primary {
+                    f.named[usize::from(column)] = true;
+                    if f.key.name.is_none() {
+                        f.key.name = k.name;
+                    }
+                }
+            }
+            None => folded.push(Folded {
+                named_primary: k.primary && k.name.is_some(),
+                named: [named && !column, named && column],
+                key: k,
+            }),
+        }
+    }
+    folded
+        .into_iter()
+        .map(|f| match f.named {
+            [true, true] if !f.named_primary => Key { name: None, ..f.key },
+            _ => f.key,
+        })
+        .collect()
 }
 
 struct Builder {
@@ -951,9 +1152,12 @@ impl Builder {
                 }
             }
         }
+        // The keys so far are the columns' own; the table constraints' follow.
+        let column_level = b.keys.len();
         for con in &ct.constraints {
             b.add_constraint(con);
         }
+        b.keys = fold_declared_keys(std::mem::take(&mut b.keys), column_level);
         b
     }
 
