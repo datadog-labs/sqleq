@@ -31,6 +31,10 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-check --bless` no longer overwrites a pin it has just added** (#346). A run that pinned
+  an axis with no `expect` line and re-pinned a later axis whose answer had moved wrote the second
+  where it had stood before the first went in above it. The header was left without the new line
+  and with two lines for the later axis, which every later pinned run refused.
 - **`a::char` is no longer one plan with `a::bpchar`** (#327). PostgreSQL reads a bare `char`,
   `character` or `nchar` as `character(1)`, which keeps the first character, and `bpchar` is the
   type with no length, which keeps the string. Both are one type to the IR, and the two casts
