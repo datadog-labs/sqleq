@@ -756,7 +756,8 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 ///   by that name, or by its bare name ([`Catalog::resolve`]).
 /// * A table whose columns are not all in its `CREATE TABLE` (`()`, `AS SELECT`, `LIKE`, `PARTITION
 ///   OF`, `INHERITS`) is not read, and neither is a view: each is [unread][Catalog::unread], and a
-///   query over it is refused rather than lowered over the wrong columns.
+///   query over it is refused rather than lowered over the wrong columns. So is the table a
+///   `SELECT … INTO name` among the statements makes.
 /// * A temporary relation (`TEMP`, or made under `pg_temp`, or a view over one) is found by its
 ///   bare name, as Postgres finds it before any other. Where it meets another relation of that
 ///   name, neither is read, whatever a later statement drops or renames there.
