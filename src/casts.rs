@@ -1701,8 +1701,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("cast over unsupported operand Array"), "{e}");
-        let e = run("SELECT (t.a, t.b)::record FROM t").unwrap_err().to_string();
+        let e = run("SELECT (t.a, t.b)::text FROM t").unwrap_err().to_string();
         assert!(e.contains("cast over unsupported operand Tuple"), "{e}");
+        // A cast to `record` is a cast to a row, refused for what a row is before its operand is
+        // looked at (#323).
+        let e = run("SELECT (t.a, t.b)::record FROM t").unwrap_err().to_string();
+        assert!(e.contains("a row value"), "{e}");
     }
 
     #[test]

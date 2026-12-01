@@ -2402,7 +2402,9 @@ fn the_element_cast_types_the_placeholder() {
 #[test]
 fn a_cast_over_an_array_is_still_refused_where_it_is_not_distributed() {
     refused_inf(&same(r#"SELECT COALESCE("b", ARRAY[]::varchar[]) FROM "t""#), "Array");
-    refused_inf(&same(r#"SELECT ("a", "b")::record FROM "t""#), "Tuple");
+    refused_inf(&same(r#"SELECT ("a", "b")::text FROM "t""#), "Tuple");
+    // A cast to `record` is a cast to a row, and is refused as one before its operand is read (#323).
+    refused_inf(&same(r#"SELECT ("a", "b")::record FROM "t""#), "a row value");
 }
 
 // ---------------------------------------------------------------------------

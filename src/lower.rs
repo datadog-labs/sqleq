@@ -710,6 +710,22 @@ fn reject_call_by_name(full: &str, bare: &str) -> Result<()> {
     if is_set_returning(bare) {
         return Err(unsupported(format!("set-returning function {full} in scalar position")));
     }
+    reject_row_call(full, bare)?;
+    Ok(())
+}
+
+/// SOUNDNESS GUARD (#323): a call named `ROW` that is still a call. `normalize` reads `ROW(a, b)`
+/// as the tuple it is, where the keyword is unquoted and the row has two plain fields or more.
+/// What is left is `ROW(a)`, `ROW()` and `ROW(t.*)`, rows the tree has no node for, and a quoted
+/// `"row"(..)`, a function of the schema's. Lowered by its name each would be a scalar, whose null
+/// tests are not a row's.
+fn reject_row_call(full: &str, bare: &str) -> Result<()> {
+    if bare == "ROW" {
+        return Err(unsupported(format!(
+            "a call of {full} the frontend does not read as a row of two fields or more: a row is \
+             not a scalar, and its IS NULL and IS NOT NULL read each of its fields"
+        )));
+    }
     Ok(())
 }
 
@@ -748,6 +764,24 @@ pub(crate) fn set_returning_call(q: &Query) -> Option<String> {
     });
     match found {
         ControlFlow::Break(name) => Some(name),
+        ControlFlow::Continue(()) => None,
+    }
+}
+
+/// SOUNDNESS GUARD (#323): the target of the first cast in `q` to a row type of the DDL's
+/// (`catalog::RowTypes`), as written, or `None`.
+///
+/// A cast's target is typed by its name ([`crate::types::map_type`]), and a name the frontend does
+/// not know is a type whose values are opaque scalars. A row type's are rows, whose null tests are
+/// not a scalar's: `'(1,)'::pt IS NOT NULL` is false, and so is `'(1,)'::pt IS NULL`. The catalog
+/// knows which names the DDL declares as row types, so the trees are asked against it.
+pub(crate) fn row_typed_cast(cat: &Catalog, q: &Query) -> Option<String> {
+    let found = visit_expressions(q, |e| match e {
+        Expr::Cast { data_type, .. } if cat.row_types.names(data_type) => ControlFlow::Break(data_type.to_string()),
+        _ => ControlFlow::Continue(()),
+    });
+    match found {
+        ControlFlow::Break(target) => Some(target),
         ControlFlow::Continue(()) => None,
     }
 }
@@ -4653,6 +4687,14 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
             let ty = string_function_type("TRIM", &operand[0])?;
             Ok(json!({ "operator": format!("TRIM_{side}"), "operand": operand, "type": ty }))
         }
+        // A row the query writes out, `(a, b)` or `ROW(a, b)`, anywhere but the comparisons above
+        // that read it field by field. Its null tests, a `count` of it and a `COALESCE` over it do
+        // not read it as a scalar is read (#323).
+        Expr::Tuple(fields) => Err(unsupported(format!(
+            "a row of {} fields where the frontend reads one value: it reads a row in `=`, `<>` and \
+             IN against another row, field by field, and nowhere else",
+            fields.len()
+        ))),
         other => Err(unsupported(format!("expr: {other:?}"))),
     }
 }

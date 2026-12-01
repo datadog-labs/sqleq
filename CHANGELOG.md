@@ -37,6 +37,15 @@ the command line, the IR or the library's API.
   were one `CAST` to it. A bare `char` is now the cast `char(1)` is, over a date or a timestamp
   too, and a cast to `char(n)`, `citext`, `box`, `circle`, `lseg` or `line`, or to an array of
   one, is named after its target: `a::bpchar[]` was one plan with `a::bpchar`.
+- **`ROW(a, b) IS NOT NULL` is no longer proved the negation of `ROW(a, b) IS NULL`** (#323). A
+  row is NULL where every field is and NOT NULL where none is, so a row with one NULL field is
+  neither, and the provers read both tests as a scalar's. `ROW(a, b)` is now the row `(a, b)` is:
+  read in `=`, `<>` and `IN` against another row, field by field, and refused everywhere else but
+  as the operand of a cast (`ROW(a, b)::text`), which reads it whole. A
+  column of a row type the DDL declares (a composite type, a table's row type, a domain over one,
+  an array of one) is a row too, where it was a value of a type the frontend does not know: a
+  query that reads one is refused, and so is a cast to such a type and a call of a function that
+  returns a row. A pair over a composite column passed every axis, the fuzz included.
 - **`"coalesce"(a, 0)`, the name in quotes, is no longer read as `COALESCE(a, 0)`** (#328).
   PostgreSQL reads `COALESCE`, `NULLIF`, `GREATEST` and `LEAST` as forms by keyword, so in quotes
   each is a function the schema defines, with whatever meaning it gives it. The pair was one plan.
