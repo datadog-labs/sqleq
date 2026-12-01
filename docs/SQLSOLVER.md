@@ -161,8 +161,8 @@ What it rewrites, in the order the ladder runs it:
     not follow, so it is tried beside the plain form, never instead of it, and nothing proved
     without it is lost.
   * **What the attempt costs.** It runs only where it moved a factor that mentions a var. Its
-    normalization gets a second of its own (`prove::LIFT_BUDGET`), and only the rungs that compare
-    normal forms, not the bag rung's search.
+    normalization gets a second of its own (`prove::LIFT_BUDGET`), past which it starts no further
+    round, and only the rungs that compare normal forms, not the bag rung's search.
   * **Which term it compares.** The second is read between rounds, so how many rounds run depends
     on how fast the machine is. The answer must not depend on it more than that. A round that
     outgrows the size budget is taken not to have started: the rungs compare the term the round
@@ -175,7 +175,10 @@ What it rewrites, in the order the ladder runs it:
   subquery's row of a keyed table that agrees on the key with a row the outer query holds is that
   row (`k IN (SELECT k FROM t WHERE p)` over `t` itself is `p`), and a factor the outer product
   holds is dropped from inside its squashes. Normalization stops after 25 seconds, both attempts
-  together, with the term it has; every intermediate term is equivalent to the input.
+  together, wherever it is. A round is a sequence of steps, each of which maps a term to an
+  equivalent one, and one round can run for minutes on a term well inside the size budget. So the
+  time is read inside a round too: the step it runs out in is abandoned, and the rungs get the
+  term the last finished step gave, which is equivalent to the input.
 * **The set solver** (`SetSolver`), asking Z3 about terms whose every summation is under a squash
   or negation. Its values are one uninterpreted sort, not the fork's integers, reals and strings.
   Each order comparison carries the order its operands are compared in (`uterm::Order`, set by

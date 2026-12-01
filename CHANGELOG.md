@@ -31,6 +31,14 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-solver` answers inside its cap where one normalization round runs for minutes** (#326).
+  Normalization's 25 seconds were read between rounds only, and one round on a term well inside
+  the size budget can run for minutes: `SELECT g, max(a) FROM t WHERE a IN (…) GROUP BY g` against
+  the same under `DISTINCT`, with 64 constants, and a full join under a `DISTINCT`, ended at the
+  driver's cap as `timeout`. The time is now read inside a round. The step it runs out in is
+  abandoned, and the rungs get the term the last finished step gave, which is equivalent to the
+  input as the term a round ends on is. The first pair now answers `no-proof` and the second is
+  proved, each inside the cap.
 - **A proof by `sqleq-solver`'s lifted attempt no longer depends on how fast a round ran** (#360).
   The attempt normalizes with the squash lift for a second, read between rounds, and compares the
   term it has then. A round that began inside the second and outgrew the size budget dropped the

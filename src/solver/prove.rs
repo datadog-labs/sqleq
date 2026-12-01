@@ -29,8 +29,10 @@ use crate::solver::uterm::UTerm;
 pub const MAX_TREE_SIZE: usize = 1_000_000;
 
 /// How long a pair's normalization may run, both attempts together. Past it, normalization stops
-/// between rounds with the term it has -- every intermediate term is equivalent to the input -- and
-/// the rungs compare that, so a pair that would normalize past the driver's cap answers instead.
+/// where it is, inside a round or between two, with the term its last finished step gave -- every
+/// such term is equivalent to the input -- and the rungs compare that, so a pair that would
+/// normalize past the driver's cap answers instead. One round can run for minutes on a term well
+/// inside the size budget, so the time is read inside a round too (`normalize::Clock`).
 /// The proofs found on the benchmark corpus take well under half of it; the pairs that outgrow it
 /// are long chains of outer joins, some under a correlated subquery.
 pub const NORMALIZE_BUDGET: Duration = Duration::from_secs(25);
@@ -39,9 +41,11 @@ pub const NORMALIZE_BUDGET: Duration = Duration::from_secs(25);
 /// [`NORMALIZE_BUDGET`]. The terms the lift proves (a filtered `GROUP BY`, a key filter moved past
 /// an aggregate) normalize in a fraction of it; a term that takes longer is one whose plain
 /// normalization was long already, and doing it again with the lift is all the extra time costs.
+/// Past it no further round is started. A round that has begun runs on, to [`NORMALIZE_BUDGET`]
+/// at the latest: a lifted form that takes one long round to reach is a form that is still found.
 ///
-/// The time is read between rounds, so which round is the last depends on how fast the machine
-/// is. The answer must not: a round that outgrows the size budget is taken not to have started
+/// So which round is the last depends on how fast the machine is. The answer must not: a round
+/// that outgrows the size budget is taken not to have started
 /// (`Normalizer::keeping_the_last_round`), and the rungs compare the term the round before it
 /// left, which is the term they are given when the time is up before that round.
 pub const LIFT_BUDGET: Duration = Duration::from_secs(1);
@@ -146,7 +150,7 @@ fn decide(l: &Query, r: &Query, ics: &Ics, facts: &Facts) -> Verdict {
     let normalize_by = start + NORMALIZE_BUDGET;
     let mut plain = Vec::with_capacity(attempts.len());
     for ics in &attempts {
-        let Some(sides) = normalize_pair(l, r, ics, normalize_by, false) else {
+        let Some(sides) = normalize_pair(l, r, ics, normalize_by, None) else {
             too_large = true;
             plain.push(None);
             continue;
@@ -166,7 +170,7 @@ fn decide(l: &Query, r: &Query, ics: &Ics, facts: &Facts) -> Verdict {
     // is what those rungs see, and the bag rung has already had its time on the forms above.
     let lift_by = normalize_by.min(Instant::now() + LIFT_BUDGET);
     for (ics, plain) in attempts.iter().zip(&plain) {
-        let Some(sides) = normalize_pair(l, r, ics, lift_by, true) else {
+        let Some(sides) = normalize_pair(l, r, ics, normalize_by, Some(lift_by)) else {
             too_large = true;
             continue;
         };
@@ -181,9 +185,11 @@ fn decide(l: &Query, r: &Query, ics: &Ics, facts: &Facts) -> Verdict {
     Verdict::NotProved(if too_large { NotProvedReason::TooLarge } else { NotProvedReason::Exhausted })
 }
 
-/// Both sides normalized with `ics`, and with the squash lift when `lift`, with the widths each
-/// normalizer ended with. `None` when a side outgrows the size budget: in any round without the
-/// lift, and with it in its first, a later round that does being taken not to have started.
+/// Both sides normalized with `ics`, with the widths each normalizer ended with. `None` when a side
+/// outgrows the size budget: in any round without the lift, and with it in its first, a later
+/// round that does being taken not to have started. Normalization is cut at `normalize_by`,
+/// wherever it is. `lift_by` asks for the squash lift, and is when the lifted normalization starts
+/// no further round.
 struct Sides {
     l: (UTerm, std::collections::HashMap<u32, usize>),
     r: (UTerm, std::collections::HashMap<u32, usize>),
@@ -197,10 +203,13 @@ impl Sides {
     }
 }
 
-fn normalize_pair(l: &Query, r: &Query, ics: &Ics, normalize_by: Instant, lift: bool) -> Option<Sides> {
+fn normalize_pair(l: &Query, r: &Query, ics: &Ics, normalize_by: Instant, lift_by: Option<Instant>) -> Option<Sides> {
     let side = |q: &Query| {
         let n = Normalizer::new(q.widths.clone(), MAX_TREE_SIZE).with_ics(ics.clone()).with_deadline(normalize_by);
-        let mut n = if lift { n.with_squash_lift().keeping_the_last_round() } else { n };
+        let mut n = match lift_by {
+            Some(by) => n.with_squash_lift().starting_no_round_after(by).keeping_the_last_round(),
+            None => n,
+        };
         let t = n.normalize(&q.term).ok()?;
         Some((t, n.lifted_open(), n.widths))
     };
