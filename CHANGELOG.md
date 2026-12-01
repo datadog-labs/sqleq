@@ -31,6 +31,11 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **An index renamed with `ALTER TABLE <index> RENAME TO` is renamed** (#348). PostgreSQL takes
+  `ALTER TABLE` on an index's name. The frontend looked the name up among the tables, found none
+  and changed nothing, so the key kept its old name, a `DROP INDEX` of the new one left it, and
+  `SELECT DISTINCT id FROM p` was proved to be `SELECT id FROM p`. The rename is now followed as
+  `ALTER INDEX … RENAME TO` is.
 - **A statement that a `ROLLBACK` undid is not read** (#349). The DDL's transaction statements
   were not followed, so `BEGIN; ALTER TABLE p ADD PRIMARY KEY (id); ROLLBACK;` gave `p` a key,
   and `SELECT DISTINCT id FROM p` was proved to be `SELECT id FROM p`. They are followed now, as
