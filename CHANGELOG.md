@@ -31,6 +31,19 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **Two key declarations of one `CREATE TABLE` over the same columns are one key** (#345).
+  PostgreSQL makes one constraint and one index of them: `CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)`
+  is a primary key named `u`. The frontend kept two keys, so after `DROP CONSTRAINT u` the table
+  still had one, and `SELECT DISTINCT k FROM p` was proved to be `SELECT k FROM p`. They are now
+  folded as PostgreSQL folds them, with its name for the result. The keys of an `ALTER TABLE` are
+  not folded, as PostgreSQL makes an index for each.
+- **`ALTER TABLE c INHERIT p` leaves `p` no key wherever it is written** (#347). A scan of `p`
+  reads `c`'s rows from then on, so `p`'s key says nothing of what it reads. The statement was
+  read only where `INHERIT` was its one operation and the reader still read `c`'s columns. With
+  a second operation (`INHERIT p, ALTER COLUMN …`), on a `c` made with `LIKE` or altered before,
+  and on a foreign table, `p` kept its key, and `SELECT DISTINCT id FROM p` was proved to be
+  `SELECT id FROM p`. A table the reader has stopped reading is also still renamed by `RENAME TO`:
+  left under its old name, it gave the new one to another schema's table of that name.
 - **`a::char` is no longer one plan with `a::bpchar`** (#327). PostgreSQL reads a bare `char`,
   `character` or `nchar` as `character(1)`, which keeps the first character, and `bpchar` is the
   type with no length, which keeps the string. Both are one type to the IR, and the two casts
