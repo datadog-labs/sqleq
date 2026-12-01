@@ -31,6 +31,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`SELECT … INTO p` among raw DDL's statements makes a table** (#352). PostgreSQL creates `p`
+  from the query's columns, as `CREATE TABLE p AS` does. The frontend did not read the statement,
+  so with a keyed `s.p` declared a bare `p` was read as `s.p`, and `SELECT DISTINCT id FROM p`
+  was proved to be `SELECT id FROM p` over a table with no key. The statement now makes a
+  relation whose columns are not read, temporary where it says `INTO TEMP`, and a pair over it
+  is refused. A pair file was not exposed: there the statement is a third query.
 - **A search path the DDL sets is no longer ignored** (#351). With `p` and `s.p` declared, `SET
   search_path = s, public` makes a bare `p` the table `s.p` to PostgreSQL. The frontend did not
   read the statement and took the bare name for the table declared bare, with its key, and it

@@ -104,6 +104,8 @@ pub fn read(sql: &str) -> Vec<Rejection> {
         r.create()
     } else if r.sets_search_path() {
         Some(vec![Rejection::SearchPath])
+    } else if let Some(made) = r.select_into() {
+        Some(vec![made])
     } else {
         Some(Vec::new())
     };
@@ -352,6 +354,43 @@ impl Reader<'_> {
         Some(vec![if select { Rejection::Altered(table) } else { Rejection::Trigger(table) }])
     }
 
+    /// `SELECT … INTO name`, which makes a table of the query's columns as `CREATE TABLE name AS`
+    /// does: a relation whose columns are not known, temporary where it says so. Only the `INTO`
+    /// of the statement's own `SELECT`, outside every parenthesis, and not the one of an `INSERT`
+    /// or a `MERGE` a `WITH` leads to. A name that is not readable is any table's.
+    fn select_into(&mut self) -> Option<Rejection> {
+        if !(self.at("SELECT") || self.at("WITH")) {
+            return None;
+        }
+        let mut depth = 0i32;
+        while self.i < self.toks.len() {
+            match &self.toks[self.i] {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ if depth == 0 && self.at("INTO") => {
+                    let writes = self.i.checked_sub(1).map(|j| &self.toks[j]);
+                    if is_word(writes, "INSERT") || is_word(writes, "MERGE") {
+                        return None;
+                    }
+                    self.i += 1;
+                    let mut temporary = false;
+                    while ["TEMPORARY", "TEMP", "UNLOGGED", "TABLE"].iter().any(|k| self.at(k)) {
+                        temporary |= self.at("TEMP") || self.at("TEMPORARY");
+                        self.i += 1;
+                    }
+                    return Some(match self.name() {
+                        Some(name) if temporary => Rejection::CreatedTemp(name),
+                        Some(name) => Rejection::Created(name),
+                        None => Rejection::AnyTable,
+                    });
+                }
+                _ => {}
+            }
+            self.i += 1;
+        }
+        None
+    }
+
     /// Whether the statement changes the order a bare name is looked up in: `SET [SESSION | LOCAL]
     /// search_path` or `SCHEMA`; `SET ROLE` and `SET SESSION AUTHORIZATION`, since the path starts
     /// with the schema named after the user; `ALTER ROLE`, `USER`, `DATABASE` or `SYSTEM … SET
@@ -512,6 +551,14 @@ mod tests {
         assert_eq!(read("CREATE TEMP TABLE c (LIKE o INCLUDING ALL)"), [Rejection::CreatedTemp(name("c"))]);
         assert_eq!(read("CREATE OR REPLACE TEMPORARY VIEW v AS SELECT 1 !!"), [Rejection::CreatedTemp(name("v"))]);
         assert_eq!(read("CREATE UNLOGGED TABLE c (LIKE o INCLUDING ALL)"), [Rejection::Created(name("c"))]);
+        // `SELECT … INTO` makes a table too.
+        assert_eq!(read("SELECT 1 AS id INTO p"), [Rejection::Created(name("p"))]);
+        assert_eq!(read("SELECT a, b INTO TEMP TABLE s.p FROM t WHERE a > 0"), [Rejection::CreatedTemp(name("s.p"))]);
+        assert_eq!(read("WITH x AS (SELECT 1 AS id) SELECT id INTO UNLOGGED p FROM x"), [Rejection::Created(name("p"))]);
+        // Not one inside parentheses, nor the `INTO` of a statement that writes rows.
+        assert_eq!(read("SELECT (SELECT 1 INTO p)"), []);
+        assert_eq!(read("WITH x AS (SELECT 1 AS id) INSERT INTO p SELECT id FROM x"), []);
+        assert_eq!(read("SELECT 1"), []);
         assert_eq!(read("CREATE SEQUENCE s AS integer START WITH 1 INCREMENT BY 1"), []);
         assert_eq!(read("ALTER SEQUENCE s OWNED BY t.id"), []);
     }
