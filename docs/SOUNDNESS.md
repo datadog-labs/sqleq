@@ -154,7 +154,10 @@ is the unsound direction, so what the reader cannot follow loses facts rather th
 - A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other
   table's rows, which neither binds. The inheriting table, whose columns are partly its parent's,
   is unread, and a key added to a partitioned table alone (`ALTER TABLE ONLY`), which its partitions
-  need not have, is not read.
+  need not have, is not read. `ALTER TABLE … INHERIT` is read wherever it is written: beside the
+  statement's other operations, on a foreign table, and on a table that is already unread. Such a
+  table is also still renamed by a `RENAME TO`, so that its new name is not read as another
+  schema's table.
 - In raw DDL, which is parsed a statement at a time, a statement the parser rejects is read off its
   first words, as a loss of what it names (`rejected_ddl`). An `ALTER TABLE` that may change
   columns leaves the table unread, pg_dump's `ALTER COLUMN … ADD GENERATED … (SEQUENCE NAME …)`
