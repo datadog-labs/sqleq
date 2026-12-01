@@ -31,6 +31,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A statement that a `ROLLBACK` undid is not read** (#349). The DDL's transaction statements
+  were not followed, so `BEGIN; ALTER TABLE p ADD PRIMARY KEY (id); ROLLBACK;` gave `p` a key,
+  and `SELECT DISTINCT id FROM p` was proved to be `SELECT id FROM p`. They are followed now, as
+  PostgreSQL runs them: `START TRANSACTION`, `ABORT`, savepoints with `ROLLBACK TO` and `RELEASE`,
+  `AND CHAIN`. Where a transaction is not followed, as a two-phase one is not, no table of the DDL
+  is read. `sqleq-lean` reads the same statements.
 - **`sqleq-check --bless` no longer overwrites a pin it has just added** (#346). A run that pinned
   an axis with no `expect` line and re-pinned a later axis whose answer had moved wrote the second
   where it had stood before the first went in above it. The header was left without the new line
