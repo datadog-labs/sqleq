@@ -647,7 +647,7 @@ fn column_type(ty: &DataType) -> Result<(&'static str, String)> {
             ("VARCHAR", format!("({length})"))
         }
         DataType::Text => {
-            declare(Declared { chars: TEXT_CHARS, longest: TEXT_CHARS, ..Declared::NONE });
+            declare(Declared { chars: TEXT_CHARS, longest: TEXT_BYTES, ..Declared::NONE });
             ("TEXT", String::new())
         }
         DataType::Date => ("DATE", String::new()),
@@ -716,9 +716,12 @@ fn name(id: &mut Ident, as_string: bool) -> Result<()> {
     Ok(())
 }
 
-/// The characters a `TEXT` column holds whatever they are: 65,535 bytes, of characters of up to
+/// The bytes a `TEXT` column holds, and so the characters of its longest string, of one byte each.
+const TEXT_BYTES: u32 = 65_535;
+
+/// The characters a `TEXT` column holds whatever they are: [`TEXT_BYTES`], of characters of up to
 /// four.
-const TEXT_CHARS: u32 = 16_383;
+const TEXT_CHARS: u32 = TEXT_BYTES / 4;
 
 /// The longest name MySQL takes for a table or a column. An alias of a column may be longer there,
 /// and is not read past this either.

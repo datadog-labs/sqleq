@@ -1117,8 +1117,9 @@ where the two dialects give the text one meaning. That is decided by two lists o
    `DATETIME(n)`, and unknown for a column where the pair declares two. One is whether a date
    may come from a `DATE` or `DATETIME` column, and from one declared `NOT NULL`. The last is how
    many characters a string may have, and how many where MySQL may compute it before it reads a
-   row: the length of a string the query spells, the longest `VARCHAR` of the pair for what a
-   subquery returns, nothing for a column of a table. The plan names a column by its position and
+   row: the length of a string the query spells, the longest string column of the pair for what a
+   subquery returns (65,535 characters where one is a `TEXT`, which holds that many bytes), nothing
+   for a column of a table. The plan names a column by its position and
    the walk does not follow positions, so it takes every decimal in reach of an expression to be
    the widest one there, every date to be of such a column if one is in reach, and every string
    to be the longest there. That refuses more than it must, and never less.
@@ -1161,7 +1162,8 @@ where the two dialects give the text one meaning. That is decided by two lists o
    length as it does a literal. The plan has a subquery in the first and two columns in the
    second. So the walk follows, for every string, the characters it may have where MySQL may
    compute it once, through the columns of the queries above it, and compares such a string with
-   a column only where no `VARCHAR` of the pair is shorter. Every subquery counts as run once,
+   a column only where no `VARCHAR` of the pair is shorter (a `TEXT` counts as one of the 16,383
+   characters it holds whatever they are). Every subquery counts as run once,
    and a `CASE` or a `COALESCE` as the longest of its results. Numbers and dates need no such
    rule: a `DECIMAL` or an integer past the key's type is compared as the number it is on these
    paths, and two decimals or two dates and times of different digits are refused above.

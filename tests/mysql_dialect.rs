@@ -839,6 +839,15 @@ fn a_string_computed_once_is_compared_with_a_column_no_shorter() {
     ] {
         mysql_over(two, a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
     }
+    // A `TEXT` holds 65,535 bytes: 16,383 characters whatever they are, and four times as many of
+    // one byte each. So a string off a `TEXT` may be longer than a `TEXT` is known to hold.
+    let text = "CREATE TABLE k (id INT PRIMARY KEY, g INT NOT NULL, s TEXT);
+                CREATE TABLE e (id INT PRIMARY KEY, w TEXT);";
+    let a = "SELECT g FROM k WHERE s = (SELECT w FROM e WHERE id = 3)";
+    let (kind, why) = refusal_of(mysql_over(text, a, whole), a);
+    assert_eq!(kind, "unsupported", "{a}: {why}");
+    assert!(why.contains(once), "{a}\n  refused for: {why}");
+    mysql_over(text, "SELECT k.g FROM k JOIN e ON k.s = e.w", whole).unwrap();
 }
 
 /// A `DATETIME(n)` keeps `n` digits of a second, and MySQL rounds a value with more to the digits
