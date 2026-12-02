@@ -9,6 +9,16 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`sqleq-fuzz --engine mysql`** runs a pair of `SELECT` statements on a MySQL 8.4 server and
+  reads them as MySQL does: `1 / 2` is `0.5000`, `a || b` is `a OR b`, a `NULL` sorts first, and
+  `'1.0' = 1` holds. Its verdict is a claim about MySQL 8.4 under its default `sql_mode` and the
+  binary collation `utf8mb4_0900_bin`, so strings compare by identity, and its output says
+  `engine: mysql 8.4.N`. It is the `mysql` cargo feature, off by default, and runs on a server
+  that is already up, named by `SQLEQ_MYSQL_URL`; it creates a database per pair there and drops
+  it. It runs only what parses as a `SELECT` over the pair's own tables, each one through
+  `PREPARE`, and no mutation, parameter, view or routine: those pairs are `NOT-COMPARABLE`.
+  `sqleq-check` does not run it yet, and the frontend still reads Postgres only. See
+  [docs/fuzz.md](docs/fuzz.md#the-mysql-engine).
 - **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
   unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but

@@ -24,7 +24,8 @@ For a query pair `(A, B)` under a schema, it repeatedly:
 3. sets the clock (`now()`, `current_*`) to one instant per trial and skips truly nondeterministic
    functions;
 4. runs both statements on **PostgreSQL 17**, in a private cluster it starts for the run (see
-   [Engines](#engines)) — or, with `--engine duckdb`, on DuckDB, as DuckDB evaluates them;
+   [Engines](#engines)) — or, with `--engine duckdb`, on DuckDB, as DuckDB evaluates them, or,
+   with `--engine mysql`, on a MySQL 8.4 server, as MySQL does ([The MySQL engine](#the-mysql-engine));
 5. compares the outputs as **sorted multisets** (bag semantics — an `ORDER BY`-only difference never
    counts). `SELECT` compares the result set; `UPDATE`/`DELETE`/`INSERT` compares final table state,
    and the returned rows as well when both sides carry `RETURNING`. A pair with no one observable
@@ -47,7 +48,10 @@ floats, and has no name for many Postgres functions). It also builds its tables 
 of the DDL, which enforces `NOT NULL`, primary keys and unique constraints but not `CHECK` or
 `FOREIGN KEY` constraints, and has no table inheritance: a pair over a table that `INHERITS`
 another, or that another inherits from, is `NOT-COMPARABLE` there. Its output always says
-`engine: duckdb`, and `sqleq-check` runs the Postgres engine only.
+`engine: duckdb`, and `sqleq-check` runs the Postgres engine only. `--engine mysql` runs them on a
+MySQL server, as MySQL reads them; it has a section of its own, [The MySQL engine](#the-mysql-engine).
+An engine that is not in the build, or that has no server to run on, is an error: no engine stands
+in for another.
 The Postgres engine starts a private PostgreSQL 17 cluster for the run — from `$SQLEQ_PG_BIN`, else
 the PostgreSQL the build fetched (a digest-pinned prebuilt PostgreSQL 17 for Linux and macOS on
 x86_64 and arm64, unless `SQLEQ_PG_DOWNLOAD=0`) if it runs there, else the `postgres` on `PATH`; any
@@ -103,6 +107,83 @@ How the Postgres engine differs from the DuckDB one:
   generated row that is not at an infinity or for none, so a side that drops one is seen; against the middle one, `<` and
   `<=` differ. A counterexample names its clock. Each sequence is reset before each side that can
   write.
+
+### The MySQL engine
+
+`--engine mysql` runs a pair of `SELECT` statements on MySQL and reads them as MySQL does. Its
+verdict is a claim about **MySQL 8.4, under its default `sql_mode` and the binary collation
+`utf8mb4_0900_bin`**, and about nothing else. The same text can be equivalent to one database and
+not to the other: to MySQL `1 / 2` is `0.5000` where Postgres has `0`, `a || b` is `a OR b`, a
+`NULL` sorts first, a condition is the number `1` or `0`, and a string compared with a number is
+compared as a number, so `'1.0' = 1`. `tests/fuzz/mysql_engine.rs` runs such pairs on both engines.
+It is the `mysql` feature, off by default, and `sqleq-check` does not run it.
+
+- **The server is one that is already up**, named by `SQLEQ_MYSQL_URL`
+  (`mysql://user:password@host:port`). MySQL has no small build to fetch and takes seconds to
+  start, so the engine does not start one. It must be a MySQL 8.4, since the semantics move
+  between series, with `lower_case_table_names = 0`, so a table's name is its name to the letter;
+  any other server is refused. The account creates and drops databases named `sqleq_fz_…`. The
+  engine never repeats the URL, which holds a password. For one on this machine:
+  `docker run -d -e MYSQL_ROOT_PASSWORD=… -p 127.0.0.1:3306:3306 mysql:8.4`.
+- **The session is pinned.** Every setting a statement's meaning rests on is set to its 8.4
+  default on each connection, whatever the server was started with: the `sql_mode` written out
+  in full (`ONLY_FULL_GROUP_BY` and the strict mode are on, `PIPES_AS_CONCAT` and `ANSI_QUOTES`
+  are off), `utf8mb4` and `utf8mb4_0900_bin` for the connection, the time zone at UTC,
+  `div_precision_increment`, `group_concat_max_len`, `default_week_format` and the rest
+  (`PINNED` in `src/fuzz/my.rs`). A `SELECT` is given ten seconds; one that runs longer is the
+  pair's `ERROR`.
+- **Strings are compared by identity.** Under `utf8mb4_0900_bin`, which does not pad, `'a'`,
+  `'A'` and `'a '` are three values, as they are to Postgres. Under MySQL's own default collation
+  (`utf8mb4_0900_ai_ci`) they are fewer, and a `DISTINCT` or a `GROUP BY` then returns whichever
+  spelling it met first, which nothing determines. So each pair's database is created with the
+  binary collation; a column that ends up with another one (a `COLLATE`, or a `CHARSET` without
+  one, in its DDL) makes the pair `NOT-COMPARABLE`, and so does a statement that names a
+  collation or a character set (`COLLATE`, `CONVERT(… USING …)`, `_latin1'…'`, `N'…'`). A pair
+  equivalent here can still differ under a case-insensitive collation, and the reverse.
+- **Only a `SELECT` over the pair's own tables is run.** The server is someone's, and the
+  account may be its root. Each DDL statement must parse as a `CREATE TABLE`, `CREATE INDEX`,
+  `ALTER TABLE` or `DROP TABLE` that names no other database, no variable, no file's place on
+  the server and no other table to copy; each side must parse as one `SELECT` over tables and
+  functions named without a database, with no `INTO`, no locking clause, no `?`, no `@variable`,
+  no `/*! … */` and no optimizer hint. Anything else is `NOT-COMPARABLE` and nothing of it is
+  sent. What is sent goes through `PREPARE`, which takes one statement, so that a side is one
+  statement is MySQL's own reading too. So there are no mutations, no parameters, and no views,
+  routines or triggers on this engine.
+- **One database per pair.** MySQL commits at each DDL statement, so the schema cannot be rolled
+  back; the pair gets a database of its own, dropped when the pair is done. One a killed run
+  left behind is dropped by the next run: a session holds a named lock while it lives, and a
+  database whose lock is free has no owner.
+- **The DDL runs as written, and the rows are MySQL's to accept.** The tables are read back from
+  `information_schema`, rows are drawn for every one of them, the tables a foreign key
+  references first, and a row MySQL rejects (a key, a `CHECK`, a foreign key, a value the strict
+  mode will not store) is left out. An `ENUM` column is drawn from its labels. Each trial is a
+  transaction rolled back, so a table that is not InnoDB is `NOT-COMPARABLE`. A `caveat` line
+  says when no generated row of a table was accepted.
+- **The values.** The small domains of the other engines, then, in another `--trials / 4` trials
+  each, the literals the pair compares a column with (a number's text too, for a string column)
+  and the values MySQL treats as no ordinary one: a negative number and a fraction, the empty
+  string, an upper-case letter and a trailing space, the strings `'1'`, `'01'` and `'1.0'`, the
+  last date and timestamp a type holds, a negative `TIME`.
+- **The clock is an input**, as on Postgres: `SET timestamp` holds `NOW()`, `CURDATE()`,
+  `UNIX_TIMESTAMP()` and every other reading of the statement's start to one of three instants in
+  turn (1970, 2020-01-02 12:00:00 among the generated values, 2037). `SYSDATE()` reads the real
+  clock whatever is set, so it is `NONDET-SKIP` with `RAND()` and `UUID()`.
+- **Rows are compared under MySQL's own equality.** Bags whose text is the same are the same.
+  Two of one size whose text differs are compared by MySQL: `(A) EXCEPT ALL (B)` and the
+  reverse, on the instance as loaded, so `2.0` and `2.00` are one value and nothing takes a
+  round trip through text. The columns compare at the type MySQL's set operations give them,
+  which for a number against a string is a string: `1` and `'1.0'` are two values there.
+- **A choice among tied rows is no difference**, by the rules [below](#soundness-rules-a-false-positive-is-a-bug),
+  with two of MySQL's own. An equality between a string and a number fixes neither (`s = 1`
+  holds for `'1'`, `'01'` and `'1.0'`), so it makes no row a single row and no order total.
+  And `GROUP_CONCAT` in an order its own `ORDER BY` does not settle, `ANY_VALUE`,
+  `JSON_ARRAYAGG` and `JSON_OBJECTAGG` leave only the number of rows to compare where the
+  statement's select list alone reads them, and `NONDET-SKIP` anywhere else.
+
+What it does not do yet: sqlparser's MySQL dialect does not parse an infix `MOD`, `LOCK IN SHARE
+MODE` or a trigger's body, so a pair that uses one is `NOT-COMPARABLE`; and the sum of a `FLOAT`
+or `DOUBLE` column can differ in its last digits with the order MySQL reads the rows in, as on
+the other engines.
 
 ## Soundness rules (a false positive is a bug)
 
@@ -313,16 +394,22 @@ Two things this test does **not** cover, both stated rather than papered over:
 ## Usage
 
 sqleq-fuzz is the crate's `fuzz` feature, on by default. The DuckDB engine is the `duckdb` feature,
-off by default; its first build downloads DuckDB's release library.
+off by default; its first build downloads DuckDB's release library. The MySQL engine is the
+`mysql` feature, off by default too; it compiles a MySQL client and downloads nothing.
 
 ```
 cargo build --release                                                # the Postgres engine
 cargo test --no-default-features --features duckdb --lib --bins --test 'fuzz_*'   # the suite below, both engines
+cargo build --release --features mysql                               # and the MySQL engine
+SQLEQ_MYSQL_URL=mysql://… cargo test --no-default-features --features mysql --lib --test mysql_engine
 ```
 
 Running pairs needs a PostgreSQL 17, found as [Engines](#engines) says — a build from a checkout
 fetches one for the common platforms, and an installed one uses the one on `PATH` or in
-`SQLEQ_PG_BIN`; `--engine duckdb` needs none, but a build with the `duckdb` feature.
+`SQLEQ_PG_BIN`; `--engine duckdb` needs none, but a build with the `duckdb` feature;
+`--engine mysql` needs a build with the `mysql` feature and a MySQL 8.4 server in
+`SQLEQ_MYSQL_URL`. The MySQL tests are skipped without that server, unless `SQLEQ_MYSQL_REQUIRED`
+is set.
 
 `sqleq-check` passes the trial budget explicitly (`--trials 120 --rows 5 --seed 0`), so a change to
 the defaults below cannot move its answers. Its `--fuzz-seed N` passes another seed, for a second
@@ -335,22 +422,26 @@ sqleq-fuzz row  <corpus.csv> <index>                  # one corpus row (counting
 sqleq-fuzz file <pair.sql>                            # DDL (CREATE, ALTER, DROP) + exactly two statements
 
 options: -j/--jobs N (csv workers, default 1)  --trials N (default 120)  --rows N (default 5)
-         --seed N (default 0)  --engine postgres|duckdb (default $SQLEQ_FUZZ_ENGINE, else postgres)
+         --seed N (default 0)  --engine postgres|duckdb|mysql (default $SQLEQ_FUZZ_ENGINE, else postgres)
 ```
+
+With `--engine mysql`, `file` cuts the file into statements as MySQL's lexer does (a backslash
+escapes in a string, `"…"` is a string, `#` starts a comment).
 
 `row` and `file` print the verdict on the first line. A `NOT-EQUIVALENT` is followed by a
 `counterexample: …` line holding the instance, and a `NO-COUNTEREXAMPLE` that only some trials
 reached by a `partial: K trials compared both sides; last error: …` line. Those lines are what
-`sqleq-check` reads. An `engine: postgres 17.N` (or `engine: duckdb …`) line follows, and with the
-Postgres engine a `caveat: …` line when the verdict rests on a stood-in type or a dropped default,
-or when Postgres accepted no generated row of a table, which every trial then compared empty.
+`sqleq-check` reads. An `engine: postgres 17.N` (or `engine: duckdb …`, or `engine: mysql 8.4.N`)
+line follows, and with the Postgres engine a `caveat: …` line when the verdict rests on a
+stood-in type or a dropped default, or, with it or the MySQL engine, when the server accepted no
+generated row of a table, which every trial then compared empty.
 
 `csv` mode takes each name in `names.txt` to the corpus row its digits number (`pairNNNN` is row
 `NNNN`), prints a `name: LABEL Tms` line per row as it finishes (with `(ok=K/N)` after the label when
 only some trials compared both sides), and writes `{ "pairNNNN": { "verdict": "...", "ms": ... } }`
 to `out.json` (default: beside the corpus, its extension replaced by `.fuzz.json`), adding
-`ok_trials` and `trial_error` for a partial run, `engine`, and with the Postgres engine, where there
-is one, `caveat`. A name whose digits number no row gets `NO-ROW`. A
+`ok_trials` and `trial_error` for a partial run, `engine`, and with the Postgres or the MySQL
+engine, where there is one, `caveat`. A name whose digits number no row gets `NO-ROW`. A
 panic while testing one row is that row's `ERROR:panic: …`, and the run goes on to the next one.
 
 Verdicts: `NOT-EQUIVALENT`, `NO-COUNTEREXAMPLE`, `NOT-EQUIVALENT-GATHER`,
@@ -364,8 +455,10 @@ the generated instances cannot stand for the DDL.
 
 The exit code is `0` whatever the verdict, `NOT-EQUIVALENT` included; `1` when the input cannot be
 read or an argument is missing (a missing file, a row out of range, a file that does not lex or
-has other than two statements besides its DDL, `row` without an index), or when a `csv` worker died
-and left rows without a verdict; `2` when the mode is missing or unknown, after printing the usage.
+has other than two statements besides its DDL, `row` without an index), when the engine named is
+not in this build or has no server to run on (it is never replaced by another), or when a `csv`
+worker died and left rows without a verdict; `2` when the mode is missing or unknown, or the
+engine is none of the three, after printing the usage.
 
 ### The generated value domain (and the literals added to it)
 

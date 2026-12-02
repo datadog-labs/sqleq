@@ -47,6 +47,10 @@ fuzz = ["dep:postgres", "dep:rand", "dep:regex", "dep:ureq", "dep:sha2", "dep:fl
 # build directory, which a `cargo install` of the published crate deletes, so that build has to
 # name a libduckdb of its own (`DUCKDB_LIB_DIR`).
 duckdb = ["fuzz", "dep:duckdb", "dep:libduckdb-sys"]
+# sqleq-fuzz's MySQL engine, off by default: it runs a pair on a MySQL 8.4 server that
+# `SQLEQ_MYSQL_URL` names, so there is a server to provide, and a client to compile, only where a
+# build asks for it.
+mysql = ["fuzz", "dep:mysql"]
 # sqleq-lean needs a Lean toolchain at run time, and reads the frontend's internals.
 lean = ["internals"]
 # sqleq-cvc5 links a cvc5 library (`CVC5_LIB_DIR`). It reads plans through `ir`, not the solver, so
@@ -120,6 +124,9 @@ regex = { version = "1", optional = true }
 rand = { version = "0.10", optional = true }
 # The Postgres engine's client: synchronous, matching the std::thread pool.
 postgres = { version = "0.19", optional = true }
+# The MySQL engine's client: synchronous, as `postgres` is. Without its default features, so no TLS
+# library and no C zlib: the engine talks to a server on the machine it runs on.
+mysql = { version = "28", default-features = false, features = ["minimal-rust"], optional = true }
 
 # sqleq-solver. "vendored": Z3 itself is compiled from the source crate `z3-src` (checksum-pinned in
 # Cargo.lock) and linked statically, so there is no Z3 to install and nothing to find at run time.
@@ -220,6 +227,13 @@ required-features = ["duckdb"]
 name = "fuzz_tester"
 path = "tests/fuzz/tester.rs"
 required-features = ["duckdb"]
+
+# The MySQL engine's, under a name of its own: `--test 'fuzz_*'` selects the suites above,
+# which build without the `mysql` feature.
+[[test]]
+name = "mysql_engine"
+path = "tests/fuzz/mysql_engine.rs"
+required-features = ["mysql"]
 
 [[test]]
 name = "solver_bag_rung"

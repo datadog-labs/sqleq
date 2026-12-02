@@ -11,7 +11,7 @@
 //! where a clock is read — are answered here or on the parse, and the remaining text-level patterns
 //! run over [`mask`]ed text, in which literals and comments no longer hold anything to match.
 
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer, Whitespace};
 
 /// One token and the byte range `start..end` it spans in the statement.
@@ -89,7 +89,12 @@ pub fn lex(sql: &str) -> Option<Vec<Tok>> {
 /// The tokenizer reports 1-based line and *character* columns; tokens arrive in source order, so
 /// one forward walk converts them all.
 pub fn lex_or_why(sql: &str) -> Result<Vec<Tok>, String> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
+    lex_with(&PostgreSqlDialect {}, sql)
+}
+
+/// [`lex_or_why`], with the tokenizer of `dialect`.
+fn lex_with(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Tok>, String> {
+    let tokens = Tokenizer::new(dialect, sql)
         .tokenize_with_location()
         .map_err(|e| e.to_string())?;
     let mut cur = Cursor::new(sql);
@@ -251,6 +256,79 @@ pub fn split_statements(src: &str) -> Result<Vec<&str>, String> {
     Ok(out)
 }
 
+/// The tokens of `sql` as MySQL 8.4 reads it under its default `sql_mode`: a backslash escapes in a
+/// string, `"…"` is a string, `` `…` `` an identifier, `#` and `-- ` start a comment and a
+/// `/* … */` one does not nest. `Err` where sqlparser's tokenizer and MySQL's lexer may read
+/// different text as SQL, so that a statement could be cut, or read, otherwise than MySQL does:
+/// - `/*! … */`: MySQL runs what is inside, or not, by the version number that follows the `!`;
+///   sqlparser reads it as SQL whatever the number. And `/*+ … */`, an optimizer hint, which is a
+///   comment to sqlparser and can set a session variable for the statement (`SET_VAR`). Either
+///   is looked for in the text, so one spelled inside a string literal is refused as well;
+/// - a dollar-quoted string, which MySQL has none of: `$` is a letter of an identifier there;
+/// - `--` before a space that is not ASCII (a no-break space, say). To MySQL `--` starts a comment
+///   only before an ASCII space or control character, and those two dashes are two minus signs;
+///   sqlparser takes any Unicode space, and would read the rest of the line as a comment.
+pub fn lex_as_mysql(sql: &str) -> Result<Vec<Tok>, String> {
+    if sql.contains("/*!") {
+        return Err("`/*! … */`, which MySQL runs or skips by its version number".to_string());
+    }
+    if sql.contains("/*+") {
+        return Err("`/*+ … */`, an optimizer hint, which can set a session variable".to_string());
+    }
+    let toks = lex_with(&MySqlDialect {}, sql)?;
+    for t in &toks {
+        match &t.token {
+            Token::DollarQuotedString(_) => {
+                return Err("a `$…$` string, which MySQL does not have".to_string());
+            }
+            Token::Whitespace(Whitespace::SingleLineComment { comment, prefix })
+                if prefix == "--" && comment.chars().next().is_some_and(|c| !c.is_ascii()) =>
+            {
+                return Err("`--` before a space that is not ASCII, which starts no comment in MySQL".to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(toks)
+}
+
+/// The statements of `src`, in order, cut where MySQL cuts them ([`lex_as_mysql`]): at each `;`
+/// outside a string, a quoted identifier, a comment and parentheses. Each statement is the text
+/// from its first token to its last, as [`split_statements`] gives it.
+///
+/// A statement whose body is a compound statement (`CREATE PROCEDURE … BEGIN … END`, a trigger, an
+/// event) holds a `;` after each statement in the body, and where its body ends is not read here:
+/// `Err` for a `CREATE` with a `BEGIN` outside parentheses, never a guess at the cut.
+pub fn split_statements_mysql(src: &str) -> Result<Vec<&str>, String> {
+    let toks = lex_as_mysql(src)?;
+    let mut out = Vec::new();
+    let mut span: Option<(usize, usize)> = None;
+    let mut depth = 0usize;
+    let mut creates = false;
+    for t in toks.iter().filter(|t| !t.is_blank()) {
+        match &t.token {
+            Token::SemiColon if depth == 0 => {
+                out.extend(span.take().map(|(s, e)| &src[s..e]));
+                creates = false;
+                continue;
+            }
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(w) if w.quote_style.is_none() => {
+                if span.is_none() {
+                    creates = w.value.eq_ignore_ascii_case("create");
+                } else if creates && depth == 0 && w.value.eq_ignore_ascii_case("begin") {
+                    return Err("a `CREATE` with a `BEGIN … END` body, which is not cut here".to_string());
+                }
+            }
+            _ => {}
+        }
+        span = Some(span.map_or((t.start, t.end), |(s, _)| (s, t.end)));
+    }
+    out.extend(span.map(|(s, e)| &src[s..e]));
+    Ok(out)
+}
+
 /// What psql (`psqlscan.l`) tracks about the statement it is reading, to tell whether a `;` ends it.
 #[derive(Default)]
 struct Statement {
@@ -361,6 +439,47 @@ mod tests {
         assert!(stmts[0].to_uppercase().starts_with("CREATE"));
         assert_eq!(stmts[1], "SELECT 1");
         assert_eq!(stmts[2], "SELECT 1");
+    }
+
+    /// MySQL's lexical rules, where they differ from Postgres's: each of these would be cut
+    /// elsewhere, or not at all, by the Postgres reading.
+    #[test]
+    fn mysql_statements_are_cut_as_mysql_cuts_them() {
+        let cut = |src: &'static str| split_statements_mysql(src).unwrap();
+        // A backslash escapes the quote, in either kind of string, and `"…"` is a string.
+        assert_eq!(cut(r#"SELECT 'it\'s; one'; SELECT 2"#), [r#"SELECT 'it\'s; one'"#, "SELECT 2"]);
+        assert_eq!(cut(r#"SELECT "a\"; b"; SELECT 2"#), [r#"SELECT "a\"; b""#, "SELECT 2"]);
+        assert_eq!(cut("SELECT `a;b` FROM t; SELECT 2"), ["SELECT `a;b` FROM t", "SELECT 2"]);
+        // `#` starts a comment; `--` does only before whitespace, so `1--1; SELECT 2` is two.
+        assert_eq!(cut("SELECT 1 # one; still one\n; SELECT 2"), ["SELECT 1", "SELECT 2"]);
+        assert_eq!(cut("SELECT 1--1; SELECT 2"), ["SELECT 1--1", "SELECT 2"]);
+        assert_eq!(cut("SELECT 1 -- one; still one\n; SELECT 2"), ["SELECT 1", "SELECT 2"]);
+        // A comment ends at the first `*/`.
+        assert_eq!(cut("SELECT 1 /* a /* b */; SELECT 2"), ["SELECT 1", "SELECT 2"]);
+        // Parentheses hold a `;` no statement of this engine has, and a table's columns their own.
+        assert_eq!(
+            cut("CREATE TABLE t (`begin` INT, c INT); SELECT c FROM t"),
+            ["CREATE TABLE t (`begin` INT, c INT)", "SELECT c FROM t"]
+        );
+    }
+
+    #[test]
+    fn mysql_text_that_may_be_read_two_ways_is_refused() {
+        for src in [
+            "SELECT /*!90000 1, */ 2",
+            "SELECT /*+ SET_VAR(sql_mode = '') */ 1",
+            "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END",
+            "SELECT 'unterminated",
+            // To MySQL the two dashes are minus signs, and `DROP TABLE t` a second statement.
+            "SELECT 1 --\u{a0}x ; DROP TABLE t",
+        ] {
+            assert!(split_statements_mysql(src).is_err(), "{src}");
+        }
+        // The comments MySQL reads as comments hide what they hide there.
+        for src in ["SELECT 1 -- x ; y", "SELECT 1 --\tx ; y", "SELECT 1 # x ; y", "SELECT 1 /* ; */"] {
+            assert_eq!(split_statements_mysql(src).unwrap().len(), 1, "{src}");
+        }
     }
 
     #[test]
