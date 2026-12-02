@@ -9,6 +9,12 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **A bounded refuter over `sqleq-solver`'s terms, as a library prototype** (`solver::bounded`, and
+  the example `bounded_check` that runs it over a job file). It searches for a database with at
+  most `b` distinct rows per table on which the two translated terms differ, by expanding every
+  sum over a finite set of tuples and asking Z3 a quantifier-free question: SQLution's method, on
+  this crate's terms. No axis calls it and no verdict changes. An instance that reads no
+  uninterpreted function is replayed by the module's evaluator.
 - **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
   unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but
