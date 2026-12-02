@@ -18,7 +18,11 @@ Each output line: {"case", "outcome", "detail"}, outcome one of
   equal           they agree on this database
   breaks-schema   Postgres refuses a row: it breaks a constraint (or a type) of the schema
   query-fails     a query fails on Postgres (MySQL only syntax, say)
+  incomparable    both run, and Postgres cannot compare their results: an integer column against a
+                  text one, say. Two results of different numbers of columns differ.
   not-replayable  a value Postgres has not got
+Postgres compares the two results itself, as bags, by each column type's equality (EXCEPT ALL both
+ways): 2.0 and 2.00 are one value, and a NULL matches a NULL.
 The pair's schema, constraints and queries come from target/verieql/SET/SET.out, line for line with
 manifest.jsonl, so every source is keyed by the same case path. For SQLution's sets they come from
 the case file itself: their SET.out tells VeriEQL and Polygon more than the case file states.
@@ -95,25 +99,40 @@ subprocess.run([f"{PG}/psql", "-h", sock, "-U", "postgres", "-X", "-q", "-d", "p
 
 
 def drop_unread_parents(schema, queries):
-    """A FOREIGN KEY whose parent table neither query reads constrains nothing the queries see: any
-    child row can be given a parent. The replay leaves its REFERENCES out (the child's NOT NULL stays)."""
+    """A FOREIGN KEY whose parent table neither query reads constrains nothing the queries see, when
+    any child row can be given a parent: the replay leaves its REFERENCES out (the child's NOT NULL
+    stays). That holds only while the parent has no CHECK and no reference of its own, which the row
+    it needs could break, so then the REFERENCES stays. Leaving one out can free its table in turn."""
     text = " ".join(queries).upper()
-    for ct in schema.fks:   # each reference has its parent table second, in either converter's Schema
-        schema.fks[ct] = [fk for fk in schema.fks[ct]
-                          if re.search(r"\b" + re.escape(fk[1].upper()) + r"\b", text)]
+    checks = getattr(schema, "checks", {})   # SQLution's sets carry no CHECK
 
+    def free(parent):
+        return not (re.search(r"\b" + re.escape(parent.upper()) + r"\b", text)
+                    or checks.get(parent) or schema.fks.get(parent))
 
-# psql prints a NULL as nothing, as it prints '', and joins fields with |, which a text may hold: a row
-# (NULL, '') would read as ('', NULL). A NULL is printed as a mark and fields are joined by the unit
-# separator, neither of which a counterexample's text holds.
-NULL_MARK, FIELD_SEP = "\x01NULL\x01", "\x1f"
+    while True:   # each reference has its parent table second, in either converter's Schema
+        kept = {ct: [fk for fk in fks if not free(fk[1])] for ct, fks in schema.fks.items()}
+        if all(len(kept[ct]) == len(schema.fks[ct]) for ct in kept):
+            return
+        schema.fks.update(kept)
 
 
 def psql(script):
-    r = subprocess.run([f"{PG}/psql", "-h", sock, "-U", "postgres", "-X", "-q", "-At", "-F", FIELD_SEP,
-                        "-P", f"null={NULL_MARK}", "-v", "ON_ERROR_STOP=1", "-d", "postgres"],
+    r = subprocess.run([f"{PG}/psql", "-h", sock, "-U", "postgres", "-X", "-q", "-At",
+                        "-v", "ON_ERROR_STOP=1", "-d", "postgres"],
                        input=script, text=True, capture_output=True, timeout=60)
     return r.returncode, r.stdout, r.stderr
+
+
+def compare(a, b):
+    """Postgres's own comparison of the two results, each query run once: the rows of each, and the
+    rows of each that the other has not, as bags, by the column types' equality (so 2.0 is 2.00, a
+    NULL is a NULL, and the integer 1 is not the text '1': the comparison fails instead)."""
+    # names no table has: the second query would read a table "a" as the first one's result
+    return (f'WITH "result 1" AS MATERIALIZED (\n{a}\n), "result 2" AS MATERIALIZED (\n{b}\n)\n'
+            'SELECT (SELECT count(*) FROM "result 1"), (SELECT count(*) FROM "result 2"),\n'
+            '       (SELECT count(*) FROM (TABLE "result 1" EXCEPT ALL TABLE "result 2") "only 1"),\n'
+            '       (SELECT count(*) FROM (TABLE "result 2" EXCEPT ALL TABLE "result 1") "only 2");')
 
 
 def value(v, ty):
@@ -178,22 +197,35 @@ with open(OUT, "w") as out:
             out.write(json.dumps({"case": case, "outcome": "not-replayable", "detail": str(e)}) + "\n")
             continue
         inserts.append("SET CONSTRAINTS ALL IMMEDIATE;")
-        a, b = (conv.statement(q) for q in pair)
+        a, b = (conv.statement(q)[:-1] for q in pair)   # no final semicolon: each goes in a WITH
+        db = "BEGIN;\n" + ddl + "\n" + "\n".join(inserts) + "\n"
         try:
-            rc, _, err = psql("BEGIN;\n" + ddl + "\n" + "\n".join(inserts) + "\nROLLBACK;\n")
+            rc, _, err = psql(db + "ROLLBACK;\n")
             if rc != 0:
                 out.write(json.dumps({"case": case, "outcome": "breaks-schema", "detail": first(err)}) + "\n")
                 continue
-            rc, so, err = psql("BEGIN;\n" + ddl + "\n" + "\n".join(inserts) + "\n\\echo ===A\n" + a
-                               + "\n\\echo ===B\n" + b + "\nROLLBACK;\n")
+            # each query alone, its rows thrown away: one that fails fails here, not in the comparison;
+            # then each one's columns (\gdesc: a line a column), and the comparison
+            rc, so, err = psql(db + "\\o /dev/null\n" + a + ";\n" + b + ";\n\\o\n\\echo ===1\n" + a
+                               + "\n\\gdesc\n\\echo ===2\n" + b + "\n\\gdesc\n\\echo ===3\n" + compare(a, b)
+                               + "\nROLLBACK;\n")
         except subprocess.TimeoutExpired:
             out.write(json.dumps({"case": case, "outcome": "query-fails", "detail": "timeout"}) + "\n")
             continue
-        if rc != 0:
+        if "===3\n" not in so:
             out.write(json.dumps({"case": case, "outcome": "query-fails", "detail": first(err)}) + "\n")
             continue
-        ra = so.split("===A\n", 1)[1].split("===B\n", 1)[0].splitlines()
-        rb = so.split("===B\n", 1)[1].splitlines()
-        o = "differ" if sorted(ra) != sorted(rb) else "equal"
-        out.write(json.dumps({"case": case, "outcome": o, "detail": f"{len(ra)} vs {len(rb)} rows"}) + "\n")
+        ca = so.split("===1\n", 1)[1].split("===2\n", 1)[0].splitlines()
+        cb = so.split("===2\n", 1)[1].split("===3\n", 1)[0].splitlines()
+        if len(ca) != len(cb):   # never one bag, whatever the rows
+            out.write(json.dumps({"case": case, "outcome": "differ",
+                                  "detail": f"results of {len(ca)} and {len(cb)} columns"}) + "\n")
+            continue
+        if rc != 0:   # both ran, and Postgres cannot compare their columns' types
+            out.write(json.dumps({"case": case, "outcome": "incomparable", "detail": first(err)}) + "\n")
+            continue
+        na, nb, only_a, only_b = map(int, so.split("===3\n", 1)[1].split("|"))
+        o = "differ" if only_a or only_b else "equal"
+        out.write(json.dumps({"case": case, "outcome": o, "detail": f"{na} vs {nb} rows"
+                              + (f", {only_a} and {only_b} unmatched" if o == "differ" else "")}) + "\n")
 print(f"{SET} {KIND}: {len(todo)} replayed into {OUT}")

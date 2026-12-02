@@ -74,7 +74,17 @@ They run one after the other: every limit is wall clock, so two at once would co
 5. `replay_cex.py`: every counterexample (VeriEQL's, this run's and, on VeriEQL's sets, its published
    600 s run's; cvc5's; the four tools') runs on PostgreSQL 17 under the pair's schema, keys and
    constraints, as the case file states them. Foreign keys are checked once every row is in, so rows
-   may come in any order.
+   may come in any order. Postgres compares the two results itself, as bags (`EXCEPT ALL` both ways),
+   so `2.0` and `2.00` are one value:
+
+   | the two results | replay says |
+   |---|---|
+   | one bag | `equal` |
+   | two bags, or different numbers of columns | `differ` |
+   | columns Postgres cannot compare (an `integer` against a `text`) | `incomparable`: confirms nothing |
+
+   A reference whose parent table neither query reads is left out, unless that parent has a CHECK
+   or a reference of its own, which the parent row a child needs could break.
    `pg_accepts.py`: the pairs with a query Postgres rejects even on empty tables. Nothing here can
    refute those, so their proofs count as unchecked.
 6. `compare.py`, then `gen_report.py`: every set the WORK has results for, not only this run's.

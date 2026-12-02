@@ -25,7 +25,8 @@ Truth, as Postgres 17 sees it (sqleq's reference semantics):
               replayed under the pair's schema (CHECKs, keys and FKs included), gives different
               results for the two queries
   vonly       VeriEQL answered NEQ but its counterexample cannot be checked on Postgres (a query
-              Postgres rejects, a value it has not got): different per VeriEQL alone
+              Postgres rejects, two results it cannot compare, a value it has not got): different
+              per VeriEQL alone
   A proof of a `differ` pair is wrong. A pair counts as unsat when some tool proves it and it is
   neither `differ` nor `vonly`.
 
@@ -204,7 +205,7 @@ def truth(set_, names):
     differ = fuzz | {n for f in rep.values() for n, o in f.items() if o == "differ"}
     vneq = set(rep["verieql"]) | set(rep["verieql-600"])
     vonly = {n for n in vneq - differ
-             if {rep["verieql"].get(n), rep["verieql-600"].get(n)} - {None} <= {"query-fails", "not-replayable"}}
+             if {rep["verieql"].get(n), rep["verieql-600"].get(n)} - {None} <= {"query-fails", "incomparable", "not-replayable"}}
     differ &= set(names)
     return differ, vonly & set(names), fuzz, rep
 
