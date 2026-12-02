@@ -8,7 +8,7 @@
 -- expect fuzz: no-counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: unsupported
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- origin: PR #306 second review: a timestamp and a day compared through two VARBINARY COALESCEs, with no conversion between them, read as 1 < ts < 2 over Int and proved the filter empty
 -- witness: t = {(7, '1970-01-02 12:00:00')}: A returns 7, B no row

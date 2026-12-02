@@ -383,15 +383,17 @@ SELECT DATE '1970-01-02' FROM t;   -- (nullable.some 1)
 SELECT 1 FROM t;                   -- (nullable.some 1) too, but an integer: no-proof
 ```
 
-The type is the value's, not the plan's. The frontend types `COALESCE` and `NULLIF` `VARBINARY`,
-and the encoding gives them their operands' sort, so `COALESCE(DATE '1970-01-02')` is a date
-here too, and `COALESCE(d, d)` against `d` is proved. Where such a value meets another type inside
-a query, the pair is `unsupported`: the plan has no conversion between the two, and the encoding
-would read a day as a microsecond.
+The type is the value's, not the plan's. The frontend gives a `COALESCE`, a `NULLIF`, a
+`GREATEST` or a `LEAST` over dates and timestamps the type Postgres gives it, and converts each
+argument to it, so `COALESCE(d, ts)` is a timestamp and `COALESCE(d, d)` against `d` is proved.
+One with a temporal argument beside a value of another kind (a call nobody declared, say) it types
+`VARBINARY` with the arguments as written, and the encoding gives a `COALESCE` or a `NULLIF` its
+operands' sort. Where a temporal value hidden that way meets another type inside a query, the pair
+is `unsupported`: the plan has no conversion between the two, and the encoding would read a day as
+a microsecond.
 
 ```sql
-SELECT a FROM t WHERE COALESCE(ts) > COALESCE(DATE '1970-01-02');  -- unsupported
-SELECT COALESCE(d, ts) FROM t;                                      -- unsupported
+SELECT a FROM t WHERE COALESCE(ts, now()) > DATE '1970-01-02';  -- unsupported
 ```
 
 A column that is NULL in every row is left out, as it is the NULL of any type.
