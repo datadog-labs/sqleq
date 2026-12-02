@@ -573,6 +573,26 @@ fn a_check_is_asserted_as_the_rows_it_rejects() {
     }
 }
 
+#[test]
+fn a_check_that_would_read_a_day_as_a_microsecond_is_left_out() {
+    // `CHECK (COALESCE(ts) <= COALESCE(DATE '1970-01-02'))`, whose violation the frontend writes
+    // over two VARBINARY nodes with no conversion between them: asserted, it would read `ts <= 1`,
+    // a microsecond for a day. Left out, as a CHECK the encoding cannot read is; `CHECK (a > 0)`
+    // beside it is asserted.
+    let day = call("q_conv_varchar_date", "DATE", vec![lit("1970-01-02", "VARCHAR")]);
+    let coalesce = |e: Value| call("COALESCE", "VARBINARY", vec![e]);
+    let mut s = table("t", &["INTEGER", "TIMESTAMP"], &[false, true], &[&[0]]);
+    s["violations"] = json!([
+        pred(">", vec![coalesce(col(1, "TIMESTAMP")), coalesce(day)]),
+        pred("<=", vec![col(0, "INTEGER"), lit("0", "INTEGER")]),
+    ]);
+    let all = project(scan(0), vec![col(0, "INTEGER")]);
+    let input = Input::parse(&json!({ "schemas": [s], "queries": [all.clone(), all] })).unwrap();
+    let text = solo(|| smt2(&input, &opts(Semantics::Bags))).unwrap();
+    assert!(!text.contains("CHECK 0"), "{text}");
+    assert!(text.contains("; t: CHECK 1: no row breaks it"), "{text}");
+}
+
 /// A bounded table keeps its CHECKs and references, as an unbounded one does: with `CHECK (a > 0)`,
 /// `WHERE a > 0` changes nothing up to the bound, and with `c.a` referencing `p`, the join keeps
 /// every row of `c`. Without them, one row tells the queries apart.

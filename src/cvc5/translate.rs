@@ -1251,10 +1251,16 @@ impl Encoder {
 
     /// A CHECK: no row of `t` meets its violation, the condition of `WHERE NOT (c)`
     /// (`Schema::violations`), since Postgres refused every row on which `c` is false. One the
-    /// encoding cannot read is left out, which only widens the instances.
+    /// encoding cannot read is left out, which only widens the instances: so is one in which a
+    /// date meets a value of another type the plan types alike ([`expr_value`]), which it would
+    /// read in two units as one.
     fn assert_checks(&mut self, name: &str, t: &Term, s: &Schema, schemas: &[Schema]) {
         let nonnull: Vec<bool> = s.nullable.iter().map(|n| !n).collect();
+        let row: Vec<ValueType> = s.types.iter().map(|ty| ValueType::of(*ty)).collect();
         for (k, v) in s.violations.iter().enumerate() {
+            if expr_value(v, &row, schemas).is_err() {
+                continue;
+            }
             let broken = self.filter(v, t.clone(), 0, nonnull.clone(), schemas);
             if let Ok(none) = broken.and_then(|r| self.is_empty(r.term)) {
                 self.constraints.push((format!("{name}: CHECK {k}: no row breaks it"), none));
