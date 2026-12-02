@@ -17,7 +17,8 @@
 //!   (`q_conv_*`, `q_arith_*`, `q_cast_*`, `QCASTn`, and the handful `sqleq-solver` lists), and
 //!   otherwise a function over the nullable sorts, which assumes nothing about NULL. An
 //!   uninterpreted symbol cannot license a false proof, because the real function is one of its
-//!   interpretations; it can only cost a proof, or admit a model Postgres would not.
+//!   interpretations; it can only cost a proof, or admit a model Postgres would not. One
+//!   conversion is interpreted: an ISO date literal read as a DATE is the day it names.
 //! * **`NOT NULL` is a constraint, not a sort.** Java declares a table with the column sorts the
 //!   schema gives and maps it back to nullable columns; here every column of every table is
 //!   `Nullable`, and a `NOT NULL` column is asserted to hold no null
@@ -91,11 +92,14 @@ pub struct Options {
     /// `check-models`: have cvc5 verify every model against the assertions before it is reported.
     /// On by default, because a model is a claim the harness acts on.
     pub check_models: bool,
+    /// Bounded model finding ([`check_bounded`]): the most rows a table holds. `None` leaves the
+    /// tables unbounded, the encoding [`check`] proves under.
+    pub bound: Option<u32>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { semantics: Semantics::Bags, timeout_ms: None, cvc5_options: Vec::new(), check_models: true }
+        Options { semantics: Semantics::Bags, timeout_ms: None, cvc5_options: Vec::new(), check_models: true, bound: None }
     }
 }
 
@@ -217,9 +221,145 @@ pub fn check(input: &Input, opts: &Options) -> R<Outcome> {
     e.check(input)
 }
 
-/// The problem [`check`] would solve, as SMT-LIB text, for re-checking with the `cvc5` binary.
+/// What bounded model finding said of a pair: a model with at most `rows` rows in each table, none
+/// up to the bound, or no answer for some sizes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Bounded {
+    /// `sat` with at most `rows` rows a table, and none with fewer. As [`Outcome::Different`].
+    Different { model: Model, exact: bool, rows: u32 },
+    /// `unsat` for every table of at most `rows` rows: no database that small distinguishes the two
+    /// encodings. Not a proof.
+    NoModel { rows: u32 },
+    /// `unknown` for some sizes, with cvc5's explanation, and `unsat` for every table of at most
+    /// `checked` rows.
+    Unknown { why: String, checked: Option<u32> },
+    /// The time ran out before the bound, after `unsat` for every table of at most `checked` rows.
+    Timeout { checked: Option<u32> },
+    /// As [`Outcome::Incomparable`].
+    Incomparable(String),
+}
+
+/// Bounded model finding: [`check`] with each table the two queries read a bag of exactly so many
+/// rows, every size from 0 up to `opts.bound` (1 if unset), the smaller databases first, each
+/// check within what is left of `opts.timeout_ms`, until one is `sat`. A model is therefore as
+/// small as the encoding allows. The sizes go up a level at a time: at level `k`, every
+/// assignment of 0 to `k` rows to the tables with one table at `k`. A check cut off by the time
+/// limit, or a limit spent before the next one, ends the search as [`Bounded::Timeout`].
+pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
+    let t0 = std::time::Instant::now();
+    let n = opts.bound.unwrap_or(1).max(1);
+    // The tables the queries read, from an encoding with every table empty: a size is chosen for
+    // each of them, and for no other table of the schema.
+    let mut probe = Encoder::new(&Options { timeout_ms: None, ..opts.clone() })?;
+    probe.sizes = vec![0; input.schemas.len()];
+    if let Some(note) = probe.problem(input)? {
+        return Ok(Bounded::Incomparable(note));
+    }
+    let read: Vec<usize> = probe.tables.iter().enumerate().filter(|(_, t)| t.is_some()).map(|(i, _)| i).collect();
+    drop(probe);
+    let (mut unknown, mut checked) = (None, None);
+    for k in 0..=n {
+        let mut level_unknown = false;
+        for sizes in level(read.len(), k) {
+            let mut o = opts.clone();
+            if let Some(ms) = opts.timeout_ms {
+                let left = ms.saturating_sub(t0.elapsed().as_millis() as u64);
+                if left == 0 {
+                    return Ok(Bounded::Timeout { checked });
+                }
+                o.timeout_ms = Some(left);
+            }
+            let mut e = Encoder::new(&o)?;
+            e.sizes = vec![0; input.schemas.len()];
+            for (t, size) in read.iter().zip(&sizes) {
+                e.sizes[*t] = *size;
+            }
+            match e.check(input)? {
+                Outcome::Equivalent => {}
+                Outcome::Different { model, exact } => return Ok(Bounded::Different { model, exact, rows: k }),
+                // cvc5's limit is what was left of the whole budget, so nothing is left after it
+                Outcome::Unknown(why) if why == "TIMEOUT" && opts.timeout_ms.is_some() => {
+                    return Ok(Bounded::Timeout { checked })
+                }
+                Outcome::Unknown(why) => {
+                    level_unknown = true;
+                    unknown = Some(why);
+                }
+                Outcome::Incomparable(note) => return Ok(Bounded::Incomparable(note)),
+            }
+        }
+        if !level_unknown && unknown.is_none() {
+            checked = Some(k);
+        }
+    }
+    Ok(match unknown {
+        Some(why) => Bounded::Unknown { why, checked },
+        None => Bounded::NoModel { rows: n },
+    })
+}
+
+/// The sizes of `tables` tables at level `k`: each 0 to `k`, one of them `k`, fewer rows in all
+/// first, and in lexicographic order among those of one total. Level 0 is the one database of
+/// empty tables. They are made one at a time, as the search reaches them: a level holds up to
+/// `(k+1)^tables` of them, too many to build first for a query over many tables. The ones skipped,
+/// with no table at `k`, are the lower levels' sizes, each of which cost a cvc5 call already.
+fn level(tables: usize, k: u32) -> impl Iterator<Item = Vec<u32>> {
+    let most = tables as u64 * u64::from(k);
+    (u64::from(k)..=most)
+        .flat_map(move |total| Totals { k, next: pushed_right(tables, k, total) })
+        .filter(move |v| v.iter().max().copied().unwrap_or(0) == k)
+}
+
+/// Every list of sizes of one length, each 0 to `k`, that add up to one total, in lexicographic
+/// order: `next` is the one to yield next.
+struct Totals {
+    k: u32,
+    next: Option<Vec<u32>>,
+}
+
+impl Iterator for Totals {
+    type Item = Vec<u32>;
+
+    fn next(&mut self) -> Option<Vec<u32>> {
+        let cur = self.next.take()?;
+        // The one after: the rightmost size below `k` with rows after it takes one of them, and
+        // the rest of those rows are pushed right again.
+        let mut after: u64 = 0;
+        for i in (0..cur.len()).rev() {
+            if after > 0 && cur[i] < self.k {
+                if let Some(tail) = pushed_right(cur.len() - i - 1, self.k, after - 1) {
+                    let mut v = cur.clone();
+                    v[i] += 1;
+                    v[i + 1..].copy_from_slice(&tail);
+                    self.next = Some(v);
+                }
+                break;
+            }
+            after += u64::from(cur[i]);
+        }
+        Some(cur)
+    }
+}
+
+/// The lexicographically least `n` sizes of at most `k` rows that add up to `total`, every row as
+/// far right as it goes; `None` when `total` does not fit.
+fn pushed_right(n: usize, k: u32, mut total: u64) -> Option<Vec<u32>> {
+    let mut v = vec![0; n];
+    for x in v.iter_mut().rev() {
+        let take = total.min(u64::from(k));
+        *x = take as u32;
+        total -= take;
+    }
+    (total == 0).then_some(v)
+}
+
+/// The problem [`check`] would solve, as SMT-LIB text, for re-checking with the `cvc5` binary;
+/// under `opts.bound`, the largest one [`check_bounded`] would, every table at the bound.
 pub fn smt2(input: &Input, opts: &Options) -> R<String> {
     let mut e = Encoder::new(opts)?;
+    if let Some(n) = opts.bound {
+        e.sizes = vec![n.max(1); input.schemas.len()];
+    }
     e.problem(input)?;
     Ok(e.smt2())
 }
@@ -266,6 +406,9 @@ struct Encoder {
     sides: Option<(Term, Term)>,
     /// Whether no uninterpreted symbol has been declared: see [`Outcome::Different`].
     exact: bool,
+    /// Under bounded model finding, the rows each table holds, by schema index: a table of `n` rows
+    /// is `n` row constants ([`Encoder::bounded_table`]). Empty when the tables are unbounded.
+    sizes: Vec<u32>,
     /// The rows of the queries enclosing the subquery being translated, innermost last: a column
     /// below the subquery's base is one of theirs (a correlated subquery).
     outer: Vec<Row>,
@@ -311,6 +454,7 @@ impl Encoder {
             vars: Vec::new(),
             sides: None,
             exact: true,
+            sizes: Vec::new(),
             outer: Vec::new(),
             depth: 0,
         })
@@ -321,6 +465,7 @@ impl Encoder {
     /// Encode both sides and assert that they differ, or record that no assertion is needed because
     /// their shapes already differ. Returns that note, when the two shapes differ.
     fn problem(&mut self, input: &Input) -> R<Option<String>> {
+        let values = value_types(input)?;
         self.tables = vec![None; input.schemas.len()];
         let q1 = self.rel(&input.queries[0], 0, &input.schemas)?;
         let q2 = self.rel(&input.queries[1], 0, &input.schemas)?;
@@ -335,6 +480,9 @@ impl Encoder {
             } else {
                 format!("the two queries' columns differ in sort: {} against {}", self.elem(&s1)?, self.elem(&s2)?)
             }));
+        }
+        if let Some(note) = temporal_mismatch(input, &values) {
+            return Ok(Some(note));
         }
         let q1 = Rel { term: q1 };
         let q2 = Rel { term: q2 };
@@ -1051,6 +1199,11 @@ impl Encoder {
         let row = self.row_sort(&s.types)?;
         let table_sort = self.table_sort(row.clone())?;
         let name = s.name.clone();
+        if let Some(&n) = self.sizes.get(i) {
+            let t = self.bounded_table(&name, &row, table_sort, n, s)?;
+            self.tables[i] = Some((name, t.clone()));
+            return Ok(Rel { term: t });
+        }
         let t = self.tm.mk_const(table_sort.clone(), &name)?;
         self.declarations.push(format!("(declare-const {t} {table_sort})"));
         self.tables[i] = Some((name.clone(), t.clone()));
@@ -1084,6 +1237,49 @@ impl Encoder {
             }
         }
         Ok(Rel { term: t })
+    }
+
+    /// A table of exactly `n` rows, for bounded model finding: `n` row constants `T__r1 .. T__rn`,
+    ///   `(bag.union_disjoint (bag T__r1 1) .. (bag T__rn 1))`,
+    /// which may be equal, so a row may repeat. Its constraints hold row by row: a NOT NULL column
+    /// holds a value in every row, and no two rows agree on a key. The multiplicities are
+    /// constants, which lets the rewriter evaluate the operators over the table: with a symbolic
+    /// multiplicity, even one row of `GROUP BY .. HAVING COUNT(*) >= 3` runs out of time.
+    fn bounded_table(&mut self, name: &str, row: &Sort, table_sort: Sort, n: u32, s: &Schema) -> R<Term> {
+        let width = s.types.len();
+        let keys: Vec<Vec<usize>> = s.enforced_keys().filter(|k| k.iter().all(|c| *c < width)).cloned().collect();
+        let one = self.tm.mk_integer(1);
+        let mut rows: Vec<Term> = Vec::new();
+        let mut table = self.empty_table(table_sort)?;
+        for i in 1..=n {
+            let r = self.tm.mk_const(row.clone(), &format!("{name}__r{i}"))?;
+            self.declarations.push(format!("(declare-const {r} {row})"));
+            let mut c = Vec::new();
+            for (j, nullable) in s.nullable.iter().enumerate().take(width) {
+                if !nullable {
+                    let cell = self.select(r.clone(), j)?;
+                    c.push(self.is_some(cell)?);
+                }
+            }
+            for r0 in &rows {
+                for key in &keys {
+                    let idx: Vec<u32> = key.iter().map(|c| *c as u32).collect();
+                    let op = self.tm.mk_op(Kind::TupleProject, &idx)?;
+                    let a = self.tm.mk_term_from_op(op.clone(), std::slice::from_ref(&r))?;
+                    let b = self.tm.mk_term_from_op(op, std::slice::from_ref(r0))?;
+                    let same = self.tm.mk_term(Kind::Equal, &[a, b])?;
+                    c.push(self.not(same)?);
+                }
+            }
+            if !c.is_empty() {
+                let c = self.and(c)?;
+                self.constraints.push((format!("{name}: row {i} of {n}"), c));
+            }
+            let part = self.tm.mk_term(Kind::BagMake, &[r.clone(), one.clone()])?;
+            table = if i == 1 { part } else { self.tm.mk_term(Kind::BagUnionDisjoint, &[table, part])? };
+            rows.push(r);
+        }
+        Ok(table)
     }
 
     /// `(= (bag.count (tuple null) ((_ table.project j) T)) 0)`, or under sets that the null tuple
@@ -2153,6 +2349,22 @@ impl Encoder {
                 })
             }
             ("ABS", 1) if matches!(ty, Type::Integer | Type::Real) && self.numeric(&args[0])? => self.lift(Kind::Abs, &args),
+            // A date literal: the frontend spells `'2019-07-27'` read as a DATE as the conversion of
+            // its text, and a DATE is a count of days, so the literal is the day it names, counted
+            // from 1970-01-01. Only the ISO form, which every DateStyle reads alike; any other text,
+            // and any text that is not a literal, stays the uninterpreted conversion. An ISO literal
+            // that names no day (`'0000-01-01'`, `'2019-02-29'`) is one Postgres refuses, and so the
+            // query does not run: the pair is refused.
+            ("q_conv_varchar_date", 1) if ty == Type::Date => match &operand[0] {
+                Expr::Literal { value, ty: Type::Varchar } if iso_day(value).is_some() => match iso_day(value).flatten() {
+                    Some(day) => {
+                        let day = self.tm.mk_integer(day);
+                        self.some(day)
+                    }
+                    None => Err(unsupported(format!("a date literal Postgres refuses: '{value}'"))),
+                },
+                _ => self.strict_fun(op, ty, operand, &args),
+            },
             ("LIKE", 2) => match (&operand[1], self.all_strings(&args)?) {
                 (Expr::Literal { value, ty: Type::Varchar }, true) => {
                     let re = self.like_regex(value)?;
@@ -2863,6 +3075,312 @@ fn strict_function(op: &str) -> bool {
         || op.starts_with("q_cast_")
 }
 
+/// A column the two queries return at two types of one sort, where one of them is temporal, as a
+/// note. INTEGER, DATE, TIME and TIMESTAMP are all `Int`, each a count in its own unit, and an
+/// INTEGER is read as a REAL beside one ([`Encoder::widen`]), so the sorts alone would compare the
+/// day `DATE '1970-01-02'` is with the integer `1`. Postgres returns each column at its own type,
+/// and never returns a date and an integer, or a date and a timestamp, as one column. The types
+/// are the values' ([`value_types`]), not the IR's: `COALESCE(DATE '1970-01-02')`, which the IR
+/// types VARBINARY, is a date. A column NULL in every row is the NULL of any type
+/// ([`Encoder::coerce_null_columns`]), and is left out.
+fn temporal_mismatch(input: &Input, values: &[Vec<ValueType>; 2]) -> Option<String> {
+    let [a, b] = &input.queries;
+    let [va, vb] = values;
+    if va.len() != vb.len() {
+        return None;
+    }
+    va.iter().zip(vb).enumerate().find_map(|(i, (x, y))| {
+        let (ValueType::Of { ty: x, .. }, ValueType::Of { ty: y, .. }) = (*x, *y) else { return None };
+        if x == y || !(temporal(x) || temporal(y)) || always_null(a, i, &input.schemas) || always_null(b, i, &input.schemas)
+        {
+            return None;
+        }
+        Some(format!("the two queries' columns differ in type: {} against {} (column {})", x.name(), y.name(), i + 1))
+    })
+}
+
+fn temporal(t: Type) -> bool {
+    matches!(t, Type::Date | Type::Time | Type::Timestamp)
+}
+
+/// The type of the value the encoding computes for an expression or a column, where the IR may
+/// state less. The frontend types `COALESCE` and `NULLIF`, which it lowers as calls, VARBINARY,
+/// and the encoding gives such a node its operands' sort ([`Encoder::result_sort`],
+/// [`Encoder::as_type`]): over dates `Int`, which is also an integer's, a time's and a
+/// timestamp's, each a count in its own unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueType {
+    /// A NULL literal: the NULL of any type.
+    Null,
+    /// A value of type `ty`; `hidden` where the IR states VARBINARY for it.
+    Of { ty: Type, hidden: bool },
+}
+
+impl ValueType {
+    fn of(ty: Type) -> ValueType {
+        ValueType::Of { ty, hidden: false }
+    }
+
+    /// The value of an expression the IR types `ty` and the encoding computes as `self`: VARBINARY
+    /// keeps the computed value ([`Encoder::as_type`]), any other type is its own, and a computed
+    /// value that clashes with it ([`clash`]) is refused.
+    fn stated(self, op: &str, ty: Type) -> Result<ValueType, String> {
+        match self {
+            ValueType::Of { ty: t, .. } if ty == Type::Varbinary && t != Type::Varbinary => {
+                Ok(ValueType::Of { ty: t, hidden: true })
+            }
+            ValueType::Null if ty == Type::Varbinary => Ok(ValueType::Null),
+            v => {
+                meet(op, ValueType::of(ty), v)?;
+                Ok(ValueType::of(ty))
+            }
+        }
+    }
+}
+
+/// Two values that meet in one operation -- compared, unified, or made one column -- where the
+/// encoding would read a count in one unit as a count in another: one temporal, the other of
+/// another type, and either both counted in `Int` or `Real` (an INTEGER, a REAL, a DATE, a TIME, a
+/// TIMESTAMP), or the temporal one stated VARBINARY, which the encoding would inject into the
+/// opaque sort as it would an integer. A NULL literal meets anything. The frontend never lets two
+/// temporal types meet but through a conversion it names; a VARBINARY node is where it loses track.
+fn clash(a: ValueType, b: ValueType) -> Option<(Type, Type)> {
+    let (ValueType::Of { ty: x, hidden: hx }, ValueType::Of { ty: y, hidden: hy }) = (a, b) else {
+        return None;
+    };
+    let counted = |t: Type| matches!(t, Type::Integer | Type::Real) || temporal(t);
+    let hidden = (hx && temporal(x)) || (hy && temporal(y));
+    (x != y && (temporal(x) || temporal(y)) && ((counted(x) && counted(y)) || hidden)).then_some((x, y))
+}
+
+fn meet(op: &str, a: ValueType, b: ValueType) -> Result<(), String> {
+    match clash(a, b) {
+        Some((x, y)) => Err(format!("`{op}` between a {} and a {}, which the plan does not convert", x.name(), y.name())),
+        None => Ok(()),
+    }
+}
+
+/// The value of a `CASE`, `COALESCE` or `NULLIF` the IR types `ty`, over its branches' values, as
+/// [`Encoder::result_sort`] reads it: `ty`'s own, unless `ty` is VARBINARY, when it is the
+/// branches' type -- REAL if one is real and the rest are integers. Branches of two types of which
+/// one is temporal are refused: `COALESCE(d, ts)` would take a day and a microsecond for one unit.
+fn branches_value(op: &str, ty: Type, branches: &[ValueType]) -> Result<ValueType, String> {
+    if ty != Type::Varbinary {
+        for b in branches {
+            meet(op, ValueType::of(ty), *b)?;
+        }
+        return Ok(ValueType::of(ty));
+    }
+    let mut found: Option<Type> = None;
+    for b in branches {
+        let ValueType::Of { ty: t, .. } = *b else { continue };
+        found = Some(match found {
+            None => t,
+            Some(f) if f == t => f,
+            Some(Type::Integer | Type::Real) if matches!(t, Type::Integer | Type::Real) => Type::Real,
+            Some(f) if temporal(f) || temporal(t) => {
+                return Err(format!("`{op}` over a {} and a {}, which the plan types VARBINARY", f.name(), t.name()))
+            }
+            Some(_) => Type::Varbinary,
+        });
+    }
+    Ok(match found {
+        None => ValueType::Null,
+        Some(Type::Varbinary) => ValueType::of(Type::Varbinary),
+        Some(t) => ValueType::Of { ty: t, hidden: true },
+    })
+}
+
+/// The values of the two queries' output columns ([`ValueType`]), or a refusal where two values
+/// meet that the encoding would read in two units as one ([`clash`]), or a temporal value the plan
+/// types VARBINARY reaches an operation that reads it by that type: arithmetic, a cast, a function.
+/// `COALESCE(ts) > COALESCE(DATE '1970-01-02')` is such a meeting; Postgres converts the date to a
+/// timestamp, and the plan, which types both sides VARBINARY, has no conversion between them.
+fn value_types(input: &Input) -> R<[Vec<ValueType>; 2]> {
+    let [a, b] = &input.queries;
+    let va = rel_values(a, &[], &input.schemas).map_err(unsupported)?;
+    let vb = rel_values(b, &[], &input.schemas).map_err(unsupported)?;
+    Ok([va, vb])
+}
+
+/// The values of `r`'s output columns, `outer` being the enclosing rows' (a subquery's
+/// expressions read them first, as [`Row::base`] counts).
+fn rel_values(r: &Relation, outer: &[ValueType], schemas: &[Schema]) -> Result<Vec<ValueType>, String> {
+    let row = |cols: &[ValueType]| -> Vec<ValueType> { outer.iter().chain(cols).copied().collect() };
+    Ok(match r {
+        Relation::Scan(i) => schemas.get(*i).map(|s| s.types.iter().map(|t| ValueType::of(*t)).collect()).unwrap_or_default(),
+        Relation::Distinct(source) | Relation::Sort { source, .. } => rel_values(source, outer, schemas)?,
+        Relation::Filter { source, condition } => {
+            let cols = rel_values(source, outer, schemas)?;
+            expr_value(condition, &row(&cols), schemas)?;
+            cols
+        }
+        Relation::Project { source, target } => {
+            let env = row(&rel_values(source, outer, schemas)?);
+            target.iter().map(|e| expr_value(e, &env, schemas)).collect::<Result<_, _>>()?
+        }
+        Relation::Join { left, right, condition, .. } => {
+            let mut cols = rel_values(left, outer, schemas)?;
+            cols.extend(rel_values(right, outer, schemas)?);
+            expr_value(condition, &row(&cols), schemas)?;
+            cols
+        }
+        Relation::Group { source, keys, function } => {
+            let env = row(&rel_values(source, outer, schemas)?);
+            let mut cols: Vec<ValueType> = keys.iter().map(|k| expr_value(k, &env, schemas)).collect::<Result<_, _>>()?;
+            for f in function {
+                let args: Vec<ValueType> = f.operand.iter().map(|e| expr_value(e, &env, schemas)).collect::<Result<_, _>>()?;
+                // MIN, MAX and SUM fold their argument into a slot of the call's type, COUNT reads no
+                // value, and the rest read theirs through an uninterpreted function of its type
+                for a in &args {
+                    match f.operator.as_str() {
+                        "MIN" | "MAX" | "SUM" | "SINGLE_VALUE" | "ANY_VALUE" => meet(&f.operator, ValueType::of(f.ty), *a)?,
+                        "COUNT" => {}
+                        op => hidden_temporal(op, *a)?,
+                    }
+                }
+                cols.push(ValueType::of(f.ty));
+            }
+            cols
+        }
+        Relation::Values { schema, content } => {
+            let env = row(&[]);
+            let rows: Vec<Vec<ValueType>> = content
+                .iter()
+                .map(|cells| cells.iter().map(|e| expr_value(e, &env, schemas)).collect::<Result<_, _>>())
+                .collect::<Result<_, _>>()?;
+            let mut cols = Vec::with_capacity(schema.len());
+            for (c, ty) in schema.iter().enumerate() {
+                let cells: Vec<ValueType> = rows.iter().filter_map(|r| r.get(c).copied()).collect();
+                // a column of no row is of its type, as the encoding's empty table is
+                cols.push(if cells.is_empty() { ValueType::of(*ty) } else { branches_value("VALUES", *ty, &cells)? });
+            }
+            cols
+        }
+        Relation::Union(sides)
+        | Relation::Except(sides)
+        | Relation::Intersect(sides)
+        | Relation::IntersectAll(sides)
+        | Relation::ExceptAll(sides) => {
+            let (l, r) = (rel_values(&sides[0], outer, schemas)?, rel_values(&sides[1], outer, schemas)?);
+            let mut cols = Vec::with_capacity(l.len());
+            for (x, y) in l.iter().zip(&r) {
+                cols.push(match (*x, *y) {
+                    (ValueType::Null, v) | (v, ValueType::Null) => v,
+                    (ValueType::Of { ty: a, hidden: ha }, ValueType::Of { ty: b, hidden: hb }) => {
+                        // a set operation's branches meet column by column, whatever the IR says
+                        if a != b && (temporal(a) || temporal(b)) {
+                            return Err(format!("a set operation over a {} and a {} in one column", a.name(), b.name()));
+                        }
+                        ValueType::Of { ty: if a == b { a } else { Type::Varbinary }, hidden: ha || hb }
+                    }
+                });
+            }
+            cols
+        }
+    })
+}
+
+/// A refusal for a temporal value the plan types VARBINARY, where `op` reads its operand by the
+/// type the plan states.
+fn hidden_temporal(op: &str, v: ValueType) -> Result<(), String> {
+    match v {
+        ValueType::Of { ty, hidden: true } if temporal(ty) => {
+            Err(format!("`{op}` over a {}, which the plan types VARBINARY", ty.name()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The value of `e` over a row whose columns' values are `row` ([`rel_values`]).
+fn expr_value(e: &Expr, row: &[ValueType], schemas: &[Schema]) -> Result<ValueType, String> {
+    match e {
+        Expr::Column { index, ty } => match row.get(*index as usize) {
+            Some(ValueType::Null) => Ok(ValueType::Null),
+            Some(v) if *ty == Type::Varbinary => v.stated("a column", *ty),
+            _ => Ok(ValueType::of(*ty)),
+        },
+        Expr::Literal { value, ty } => Ok(if value == "NULL" { ValueType::Null } else { ValueType::of(*ty) }),
+        Expr::Cast { ty, operand } => {
+            let v = expr_value(operand, row, schemas)?;
+            hidden_temporal("CAST", v)?;
+            Ok(if v == ValueType::Null { ValueType::Null } else { ValueType::of(*ty) })
+        }
+        Expr::Subquery { operator, ty, operand, query } => {
+            let cols = rel_values(query, row, schemas)?;
+            match operator.as_str() {
+                "IN" => {
+                    for (o, c) in operand.iter().zip(&cols) {
+                        meet("IN", expr_value(o, row, schemas)?, *c)?;
+                    }
+                    Ok(ValueType::of(*ty))
+                }
+                "$SCALAR_QUERY" => cols.first().copied().unwrap_or(ValueType::Null).stated("a scalar subquery", *ty),
+                _ => Ok(ValueType::of(*ty)),
+            }
+        }
+        Expr::Call { operator, ty, operand } => {
+            let op = operator.as_str();
+            let vs: Vec<ValueType> = operand.iter().map(|e| expr_value(e, row, schemas)).collect::<Result<_, _>>()?;
+            match op {
+                // `[cond, then, ..., else]`: the branches are the thens and the else
+                "CASE" => {
+                    let branches: Vec<ValueType> = vs.iter().skip(1).step_by(2).copied().chain(vs.last().copied()).collect();
+                    branches_value(op, *ty, &branches)
+                }
+                "COALESCE" => branches_value(op, *ty, &vs),
+                "NULLIF" if vs.len() == 2 => {
+                    meet(op, vs[0], vs[1])?;
+                    branches_value(op, *ty, &vs)
+                }
+                "=" | "<>" | "<" | "<=" | ">" | ">=" | "IS DISTINCT FROM" | "IS NOT DISTINCT FROM" if vs.len() == 2 => {
+                    meet(op, vs[0], vs[1])?;
+                    Ok(ValueType::of(*ty))
+                }
+                "IS NULL" | "IS NOT NULL" | "AND" | "OR" | "NOT" | "IS TRUE" | "IS NOT TRUE" => Ok(ValueType::of(*ty)),
+                _ => {
+                    for v in &vs {
+                        hidden_temporal(op, *v)?;
+                    }
+                    let arithmetic = matches!(op, "+" | "-" | "*" | "/" | "%") || op.starts_with("q_arith_");
+                    if *ty == Type::Varbinary && arithmetic {
+                        branches_value(op, *ty, &vs)
+                    } else {
+                        Ok(ValueType::of(*ty))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The day an ISO date `Y-M-D` names (a four-digit year, a month and a day of one or two digits),
+/// counted from 1970-01-01, in the proleptic Gregorian calendar Postgres uses. `None` for text of
+/// any other form, and `Some(None)` for one of this form that names no day, which Postgres refuses:
+/// the year 0, which it has not, `2019-02-29` or `2019-13-01`.
+fn iso_day(text: &str) -> Option<Option<i64>> {
+    let mut parts = text.split('-');
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits = |p: &str, lo: usize, hi: usize| (lo..=hi).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    if parts.next().is_some() || !digits(y, 4, 4) || !digits(m, 1, 2) || !digits(d, 1, 2) {
+        return None;
+    }
+    let (y, m, d): (i64, i64, i64) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days_in_month = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if y < 1 || !(1..=12).contains(&m) || d < 1 || d > days_in_month[(m - 1) as usize] {
+        return Some(None);
+    }
+    // days from civil (Howard Hinnant): the year starts in March, so the leap day ends it
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(Some(era * 146_097 + doe - 719_468))
+}
+
 /// The name of an uninterpreted symbol for `op` over `operand`'s IR types, with result type `ty`:
 /// Postgres resolves a function by its name and argument types, so the symbol carries them.
 fn typed_symbol(op: &str, operand: &[Expr], ty: Type) -> String {
@@ -2945,6 +3463,48 @@ mod tests {
         // Every other strict name is such a function over whatever it is given.
         assert!(never_null_on_non_null("ABS", &[col(Type::Varbinary)]));
         assert!(never_null_on_non_null("q_cast_varchar_20", &[col(Type::Varbinary)]));
+    }
+
+    #[test]
+    fn an_iso_date_is_the_day_it_names() {
+        assert_eq!(iso_day("1970-01-01"), Some(Some(0)));
+        assert_eq!(iso_day("2019-07-27"), Some(Some(18104)));
+        assert_eq!(iso_day("2019-7-5"), iso_day("2019-07-05"));
+        assert_eq!(iso_day("2000-02-29"), Some(Some(11016)));
+        assert_eq!(iso_day("1969-12-31"), Some(Some(-1)));
+        assert_eq!(iso_day("0001-01-01"), Some(Some(-719_162)));
+        // the ISO form, but no day: Postgres refuses the literal, and the encoding the pair
+        for t in ["2019-02-29", "1900-02-29", "2019-13-01", "2019-00-10", "2019-07-32", "0000-01-01", "0000-12-31"] {
+            assert_eq!(iso_day(t), Some(None), "{t}");
+        }
+        // not the ISO form: left to the uninterpreted conversion
+        for t in [" 2019-07-27", "2019-07-27 10:00", "19-07-27", "2019/07/27", "today", "infinity", "+2019-07-27"] {
+            assert_eq!(iso_day(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_level_is_every_size_with_one_table_at_k_fewer_rows_first() {
+        // what the sizes were when every one was built first: the lexicographic order, then a
+        // stable sort by total
+        fn built(tables: usize, k: u32) -> Vec<Vec<u32>> {
+            let mut out: Vec<Vec<u32>> = vec![Vec::new()];
+            for _ in 0..tables {
+                out = out.into_iter().flat_map(|v| (0..=k).map(move |x| [v.clone(), vec![x]].concat())).collect();
+            }
+            out.retain(|v| v.iter().max().copied().unwrap_or(0) == k);
+            out.sort_by_key(|v| v.iter().sum::<u32>());
+            out
+        }
+        for tables in 0..=4 {
+            for k in 0..=3 {
+                assert_eq!(level(tables, k).collect::<Vec<_>>(), built(tables, k), "{tables} tables, level {k}");
+            }
+        }
+        assert_eq!(level(2, 1).collect::<Vec<_>>(), [[0, 1], [1, 0], [1, 1]]);
+        // made as they are reached: the first of a level over many tables comes at once
+        assert_eq!(level(40, 1).next(), Some([vec![0; 39], vec![1]].concat()));
+        assert_eq!(level(40, 3).take(2).count(), 2);
     }
 
     #[test]

@@ -9,6 +9,13 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The `cvc5-bounded` axis** (`sqleq-check --cvc5-bounded`, `--cvc5-bound N`, default 3): cvc5 as
+  a model finder. `sqleq-cvc5 --bound=N` makes each table a bag of exactly 0 to `N` symbolic rows,
+  the smaller databases first, and reports the first database on which the two encodings differ.
+  `no-model` (none that small) is no proof. Under `--portfolio` it runs beside the cvc5 axis on the
+  same plan; its model is an alarm against a proof, and decides nothing alone. A pin of it carries
+  its bound on a `-- cvc5-bound: N` line, which `--bless` writes and `--expect pinned` asks the pair
+  at. See `docs/CVC5.md`.
 - **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
   unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but
@@ -36,6 +43,20 @@ the command line, the IR or the library's API.
   The axis's answers are not comparable with the previous pin's: the pinned pairs
   `joins/self_join_on_a_key_is_not_distinct_from`, `windows/rank_partitioned` and
   `windows/rank_two_keys` are no longer proved.
+- **The cvc5 pin moves to `c445480c`**: `28dd0643` with cvc5/cvc5#13196, whose rewriter writes
+  out the `table.group` and `table.aggr` of a table of known rows, as the cvc5-bounded axis's
+  tables are. Run `tools/build_cvc5.sh` again. The cvc5 axis's pins hold on it unchanged.
+- **An ISO date literal is the day it names on the cvc5 axes** (`'2019-07-27'` read as a `DATE`),
+  where it was an uninterpreted conversion; one that names no day (`'0000-01-01'`, `'2019-02-29'`)
+  makes the pair `unsupported`, as Postgres refuses it. `d >= '2019-07-01'` against
+  `d > '2019-06-30'` moves from `no-proof` to `proved`, and a model that differs on a date is
+  exact, a `model` rather than a candidate: the pinned pairs `literals/off_by_one_date` and
+  `literals/literal_in_a_case_arm` move from `no-proof` to `model`. A column of a date, a time or
+  a timestamp against one of another type is `no-proof`, as Postgres never returns the two as one
+  column: `SELECT DATE '1970-01-02'` against `SELECT 1` is not proved, nor is
+  `SELECT COALESCE(DATE '1970-01-02')`, which the plan types `VARBINARY`. Such a value that meets
+  another type inside a query, `COALESCE(ts) > COALESCE(DATE '1970-01-02')`, makes the pair
+  `unsupported`.
 
 ### Fixed
 
