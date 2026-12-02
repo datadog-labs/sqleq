@@ -5,7 +5,7 @@
 
 //! Setup, the passes, and the exit-code policy.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -436,7 +436,8 @@ pub fn main(args: Args) -> i32 {
             println!("{}", c.dim(&format!("{label:<14}{}", d.location)));
         }
         for d in [&env.cvc5, &env.cvc5_bounded].into_iter().flatten() {
-            println!("{}", c.dim(&format!("{:<14}{}", format!("{}:", d.describe()), d.bin)));
+            let what = if pinned_mode { d.describe_pinned() } else { d.describe() };
+            println!("{}", c.dim(&format!("{:<14}{}", format!("{what}:"), d.bin)));
         }
         if let Some(f) = &env.fuzz {
             println!("{}", c.dim(&format!("sqleq-fuzz:   {f}")));
@@ -682,6 +683,15 @@ pub fn main(args: Args) -> i32 {
             x.cvc5_bound = std::fs::read_to_string(&x.path).ok().and_then(|t| crate::check::suite::parse_header(&t).cvc5_bound());
         }
     }
+    // The bound each lowered case is asked at under cvc5-bounded, counted: what the report and the
+    // meta name, rather than --cvc5-bound alone.
+    let mut bounds: BTreeMap<u32, usize> = BTreeMap::new();
+    if let Some(d) = &env.cvc5_bounded {
+        for x in cases.iter().filter(|x| x.lowered) {
+            *bounds.entry(x.cvc5_bound.or(d.bound).unwrap_or(1)).or_default() += 1;
+        }
+    }
+    let describe = |d: &discover::Cvc5Driver, bounded: bool| if bounded { d.describe_at(&bounds) } else { d.describe() };
     // The cvc5 axes, over the plans packaged for them: one driver per case, in parallel, each within
     // its own budget -- timed apart from the passes above for the same reason. cvc5 first, then
     // cvc5-bounded over the same jobs.
@@ -699,7 +709,7 @@ pub fn main(args: Args) -> i32 {
                 let n = cases.iter().filter(|x| x.cvc5_bucket(bounded).is_none() && x.lowered).count();
                 println!(
                     "{}",
-                    c.dim(&format!("  asking {} about {n} case(s), {} at a time, {}s each…", driver.describe(), args.jobs, report::fmt_secs(cvc5_timeout_s)))
+                    c.dim(&format!("  asking {} about {n} case(s), {} at a time, {}s each…", describe(driver, bounded), args.jobs, report::fmt_secs(cvc5_timeout_s)))
                 );
             }
             let emitted: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::new(HashSet::new());
@@ -842,7 +852,7 @@ pub fn main(args: Args) -> i32 {
             report::print_cvc5(c, &cases, st, &d.describe());
         }
         if let (Some(st), Some(d)) = (&cvc5_bounded_stats, &env.cvc5_bounded) {
-            report::print_cvc5_bounded(c, &cases, st, &d.describe());
+            report::print_cvc5_bounded(c, &cases, st, &describe(d, true));
         }
         if let Some(st) = &fuzz_stats {
             report::print_fuzz(c, &cases, st, args.fuzz_seed);
@@ -886,6 +896,7 @@ pub fn main(args: Args) -> i32 {
             options: d.options.clone(),
             timeout_ms: cvc5_cap_ms,
             bound: None,
+            bounds: BTreeMap::new(),
         }),
         cvc5_bounded: env.cvc5_bounded.as_ref().map(|d| Cvc5Meta {
             stats: cvc5_bounded_stats.clone().unwrap_or_default(),
@@ -893,7 +904,8 @@ pub fn main(args: Args) -> i32 {
             semantics: d.semantics.clone(),
             options: d.options.clone(),
             timeout_ms: cvc5_cap_ms,
-            bound: d.bound,
+            bound: if bounds.len() > 1 { None } else { bounds.keys().next().copied().or(d.bound) },
+            bounds: bounds.clone(),
         }),
         lean: env.lean.as_ref().map(|b| LeanMeta { stats: lean_stats.clone().unwrap_or_default(), bin: b.clone() }),
         pinned: pinned_mode.then(|| PinnedMeta {

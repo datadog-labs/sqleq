@@ -44,8 +44,11 @@ the command line, the IR or the library's API.
   `d > '2019-06-30'` moves from `no-proof` to `proved`, and a model that differs on a date is
   exact, a `model` rather than a candidate: the pinned pairs `literals/off_by_one_date` and
   `literals/literal_in_a_case_arm` move from `no-proof` to `model`. A column of a date, a time or
-  a timestamp against one of another type is `no-proof`, as Postgres compares no such pair:
-  `SELECT DATE '1970-01-02'` against `SELECT 1` is not proved.
+  a timestamp against one of another type is `no-proof`, as Postgres never returns the two as one
+  column: `SELECT DATE '1970-01-02'` against `SELECT 1` is not proved, nor is
+  `SELECT COALESCE(DATE '1970-01-02')`, which the plan types `VARBINARY`. Such a value that meets
+  another type inside a query, `COALESCE(ts) > COALESCE(DATE '1970-01-02')`, makes the pair
+  `unsupported`.
 
 ### Fixed
 

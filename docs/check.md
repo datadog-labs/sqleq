@@ -539,7 +539,7 @@ Two things a pin depends on, though neither is particular to this policy:
 * **The cvc5-bounded axis.** A pin is an answer at one bound, since a pair with no model of 1 row
   may have one of 3, so the bound goes beside it on a line of its own. `--bless` writes it, the
   default included, and `--expect pinned` asks the pair at that bound, whatever `--cvc5-bound`
-  says; `--cvc5-bound` is for a pair with no such line.
+  says; `--cvc5-bound` is for a pair with no such line. A pin without the line fails lint.
 
   ```sql
   -- expect cvc5-bounded: no-model
