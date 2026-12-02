@@ -1095,30 +1095,33 @@ where the two dialects give the text one meaning. That is decided by two lists o
    right after it (`1e` is one name to MySQL, and a number and its alias to the parser). Then the
    statement is parsed with sqlparser's MySQL grammar and admitted node by node: `CREATE TABLE` over the
    integer types, `VARCHAR(n)`, `TEXT`, `DATE`, `DATETIME` and `DECIMAL`, with `NOT NULL`,
-   `PRIMARY KEY` and `UNIQUE`; and `SELECT` over joins with `ON`, `WHERE`, `GROUP BY`, `HAVING`,
-   `UNION`, `INTERSECT` and `EXCEPT`, `ORDER BY` with `LIMIT`, `WITH`, subqueries, the comparisons,
-   `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN`, `EXISTS`, `LIKE`, `CASE`, `COALESCE`, `+`, `-`,
-   `*`, the typed literals `DATE '…'` and `TIMESTAMP '…'`, and the aggregates `COUNT`, `SUM`, `MIN`
-   and `MAX`.
+   `PRIMARY KEY`, `UNIQUE` and indexes over columns; and `SELECT` over joins with `ON`, `WHERE`,
+   `GROUP BY`, `HAVING`, `UNION`, `INTERSECT` and `EXCEPT`, `ORDER BY` with `LIMIT`, `WITH`,
+   subqueries, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN`, `EXISTS`, `LIKE`,
+   `CASE`, `COALESCE`, `+`, `-`, `*`, the typed literals `DATE '…'` and `TIMESTAMP '…'`, and the
+   aggregates `COUNT`, `SUM`, `MIN` and `MAX`.
 2. **After the lowering, the plan.** The plan the provers are about to read is walked with a type
    for every expression: a value of one of four kinds (a number, a string, a date, a date and
    time), or a condition. It is admitted only if every operation in it is one MySQL computes as the
    plan says: a comparison between two values of one kind in which no conversion MySQL may make
-   changes either of them (the three paragraphs below), `+` and `-` over numbers whose result a
+   changes either of them (the paragraphs below), `+` and `-` over numbers whose result a
    `DECIMAL` holds, `*` over two integers, a condition where a condition is read, and no
    conversion the query does not spell.
 
-   Four things the plan does not state are followed beside the kind, because MySQL acts on them.
+   Five things the plan does not state are followed beside the kind, because MySQL acts on them.
    One is how many digits a decimal may have: of a column, the widest `DECIMAL` the pair declares;
    of a sum or a difference, one more than its operands; of `SUM`, 22 more. One is the scale of a
    number, the digits it is declared with after the point: 0 for an integer, the larger of the two
    for a sum, a `CASE` or a `COALESCE`, and unknown for a decimal column where the pair declares
    `DECIMAL`s of two scales. One is the digits of a second a date and time keeps: those of its
-   `DATETIME(n)`, and unknown for a column where the pair declares two. The last is whether a date
-   may come from a `DATE` or `DATETIME` column, and from one declared `NOT NULL`. The plan names a
-   column by its position and the walk does not follow positions, so it takes every decimal in
-   reach of an expression to be the widest one there, and every date to be of such a column if
-   one is in reach. That refuses more than it must, and never less.
+   `DATETIME(n)`, and unknown for a column where the pair declares two. One is whether a date
+   may come from a `DATE` or `DATETIME` column, and from one declared `NOT NULL`. The last is how
+   many characters a string may have, and how many where MySQL may compute it before it reads a
+   row: the length of a string the query spells, the longest `VARCHAR` of the pair for what a
+   subquery returns, nothing for a column of a table. The plan names a column by its position and
+   the walk does not follow positions, so it takes every decimal in reach of an expression to be
+   the widest one there, every date to be of such a column if one is in reach, and every string
+   to be the longest there. That refuses more than it must, and never less.
 
    The scale is followed because of how MySQL runs a comparison. Where it compares two values it
    compares the numbers they are. Where it joins on `a = b` by hashing, or looks `a` up among the
@@ -1147,6 +1150,26 @@ where the two dialects give the text one meaning. That is decided by two lists o
    the place of any other subquery that reads no table is not followed, and a comparison over
    one is refused. A value the query computes from a column (`n + 0`, `COALESCE(n, 0)`, a
    subquery over a table) is in no key, and MySQL compares it with a constant as the two values.
+
+   A string has more constants than those. MySQL runs a subquery that names no column of the
+   queries around it once, and from there on its value is a constant too; and it reads the query
+   of a derived table in the table's place, so a column of `(SELECT g, s, 'abcdefgh' AS c FROM k) d`
+   is the string that query spells. Over `s VARCHAR(3), KEY (g, s)`, both
+   `SELECT DISTINCT g … WHERE s IN ((SELECT w FROM e WHERE id = 3), 'abd')` and
+   `SELECT DISTINCT d.g FROM (…) d WHERE d.s IN (d.c, 'abd')` return nothing where a row has
+   `'abd'` and the other string is longer than three characters: MySQL cuts it to the key's
+   length as it does a literal. The plan has a subquery in the first and two columns in the
+   second. So the walk follows, for every string, the characters it may have where MySQL may
+   compute it once, through the columns of the queries above it, and compares such a string with
+   a column only where no `VARCHAR` of the pair is shorter. Every subquery counts as run once,
+   and a `CASE` or a `COALESCE` as the longest of its results. Numbers and dates need no such
+   rule: a `DECIMAL` or an integer past the key's type is compared as the number it is on these
+   paths, and two decimals or two dates and times of different digits are refused above.
+
+   An index says nothing of the rows, and is read past. One over an expression
+   (`KEY ((a + 1))`) is not: MySQL reads that expression in a query off the key, as a stored
+   column of the key's type, where the plan has a value the query computes. A table with a key
+   over anything but its columns is refused.
 
    Two dates and times that are not constants are compared where both keep one known number of
    digits of a second: MySQL rounds a `DATETIME(6)` that a subquery returns to the digits of the
@@ -1194,6 +1217,11 @@ its own, and the walk refuses it.
 | `=`, `<>`, `<`, `<=`, `>`, `>=` or `IN (SELECT …)` between two numbers that are not known to be of one scale, neither of them a constant (an `INT` against a `DECIMAL(10,2)`) | where it joins on the comparison or looks a value up in a subquery, compared at one `DECIMAL` type that may hold neither: the `INT` 123456789 joins with the `DECIMAL(10,2)` 99999999.99 | exact |
 | a comparison, `IN` or `LIKE` between a column and a constant that not every such column of the pair holds as written (`2.5` for an `INT`, `300` for a `TINYINT`, a string longer than a `VARCHAR(5)`, a second's fraction for a `DATETIME`) | where it reads the column off a key, compared with the constant rounded or cut to the column's type: `MAX(n)` under `n BETWEEN 1.5 AND 2.5` is NULL where a row has 2 | exact |
 | a comparison or `IN (SELECT …)` between two dates and times that are not known to keep the same digits of a second (a `DATETIME` against a `DATETIME(6)`) | where it looks one up by a key on the other, rounded to the key's digits first | exact |
+| a comparison, `IN` or `LIKE` between a column and a string MySQL may compute once (a subquery, a `CASE` over one, a column whose derived table spells it) that may be longer than the shortest `VARCHAR` of the pair | where it reads the column off a key, compared with the string cut to the key's length: `DISTINCT g … WHERE s IN ((SELECT w …), 'abd')` loses the group of `'abd'` | exact |
+| a table with a key over an expression, or over the first characters of a column (`KEY ((a + 1))`, `KEY (s(3))`) | the expression, where a query spells it, read off the key at the key's type: a `DATETIME` rounded as a key's is | no such table: the expression is a value the query computes |
+| `OFFSET` other than 0 in the subquery of `EXISTS` | under `DISTINCT` or `GROUP BY`, the rows skipped are those of the query without it: `EXISTS (SELECT DISTINCT x FROM t LIMIT 1 OFFSET 1)` holds where two rows have one `x` | the second distinct row |
+| a column that says `NULL` and also `NOT NULL` or `PRIMARY KEY` | the last of `NULL` and `NOT NULL` said (`NOT NULL NULL` holds NULL); an error for a primary key | an error |
+| `LIMIT` or `OFFSET` of 2^64 or more | a syntax error | a count |
 | a comparison over a subquery that reads no table and is more than `(SELECT x)` (`(SELECT 2 LIMIT 1)`, `(SELECT a UNION SELECT a)`) | replaced by a constant or a column before the query is run, and then compared as one | a subquery |
 | a scalar subquery that returns a `DATE` or a `DATETIME` off a column | NULL where the value is the zero date and the subquery stands in an expression; the date where it is a select item, or the same rows are joined | the date |
 | a whole number from 2^63 up to 2^64 | an unsigned integer, which `IN` over a list that is not all constants, and the `CASE` that names its operand once, compare with a signed value by its bits: `-1` is `IN (18446744073709551615, x)` | a numeric no integer column equals |
@@ -1243,8 +1271,11 @@ return the same rows wherever both return any. Nor does the frontend check every
 checks before it runs a query. An `ORDER BY` that no `LIMIT` reads is not lowered, in either
 dialect, so a key MySQL rejects there (a column outside the `GROUP BY` under `ONLY_FULL_GROUP_BY`,
 or outside the select list of a `DISTINCT`) is not seen. A derived table with two columns of one
-name is read while nothing names them, and MySQL rejects it outright. Such a pair can be proved,
-and returns rows on no database. The MySQL engine says `error` of it, so a run with the fuzz axis
+name is read while nothing names them, and MySQL rejects it outright. Nor is every table MySQL
+rejects refused: a default the column does not hold, a key over one column twice, a `VARCHAR` or a
+key longer than MySQL takes, a foreign key to a table that is not there and a `CHECK` over a
+column that is not there are read past. Such a pair can be proved, and returns rows on no
+database. The MySQL engine says `error` of it, so a run with the fuzz axis
 shows which proofs are of that kind.
 
 The two lists are the frontend's. A plan handed over as a `.json` file is read as it is, in this

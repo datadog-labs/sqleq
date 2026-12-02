@@ -24,7 +24,12 @@ the command line, the IR or the library's API.
   digits a `DECIMAL` holds, a comparison of two numbers of two scales where neither is a constant
   (joined on, an `INT` and a `DECIMAL(10,2)` are cut to one type), a comparison of a column with
   a constant its type may not hold (`2.5` for an `INT`, a second's fraction for a `DATETIME`:
-  read off a key, the column is compared with the constant rounded), a whole number from 2^63 up
+  read off a key, the column is compared with the constant rounded), a comparison of a column
+  with a string MySQL may compute once that may be longer than the pair's shortest `VARCHAR` (a
+  subquery, a column whose derived table spells the string: read off a key, the column is
+  compared with the string cut to the key's length), a table with a key over an expression, an
+  `OFFSET` in the subquery of `EXISTS` (MySQL 8.4 skips rows of the subquery without its
+  `DISTINCT`), a column declared `NOT NULL NULL`, a whole number from 2^63 up
   to 2^64 (unsigned), a null test on a date where a `DATE` column is `NOT NULL`, and a scalar
   subquery that returns a date off a column (MySQL reads the zero date as NULL in both). And it
   refuses a name MySQL looks up elsewhere than the lowering does: a column two tables of the query

@@ -33,7 +33,9 @@
 //!   which may hold neither whole, and a constant to the type of the column whose key it reads. So
 //!   two numbers are compared only where they are of one scale, two dates and times where they
 //!   keep the same digits of a second, and a column with a constant only where the column's type
-//!   holds the constant as written.
+//!   holds the constant as written. A string MySQL may compute before it reads a row is such a
+//!   constant though the plan has none there (a subquery, a column whose derived table spells
+//!   the string), and is compared with a column only where no string column is shorter.
 //!
 //! Everything else is refused by name: `/`, `DIV`, `%`, `||`, `AVG`, a window, `IFNULL`, a string
 //! against a number, a number where a condition stands. A refusal costs a proof and nothing else.
@@ -92,8 +94,9 @@ use serde_json::{json, Value};
 use sqlparser::ast::{
     visit_expressions, BinaryOperator, CaseWhen, CharacterLength, ColumnDef, ColumnOption, ColumnOptionDef,
     CreateTable, Cte, DataType, Distinct, DuplicateTreatment, ExactNumberInfo, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn, Join,
-    JoinConstraint, JoinOperator, KeyOrIndexDisplay, LimitClause, NullsDistinctOption, ObjectName, ObjectNamePart,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn,
+    IndexConstraint, Join, JoinConstraint, JoinOperator, KeyOrIndexDisplay, LimitClause, NullsDistinctOption,
+    ObjectName, ObjectNamePart,
     Offset, OffsetRows, OrderBy, OrderByExpr, OrderByKind, OrderByOptions, OrderBySort, PrimaryKeyConstraint, Query,
     Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
     Statement, TableAlias, TableConstraint, TableFactor, TableWithJoins, TimezoneInfo, TypedString, UnaryOperator,
@@ -440,6 +443,8 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
         return Err(unsupported(format!("CREATE TABLE {}: the table is created twice", name.value)));
     }
     let mut columns: Vec<(String, &'static str, String, bool)> = Vec::new();
+    // The columns that say `NULL`.
+    let mut nullable: BTreeSet<String> = BTreeSet::new();
     let mut keys: Vec<(bool, Vec<String>)> = Vec::new();
     for ColumnDef { name: column, data_type, options } in &table.columns {
         let mut column = column.clone();
@@ -449,12 +454,14 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
         }
         let (ty, modifier) = column_type(data_type)?;
         let mut not_null = false;
+        let mut null = false;
         for ColumnOptionDef { name: constraint, option } in options {
             if constraint.is_some() {
                 return Err(unsupported("a named column constraint"));
             }
             match option {
-                ColumnOption::Null | ColumnOption::Default(_) | ColumnOption::Comment(_) => {}
+                ColumnOption::Default(_) | ColumnOption::Comment(_) => {}
+                ColumnOption::Null => null = true,
                 ColumnOption::NotNull => not_null = true,
                 ColumnOption::PrimaryKey(PrimaryKeyConstraint {
                     name: None,
@@ -489,6 +496,17 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
                 }
             }
         }
+        // `NOT NULL NULL` is a nullable column to MySQL and `NULL NOT NULL` one that is not: the
+        // last one said. `NULL PRIMARY KEY` it rejects. Neither is read.
+        if null && not_null {
+            return Err(unsupported(format!(
+                "CREATE TABLE {}: the column {} says NULL and also NOT NULL or PRIMARY KEY",
+                name.value, column.value
+            )));
+        }
+        if null {
+            nullable.insert(column.value.clone());
+        }
         columns.push((column.value, ty, modifier, not_null));
     }
     for constraint in &table.constraints {
@@ -501,7 +519,7 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
                 include,
                 index_options,
                 characteristics: None,
-            }) if include.is_empty() && index_options.is_empty() => (true, key),
+            }) if include.is_empty() && index_options.is_empty() => (Some(true), key),
             TableConstraint::Unique(UniqueConstraint {
                 name: _,
                 index_name: _,
@@ -512,13 +530,18 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
                 index_options,
                 characteristics: None,
                 nulls_distinct: NullsDistinctOption::None,
-            }) if include.is_empty() && index_options.is_empty() => (false, key),
-            TableConstraint::Index(_) | TableConstraint::ForeignKey(_) | TableConstraint::Check(_) => continue,
+            }) if include.is_empty() && index_options.is_empty() => (Some(false), key),
+            // An index that is not unique says nothing about the rows, and is over columns all the
+            // same: MySQL reads an expression of a query that is the expression of a key
+            // (`KEY ((x + 0))`) off the key, as the column it is not to the plan check.
+            TableConstraint::Index(IndexConstraint { columns: key, .. }) => (None, key),
+            TableConstraint::ForeignKey(_) | TableConstraint::Check(_) => continue,
             other => return Err(unsupported(format!("the table constraint {other}"))),
         };
         let mut names = Vec::with_capacity(key.len());
         for IndexColumn { column, operator_class } in key {
-            // A key over the first characters of a column, `(name(3))`, is not a key of the column.
+            // A key over the first characters of a column, `(name(3))`, is not a key of the column,
+            // and one over an expression, `((a + b))`, is a key of no column.
             let OrderByExpr {
                 expr: Expr::Identifier(id),
                 options: OrderByOptions { sort: None | Some(OrderBySort::Asc), nulls_first: None },
@@ -535,10 +558,21 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
             let Some(declared) = columns.iter_mut().find(|(c, ..)| *c == id.value) else {
                 return Err(unsupported(format!("a key over {}, which is not a column of {}", id.value, name.value)));
             };
-            declared.3 |= primary;
+            if primary == Some(true) {
+                // MySQL rejects a primary key over a column that says `NULL`.
+                if nullable.contains(&id.value) {
+                    return Err(unsupported(format!(
+                        "CREATE TABLE {}: the column {} says NULL and is in the primary key",
+                        name.value, id.value
+                    )));
+                }
+                declared.3 = true;
+            }
             names.push(id.value);
         }
-        keys.push((primary, names));
+        if let Some(primary) = primary {
+            keys.push((primary, names));
+        }
     }
     // One primary key, as MySQL has it: a second is an error there.
     if keys.iter().filter(|(primary, _)| *primary).count() > 1 {
@@ -608,11 +642,12 @@ fn column_type(ty: &DataType) -> Result<(&'static str, String)> {
             ("INT", String::new())
         }
         DataType::Varchar(Some(CharacterLength::IntegerLength { length, unit: None })) => {
-            declare(Declared { chars: u32::try_from(*length).unwrap_or(u32::MAX), ..Declared::NONE });
+            let chars = u32::try_from(*length).unwrap_or(u32::MAX);
+            declare(Declared { chars, longest: chars, ..Declared::NONE });
             ("VARCHAR", format!("({length})"))
         }
         DataType::Text => {
-            declare(Declared { chars: TEXT_CHARS, ..Declared::NONE });
+            declare(Declared { chars: TEXT_CHARS, longest: TEXT_CHARS, ..Declared::NONE });
             ("TEXT", String::new())
         }
         DataType::Date => ("DATE", String::new()),
@@ -811,14 +846,14 @@ impl Admit<'_> {
         match limit_clause {
             None => {}
             Some(LimitClause::LimitOffset { limit: Some(limit), offset, limit_by }) if limit_by.is_empty() => {
-                let count = |e: &Expr| matches!(e, Expr::Value(v) if matches!(&v.value, SqlValue::Number(n, false) if n.bytes().all(|b| b.is_ascii_digit())));
+                let count = |e: &Expr| matches!(e, Expr::Value(v) if matches!(&v.value, SqlValue::Number(n, false) if is_count(n)));
                 let plain = match offset {
                     None => true,
                     Some(Offset { value, rows: OffsetRows::None }) => count(value),
                     Some(_) => false,
                 };
                 if !count(limit) || !plain {
-                    return Err(unsupported("LIMIT or OFFSET of anything but a whole number"));
+                    return Err(unsupported(NOT_A_COUNT));
                 }
             }
             Some(LimitClause::OffsetCommaLimit { .. }) => {
@@ -1230,7 +1265,20 @@ impl Admit<'_> {
                 }
                 self.query(q)
             }
-            Expr::Exists { subquery, negated: _ } => self.query(subquery),
+            Expr::Exists { subquery, negated: _ } => {
+                self.query(subquery)?;
+                // MySQL 8.4 answers `EXISTS (SELECT DISTINCT x FROM t LIMIT 1 OFFSET 1)`, and the
+                // same under a `GROUP BY`, as if every row were distinct: it drops the `DISTINCT`
+                // of a subquery it only asks for a row, and keeps the `OFFSET`. Which queries it
+                // does that to is not followed: none that skips rows is read.
+                if skips(subquery) {
+                    return Err(unsupported(
+                        "OFFSET in the subquery of EXISTS: MySQL 8.4 skips the rows of a subquery whose DISTINCT or \
+                         GROUP BY it has dropped",
+                    ));
+                }
+                Ok(())
+            }
             Expr::Subquery(q) => self.query(q),
             Expr::Case { case_token: _, end_token: _, operand, conditions, else_result } => {
                 if let Some(x) = operand {
@@ -1350,6 +1398,34 @@ fn plain_wildcard(options: &WildcardAdditionalOptions) -> Result<()> {
         return Err(unsupported("`*` with EXCLUDE, EXCEPT, REPLACE, RENAME or an alias"));
     }
     Ok(())
+}
+
+const NOT_A_COUNT: &str = "LIMIT or OFFSET of anything but a whole number MySQL reads (digits, below 2^64)";
+
+/// Whether `text` is a count as MySQL reads one after `LIMIT` or `OFFSET`: digits and nothing
+/// else, a number below 2^64. One past that is a syntax error there.
+fn is_count(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) && text.parse::<u64>().is_ok()
+}
+
+/// Whether `q` skips rows: an `OFFSET` other than 0 on the query, or on a query that is its whole
+/// body or a side of its set operation.
+fn skips(q: &Query) -> bool {
+    fn body(b: &SetExpr) -> bool {
+        match b {
+            SetExpr::Query(q) => skips(q),
+            SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
+            _ => false,
+        }
+    }
+    let zero = |e: &Expr| matches!(e, Expr::Value(v) if matches!(&v.value, SqlValue::Number(n, false) if n.bytes().all(|b| b == b'0')));
+    let own = match &q.limit_clause {
+        None => false,
+        Some(LimitClause::LimitOffset { offset: None, .. }) => false,
+        Some(LimitClause::LimitOffset { offset: Some(Offset { value, .. }), .. }) => !zero(value),
+        Some(LimitClause::OffsetCommaLimit { .. }) => true,
+    };
+    own || body(&q.body)
 }
 
 /// Whether `q` has a `LIMIT` of its own: on the query, or on a query that is its whole body or a
@@ -1619,7 +1695,8 @@ impl Digits {
 /// Of the `DECIMAL` columns and of the `DATETIME` columns, the [`Digits`] of all of them. And what
 /// every column of a kind holds, whichever it is: the digits of an integer column, the digits
 /// before the point of a `DECIMAL` column, the characters of a string column. A constant within
-/// those is one the column holds as it is written ([`Plan::held`]).
+/// those is one the column holds as it is written ([`Plan::held`]). And the characters the longest
+/// string column holds (`longest`), which no string read off a column is longer than.
 #[derive(Clone, Copy, Debug)]
 struct Declared {
     decimal: Digits,
@@ -1627,12 +1704,19 @@ struct Declared {
     integer: u32,
     whole: u32,
     chars: u32,
+    longest: u32,
 }
 
 impl Declared {
     /// No column at all.
-    const NONE: Declared =
-        Declared { decimal: Digits::NONE, seconds: Digits::NONE, integer: u32::MAX, whole: u32::MAX, chars: u32::MAX };
+    const NONE: Declared = Declared {
+        decimal: Digits::NONE,
+        seconds: Digits::NONE,
+        integer: u32::MAX,
+        whole: u32::MAX,
+        chars: u32::MAX,
+        longest: 0,
+    };
 
     fn with(self, other: Declared) -> Declared {
         Declared {
@@ -1641,6 +1725,7 @@ impl Declared {
             integer: self.integer.min(other.integer),
             whole: self.whole.min(other.whole),
             chars: self.chars.min(other.chars),
+            longest: self.longest.max(other.longest),
         }
     }
 }
@@ -1668,47 +1753,70 @@ enum Zero {
 
 /// What the columns an expression can name may hold: the digits of the widest decimal among them
 /// (the columns the plan types `REAL`), the digits of a second the dates and times among them
-/// keep (the ones it types `TIMESTAMP`), and whether one of them is a `DATE` or a `DATETIME`, and
-/// one declared `NOT NULL`.
+/// keep (the ones it types `TIMESTAMP`), whether one of them is a `DATE` or a `DATETIME`, and
+/// one declared `NOT NULL`, the characters the longest string among them may have, and the
+/// characters of the longest that MySQL may compute once ([`Read::once`]).
 ///
 /// The plan names a column by its position, in its source or in a query further out, and this
 /// check does not follow positions. It takes every decimal in sight to be the widest one, of a
-/// scale that is known only where all of them have one, and every date in sight to be of a
-/// `NOT NULL` column if one is. That refuses more than it must, and never less.
+/// scale that is known only where all of them have one, every date in sight to be of a
+/// `NOT NULL` column if one is, and every string in sight to be as long as the longest, and one
+/// MySQL computes once if any is. That refuses more than it must, and never less.
 #[derive(Clone, Copy, Debug)]
 struct Sight {
     digits: Digits,
     seconds: Digits,
     zero: Zero,
+    /// 0 where none of them is a string.
+    chars: u32,
+    /// 0 where none of them is a string MySQL may compute once.
+    once: u32,
 }
 
 impl Sight {
     /// No column at all.
-    const NONE: Sight = Sight { digits: Digits::NONE, seconds: Digits::NONE, zero: Zero::No };
+    const NONE: Sight = Sight { digits: Digits::NONE, seconds: Digits::NONE, zero: Zero::No, chars: 0, once: 0 };
 
     fn with(self, other: Sight) -> Sight {
         Sight {
             digits: self.digits.either(other.digits),
             seconds: self.seconds.either(other.seconds),
             zero: self.zero.max(other.zero),
+            chars: self.chars.max(other.chars),
+            once: self.once.max(other.once),
         }
     }
 }
 
 /// A value as the check follows it: its kind, the digits it may have where it is a number or a
-/// date and time, and where it is a date, whether it may be the zero date of a column.
+/// date and time, where it is a date, whether it may be the zero date of a column, and where it is
+/// a string, the characters it may have at most.
 #[derive(Clone, Copy, Debug)]
 struct Read {
     kind: Kind,
     digits: Digits,
     zero: Zero,
+    chars: u32,
+    /// Of a string, the characters it may have where MySQL may compute it once, before it reads
+    /// a row of the query the value stands in, and 0 where it never does: the length of a string
+    /// the query spells, the most a subquery returns, and of a column what the query under it
+    /// put there. A column of a table is read with its row. MySQL computes a subquery once
+    /// where it names no column of the queries around it, which is not followed: every
+    /// subquery counts. And it puts the query of a derived table in the place of the table, so
+    /// `d.c` is the string that `(SELECT g, s, 'abcdefgh' AS c FROM k) d` spells.
+    once: u32,
 }
 
 impl Read {
-    const WHOLE: Read = Read { kind: Kind::Number, digits: Digits::WHOLE, zero: Zero::No };
+    const WHOLE: Read = Read { kind: Kind::Number, digits: Digits::WHOLE, zero: Zero::No, chars: 0, once: 0 };
 
     fn of(kind: Kind) -> Read {
-        Read { kind, digits: Digits::default(), zero: Zero::No }
+        Read { kind, digits: Digits::default(), zero: Zero::No, chars: 0, once: 0 }
+    }
+
+    /// A string of `chars` characters at most, and of `once` where MySQL may compute it once.
+    fn text(chars: u32, once: u32) -> Read {
+        Read { chars, once, ..Read::of(Kind::Text) }
     }
 
     /// What a column of type `ty` that holds this value adds to the columns in sight.
@@ -1719,13 +1827,21 @@ impl Read {
             Type::Timestamp => (none, self.digits),
             _ => (none, none),
         };
-        Sight { digits, seconds, zero: self.zero }
+        // A string column counts as one character at least, so that 0 says there is none.
+        let (chars, once) = if ty == Type::Varchar { (self.chars.max(1), self.once) } else { (0, 0) };
+        Sight { digits, seconds, zero: self.zero, chars, once }
     }
 
     /// The value one of `self` and `other`, of one kind, may be: a branch of a `CASE`, an
     /// argument of `COALESCE`.
     fn or(self, other: Read) -> Read {
-        Read { kind: self.kind, digits: self.digits.of_both(other.digits), zero: self.zero.max(other.zero) }
+        Read {
+            kind: self.kind,
+            digits: self.digits.of_both(other.digits),
+            zero: self.zero.max(other.zero),
+            chars: self.chars.max(other.chars),
+            once: self.once.max(other.once),
+        }
     }
 }
 
@@ -1741,7 +1857,8 @@ impl Read {
 ///
 /// Beside its kind, a value is followed by what the plan does not state and MySQL acts on: the
 /// digits a number may have and its scale, the digits of a second a date and time keeps
-/// ([`Digits`]), and whether a date may be the zero date of a column ([`Zero`]).
+/// ([`Digits`]), whether a date may be the zero date of a column ([`Zero`]), and the characters a
+/// string may have, in all and where MySQL may compute it once ([`Read::once`]).
 ///
 /// # Two values in a comparison
 ///
@@ -1756,6 +1873,14 @@ impl Read {
 /// are not constants, of one scale where they are numbers and of one number of digits of a second
 /// where they are dates and times; and between a column and a constant that every column of that
 /// kind in the pair holds as written ([`Plan::held`]).
+///
+/// A string is a constant to MySQL in more places than the plan has one: a subquery it runs once,
+/// and a column of a derived table whose query spells the string, since MySQL reads that query in
+/// the table's place. Over `s VARCHAR(3), KEY (g, s)`, `SELECT DISTINCT g … WHERE s IN
+/// ((SELECT w FROM e WHERE id = 3), 'abd')` loses the group of `'abd'` where the subquery's string
+/// has more than three characters. So a column is compared with a string MySQL may compute once
+/// only where no string column of the pair is shorter than that string may be ([`Plan::cut`]).
+/// A number or a date computed once is compared as the value it is on those paths.
 pub(crate) fn check_plan(input: &mut Value) -> Result<()> {
     let plan = ir::Input::parse(input)
         .map_err(|e| unsupported(format!("internal: the plan does not read back: {e}")))?;
@@ -1790,6 +1915,10 @@ const ACROSS_SECONDS: &str = "two dates and times that are not known to keep the
 const NOT_HELD: &str = "a constant that not every such column of the pair holds as written (2.5 for an INT, a string \
                         longer than a VARCHAR(5), a second's fraction for a DATETIME): where MySQL reads the column off \
                         a key, it converts the constant to the column's type first, and keeps what it rounded or cut";
+const NOT_HELD_ONCE: &str = "a string MySQL may compute once (a subquery, a CASE over one, a column a derived table \
+                             spells) that may be longer than some string column of the pair holds: where MySQL \
+                             reads the column off a key, it cuts the string to the column's length first, as it \
+                             does a constant";
 const NO_TABLE: &str = "a subquery that reads no table: MySQL puts what it selects in the subquery's place, and that is \
                         followed only where the subquery is `(SELECT x)` and nothing more";
 const ZERO_SUBQUERY: &str = "a scalar subquery that returns a DATE or a DATETIME off a column: such a column may hold \
@@ -1986,10 +2115,20 @@ impl Plan<'_> {
                     .max()
                     .unwrap_or(Zero::No);
                 let has = |ty: Type, digits: Digits| if schema.types.contains(&ty) { digits } else { Digits::NONE };
+                // Of a string column where no table was read with one, which is not expected, any
+                // length.
+                let chars = match (schema.types.contains(&Type::Varchar), self.declared.longest) {
+                    (false, _) => 0,
+                    (true, 0) => u32::MAX,
+                    (true, longest) => longest,
+                };
                 Ok(Sight {
                     digits: has(Type::Real, self.declared.decimal),
                     seconds: has(Type::Timestamp, self.declared.seconds),
                     zero,
+                    chars,
+                    // A column of a table is read with its row.
+                    once: 0,
                 })
             }
             Relation::Distinct(source) => self.relation(source, outer),
@@ -2028,9 +2167,9 @@ impl Plan<'_> {
             Relation::Sort { source, offset, limit, keys } => {
                 let own = self.relation(source, outer)?;
                 for bound in [offset, limit].into_iter().flatten() {
-                    let whole = matches!(bound, ir::Expr::Literal { value, ty: Type::Integer } if value.bytes().all(|b| b.is_ascii_digit()));
+                    let whole = matches!(bound, ir::Expr::Literal { value, ty: Type::Integer } if is_count(value));
                     if !whole {
-                        return refuse("LIMIT or OFFSET of anything but a whole number");
+                        return refuse(NOT_A_COUNT);
                     }
                 }
                 let kinds = self.kinds(source)?;
@@ -2141,9 +2280,10 @@ impl Plan<'_> {
                 Kind::Date => Read { zero: sight.zero, ..Read::of(Kind::Date) },
                 Kind::DateTime => {
                     let any = Digits { int: 0, frac: 6, least: 0 };
-                    Read { digits: known(sight.seconds, any), zero: sight.zero, kind: Kind::DateTime }
+                    Read { digits: known(sight.seconds, any), zero: sight.zero, ..Read::of(Kind::DateTime) }
                 }
-                Kind::Text => Read::of(Kind::Text),
+                // Of a string with none in sight, which is not expected, any length.
+                Kind::Text => Read::text(if sight.chars == 0 { u32::MAX } else { sight.chars }, sight.once),
             })
         };
         match e {
@@ -2152,6 +2292,12 @@ impl Plan<'_> {
                 Kind::Number if *ty == Type::Integer => Read::WHOLE,
                 Kind::Number if value.eq_ignore_ascii_case("NULL") => Read::of(Kind::Number),
                 Kind::Number => Read { digits: Digits::of(value), ..Read::of(Kind::Number) },
+                // A NULL is no string: the lowering spells the string `null` in two halves.
+                Kind::Text if value.eq_ignore_ascii_case("NULL") => Read::of(Kind::Text),
+                Kind::Text => {
+                    let chars = value.chars().count() as u32;
+                    Read::text(chars, chars)
+                }
                 kind => Read::of(kind),
             }),
             // A NULL the lowering typed, and an integer where a decimal is read, which is the same
@@ -2239,7 +2385,7 @@ impl Plan<'_> {
                 ("||", [ir::Expr::Literal { value: head, ty: Type::Varchar }, ir::Expr::Literal { value: tail, ty: Type::Varchar }])
                     if format!("{head}{tail}").eq_ignore_ascii_case("null") =>
                 {
-                    typed(Read::of(Kind::Text))
+                    typed(Read::text(4, 4))
                 }
                 (name, _) if CONDITIONS.contains(&name) => refuse(AS_VALUE),
                 (name, [x]) if name.starts_with(IMPLICIT) => refuse(converted(x, e)),
@@ -2251,7 +2397,10 @@ impl Plan<'_> {
                 let own = self.relation(query, sight)?;
                 match self.kinds(query)?.as_slice() {
                     [Kind::Date | Kind::DateTime] if own.zero != Zero::No => refuse(ZERO_SUBQUERY),
-                    [_] => typed(unspelled(e.ty(), own)?),
+                    [_] => {
+                        let read = unspelled(e.ty(), own)?;
+                        typed(Read { once: read.chars, ..read })
+                    }
                     _ => refuse("internal: a scalar subquery of several columns"),
                 }
             }
@@ -2348,6 +2497,11 @@ impl Plan<'_> {
                                         "IN between a date and time and a subquery's column, {ACROSS_SECONDS}"
                                     ));
                                 }
+                                // The subquery's column may be one MySQL looks the value up in by
+                                // a key.
+                                Kind::Text if !constant(x) && read.once > self.declared.chars => {
+                                    return refuse(format!("IN between a subquery's column and {NOT_HELD_ONCE}"));
+                                }
                                 _ => {}
                             }
                             let integer = ty == Some(Type::Integer);
@@ -2382,9 +2536,22 @@ impl Plan<'_> {
                 Kind::DateTime if !one_scale(x.digits, y.digits) => {
                     refuse(format!("{what} between {ACROSS_SECONDS}"))
                 }
+                Kind::Text if self.cut(a, y) || self.cut(b, x) => {
+                    refuse(format!("{what} between a column and {NOT_HELD_ONCE}"))
+                }
                 _ => Ok(()),
             },
         }
+    }
+
+    /// Whether MySQL may cut a string to the length of `column` before it compares the two:
+    /// `column` is one it may read off a key, and the string, read as `value`, one it may compute
+    /// once ([`Read::once`]: a subquery over a table, a `CASE` over an `EXISTS`, a column a
+    /// derived table spells) and longer than some string column of the pair holds. Between two
+    /// values that both change from row to row, two columns of two lengths in a join, MySQL
+    /// compares the values.
+    fn cut(&self, column: &ir::Expr, value: Read) -> bool {
+        stored(column) && value.once > self.declared.chars
     }
 
     /// Admit a comparison of the constant `c` with `other`, which is not one: with a value the

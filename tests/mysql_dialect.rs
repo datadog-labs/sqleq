@@ -426,6 +426,26 @@ fn what_mysql_means_otherwise_is_refused() {
             whole,
             "LIMIT in the subquery of IN",
         ),
+        // MySQL 8.4 drops the DISTINCT or the GROUP BY of a subquery of EXISTS and keeps its OFFSET:
+        // over three rows of one `dept`, the first of these finds a second distinct row.
+        (
+            "SELECT id FROM Emp WHERE EXISTS (SELECT DISTINCT dept FROM Emp LIMIT 1 OFFSET 1)",
+            whole,
+            "OFFSET in the subquery of EXISTS",
+        ),
+        (
+            "SELECT id FROM Emp e WHERE NOT EXISTS (SELECT d.id FROM Dept d WHERE d.id = e.dept GROUP BY d.id LIMIT 1 OFFSET 1)",
+            whole,
+            "OFFSET in the subquery of EXISTS",
+        ),
+        (
+            "SELECT id FROM Emp WHERE EXISTS (SELECT id FROM Dept UNION (SELECT id FROM Dept ORDER BY id LIMIT 5 OFFSET 2))",
+            whole,
+            "OFFSET in the subquery of EXISTS",
+        ),
+        // A count of 2^64 or more is a syntax error to MySQL.
+        ("SELECT id FROM Emp ORDER BY id LIMIT 18446744073709551616", whole, "below 2^64"),
+        ("SELECT id FROM Emp ORDER BY id LIMIT 1 OFFSET 99999999999999999999", whole, "below 2^64"),
         // Joins MySQL reads otherwise, or that the dialect does not read.
         ("SELECT e.id FROM Emp e JOIN Dept d", "SELECT e.id FROM Emp e CROSS JOIN Dept d", "JOIN without ON"),
         ("SELECT e.id FROM Emp e FULL JOIN Dept d ON e.dept = d.id", whole, "FULL"),
@@ -454,14 +474,24 @@ fn what_mysql_means_otherwise_is_refused() {
         }
     }
     // What stands beside each of those and is read: an aggregate in HAVING makes the one group, a
-    // BIGINT's largest value and a number past 2^64 are the numbers they spell, and a subquery of IN
-    // without LIMIT is run.
+    // BIGINT's largest value and a number past 2^64 are the numbers they spell, a subquery of IN
+    // without LIMIT is run, a subquery of EXISTS that skips no row of its own is asked for a row,
+    // and a BIGINT's largest value is a count.
     for (a, b) in [
         ("SELECT 1 AS one FROM Emp HAVING COUNT(*) > 0", "SELECT 1 AS one FROM Emp HAVING COUNT(id) > 0"),
         ("SELECT id FROM Emp WHERE id + 0 IN (9223372036854775807, dept)", whole),
         ("SELECT id FROM Emp WHERE salary + 0 IN (18446744073709551616, 1.5)", whole),
         ("SELECT id FROM Emp WHERE dept IN (SELECT id FROM Dept ORDER BY id)", whole),
         ("SELECT id FROM Emp WHERE dept = (SELECT id FROM Dept ORDER BY id LIMIT 1)", whole),
+        ("SELECT id FROM Emp WHERE EXISTS (SELECT DISTINCT dept FROM Emp ORDER BY dept LIMIT 1)", whole),
+        ("SELECT id FROM Emp WHERE EXISTS (SELECT DISTINCT dept FROM Emp ORDER BY dept LIMIT 1 OFFSET 0)", whole),
+        (
+            "SELECT id FROM Emp WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT dept FROM Emp ORDER BY dept LIMIT 1 OFFSET 1) z)",
+            whole,
+        ),
+        ("SELECT id FROM Emp WHERE dept = (SELECT DISTINCT id FROM Dept ORDER BY id LIMIT 1 OFFSET 1)", whole),
+        ("SELECT id FROM Emp ORDER BY id LIMIT 9223372036854775807", whole),
+        ("SELECT id FROM Emp ORDER BY id LIMIT 000000000000000000000002 OFFSET 9223372036854775807", whole),
     ] {
         mysql(a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
     }
@@ -728,6 +758,89 @@ fn a_constant_is_compared_with_a_column_that_holds_it() {
     }
 }
 
+/// A string MySQL computes once, before it reads a row (a subquery that names no column around it,
+/// a `CASE` over one), is a constant to it though the plan has no constant there: where MySQL reads
+/// the column off a key it cuts the string to the column's length first, and
+/// `s IN ((SELECT w FROM e WHERE id = 3), 'abd')` under `DISTINCT g`, over a key on `(g, s)`, loses
+/// the group that has `'abd'` where the subquery's string is longer than `s`. So is a column of a
+/// derived table that spells a string, `(SELECT g, s, 'abcdefgh' AS c FROM k) d`: MySQL reads the
+/// derived table's query in its place. Such a string is compared with a column where no string
+/// column of the pair is shorter than it may be.
+#[test]
+fn a_string_computed_once_is_compared_with_a_column_no_shorter() {
+    let two = "CREATE TABLE k (id INT PRIMARY KEY, g INT NOT NULL, s VARCHAR(3), KEY (g, s));
+               CREATE TABLE e (id INT PRIMARY KEY, w VARCHAR(10));";
+    let one = "CREATE TABLE k (id INT PRIMARY KEY, g INT NOT NULL, s VARCHAR(3), KEY (g, s));
+               CREATE TABLE e (id INT PRIMARY KEY, w VARCHAR(3));";
+    let whole = "SELECT g FROM k";
+    let once = "a string MySQL may compute once";
+    // A string off a column, which is as long as the longest column of the pair for all the check
+    // follows.
+    let off_a_column = [
+        "SELECT DISTINCT g FROM k WHERE s IN ((SELECT w FROM e WHERE id = 3), 'abd')",
+        "SELECT DISTINCT g FROM k WHERE s = (SELECT w FROM e WHERE id = 3) OR s = 'abd'",
+        "SELECT g FROM k WHERE s = (SELECT MAX(w) FROM e) GROUP BY g",
+        "SELECT g FROM k WHERE s < (SELECT w FROM e WHERE id = 3)",
+        "SELECT g FROM k WHERE (SELECT w FROM e WHERE id = 3) >= s",
+        "SELECT g FROM k WHERE s LIKE (SELECT w FROM e WHERE id = 3)",
+        "SELECT g FROM k WHERE s = COALESCE((SELECT w FROM e WHERE id = 3), 'abd')",
+        "SELECT g FROM k WHERE s = CASE WHEN EXISTS (SELECT 1 FROM e) THEN (SELECT MIN(w) FROM e) ELSE 'x' END",
+        "SELECT g FROM k WHERE (SELECT w FROM e WHERE id = 3) IN (SELECT s FROM k)",
+        // The column of a derived table, and a key of a grouped query, may be the table's.
+        "SELECT z.g FROM (SELECT g, s FROM k) z WHERE z.s = (SELECT w FROM e WHERE id = 3)",
+        "SELECT MAX(g) AS g FROM k GROUP BY s HAVING s = (SELECT e.w FROM e WHERE e.id = 3)",
+        // A column that is the subquery, by the name a derived table gives it.
+        "SELECT DISTINCT d.g FROM (SELECT g, s, (SELECT e.w FROM e WHERE e.id = 3) AS c FROM k) d WHERE d.s IN (d.c, 'abd')",
+        "WITH d AS (SELECT g, s, (SELECT MAX(w) FROM e) AS c FROM k) SELECT g FROM d WHERE c = s",
+    ];
+    // A string the subquery spells.
+    let spelled = [
+        "SELECT g FROM k WHERE s = (SELECT MAX('abcdefgh') FROM e)",
+        "SELECT DISTINCT g FROM k WHERE s IN (CASE WHEN EXISTS (SELECT 1 FROM e) THEN 'abcdefgh' ELSE 'x' END, 'abd')",
+        "SELECT g FROM k WHERE s = COALESCE((SELECT MIN('ab') FROM e), 'abcd')",
+        // And one a derived table spells, where it stands and in a query inside.
+        "SELECT DISTINCT d.g FROM (SELECT g, s, 'abcdefgh' AS c FROM k) d WHERE d.s IN (d.c, 'abd')",
+        "SELECT DISTINCT d.g FROM (SELECT g, s, 'abcdefgh' AS c FROM k) d WHERE d.s = d.c OR d.s = 'abd'",
+        "WITH d AS (SELECT g, s, 'abcdefgh' AS c FROM k) SELECT g FROM d WHERE s LIKE c",
+        "SELECT d.c FROM (SELECT 'abcdefgh' AS c FROM e) d WHERE EXISTS (SELECT 1 FROM k WHERE k.s = d.c)",
+        "SELECT g FROM k WHERE s = CASE WHEN id = 1 THEN 'abcdefgh' ELSE s END",
+    ];
+    for a in off_a_column.iter().chain(&spelled) {
+        let (kind, why) = refusal_of(mysql_over(two, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains(once), "{a}\n  refused for: {why}");
+    }
+    // Where every string column of the pair is of one length, no string off a column is longer.
+    for a in off_a_column {
+        mysql_over(one, a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+    for a in spelled {
+        let (kind, why) = refusal_of(mysql_over(one, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains(once), "{a}\n  refused for: {why}");
+    }
+    // What a subquery returns off a column of its own is as long as any string in its sight.
+    mysql_over(one, "SELECT g FROM k WHERE s = (SELECT MAX('abc') FROM e)", whole).unwrap();
+    refusal_of(mysql_over(two, "SELECT g FROM k WHERE s = (SELECT MAX('abc') FROM e)", whole), "MAX('abc')");
+    for a in [
+        // A string no longer than the shortest column.
+        "SELECT DISTINCT g FROM k WHERE s IN (CASE WHEN EXISTS (SELECT 1 FROM e) THEN 'abc' ELSE 'x' END, 'abd')",
+        "SELECT DISTINCT d.g FROM (SELECT g, s, 'abc' AS c FROM k) d WHERE d.s IN (d.c, 'abd')",
+        // Two values that change from row to row: MySQL compares them as the two strings.
+        "SELECT k.g FROM k JOIN e ON k.s = e.w",
+        "SELECT g FROM k WHERE s IN (SELECT w FROM e)",
+        "SELECT g FROM k WHERE EXISTS (SELECT 1 FROM e WHERE e.w = k.s)",
+        // A value the query computes is in no key.
+        "SELECT g FROM k WHERE COALESCE(s, 'x') = (SELECT w FROM e WHERE id = 3)",
+        "SELECT g FROM k WHERE CASE WHEN id = 1 THEN s ELSE s END = (SELECT w FROM e WHERE id = 3)",
+        // No string is compared.
+        "SELECT g FROM k WHERE id = (SELECT MAX(id) FROM e)",
+        "SELECT g, (SELECT MAX(w) FROM e) AS longest FROM k",
+    ] {
+        mysql_over(two, a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+}
+
 /// A `DATETIME(n)` keeps `n` digits of a second, and MySQL rounds a value with more to the digits
 /// of a key it looks the value up by. Two dates and times that are not constants are compared
 /// where both keep one known number of digits.
@@ -935,6 +1048,17 @@ fn a_null_test_on_a_date_is_read_where_no_date_column_is_not_null() {
     ] {
         mysql_over(ddl, a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
     }
+    // A column need not be declared to be one MySQL takes for NOT NULL: `COALESCE(n, DATE '…')`
+    // in a derived table is such a date, over a column that may be NULL. `COALESCE` over dates is
+    // refused today, for the type MySQL gives it. The day it is read, the rule above has to
+    // follow what it returns.
+    for a in [
+        "SELECT x.id FROM (SELECT id, COALESCE(n, DATE '2020-01-01') AS e FROM f) x WHERE x.e IS NULL",
+        "SELECT id FROM f WHERE COALESCE(n, n) IS NULL",
+    ] {
+        let (kind, why) = refusal_of(mysql_over(ddl, a, "SELECT id FROM f WHERE FALSE"), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+    }
 }
 
 /// The text is cut into tokens by a list of what MySQL and the parser are known to cut alike. What is
@@ -1049,6 +1173,9 @@ fn a_table_is_read_from_a_few_types_and_its_keys() {
         .collect();
     keys.sort();
     assert_eq!(keys, [vec![0, 1], vec![1, 2], vec![2]]);
+    // A column that says NULL may hold one, in an index and under UNIQUE too.
+    let plan = lowered("CREATE TABLE t (a INT NULL, b INT NULL UNIQUE, c INT NULL DEFAULT NULL, KEY ab (a, b), INDEX (c))");
+    assert_eq!(plan["schemas"][0]["nullable"], serde_json::json!([true, true, true]));
 
     for (ddl, fragment) in [
         ("CREATE TABLE t (a INT UNSIGNED)", "the column type"),
@@ -1069,6 +1196,20 @@ fn a_table_is_read_from_a_few_types_and_its_keys() {
         ("CREATE TABLE t (a INT, A INT)", "two columns named a"),
         ("CREATE TABLE t (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))", "two primary keys"),
         ("CREATE TABLE t (a VARCHAR(10), UNIQUE (a(3)))", "not a column by its name"),
+        // An index says nothing of the rows, and one over an expression changes how MySQL reads
+        // that expression in a query: off the key, at the key's type.
+        ("CREATE TABLE t (a DATETIME, KEY f ((CASE WHEN a IS NULL THEN a ELSE a END)))", "not a column by its name"),
+        ("CREATE TABLE t (a INT, INDEX ((a + 1)))", "not a column by its name"),
+        ("CREATE TABLE t (a VARCHAR(10), KEY (a(3)))", "not a column by its name"),
+        ("CREATE TABLE t (a INT, KEY (b))", "not a column of t"),
+        // The last of NULL and NOT NULL is the one MySQL goes by, and a primary key that says NULL
+        // is an error there.
+        ("CREATE TABLE t (a INT NOT NULL NULL)", "says NULL and also NOT NULL"),
+        ("CREATE TABLE t (a INT NOT NULL DEFAULT 5 NULL)", "says NULL and also NOT NULL"),
+        ("CREATE TABLE t (a INT NULL NOT NULL)", "says NULL and also NOT NULL"),
+        ("CREATE TABLE t (a INT NULL PRIMARY KEY)", "says NULL and also NOT NULL"),
+        ("CREATE TABLE t (a INT PRIMARY KEY NULL)", "says NULL and also NOT NULL"),
+        ("CREATE TABLE t (a INT NULL, PRIMARY KEY (a))", "says NULL and is in the primary key"),
         ("CREATE TABLE t (a INT) ENGINE=MyISAM", "states something more"),
         ("CREATE TABLE t (a INT) DEFAULT CHARSET=latin1", "states something more"),
         ("CREATE TABLE IF NOT EXISTS t (a INT)", "states something more"),
