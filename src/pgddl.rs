@@ -259,6 +259,18 @@ pub fn parse_provided_schema(raw: &str) -> Catalog {
     parse_reporting(raw).0
 }
 
+/// Why raw DDL is not read at all, if it is not (`catalog::unsupported_ddl`): for a reader that
+/// builds no catalog of it. [`parse_provided_schema`]'s catalog says the same
+/// (`Catalog::unsupported`).
+pub fn unsupported(raw: &str) -> Option<String> {
+    parse_in_order(raw).iter().find_map(|p| {
+        crate::catalog::unsupported_ddl(&match p {
+            Parsed::Statement(st, _) => Ddl::Parsed(st),
+            Parsed::Rejected(r) => Ddl::Rejected(&r.statement),
+        })
+    })
+}
+
 /// Raw Postgres DDL, parsed one statement at a time, plus one report per statement that would not
 /// parse even after the retry.
 ///

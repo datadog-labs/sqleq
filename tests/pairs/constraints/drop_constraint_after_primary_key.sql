@@ -4,11 +4,11 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: emit
+-- expect frontend: refuse:unsupported
 -- expect fuzz: counterexample
--- expect qed: no-proof
--- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect qed: no-plan
+-- expect sqleq-solver: no-plan
+-- expect cvc5: no-plan
 -- expect lean: unsupported
 -- origin: an ALTER TABLE after the CREATE TABLE was not read, so a primary key a later DROP
 --   CONSTRAINT dropped was still taken for a key

@@ -112,6 +112,92 @@ pub fn read(sql: &str) -> Vec<Rejection> {
     read.unwrap_or_else(|| vec![Rejection::AnyTable])
 }
 
+/// The refusal of a DDL for a statement that drops, renames or moves something. `what` names the
+/// statement by its first words.
+pub(crate) fn changes_what_was_declared(what: &str) -> String {
+    format!("{what} in the DDL: a statement that drops, renames or moves what the DDL declared is not read")
+}
+
+/// The refusal of a DDL for an `ALTER TABLE IF EXISTS`. Whether Postgres ran it turns on whether
+/// the name finds a table there, which is not a lookup this reader makes as Postgres does: it
+/// reads a qualifier the DDL does not declare as none (#368).
+pub(crate) fn runs_only_where_its_table_exists(what: &str) -> String {
+    format!("{what} in the DDL: a statement that runs only where its table exists is not read")
+}
+
+/// The refusal of a DDL for a statement that runs code, which may do anything a statement can.
+fn runs_code(what: &str) -> String {
+    format!("{what} in the DDL: a statement that runs code is not read")
+}
+
+/// Why a DDL that holds the statement `sql` is not read at all, if it is not: `sql` drops, renames
+/// or moves something, or runs code (`DO`, `CALL`), or is an `ALTER TABLE IF EXISTS`.
+/// `catalog::build` refuses such a DDL rather than follow what the statement did.
+///
+/// `sql` is a statement the parser rejected, or the text of one it parsed into a node the catalog
+/// looks no closer at. It is read off its words, and errs towards refusing: an `ALTER` with the
+/// word `RENAME` outside parentheses is taken for a rename, whatever the word is there.
+pub fn unsupported(sql: &str) -> Option<String> {
+    // Each token as the unquoted word it is, upper-cased, or as what stands between words. Text
+    // that does not tokenize is cut at its blanks, every piece a word.
+    let toks: Vec<Result<String, Token>> = match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() {
+        Ok(toks) => toks
+            .into_iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .map(|t| match t {
+                Token::Word(w) if w.quote_style.is_none() => Ok(w.value.to_ascii_uppercase()),
+                t => Err(t),
+            })
+            .collect(),
+        Err(_) => sql.split_whitespace().map(|w| Ok(w.trim_end_matches(';').to_ascii_uppercase())).collect(),
+    };
+    let word = |i: usize| toks.get(i).and_then(|t| t.as_deref().ok());
+    // The kind of object a `DROP` or an `ALTER` names, and where the words after it start.
+    let kind = match (word(1), word(2)) {
+        (Some(a @ ("MATERIALIZED" | "FOREIGN")), Some(b)) => (format!("{a} {b}"), 3),
+        (Some(a), _) => (a.to_string(), 2),
+        (None, _) => (String::new(), 1),
+    };
+    match word(0)? {
+        "DROP" => Some(changes_what_was_declared(format!("DROP {}", kind.0).trim_end())),
+        // MySQL's `RENAME TABLE`, which the parser reads.
+        "RENAME" => Some(changes_what_was_declared("RENAME")),
+        w @ ("DO" | "CALL") => Some(runs_code(w)),
+        "ALTER" => {
+            let (kind, after) = kind;
+            let mut depth = 0i32;
+            for (i, t) in toks.iter().enumerate().skip(after) {
+                match t {
+                    Err(Token::LParen) => depth += 1,
+                    Err(Token::RParen) => depth -= 1,
+                    Ok(w) if depth == 0 => {
+                        let next = word(i + 1);
+                        let op = match w.as_str() {
+                            "RENAME" => Some("RENAME"),
+                            "SET" if next == Some("SCHEMA") => Some("SET SCHEMA"),
+                            // `ALTER COLUMN c DROP NOT NULL` and its like drop no object.
+                            "DROP" => match next {
+                                Some("NOT" | "DEFAULT" | "IDENTITY" | "EXPRESSION") => None,
+                                Some("CONSTRAINT") => Some("DROP CONSTRAINT"),
+                                Some("COLUMN") => Some("DROP COLUMN"),
+                                _ => Some("DROP"),
+                            },
+                            _ => None,
+                        };
+                        if let Some(op) = op {
+                            return Some(changes_what_was_declared(&format!("ALTER {kind} ... {op}")));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let conditional = kind.ends_with("TABLE") && word(after) == Some("IF") && word(after + 1) == Some("EXISTS");
+            conditional.then(|| runs_only_where_its_table_exists(&format!("ALTER {kind} IF EXISTS")))
+        }
+        _ => None,
+    }
+}
+
 /// The loss a statement whose words are not readable may have caused, by the kind its text starts
 /// with.
 fn any_of_kind(sql: &str) -> Vec<Rejection> {

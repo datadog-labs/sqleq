@@ -1711,6 +1711,7 @@ mod tests {
             }],
             unread: Vec::new(),
             row_types: Default::default(),
+            unsupported: None,
         }
     }
 

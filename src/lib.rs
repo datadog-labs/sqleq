@@ -1459,6 +1459,9 @@ fn parse_input(
     // The catalog next, because the DML reduction needs the target table's columns; and the reduction
     // before every rewrite below it, so that nothing downstream of here has to know DML exists.
     let mut catalog = ddl_catalog.unwrap_or_else(|| catalog::scan_ddl(&statements));
+    // First of the catalog's own refusals: a DDL that drops, renames or moves what it declared is
+    // not read, so nothing else the catalog says of it is asked.
+    catalog.check_supported()?;
     catalog.check_case_collisions()?;
     // A function declared to return a row type of the DDL's returns a row, which is refused where a
     // plan carries one (`types::RECORD`). Its declaration names the type, and only the catalog says
