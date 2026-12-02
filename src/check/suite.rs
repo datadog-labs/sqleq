@@ -572,7 +572,8 @@ fn rank(axis: &str) -> usize {
 
 /// The file with its `expect` lines brought up to date, and nothing else touched.
 ///
-/// Only blessable judgements are written. A line that exists is rewritten in place. A missing one
+/// Only blessable judgements are written. A line that exists is rewritten in place, which is
+/// where the lines this call inserts above it have moved it. A missing one
 /// goes in canonical axis order among the `expect` lines already there -- after the last one for an
 /// earlier axis, else before the first one for a later axis, else after `truth:` -- so the order
 /// does not depend on which axes were blessed first. A marker survives only while its contradiction
@@ -595,7 +596,9 @@ pub fn bless_text(text: &str, h: &Header, judgements: &[Judgement], bound: Optio
             && contradicts(h.truth.as_deref(), &j.axis, &j.observed, &h.binding);
         let new = format!("-- expect {}: {}{}", j.axis, j.observed, if keep_marker { format!(" {MARKER}") } else { String::new() });
         if let Some(p) = &j.pin {
-            lines[p.line] = new;
+            // Where the line is now: one inserted above it for an earlier axis has moved it down.
+            let at = at_line.iter().find(|(a, _)| *a == j.axis).map_or(p.line, |(_, n)| *n);
+            lines[at] = new;
             continue;
         }
         let r = rank(&j.axis);
@@ -1095,6 +1098,43 @@ mod tests {
             .collect();
         assert_eq!(axes, ["-- expect frontend", "-- expect fuzz", "-- expect qed", "-- expect sqleq-solver"]);
         assert!(want.find("-- truth:").unwrap() < want.find("-- expect frontend").unwrap());
+    }
+
+    #[test]
+    fn a_line_is_rewritten_where_the_inserted_ones_have_moved_it() {
+        // #346. One call that inserts a missing axis's line and rewrites a later axis's pin: the
+        // insertion moves the pin down a line, and the rewrite has to follow it. Written at the
+        // line it had, it overwrote the inserted line and left the stale pin beside the new one.
+        let all = [("frontend", "emit"), ("fuzz", "counterexample"), ("qed", "no-proof"), ("sqleq-solver", "no-proof")];
+        for (pinned, ran) in [
+            // The issue's header: an earlier axis missing, a later one changed.
+            (vec!["-- expect sqleq-solver: unsupported"], vec!["frontend", "sqleq-solver"]),
+            // Two missing above a changed one.
+            (vec!["-- expect sqleq-solver: unsupported"], vec!["frontend", "fuzz", "sqleq-solver"]),
+            // A missing one on each side of a changed one, and of two.
+            (vec!["-- expect fuzz: error"], vec!["frontend", "fuzz", "qed"]),
+            (vec!["-- expect fuzz: error", "-- expect sqleq-solver: unsupported"], vec!["frontend", "fuzz", "qed", "sqleq-solver"]),
+            // Lines out of canonical order, the later axis's first.
+            (vec!["-- expect sqleq-solver: unsupported", "-- expect fuzz: error"], vec!["frontend", "fuzz", "qed", "sqleq-solver"]),
+            // A changed one above a missing one: nothing rewritten has moved.
+            (vec!["-- expect frontend: refuse:unsupported"], vec!["frontend", "qed"]),
+        ] {
+            let text = pair(&with(&NEQ_OK, &pinned));
+            let observed: Vec<(&str, &str)> = all.iter().copied().filter(|(a, _)| ran.contains(a)).collect();
+            let at_once = bless(&text, &observed);
+            // One line for each axis that ran, saying what it answered, and no other `expect`.
+            let mut expects: Vec<&str> = splitlines(&at_once).into_iter().filter(|l| l.starts_with("-- expect ")).collect();
+            expects.sort_unstable();
+            let mut want: Vec<String> = observed.iter().map(|(a, w)| format!("-- expect {a}: {w}")).collect();
+            want.sort_unstable();
+            assert_eq!(expects, want, "{pinned:?} {ran:?}");
+            assert_eq!(splitlines(&at_once).len(), splitlines(&text).len() + ran.len() - pinned.len());
+            // The same text as blessing one axis at a time, which never mixes the two.
+            let one_by_one = observed.iter().fold(text.clone(), |t, o| bless(&t, &[*o]));
+            assert_eq!(at_once, one_by_one, "{pinned:?} {ran:?}");
+            assert!(lint(&parse_header(&at_once)).is_empty(), "{pinned:?} {ran:?}");
+            assert_eq!(bless(&at_once, &observed), at_once);
+        }
     }
 
     #[test]

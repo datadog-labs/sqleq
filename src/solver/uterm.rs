@@ -336,7 +336,9 @@ impl UTerm {
     /// Node count of this term read as a tree, i.e. with every `Rc`-shared child counted once per
     /// occurrence -- the cost any non-memoizing recursive pass pays. Saturates at `cap`, and memoizes
     /// by node address so computing it is linear in the shared (DAG) size even when the tree size is
-    /// exponential, which is exactly the case it exists to detect.
+    /// exponential, which is exactly the case it exists to detect. It stops walking once the count
+    /// has reached `cap`: a term a pass has just rebuilt node by node shares little, and telling
+    /// that it is past a budget must not cost a walk of all of it.
     pub fn tree_size(&self, cap: usize) -> usize {
         fn go(t: &UTerm, cap: usize, memo: &mut std::collections::HashMap<*const UTerm, usize>) -> usize {
             if let Some(&n) = memo.get(&(t as *const UTerm)) {
@@ -344,7 +346,10 @@ impl UTerm {
             }
             let mut n = 1usize;
             let add = |child: &UTerm, n: &mut usize, memo: &mut std::collections::HashMap<*const UTerm, usize>| {
-                *n = n.saturating_add(go(child, cap, memo)).min(cap);
+                // Saturated: whatever the rest holds, the answer is `cap`.
+                if *n < cap {
+                    *n = n.saturating_add(go(child, cap, memo)).min(cap);
+                }
             };
             match t {
                 UTerm::Const(_) | UTerm::Var(_) | UTerm::Table { .. } => {}

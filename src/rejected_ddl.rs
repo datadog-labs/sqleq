@@ -26,6 +26,9 @@ use sqlparser::tokenizer::{Span, Token, Tokenizer};
 pub enum Rejection {
     /// `CREATE TABLE` or `CREATE VIEW` of this name: a relation whose columns are not known.
     Created(ObjectName),
+    /// The same, of a `TEMP` or `TEMPORARY` one: a relation the session finds by its bare name
+    /// before any other of that name.
+    CreatedTemp(ObjectName),
     /// `ALTER TABLE` of this table in a way that may change its columns: they are not known.
     Altered(ObjectName),
     /// `ALTER TABLE … ALTER COLUMN c ADD GENERATED` or `SET DEFAULT`: the column's default may be a
@@ -53,6 +56,29 @@ pub enum Rejection {
     AnyIndex,
     AnyDomain,
     AnyTrigger,
+    /// A statement that sets the search path, or the role whose schema leads it: from here on a
+    /// bare name is looked up in an order this reader does not follow.
+    SearchPath,
+}
+
+/// The first two words of `sql`, a statement the parser rejected, upper-cased: what kind of
+/// statement it is. Comments before and between them are skipped. Of text that does not even
+/// tokenize, the words are the ones blanks cut.
+pub fn head(sql: &str) -> [Option<String>; 2] {
+    let words: Vec<String> = match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() {
+        Ok(toks) => toks
+            .into_iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .take(2)
+            .map_while(|t| match t {
+                Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+                _ => None,
+            })
+            .collect(),
+        Err(_) => sql.split_whitespace().take(2).map(|w| w.trim_end_matches(';').to_ascii_uppercase()).collect(),
+    };
+    let mut words = words.into_iter();
+    [words.next(), words.next()]
 }
 
 /// The losses `sql`, a statement the parser rejected, may have caused.
@@ -63,7 +89,8 @@ pub fn read(sql: &str) -> Vec<Rejection> {
         Err(_) => return any_of_kind(sql),
     };
     let mut r = Reader { toks: &toks, i: 0 };
-    let read = if r.words(&["ALTER", "TABLE"]) {
+    // `ALTER FOREIGN TABLE` takes `ALTER TABLE`'s operations, `INHERIT` among them.
+    let read = if r.words(&["ALTER", "TABLE"]) || r.words(&["ALTER", "FOREIGN", "TABLE"]) {
         r.alter_table()
     } else if r.words(&["DROP", "TABLE"]) {
         r.skip(&["IF", "EXISTS"]);
@@ -79,6 +106,10 @@ pub fn read(sql: &str) -> Vec<Rejection> {
         Some(vec![r.name().map_or(Rejection::AnyDomain, Rejection::Domain)])
     } else if r.words(&["CREATE"]) {
         r.create()
+    } else if r.sets_search_path() {
+        Some(vec![Rejection::SearchPath])
+    } else if let Some(made) = r.select_into() {
+        Some(vec![made])
     } else {
         Some(Vec::new())
     };
@@ -179,6 +210,30 @@ impl Reader<'_> {
         false
     }
 
+    /// The parent of each `INHERIT` among an `ALTER TABLE`'s operations, from the first operation
+    /// on: the word where an operation starts, so neither `NO INHERIT` nor a column of that name.
+    /// `None` for a parent whose name is not readable.
+    fn inherit_parents(&mut self) -> Option<Vec<ObjectName>> {
+        let mut parents = Vec::new();
+        let (mut depth, mut starts) = (0i32, true);
+        while self.i < self.toks.len() {
+            if starts && self.words(&["INHERIT"]) {
+                parents.push(self.name()?);
+                starts = false;
+                continue;
+            }
+            starts = false;
+            match &self.toks[self.i] {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Comma if depth == 0 => starts = true,
+                _ => {}
+            }
+            self.i += 1;
+        }
+        Some(parents)
+    }
+
     /// `ALTER TABLE`, after its first two words. `None` for a table name that is not readable.
     fn alter_table(&mut self) -> Option<Vec<Rejection>> {
         self.skip(&["IF", "EXISTS"]);
@@ -189,7 +244,12 @@ impl Reader<'_> {
         }
         let altered = || Some(vec![Rejection::Altered(table.clone())]);
         if self.more_than_one() {
-            return altered();
+            // The operations are not read one by one: the table is altered. An `INHERIT` among them
+            // is about another table, the parent, and is read wherever it stands.
+            let parents = self.inherit_parents()?;
+            return Some(
+                std::iter::once(Rejection::Altered(table)).chain(parents.into_iter().map(Rejection::Inherited)).collect(),
+            );
         }
         if self.words(&["ALTER"]) {
             self.skip(&["COLUMN"]);
@@ -298,10 +358,76 @@ impl Reader<'_> {
         Some(vec![if select { Rejection::Altered(table) } else { Rejection::Rule(table) }])
     }
 
+    /// `SELECT … INTO name`, which makes a table of the query's columns as `CREATE TABLE name AS`
+    /// does: a relation whose columns are not known, temporary where it says so. Only the `INTO`
+    /// of the statement's own `SELECT`, outside every parenthesis, and not the one of an `INSERT`
+    /// or a `MERGE` a `WITH` leads to. A name that is not readable is any table's.
+    fn select_into(&mut self) -> Option<Rejection> {
+        if !(self.at("SELECT") || self.at("WITH")) {
+            return None;
+        }
+        let mut depth = 0i32;
+        while self.i < self.toks.len() {
+            match &self.toks[self.i] {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ if depth == 0 && self.at("INTO") => {
+                    let writes = self.i.checked_sub(1).map(|j| &self.toks[j]);
+                    if is_word(writes, "INSERT") || is_word(writes, "MERGE") {
+                        return None;
+                    }
+                    self.i += 1;
+                    let mut temporary = false;
+                    while ["TEMPORARY", "TEMP", "UNLOGGED", "TABLE"].iter().any(|k| self.at(k)) {
+                        temporary |= self.at("TEMP") || self.at("TEMPORARY");
+                        self.i += 1;
+                    }
+                    return Some(match self.name() {
+                        Some(name) if temporary => Rejection::CreatedTemp(name),
+                        Some(name) => Rejection::Created(name),
+                        None => Rejection::AnyTable,
+                    });
+                }
+                _ => {}
+            }
+            self.i += 1;
+        }
+        None
+    }
+
+    /// Whether the statement changes the order a bare name is looked up in: `SET [SESSION | LOCAL]
+    /// search_path` or `SCHEMA`; `SET ROLE` and `SET SESSION AUTHORIZATION`, since the path starts
+    /// with the schema named after the user; `ALTER ROLE`, `USER`, `DATABASE` or `SYSTEM … SET
+    /// search_path`, which later sessions start with; and `set_config('search_path', …)`. Not
+    /// `ALTER FUNCTION … SET search_path`, which is the function's own, nor a `set_config` to the
+    /// empty path, pg_dump's: under it no bare name is found at all, so none changes its meaning.
+    fn sets_search_path(&mut self) -> bool {
+        let word = |t: &Token, k: &str| is_word(Some(t), k);
+        if self.words(&["SET"]) {
+            self.skip(&["SESSION"]);
+            self.skip(&["LOCAL"]);
+            return ["search_path", "SCHEMA", "ROLE", "AUTHORIZATION"].iter().any(|k| self.at(k));
+        }
+        if self.words(&["ALTER"]) {
+            return ["ROLE", "USER", "DATABASE", "SYSTEM"].iter().any(|k| self.at(k))
+                && self.toks[self.i..].iter().any(|t| word(t, "search_path"));
+        }
+        self.at("SELECT")
+            && self.toks.windows(5).any(|w| {
+                word(&w[0], "set_config")
+                    && w[1] == Token::LParen
+                    && matches!(&w[2], Token::SingleQuotedString(s) if s.eq_ignore_ascii_case("search_path"))
+                    && w[3] == Token::Comma
+                    && !matches!(&w[4], Token::SingleQuotedString(path) if path.trim().is_empty())
+            })
+    }
+
     /// `CREATE`, after its first word: a table or view whose columns are not known, and the tables
     /// it inherits from. `None` for such a statement whose name is not readable.
     fn create(&mut self) -> Option<Vec<Rejection>> {
+        let mut temporary = false;
         while CREATE_MODIFIERS.iter().any(|k| self.at(k)) {
+            temporary |= self.at("TEMP") || self.at("TEMPORARY");
             self.i += 1;
         }
         if self.words(&["TRIGGER"]) {
@@ -314,7 +440,8 @@ impl Reader<'_> {
             return Some(Vec::new());
         }
         self.skip(&["IF", "NOT", "EXISTS"]);
-        let mut out = vec![Rejection::Created(self.name()?)];
+        let name = self.name()?;
+        let mut out = vec![if temporary { Rejection::CreatedTemp(name) } else { Rejection::Created(name) }];
         let mut depth = 0i32;
         while self.i < self.toks.len() {
             match &self.toks[self.i] {
@@ -391,6 +518,24 @@ mod tests {
     #[test]
     fn inheritance_and_drops_are_read_by_name() {
         assert_eq!(read("ALTER TABLE c INHERIT s.p"), [Rejection::Inherited(name("s.p"))]);
+        // Among several operations: the table is altered, and each parent is still read.
+        assert_eq!(
+            read("ALTER TABLE c INHERIT s.p, ALTER COLUMN a TYPE int"),
+            [Rejection::Altered(name("c")), Rejection::Inherited(name("s.p"))]
+        );
+        assert_eq!(
+            read("ALTER TABLE c ALTER COLUMN a TYPE numeric(4, 2), INHERIT p, INHERIT q"),
+            [Rejection::Altered(name("c")), Rejection::Inherited(name("p")), Rejection::Inherited(name("q"))]
+        );
+        // Only where an operation starts: not `NO INHERIT`, nor a column of that name.
+        assert_eq!(
+            read("ALTER TABLE c NO INHERIT p, INHERIT q"),
+            [Rejection::Altered(name("c")), Rejection::Inherited(name("q"))]
+        );
+        assert_eq!(read("ALTER TABLE c ALTER COLUMN inherit TYPE int, DROP COLUMN b"), [Rejection::Altered(name("c"))]);
+        // A foreign table inherits as a table does.
+        assert_eq!(read("ALTER FOREIGN TABLE f INHERIT p"), [Rejection::Inherited(name("p"))]);
+        assert_eq!(read("ALTER FOREIGN TABLE f OPTIONS (ADD x 'y')"), [Rejection::Altered(name("f"))]);
         assert_eq!(
             read("CREATE TABLE c (LIKE o INCLUDING ALL, b int) INHERITS (p, s.q)"),
             [
@@ -406,6 +551,18 @@ mod tests {
         assert_eq!(read("ALTER INDEX public.i ATTACH PARTITION public.j"), [Rejection::Index(name("public.i"))]);
         assert_eq!(read("ALTER DOMAIN d SET DEFAULT nextval('s')"), [Rejection::Domain(name("d"))]);
         assert_eq!(read("CREATE FOREIGN TABLE f (a int) SERVER s"), [Rejection::Created(name("f"))]);
+        // A temporary relation is told apart: Postgres keeps it beside another of its name.
+        assert_eq!(read("CREATE TEMP TABLE c (LIKE o INCLUDING ALL)"), [Rejection::CreatedTemp(name("c"))]);
+        assert_eq!(read("CREATE OR REPLACE TEMPORARY VIEW v AS SELECT 1 !!"), [Rejection::CreatedTemp(name("v"))]);
+        assert_eq!(read("CREATE UNLOGGED TABLE c (LIKE o INCLUDING ALL)"), [Rejection::Created(name("c"))]);
+        // `SELECT … INTO` makes a table too.
+        assert_eq!(read("SELECT 1 AS id INTO p"), [Rejection::Created(name("p"))]);
+        assert_eq!(read("SELECT a, b INTO TEMP TABLE s.p FROM t WHERE a > 0"), [Rejection::CreatedTemp(name("s.p"))]);
+        assert_eq!(read("WITH x AS (SELECT 1 AS id) SELECT id INTO UNLOGGED p FROM x"), [Rejection::Created(name("p"))]);
+        // Not one inside parentheses, nor the `INTO` of a statement that writes rows.
+        assert_eq!(read("SELECT (SELECT 1 INTO p)"), []);
+        assert_eq!(read("WITH x AS (SELECT 1 AS id) INSERT INTO p SELECT id FROM x"), []);
+        assert_eq!(read("SELECT 1"), []);
         assert_eq!(read("CREATE SEQUENCE s AS integer START WITH 1 INCREMENT BY 1"), []);
         assert_eq!(read("ALTER SEQUENCE s OWNED BY t.id"), []);
     }

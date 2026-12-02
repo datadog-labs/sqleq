@@ -86,7 +86,13 @@ impl Case {
                 sql,
             },
             Ok(mut st) => {
-                let schema = Schema::from_statements(st.iter().map(|s| (s, false)));
+                // Without what a `ROLLBACK` undid, as the frontend's catalog is read.
+                let ddl: Vec<crate::catalog::Ddl> = st.iter().map(crate::catalog::Ddl::Parsed).collect();
+                let (kept, unfollowed) = crate::catalog::in_effect(&ddl);
+                let mut schema = Schema::from_statements(kept.into_iter().map(|i| (&st[i], false)));
+                if unfollowed {
+                    schema.unread_all();
+                }
                 let pair = if st.len() < 2 {
                     Err(Refusal::Unsupported("expected two statements".into()))
                 } else {

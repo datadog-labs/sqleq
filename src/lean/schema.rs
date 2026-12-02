@@ -813,7 +813,8 @@ impl Schema {
     /// first: pg_dump's `CREATE [UNIQUE] INDEX … ON ONLY t` (for a partitioned table), which
     /// sqlparser does not accept, is read as the same index without `ONLY`.
     pub fn from_ddl(raw: &str) -> Schema {
-        let (mut statements, rejected) = crate::pgddl::parse_statements_reporting(raw);
+        // Without what a `ROLLBACK` undid, as the frontend's catalog is read.
+        let (mut statements, rejected, unfollowed) = crate::pgddl::parse_statements_in_effect(raw);
         let mut unread = Vec::new();
         for r in rejected {
             match repair_on_only(&r.statement) {
@@ -831,7 +832,16 @@ impl Schema {
             t.unread = unread.iter().any(|u| mentions(u, &t.name))
                 || t.columns.iter().any(|c| domains.iter().any(|d| d == unqualified(&c.ty.name)));
         }
+        if unfollowed {
+            s.unread_all();
+        }
         s
+    }
+
+    /// Every table is [unread][Table::unread]: the DDL has a transaction the reader does not
+    /// follow, which may have undone any statement of it.
+    pub fn unread_all(&mut self) {
+        self.tables.values_mut().flatten().for_each(|t| t.unread = true);
     }
 }
 
@@ -1123,6 +1133,21 @@ mod tests {
         assert!(u[3].partial && !u[3].expr && u[3].name.is_none());
         assert!(u[4].expr && u[4].cols == [4]);
         assert!(t.has_check && t.has_fk && !t.retried && !t.altered);
+    }
+
+    #[test]
+    fn what_a_rollback_undid_is_not_in_the_schema() {
+        // #349. An index made in a transaction that was rolled back is no arbiter.
+        let table = "CREATE TABLE t (a int, b text)";
+        let index = "CREATE UNIQUE INDEX t_a ON t (a)";
+        let uniques = |ddl: String| Schema::from_ddl(&ddl).table("t").unwrap().uniques.len();
+        assert_eq!(uniques(format!("{table}; {index};")), 1);
+        assert_eq!(uniques(format!("{table}; BEGIN; {index}; ROLLBACK;")), 0);
+        assert_eq!(uniques(format!("{table}; BEGIN; SAVEPOINT s; {index}; ROLLBACK TO s; COMMIT;")), 0);
+        assert_eq!(uniques(format!("{table}; BEGIN; {index}; COMMIT;")), 1);
+        // A two-phase transaction is not followed: no table of the DDL gets a witness.
+        let s = Schema::from_ddl(&format!("{table}; BEGIN; {index}; PREPARE TRANSACTION 'x'; ROLLBACK PREPARED 'x';"));
+        assert!(s.table("t").unwrap().unread);
     }
 
     #[test]

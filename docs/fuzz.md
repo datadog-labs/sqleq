@@ -462,6 +462,49 @@ none is counted among the trials that ran, in the pair's verdict or in the trial
 run reports: a pair can only gain a counterexample. Not under the gather rule, whose parameters
 are the rows a statement stores.
 
+The small domain also leaves ordinary values out, and a pair that differs only on one of them
+agrees on every trial above: a negative integer (`abs(a)` is `a` on `0`, `1` and `2`), an integer
+of more than one digit (`10` is below `2` as text), a fraction (`round(x)`), a string of more than
+one character or in upper case (`left(c, 1)`, `lower(c)`). And a column of a range, a multirange, a
+`bit(n)` or `bit varying`, an enum or a composite type, or of a domain over one, has no domain of
+its own: it is drawn as an integer or a string, Postgres rejects every row that holds one, and its
+table stays empty, or NULL wherever that column is. So on the Postgres engine a column or a
+parameter of such a type takes these extended values in a further `--trials / 4` trials:
+
+- an integer takes `-1`, `-2`, `10` and `-10`, small values on purpose, since a large one that
+  sets a row count or the length of a string has a statement return gigabytes; a `numeric` or a
+  float `-1`, `0.5`, `-0.5` and `1.5`, and a `numeric(p, 0)`, which holds no fraction, `-1` alone;
+  a string `ab`, `ba`, `abc` and `A`, and a `citext`, to which `A` is `a`, the first three;
+- a range takes `[lo,hi)`, `[lo,)`, `(,hi)`, `empty` and `(,)` over two ordinary values of its
+  subtype, where that is an integer, a number, a date or a timestamp, and a multirange `{}`,
+  `{[lo,hi)}` and `{[lo,lo],[hi,)}`;
+- a `bit(n)` takes `n` zeros, `n` ones and `1010…` to that length, for an `n` up to 4096, and a
+  `bit varying` the empty string, `1` and `10`;
+- an enum takes its labels, eight at most;
+- a composite takes a row of the first ordinary value of each field, that row with its first
+  field NULL, and the row with every field NULL; it takes none where a field has no ordinary
+  domain;
+- a domain takes what the type it is over takes, and an array one to three of what its element
+  type takes.
+
+What a column's type is made of is read off the catalog once the DDL has run, and a value is kept
+only where the column's declared type reads it (`pg_input_is_valid`): a `varchar(1)` takes `A`
+alone, and a domain nothing its check refuses. A column with an ordinary domain takes one of these
+in about half its cells. A column without one takes one in every cell, but for the NULL a nullable
+column holds at the usual rate. A parameter of an integer, a number or a string type takes one
+about half the time, and a parameter of any other type takes none.
+
+These trials are drawn from a stream of their own after every other block, the row trials
+included, so each trial before them is the trial it was. Like the row trials, they are not counted
+among the trials that ran, in the pair's verdict or in the trials and rows the run reports: a pair
+can only gain a counterexample. One in which a statement raises is skipped and not reported, since
+`1 / (a + 1)` at `-1` is an error, and one in which a statement does not finish in time ends them,
+unreported as well: a recursion that counts down to zero never gets there from `-1`. They are not
+run under the gather rule, nor for a pair whose parameters do not line up; nor once a special or a
+row trial has run out of time; nor where no trial before them ran both statements, since that
+pair's verdict is the error those raised. A pair with no such column or parameter runs exactly the
+trials it ran without. The DuckDB engine draws none.
+
 ## Validation
 
 `cargo test` runs a self-contained suite (no corpus) covering the bag-semantics, uniqueness-recovery,
