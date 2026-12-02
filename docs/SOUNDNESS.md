@@ -288,6 +288,19 @@ elsewhere the value keeps its own type, which costs exactness and not soundness.
 would put two temporal types in one column with no comparison to hang a conversion on — a set
 operation, a `VALUES` list, `ts IN (SELECT d …)` — the pair is refused.
 
+A call that returns one of its arguments (`COALESCE`, `NULLIF`, `GREATEST`, `LEAST`) has one type
+in Postgres too, resolved across its arguments. Where each of them is a `date`, a `timestamp` or a
+`timestamptz`, the call has that type, the last of the three among them, and each argument is
+converted to it as a comparison's operand is: `COALESCE(ts, tz)` is a `timestamptz` and reads `ts`
+through `q_conv_timestamp_timestamptz`. Left as written, the `timestamp` and the `timestamptz`, one
+type to the provers, were one value, and Postgres reads the `timestamp` in the session's zone, where
+two local times can be one instant (#378). `NULLIF` compares at that type and returns its first
+argument as it was given, so it is lowered only where the type is the first argument's:
+`NULLIF(tz, ts)` converts `ts`, and `NULLIF(ts, tz)` is refused. A temporal argument beside one of
+any other type (a `time`, an `interval`, a call nobody declared) leaves the call opaque with its
+arguments as written; the cvc5 axis, which would read the two in one unit, answers `unsupported`
+where such a call meets another type (`docs/CVC5.md`).
+
 More generally, a column of a set operation or a `VALUES` list has one type in Postgres, resolved
 across its branches or rows, and the provers read the column with the first branch's type. So the
 lowering gives each such column one type, or refuses. An integer beside a numeric is converted to

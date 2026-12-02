@@ -3168,8 +3168,8 @@ fn strict_function(op: &str) -> bool {
 /// INTEGER is read as a REAL beside one ([`Encoder::widen`]), so the sorts alone would compare the
 /// day `DATE '1970-01-02'` is with the integer `1`. Postgres returns each column at its own type,
 /// and never returns a date and an integer, or a date and a timestamp, as one column. The types
-/// are the values' ([`value_types`]), not the IR's: `COALESCE(DATE '1970-01-02')`, which the IR
-/// types VARBINARY, is a date. A column NULL in every row is the NULL of any type
+/// are the values' ([`value_types`]), not the IR's: `COALESCE(tm, tm2)` over two `time` columns,
+/// which the IR types VARBINARY, is a time. A column NULL in every row is the NULL of any type
 /// ([`Encoder::coerce_null_columns`]), and is left out.
 fn temporal_mismatch(input: &Input, values: &[Vec<ValueType>; 2]) -> Option<String> {
     let [a, b] = &input.queries;
@@ -3192,10 +3192,12 @@ fn temporal(t: Type) -> bool {
 }
 
 /// The type of the value the encoding computes for an expression or a column, where the IR may
-/// state less. The frontend types `COALESCE` and `NULLIF`, which it lowers as calls, VARBINARY,
-/// and the encoding gives such a node its operands' sort ([`Encoder::result_sort`],
-/// [`Encoder::as_type`]): over dates `Int`, which is also an integer's, a time's and a
-/// timestamp's, each a count in its own unit.
+/// state less. The frontend types a `COALESCE` or a `NULLIF`, which it lowers as calls, VARBINARY
+/// unless its arguments are all of the four builtin types or all dates and timestamps
+/// ([`crate::equality::call_type`]): one over `time` columns, say, or a plan written by hand. The
+/// encoding gives such a node its operands' sort ([`Encoder::result_sort`], [`Encoder::as_type`]):
+/// over times `Int`, which is also an integer's, a date's and a timestamp's, each a count in its
+/// own unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValueType {
     /// A NULL literal: the NULL of any type.
@@ -3282,8 +3284,10 @@ fn branches_value(op: &str, ty: Type, branches: &[ValueType]) -> Result<ValueTyp
 /// The values of the two queries' output columns ([`ValueType`]), or a refusal where two values
 /// meet that the encoding would read in two units as one ([`clash`]), or a temporal value the plan
 /// types VARBINARY reaches an operation that reads it by that type: arithmetic, a cast, a function.
-/// `COALESCE(ts) > COALESCE(DATE '1970-01-02')` is such a meeting; Postgres converts the date to a
-/// timestamp, and the plan, which types both sides VARBINARY, has no conversion between them.
+/// `COALESCE(ts) > COALESCE(DATE '1970-01-02')` in a plan that types both sides VARBINARY is such
+/// a meeting: Postgres converts the date to a timestamp, and that plan has no conversion between
+/// them. The frontend types both calls and converts the date (#378); what it still types
+/// VARBINARY is a call with a temporal argument beside one of another kind, `COALESCE(ts, now())`.
 fn value_types(input: &Input) -> R<[Vec<ValueType>; 2]> {
     let [a, b] = &input.queries;
     let va = rel_values(a, &[], &input.schemas).map_err(unsupported)?;

@@ -65,12 +65,28 @@ the command line, the IR or the library's API.
   `literals/literal_in_a_case_arm` move from `no-proof` to `model`. A column of a date, a time or
   a timestamp against one of another type is `no-proof`, as Postgres never returns the two as one
   column: `SELECT DATE '1970-01-02'` against `SELECT 1` is not proved, nor is
-  `SELECT COALESCE(DATE '1970-01-02')`, which the plan types `VARBINARY`. Such a value that meets
-  another type inside a query, `COALESCE(ts) > COALESCE(DATE '1970-01-02')`, makes the pair
+  `SELECT COALESCE(DATE '1970-01-02')`. A temporal value the plan types `VARBINARY` that meets
+  another type inside a query, `COALESCE(ts, now()) > DATE '1970-01-02'`, makes the pair
   `unsupported`.
 
 ### Fixed
 
+- **`COALESCE`, `NULLIF`, `GREATEST` and `LEAST` over dates and timestamps have their arguments'
+  common type** (#378). With a `date`, a `timestamp` or a `timestamptz` argument the call was typed
+  opaque and its arguments were left as written. A `timestamp` and a `timestamptz` are both
+  `TIMESTAMP` in the plan, so the two met with no conversion between them, where Postgres reads the
+  `timestamp` in the session's zone: `WHERE COALESCE(ts, tz) = COALESCE(ts2, tz) AND tz IS NULL`
+  against `WHERE ts = ts2 AND tz IS NULL` was proved by `sqleq-cvc5`, and two local times an hour
+  apart can be one instant. `NULLIF(ts, tz) IS NULL AND NULLIF(ts2, tz) IS NULL AND ts <> ts2`
+  was proved empty by `sqleq-solver` as well. Such a call over arguments that are each a `date`, a
+  `timestamp` or a `timestamptz` now has the type Postgres gives it, the last of the three among
+  them, and each argument is converted to it as a comparison's operand is
+  (`q_conv_timestamp_timestamptz`). So a call inside another one no longer hides its type, and a
+  call over one type is a value of that type: `COALESCE(d, d2)` is a `DATE`. `NULLIF` returns its
+  first argument as it was given and compares at the common type, so `NULLIF(ts, tz)` and
+  `NULLIF(d, ts)` are `unsupported`, as `NULLIF` over an integer and a numeric is; `NULLIF(tz, ts)`
+  converts its second argument. A temporal argument beside one of any other type leaves the call
+  as it was.
 - **`sqleq-solver` answers inside its cap where one normalization round runs for minutes** (#326).
   Normalization's 25 seconds were read between rounds only, and one round on a term well inside
   the size budget can run for minutes: `SELECT g, max(a) FROM t WHERE a IN (…) GROUP BY g` against

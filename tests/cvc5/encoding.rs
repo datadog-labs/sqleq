@@ -239,8 +239,9 @@ fn a_date_is_never_equal_to_a_number() {
 
 #[test]
 fn a_date_the_plan_types_varbinary_is_still_a_date() {
-    // The frontend types `COALESCE` and `NULLIF` VARBINARY, and the encoding gives them their
-    // operands' sort: over dates `Int`. `SELECT COALESCE(DATE '1970-01-02', DATE '1970-01-03') FROM
+    // A plan may type `COALESCE` and `NULLIF` VARBINARY (the frontend's did over dates before #378,
+    // and still do over times), and the encoding gives them their operands' sort: over dates
+    // `Int`. `SELECT COALESCE(DATE '1970-01-02', DATE '1970-01-03') FROM
     // t` against `SELECT 1 FROM t` is a date against an integer all the same, under both semantics,
     // and so is a NULLIF of dates against one of integers.
     let day = |text: &str| call("q_conv_varchar_date", "DATE", vec![lit(text, "VARCHAR")]);
