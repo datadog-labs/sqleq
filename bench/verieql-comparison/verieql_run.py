@@ -39,36 +39,31 @@ sys.argv = _argv
 
 
 def load(path):
-    params = []
+    """The pairs of VQ_FILE, one JSON object a line: VeriEQL's benchmark file, or the SET.out that
+    make_cases_sqlution.py writes. Each has the `index`, `schema`, `constraint` and `pair` the
+    checker is called with below; no other field is read."""
     with open(path) as reader:
-        for line in reader:
-            if not line.strip():
-                continue
-            c = json.loads(line)
-            constraint = None if c.get("contain_unsupported_constraints", False) else c.get("constraint", None)
-            file_path = c.get("file", c.get("name", c.get("benchmark")))
-            # As their train(): index, schema, constraint, q1, q2, bound_size, states, time_cost, file.
-            params.append([c["index"], c["schema"], constraint, *c["pair"], cli.args.bound_size, None, None, file_path])
-    return params
+        return [json.loads(line) for line in reader if line.strip()]
 
 
-def worker(params, tasks, part, timeout):
+def worker(pairs, tasks, part, timeout):
     with open(part, "a") as writer:
         while True:
             pos = tasks.get()
             if pos is None:
                 return
-            p = list(params[pos])
-            file_path = p.pop(-1)
+            c = pairs[pos]
+            query1, query2 = c["pair"]
             manager = mp.Manager()
             queue = manager.Queue()
             t0 = time.time()
-            out = cli.process_ends_with_max_timeout(*p, timeout, queue)
+            out = cli.process_ends_with_max_timeout(
+                index=c["index"], schema=c["schema"], constraint=c["constraint"], query1=query1, query2=query2,
+                max_bound_size=cli.args.bound_size, states=None, time_cost=None, timeout=timeout, queue=queue)
             out["wall"] = round(time.time() - t0, 6)
             manager.shutdown()
             out["position"] = pos
             out["timeout"] = timeout
-            out["file"] = file_path
             writer.write(json.dumps(out, ensure_ascii=False) + "\n")
             writer.flush()
 
@@ -78,7 +73,7 @@ def main():
     start = sys.argv[3] if len(sys.argv) > 3 else "fork"
     mp.set_start_method(start, force=True)
     timeout = int(os.environ["VQ_TIMEOUT"])
-    params = load(os.environ["VQ_FILE"])
+    pairs = load(os.environ["VQ_FILE"])
     parts = [f"{raw}.part{i}" for i in range(cores)]
     done = {}
     for part in [p for p in os.listdir(os.path.dirname(raw) or ".") if p.startswith(os.path.basename(raw) + ".part")]:
@@ -93,11 +88,11 @@ def main():
                              f"delete {raw}.part* to start over")
                 done[o["position"]] = o
     # VQ_POSITIONS: a file of line numbers, the only pairs to run, in that order (a sample)
-    chosen = list(range(len(params)))
+    chosen = list(range(len(pairs)))
     if os.environ.get("VQ_POSITIONS"):
         chosen = [int(l) for l in open(os.environ["VQ_POSITIONS"]) if l.strip()]
     todo = [i for i in chosen if i not in done]
-    print(f"{len(params)} pairs, {len(done)} already done, {len(todo)} to run, timeout {timeout}s, "
+    print(f"{len(pairs)} pairs, {len(done)} already done, {len(todo)} to run, timeout {timeout}s, "
           f"{cores} workers, start method {start}", file=sys.stderr, flush=True)
     tasks = mp.Queue()
     for i in todo:
@@ -105,7 +100,7 @@ def main():
     for _ in range(cores):
         tasks.put(None)
     t0 = time.time()
-    procs = [mp.Process(target=worker, args=(params, tasks, parts[i], timeout)) for i in range(cores)]
+    procs = [mp.Process(target=worker, args=(pairs, tasks, parts[i], timeout)) for i in range(cores)]
     for p in procs:
         p.start()
     for p in procs:
@@ -120,7 +115,7 @@ def main():
                 done[o["position"]] = o
     missing = [i for i in chosen if i not in done]
     with open(raw, "w") as w:
-        for i in range(len(params)):
+        for i in range(len(pairs)):
             if i in done:
                 w.write(json.dumps(done[i], ensure_ascii=False) + "\n")
     print(f"wrote {raw}: {len(done)} pairs, {len(missing)} missing, this run {time.time() - t0:.0f}s",
