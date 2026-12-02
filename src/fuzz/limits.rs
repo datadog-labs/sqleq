@@ -119,8 +119,8 @@ pub enum Equality {
 }
 
 /// The families [`Equality::Coercing`] compares within.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Family {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Family {
     Number,
     Text,
     Date,
@@ -128,7 +128,7 @@ enum Family {
     Time,
 }
 
-fn family(vt: VType) -> Option<Family> {
+pub(super) fn family(vt: VType) -> Option<Family> {
     match vt {
         VType::Integer | VType::Double | VType::Decimal(..) => Some(Family::Number),
         VType::Varchar => Some(Family::Text),

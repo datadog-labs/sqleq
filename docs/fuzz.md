@@ -132,23 +132,49 @@ It is the `mysql` feature, off by default, and `sqleq-check` does not run it.
   `div_precision_increment`, `group_concat_max_len`, `default_week_format` and the rest
   (`PINNED` in `src/fuzz/my.rs`). A `SELECT` is given ten seconds; one that runs longer is the
   pair's `ERROR`.
+- **A pair is given two minutes, and any statement one.** The ten seconds are MySQL's to keep,
+  and it keeps them for a `SELECT` alone: a `CHECK` that takes a minute to evaluate holds up
+  every `INSERT`. So the engine waits sixty seconds for any answer, five for a lock, and stops
+  a pair's trials after two minutes; the verdict is then of the trials that were run, and its
+  `partial` line says so. A statement that was not answered in its minute is the pair's `ERROR`.
+- **A connection that is lost is opened again.** The pair it was lost under is tested again,
+  once, on a new connection, and the session of the old one is killed and its database dropped.
+  If no connection can be opened the pair is an `ERROR`; in a batch that worker stops, the rows
+  it did not reach are left without a verdict, and the run fails saying how many.
 - **Strings are compared by identity.** Under `utf8mb4_0900_bin`, which does not pad, `'a'`,
   `'A'` and `'a '` are three values, as they are to Postgres. Under MySQL's own default collation
   (`utf8mb4_0900_ai_ci`) they are fewer, and a `DISTINCT` or a `GROUP BY` then returns whichever
   spelling it met first, which nothing determines. So each pair's database is created with the
   binary collation; a column that ends up with another one (a `COLLATE`, or a `CHARSET` without
   one, in its DDL) makes the pair `NOT-COMPARABLE`, and so does a statement that names a
-  collation or a character set (`COLLATE`, `CONVERT(… USING …)`, `_latin1'…'`, `N'…'`). A pair
-  equivalent here can still differ under a case-insensitive collation, and the reverse.
+  collation or a character set (`COLLATE`, `CONVERT(… USING …)`, `_latin1'…'`, `N'…'`), or
+  whose strings get another one unnamed: `CAST(… AS NCHAR)` is `utf8mb3_general_ci`, under which
+  `'a' = 'A'`, and the string of a JSON value (`->`, `->>`, the `JSON_…` functions) is compared
+  with padding. A pair equivalent here can still differ under a case-insensitive collation, and
+  the reverse.
 - **Only a `SELECT` over the pair's own tables is run.** The server is someone's, and the
   account may be its root. Each DDL statement must parse as a `CREATE TABLE`, `CREATE INDEX`,
   `ALTER TABLE` or `DROP TABLE` that names no other database, no variable, no file's place on
   the server and no other table to copy; each side must parse as one `SELECT` over tables and
   functions named without a database, with no `INTO`, no locking clause, no `?`, no `@variable`,
-  no `/*! … */` and no optimizer hint. Anything else is `NOT-COMPARABLE` and nothing of it is
+  no `/*! … */` and no optimizer hint, and no `TABLE t`, which reads a table no check on a
+  `SELECT`'s tables sees. Anything else is `NOT-COMPARABLE` and nothing of it is
   sent. What is sent goes through `PREPARE`, which takes one statement, so that a side is one
   statement is MySQL's own reading too. So there are no mutations, no parameters, and no views,
   routines or triggers on this engine.
+- **Only a function known to be one of its arguments is called.** A server has functions of its
+  own registering (a default MySQL 8.4 has `asynchronous_connection_failover_add_source` and
+  its like, which write to the server), and a plugin adds more. So a call is checked against a
+  list of MySQL 8.4's built-in functions that return what their arguments determine
+  (`KNOWN_FUNCS` in `src/fuzz/my.rs`); a function that is not on it is `NOT-COMPARABLE`. A
+  name is a call whatever quotes it is in: `` `rand`() `` is `RAND()` to MySQL, and
+  `NONDET-SKIP` here.
+- **A side is read as MySQL reads it, or not at all.** What the engine reads of a statement
+  (its conditions, for the rows a `LIMIT` may choose among) it reads off sqlparser's tree, and
+  two operators bind there as they do not in MySQL. `||` is MySQL's `OR`, so the parser is
+  handed `OR` in its place, and the server the text as written. `XOR` binds between `AND` and
+  `OR`, where sqlparser has no operator, so a side with one is `NOT-COMPARABLE`. So is a side
+  nested more than 1024 levels deep, which no walk of the tree is given the stack for.
 - **One database per pair.** MySQL commits at each DDL statement, so the schema cannot be rolled
   back; the pair gets a database of its own, dropped when the pair is done. One a killed run
   left behind is dropped by the next run: a session holds a named lock while it lives, and a
@@ -162,8 +188,9 @@ It is the `mysql` feature, off by default, and `sqleq-check` does not run it.
 - **The values.** The small domains of the other engines, then, in another `--trials / 4` trials
   each, the literals the pair compares a column with (a number's text too, for a string column)
   and the values MySQL treats as no ordinary one: a negative number and a fraction, the empty
-  string, an upper-case letter and a trailing space, the strings `'1'`, `'01'` and `'1.0'`, the
-  last date and timestamp a type holds, a negative `TIME`.
+  string, an upper-case letter and a trailing space, the strings `'1'`, `'01'` and `'1.0'`, a
+  letter of two bytes (`LENGTH` is not `CHAR_LENGTH`), the last date and timestamp a type holds,
+  a negative `TIME`.
 - **The clock is an input**, as on Postgres: `SET timestamp` holds `NOW()`, `CURDATE()`,
   `UNIX_TIMESTAMP()` and every other reading of the statement's start to one of three instants in
   turn (1970, 2020-01-02 12:00:00 among the generated values, 2037). `SYSDATE()` reads the real
@@ -173,17 +200,55 @@ It is the `mysql` feature, off by default, and `sqleq-check` does not run it.
   reverse, on the instance as loaded, so `2.0` and `2.00` are one value and nothing takes a
   round trip through text. The columns compare at the type MySQL's set operations give them,
   which for a number against a string is a string: `1` and `'1.0'` are two values there.
+- **A `FLOAT` or a `DOUBLE` is compared as a number, to a tolerance.** Neither its text nor
+  `EXCEPT ALL` compares it as `=` does, or as one computation in two orders needs: `-0` is sent
+  as `-0`, is another row to `EXCEPT ALL`, and equals `0`; and a sum, an average or a variance
+  is accumulated in the order the rows are read in, which two statements need not share, so
+  `VAR_POP` over `1, 2, 1` is `0.2222222222222222` and over `1, 1, 2` it is
+  `0.22222222222222224`. Two values of such a column are one when they are within a billionth
+  of the larger of them, or of 1 where both are smaller, and a NULL is one with a NULL alone.
+  The other columns of such a result are still MySQL's to compare, where the floats of the two
+  results are the same to the digit; where they are not, and another column differs too, the
+  trial is `uncomparable`. A difference smaller than the tolerance is not reported.
 - **A choice among tied rows is no difference**, by the rules [below](#soundness-rules-a-false-positive-is-a-bug),
   with two of MySQL's own. An equality between a string and a number fixes neither (`s = 1`
   holds for `'1'`, `'01'` and `'1.0'`), so it makes no row a single row and no order total.
   And `GROUP_CONCAT` in an order its own `ORDER BY` does not settle, `ANY_VALUE`,
   `JSON_ARRAYAGG` and `JSON_OBJECTAGG` leave only the number of rows to compare where the
-  statement's select list alone reads them, and `NONDET-SKIP` anywhere else.
+  statement's select list alone reads them, and `NONDET-SKIP` anywhere else: in a subquery of
+  the select list too, whose value a `GROUP BY` can name.
+- **A value MySQL chose of a group is no difference.** Under `ONLY_FULL_GROUP_BY` MySQL returns
+  a column a query does not group by where an equality of its conditions makes the column a
+  function of the grouped ones, and takes an equality that converts for one:
+  `SELECT s FROM t WHERE s = k GROUP BY k` is accepted, `'a'`, `'b'` and `'0'` all equal the
+  number `0`, and which of them the group returns is the plan's. The engine does not follow a
+  dependence through aliases, derived tables and subqueries; it reads the statement as a whole,
+  and wide. A pair is `NONDET-SKIP` when some level of a side is grouped and names, outside its
+  aggregates, a column that its `GROUP BY` does not list as written (a dependence on a key is
+  one such, and so is a column a subquery of the select list names), *and* some `=`, `<>`,
+  one-element `IN` or `BETWEEN` in a `WHERE` or an `ON` of that side compares a column with what
+  it is not known to compare with as it is, or a join is `NATURAL` or `USING` such a column.
+  Known to compare as they are: two values of one family (numbers, strings, dates, timestamps,
+  times), a string or a temporal column and a quoted string. A column is known by its name
+  alone: a name is of a family where every column of the pair's tables called it is, and
+  everything the statement gives the name to (an alias, a derived table's or a CTE's column
+  list, an arm of a set operation). What a name is given to is read off the way it is written,
+  by the types MySQL 8.4 answers with: `MIN`, `MAX`, `LAG` and `LEAD` of a value are of its
+  family, as are a `CASE`, an `IFNULL` or a `COALESCE` over one family; a count, a sum, a rank,
+  a comparison and any arithmetic are numbers, `d + 1` of a date too; a `DATE` moved by an
+  interval of whole days is a `DATE`; a subquery that is a value is its column's. Anything else
+  is of no family, and so is a name that has to be quoted, which may be the text MySQL named an
+  item by. An equality with an expression that names a table of its own level is none MySQL
+  takes, and is passed over. A side MySQL does not take at all is an `ERROR` before any of
+  this is asked.
 
-What it does not do yet: sqlparser's MySQL dialect does not parse an infix `MOD`, `LOCK IN SHARE
-MODE` or a trigger's body, so a pair that uses one is `NOT-COMPARABLE`; and the sum of a `FLOAT`
-or `DOUBLE` column can differ in its last digits with the order MySQL reads the rows in, as on
-the other engines.
+What it does not do yet: sqlparser's MySQL dialect does not parse an infix `MOD`, `!`, `LOCK IN
+SHARE MODE` or a trigger's body, so a pair that uses one is `NOT-COMPARABLE`. And the last digits
+of a sum of `FLOAT` or `DOUBLE` values are no difference only where the sum is what is returned:
+a statement that rounds one, or holds one against a bound (`HAVING SUM(f) > 0.3`), can still
+answer differently in two orders, as on the other engines. The generated values of such a column
+are sums of halves, which add up exactly in any order, so it takes a literal of the pair or an
+arithmetic of its own (`SUM(f / 3)`) to get there.
 
 ## Soundness rules (a false positive is a bug)
 

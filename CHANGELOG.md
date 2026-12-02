@@ -15,8 +15,10 @@ the command line, the IR or the library's API.
   binary collation `utf8mb4_0900_bin`, so strings compare by identity, and its output says
   `engine: mysql 8.4.N`. It is the `mysql` cargo feature, off by default, and runs on a server
   that is already up, named by `SQLEQ_MYSQL_URL`; it creates a database per pair there and drops
-  it. It runs only what parses as a `SELECT` over the pair's own tables, each one through
-  `PREPARE`, and no mutation, parameter, view or routine: those pairs are `NOT-COMPARABLE`.
+  it. It runs only what parses as a `SELECT` over the pair's own tables that calls built-in
+  functions of their arguments, each one through `PREPARE`, and no mutation, parameter, view or
+  routine: those pairs are `NOT-COMPARABLE`. A `FLOAT` or a `DOUBLE` is compared as a number, to
+  a tolerance.
   `sqleq-check` does not run it yet, and the frontend still reads Postgres only. See
   [docs/fuzz.md](docs/fuzz.md#the-mysql-engine).
 - **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws

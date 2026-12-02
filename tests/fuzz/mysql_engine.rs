@@ -8,8 +8,10 @@
 //! The first test is the reason the engine exists: pairs that Postgres and MySQL answer
 //! differently, each run on both, so that a verdict of this engine is shown to be MySQL's. The
 //! rest hold the engine to what its module says of it: strings compared by identity, MySQL's own
-//! equality deciding what differs, rows the DDL allows, the clock as an input, nothing run that
-//! was not read as a `SELECT` over the pair's own tables, and nothing left on the server.
+//! equality deciding what differs, a float compared as a number, rows the DDL allows, the clock
+//! as an input, no value MySQL chose taken for a difference, nothing run that was not read as a
+//! `SELECT` over the pair's own tables, nothing left on the server, and a batch that outlives
+//! its connection.
 //!
 //! The tests run on the MySQL 8.4 server `$SQLEQ_MYSQL_URL` names. Without one they are skipped,
 //! unless `$SQLEQ_MYSQL_REQUIRED` is set, as CI sets it. The Postgres half of the first test
@@ -17,7 +19,8 @@
 //! is set.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use mysql::prelude::Queryable;
 use sqleq::fuzz::my::{self, test_pair_mysql};
@@ -185,9 +188,17 @@ fn strings_are_compared_by_identity() {
         "SELECT id FROM t WHERE s = _latin1'a'",
         "SELECT id FROM t WHERE CONVERT(s USING latin1) = 'a'",
         "SELECT id FROM t WHERE s = N'a'",
+        // A string of `utf8mb3_general_ci`, and a JSON value's, which is compared with padding.
+        "SELECT id FROM t WHERE CAST(s AS NCHAR) = 'a'",
+        "SELECT id FROM t WHERE s->>'$.a' = 'a'",
     ] {
         let got = my.label(a, "SELECT id FROM t WHERE s = 'a'", STRINGS);
         assert!(got.starts_with("NOT-COMPARABLE:collation"), "{got}\n  A: {a}");
+    }
+    // A string is given a letter of more than one byte.
+    match my.outcome("SELECT id, LENGTH(s) FROM t", "SELECT id, CHAR_LENGTH(s) FROM t", STRINGS).verdict {
+        Verdict::NotEquivalent(ce) => assert!(!ce.is_ascii(), "{ce}"),
+        other => panic!("{}", other.label()),
     }
     // Named in the DDL, the binary collation is the one every string has anyway.
     my.expect(
@@ -218,6 +229,29 @@ fn mysqls_own_equality_decides_what_differs() {
         "CREATE TABLE t (id INT PRIMARY KEY, b BIT(1))",
         "NOT-EQUIVALENT",
     );
+}
+
+/// A `FLOAT` or a `DOUBLE` is a number, whatever digits it is sent as: `-0` is `0`, and the last
+/// digits of a sum or a variance, which are the order's the rows were read in, are no difference.
+#[test]
+fn a_float_is_compared_as_a_number() {
+    let Some(mut my) = My::open() else { return };
+    let same = "NO-COUNTEREXAMPLE";
+    let floats = "CREATE TABLE t (id INT PRIMARY KEY, f DOUBLE NOT NULL)";
+    my.expect("SELECT id, -f FROM t", "SELECT id, 0 - f FROM t", floats, same);
+    let two = "CREATE TABLE t (a INT NOT NULL, f DOUBLE NOT NULL); CREATE TABLE u (a INT NOT NULL, f DOUBLE NOT NULL)";
+    for select in ["VAR_POP(a)", "STDDEV_SAMP(a), AVG(f)", "SUM(f / 3)", "a, SUM(f / 3), COUNT(*)"] {
+        let group = if select.starts_with("a,") { " GROUP BY a" } else { "" };
+        let a = format!("SELECT {select} FROM (SELECT a, f FROM t UNION ALL SELECT a, f FROM u) x{group}");
+        let b = format!("SELECT {select} FROM (SELECT a, f FROM u UNION ALL SELECT a, f FROM t) x{group}");
+        my.expect(&a, &b, two, same);
+    }
+    // Another number is a difference, and so is a number where the other side has none.
+    my.expect("SELECT id, f FROM t", "SELECT id, f + 0.001 FROM t", floats, "NOT-EQUIVALENT");
+    my.expect("SELECT id, f FROM t", "SELECT id, NULLIF(f, 1) FROM t", floats, "NOT-EQUIVALENT");
+    // Beside a float, what is no float is still MySQL's to compare: `1` and `1.0`.
+    my.expect("SELECT id, f FROM t", "SELECT id + 0.0, f FROM t", floats, same);
+    my.expect("SELECT id, f FROM t", "SELECT id + 1, f FROM t", floats, "NOT-EQUIVALENT");
 }
 
 const FAMILY: &str = "\
@@ -341,6 +375,10 @@ fn the_clock_is_an_input() {
         "SELECT id, RAND() FROM t",
         "SELECT id, UUID() FROM t",
         "SELECT id FROM t ORDER BY RAND() LIMIT 1",
+        // A call is one whatever quotes its name is in.
+        "SELECT id, `rand`() FROM t",
+        "SELECT id FROM t WHERE `sleep`(0) = 0",
+        "SELECT id, `release_all_locks`() FROM t",
     ] {
         my.expect(a, "SELECT id FROM t", DATES, "NONDET-SKIP");
     }
@@ -368,6 +406,15 @@ fn only_a_select_over_the_pairs_own_tables_is_run() {
         "SELECT /*+ SET_VAR(sql_mode = '') */ id FROM t",
         "SELECT sys.version_major() FROM t",
         "SELECT DATABASE() FROM t",
+        "SELECT `database`() FROM t",
+        // A function the engine does not know: one a server registers of itself among them.
+        "SELECT id, no_such_function(a) FROM t",
+        "SELECT id, asynchronous_connection_failover_reset() FROM t",
+        // A table read without a `SELECT`, of this database or another.
+        "TABLE t",
+        "SELECT id, a FROM t UNION ALL TABLE mysql.user",
+        // An operator the parser read here binds as MySQL does not.
+        "SELECT id FROM t WHERE id = 1 AND a = 2 XOR a = 1",
         "EXPLAIN SELECT id FROM t",
         "SET sql_mode = ''",
         "CALL p()",
@@ -477,6 +524,13 @@ fn a_choice_among_tied_rows_is_no_difference() {
         ddl,
         "NONDET-SKIP",
     );
+    // Read by a subquery of the select list, it is a value the statement can group by.
+    my.expect(
+        "SELECT (SELECT GROUP_CONCAT(u.s) FROM t u WHERE u.a = t.a) AS x, COUNT(*) FROM t GROUP BY x",
+        "SELECT (SELECT GROUP_CONCAT(u.s ORDER BY u.s) FROM t u WHERE u.a = t.a) AS x, COUNT(*) FROM t GROUP BY x",
+        ddl,
+        "NONDET-SKIP",
+    );
     // A cut whose order leaves ties keeps only its number of rows.
     my.expect("SELECT id FROM t ORDER BY a LIMIT 1", "SELECT id FROM t ORDER BY a, id DESC LIMIT 1", ddl, "NO-COUNTEREXAMPLE");
     my.expect("SELECT id FROM t ORDER BY a, id LIMIT 1", "SELECT id FROM t ORDER BY a, id DESC LIMIT 1", ddl, "NOT-EQUIVALENT");
@@ -490,6 +544,14 @@ fn a_choice_among_tied_rows_is_no_difference() {
         ddl,
         "NO-COUNTEREXAMPLE",
     );
+    // `||` is `OR` and binds as `OR`: `id = 1` does not hold of every row here, and the order
+    // by `a` leaves ties.
+    my.expect(
+        "SELECT v FROM t WHERE id = 1 AND a = 2 || v = 1 ORDER BY a LIMIT 1",
+        "SELECT v FROM t WHERE id = 1 AND a = 2 || v = 1 ORDER BY a, v DESC LIMIT 1",
+        ddl,
+        "NO-COUNTEREXAMPLE",
+    );
     // Held to a string it is one row, and the two sides are compared in full.
     my.expect(
         "SELECT v FROM t WHERE s = '1' ORDER BY v LIMIT 1",
@@ -497,6 +559,51 @@ fn a_choice_among_tied_rows_is_no_difference() {
         ddl,
         "NOT-EQUIVALENT",
     );
+}
+
+/// MySQL returns a column a query does not group by where an equality makes it a function of
+/// the grouped ones. A string held equal to a number is no function of it: `'a'`, `'b'` and `'0'`
+/// all equal `0`, and which of them a group returns is the plan's.
+#[test]
+fn a_value_chosen_of_a_group_is_no_difference() {
+    let Some(mut my) = My::open() else { return };
+    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, s VARCHAR(5) NOT NULL, KEY ks (k, s))";
+    for (a, b) in [
+        // The same statement by two plans.
+        ("SELECT k, s FROM t WHERE s = k GROUP BY k", "SELECT k, s FROM t IGNORE INDEX (ks) WHERE s = k GROUP BY k"),
+        ("SELECT COUNT(*), s FROM t WHERE s = 0", "SELECT COUNT(*), MAX(s) FROM t WHERE s = 0"),
+        ("SELECT s FROM t WHERE s IN (k) GROUP BY k", "SELECT MIN(s) FROM t WHERE s IN (k) GROUP BY k"),
+        ("SELECT s FROM t WHERE NOT (s <> k) GROUP BY k", "SELECT MIN(s) FROM t WHERE s = k GROUP BY k"),
+        (
+            "SELECT s FROM (SELECT s AS z, k FROM t WHERE s = k) q (s, k) GROUP BY k",
+            "SELECT MIN(s) FROM t WHERE s = k GROUP BY k",
+        ),
+        (
+            "SELECT u.s FROM t JOIN t u ON u.s = t.k GROUP BY t.k",
+            "SELECT MIN(u.s) FROM t JOIN t u ON u.s = t.k GROUP BY t.k",
+        ),
+    ] {
+        my.expect(a, b, ddl, "NONDET-SKIP");
+    }
+    // Held equal to a string it is one value, and a column a key determines is one: compared.
+    my.expect(
+        "SELECT s FROM t WHERE s = 'a' GROUP BY k",
+        "SELECT MIN(s) FROM t WHERE s = 'a' GROUP BY k",
+        ddl,
+        "NO-COUNTEREXAMPLE",
+    );
+    my.expect("SELECT s FROM t WHERE s = 'a' GROUP BY k", "SELECT 'b' FROM t WHERE s = 'a' GROUP BY k", ddl, "NOT-EQUIVALENT");
+    my.expect("SELECT id, s FROM t WHERE k = 1 GROUP BY id", "SELECT id, s FROM t WHERE k = 1", ddl, "NO-COUNTEREXAMPLE");
+    my.expect("SELECT id, s FROM t WHERE k = 1 GROUP BY id", "SELECT id, s FROM t", ddl, "NOT-EQUIVALENT");
+    // So is one held equal to a name the statement gives to a value of its own family: the
+    // least of a number is a number.
+    let least = "SELECT s FROM t JOIN (SELECT MIN(k) AS low FROM t) q ON t.k = q.low GROUP BY t.id";
+    my.expect(least, "SELECT s FROM t WHERE k = (SELECT MIN(k) FROM t)", ddl, "NO-COUNTEREXAMPLE");
+    my.expect(least, "SELECT s FROM t WHERE k = (SELECT MAX(k) FROM t)", ddl, "NOT-EQUIVALENT");
+    // A side MySQL does not take is an error, whatever else is so of it: `id` is no function
+    // of `k`, with or without the equality.
+    let got = my.label("SELECT id FROM t WHERE s = 0 GROUP BY k", "SELECT MIN(id) FROM t WHERE s = 0 GROUP BY k", ddl);
+    assert!(got.starts_with("ERROR") && got.contains("GROUP BY"), "{got}");
 }
 
 /// A pair's database is dropped when the pair is done, and one a killed run left is dropped by
@@ -616,6 +723,66 @@ fn the_command_line_names_the_engine() {
         assert!(out.stdout.is_empty(), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("not in this build"), "{out:?}");
     }
+}
+
+/// A batch whose connection the server closes opens another, tests the pair it was on again and
+/// goes on: every row has its verdict. And a side nested deeper than a walk of it could go is
+/// refused, not walked.
+#[test]
+fn a_batch_outlives_its_connection() {
+    if My::open().is_none() {
+        return;
+    }
+    let dir = scratch("batch");
+    let (corpus, names, out_json) = (dir.join("corpus.csv"), dir.join("names.txt"), dir.join("out.json"));
+    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT); CREATE TABLE u (id INT PRIMARY KEY, k INT)";
+    let plain = format!(
+        "SELECT t.id FROM t JOIN u ON u.id = t.a WHERE t.b = 1,\
+         SELECT t.id FROM t WHERE t.b = 1 AND t.a IN (SELECT id FROM u),\"{ddl}\"\n"
+    );
+    let deep = format!("SELECT id FROM t WHERE a = 1{},SELECT id FROM t WHERE a = 1,\"{ddl}\"\n", " + 1".repeat(3000));
+    const ROWS: usize = 30;
+    std::fs::write(&corpus, format!("{}{deep}", plain.repeat(ROWS))).expect("write");
+    let listed: String = (0..=ROWS).map(|i| format!("row{i}\n")).collect();
+    std::fs::write(&names, listed).expect("write");
+    let child = Command::new(BIN)
+        .args(["csv", corpus.to_str().unwrap(), names.to_str().unwrap(), out_json.to_str().unwrap()])
+        .args(["--engine", "mysql", "--jobs", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run sqleq-fuzz");
+
+    // The run's one session holds a lock named by the run's process: its connection is the one
+    // that holds it.
+    let mut conn = outside();
+    let holder = format!(
+        "SELECT t.PROCESSLIST_ID FROM performance_schema.metadata_locks m \
+         JOIN performance_schema.threads t ON t.THREAD_ID = m.OWNER_THREAD_ID \
+         WHERE m.OBJECT_TYPE = 'USER LEVEL LOCK' AND m.OBJECT_NAME LIKE 'sqleq\\_fz\\_{:x}x%'",
+        child.id()
+    );
+    let until = Instant::now() + Duration::from_secs(60);
+    // Once: a pair whose connection is lost is tested again, and that once.
+    let mut killed = false;
+    while !killed && Instant::now() < until {
+        let ids: Vec<u64> = conn.query(&holder).expect("the lock's holder");
+        match ids.first() {
+            // The connection may be gone by now, which is the run's end.
+            Some(id) => killed = conn.query_drop(format!("KILL {id}")).is_ok(),
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let out = child.wait_with_output().expect("wait");
+    assert!(killed, "the run's connection was never found: {out:?}");
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_json).expect("read")).expect("json");
+    let verdict = |row: usize| v[format!("row{row}")]["verdict"].as_str().unwrap_or_default().to_string();
+    for row in 0..ROWS {
+        assert_eq!(verdict(row), "NO-COUNTEREXAMPLE", "row{row}: {v}");
+    }
+    assert!(verdict(ROWS).starts_with("NOT-COMPARABLE") && verdict(ROWS).contains("nested more than"), "{v}");
 }
 
 /// With no server named, the engine says what it needs and repeats nothing of a URL it was given.

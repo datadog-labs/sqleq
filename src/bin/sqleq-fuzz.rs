@@ -38,6 +38,9 @@ use sqleq::fuzz::{pg, Config, Verdict};
 /// The engines `--engine` names, whether or not this build has them.
 const ENGINES: [&str; 3] = ["postgres", "duckdb", "mysql"];
 
+/// The stack of a `csv` worker's thread: 64 MiB, of which only what is touched is ever memory.
+const WORKER_STACK: usize = 64 << 20;
+
 const USAGE: &str = "\
 usage:
   sqleq-fuzz csv  <corpus.csv> <names.txt> [out.json]   batch a corpus (out.json defaults to the
@@ -230,6 +233,17 @@ enum Worker {
 }
 
 impl Worker {
+    /// Whether the worker has nothing left to run a pair on: a MySQL session whose connection
+    /// went and could not be opened again. The pair it was on has an `ERROR` that says so, which
+    /// is no verdict on the pair.
+    fn lost(&self) -> bool {
+        #[cfg(feature = "mysql")]
+        if let Worker::My(session) = self {
+            return session.lost();
+        }
+        false
+    }
+
     /// The pair's verdict, what it rests on beyond the DDL as written ([`pg::Timing::caveat`]), and
     /// how many trials it was given ([`pg::Timing::trials`]).
     fn test(&mut self, a: &str, b: &str, ddl: &str, cfg: Config) -> (Verdict, Option<String>, usize) {
@@ -310,6 +324,8 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
     type Row = (String, Option<(usize, String)>, u128, Option<String>);
     let results: Arc<Mutex<BTreeMap<String, Row>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let next = Arc::new(AtomicUsize::new(0));
+    // The workers that stopped for want of a server to run on ([`Worker::lost`]).
+    let stopped = Arc::new(AtomicUsize::new(0));
 
     let mut handles = Vec::new();
     for w in 0..jobs {
@@ -317,8 +333,11 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
         let work = Arc::clone(&work);
         let results = Arc::clone(&results);
         let next = Arc::clone(&next);
+        let stopped = Arc::clone(&stopped);
         let mut worker = runner.worker(w)?;
-        handles.push(std::thread::spawn(move || loop {
+        // A stack of its own size: what reads a pair recurses on its tree, which is as deep as
+        // the pair's author made it, up to the frontend's limit.
+        let spawned = std::thread::Builder::new().stack_size(WORKER_STACK).spawn(move || loop {
             let idx = next.fetch_add(1, Ordering::Relaxed);
             if idx >= work.len() {
                 break;
@@ -328,6 +347,13 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
             let (label, partial, caveat, trials) = match row.and_then(|r| corpus.get(r)) {
                 Some((a, b, ddl)) => {
                     let (v, caveat, trials) = worker.test(a, b, ddl, cfg);
+                    if worker.lost() {
+                        // Not a verdict on the pair, and none of the rows this worker would
+                        // have drawn next would get one: they are left out, and the run fails.
+                        eprintln!("{name}: {}", v.label());
+                        stopped.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                     let p = v.partial().map(|(ok, e)| (ok, e.to_string()));
                     (v.label(), p, caveat, trials)
                 }
@@ -344,7 +370,8 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(name.clone(), (label, partial, ms, caveat));
-        }));
+        });
+        handles.push(spawned.map_err(|e| format!("cannot start a worker: {e}"))?);
     }
     // A worker can only die now through a defect outside `test_pair`; its unfinished rows would be
     // missing from the output, so that is the run's failure rather than a quiet gap.
@@ -380,6 +407,14 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
     if died > 0 {
         return Err(format!(
             "{died} worker(s) died; {} of {} rows have no verdict",
+            work.len() - map.len(),
+            work.len()
+        ));
+    }
+    let stopped = stopped.load(Ordering::Relaxed);
+    if stopped > 0 {
+        return Err(format!(
+            "{stopped} worker(s) stopped with no connection to the server; {} of {} rows have no verdict",
             work.len() - map.len(),
             work.len()
         ));
