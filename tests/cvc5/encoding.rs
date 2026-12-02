@@ -548,6 +548,129 @@ fn negating_an_opaque_value_is_refused_like_any_arithmetic_on_one() {
 }
 
 #[test]
+fn a_check_is_asserted_as_the_rows_it_rejects() {
+    // `t(id, a)` with `CHECK (a > 0)`, which the frontend writes as the condition no row meets,
+    // `a <= 0` (`Schema::violations`)
+    let le0 = pred("<=", vec![col(1, "INTEGER"), lit("0", "INTEGER")]);
+    let with_check = |nullable_a: bool| {
+        let mut s = table("t", &["INTEGER", "INTEGER"], &[false, nullable_a], &[&[0]]);
+        s["violations"] = json!([le0]);
+        vec![s]
+    };
+    let all = project(scan(0), vec![col(0, "INTEGER")]);
+    let positive =
+        project(filter(scan(0), pred(">", vec![col(1, "INTEGER"), lit("0", "INTEGER")])), vec![col(0, "INTEGER")]);
+    for sem in [Semantics::Bags, Semantics::Sets] {
+        assert_eq!(run(sem, with_check(false), positive.clone(), all.clone()), Ok(Outcome::Equivalent), "{sem:?}");
+    }
+    // Without it, a row with `a = 0` tells the two apart.
+    let plain = vec![table("t", &["INTEGER", "INTEGER"], &[false, false], &[&[0]])];
+    assert!(matches!(run(Semantics::Bags, plain, positive.clone(), all.clone()), Ok(Outcome::Different { exact: true, .. })));
+    // The CHECK passes a NULL `a`, and so does the condition: a row with one tells them apart.
+    match run(Semantics::Bags, with_check(true), positive, all) {
+        Ok(Outcome::Different { model, exact: true }) => assert!(model.summary().contains("NULL"), "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_check_that_would_read_a_day_as_a_microsecond_is_left_out() {
+    // `CHECK (COALESCE(ts) <= COALESCE(DATE '1970-01-02'))`, whose violation the frontend writes
+    // over two VARBINARY nodes with no conversion between them: asserted, it would read `ts <= 1`,
+    // a microsecond for a day. Left out, as a CHECK the encoding cannot read is; `CHECK (a > 0)`
+    // beside it is asserted.
+    let day = call("q_conv_varchar_date", "DATE", vec![lit("1970-01-02", "VARCHAR")]);
+    let coalesce = |e: Value| call("COALESCE", "VARBINARY", vec![e]);
+    let mut s = table("t", &["INTEGER", "TIMESTAMP"], &[false, true], &[&[0]]);
+    s["violations"] = json!([
+        pred(">", vec![coalesce(col(1, "TIMESTAMP")), coalesce(day)]),
+        pred("<=", vec![col(0, "INTEGER"), lit("0", "INTEGER")]),
+    ]);
+    let all = project(scan(0), vec![col(0, "INTEGER")]);
+    let input = Input::parse(&json!({ "schemas": [s], "queries": [all.clone(), all] })).unwrap();
+    let text = solo(|| smt2(&input, &opts(Semantics::Bags))).unwrap();
+    assert!(!text.contains("CHECK 0"), "{text}");
+    assert!(text.contains("; t: CHECK 1: no row breaks it"), "{text}");
+}
+
+/// A bounded table keeps its CHECKs and references, as an unbounded one does: with `CHECK (a > 0)`,
+/// `WHERE a > 0` changes nothing up to the bound, and with `c.a` referencing `p`, the join keeps
+/// every row of `c`. Without them, one row tells the queries apart.
+#[test]
+fn a_bounded_table_keeps_its_checks_and_references() {
+    let row_t = || table("t", &["INTEGER", "INTEGER"], &[false, false], &[&[0]]);
+    let mut checked = row_t();
+    checked["violations"] = json!([pred("<=", vec![col(1, "INTEGER"), lit("0", "INTEGER")])]);
+    let all = project(scan(0), vec![col(0, "INTEGER")]);
+    let positive =
+        project(filter(scan(0), pred(">", vec![col(1, "INTEGER"), lit("0", "INTEGER")])), vec![col(0, "INTEGER")]);
+    assert_eq!(bounded(vec![checked], positive.clone(), all.clone(), 2), Ok(Bounded::NoModel { rows: 2 }));
+    assert!(matches!(bounded(vec![row_t()], positive, all, 2), Ok(Bounded::Different { exact: true, rows: 1, .. })));
+
+    let p = table("p", &["INTEGER"], &[false], &[&[0]]);
+    let row_c = || table("c", &["INTEGER", "INTEGER"], &[false, false], &[&[0]]);
+    let mut c = row_c();
+    c["references"] = json!([{ "columns": [1], "table": 0, "to": [0] }]);
+    let joined = project(
+        join(scan(1), scan(0), "INNER", pred("=", vec![col(1, "INTEGER"), col(2, "INTEGER")])),
+        vec![col(0, "INTEGER")],
+    );
+    let all_c = project(scan(1), vec![col(0, "INTEGER")]);
+    assert_eq!(bounded(vec![p.clone(), c], joined.clone(), all_c.clone(), 2), Ok(Bounded::NoModel { rows: 2 }));
+    assert!(matches!(bounded(vec![p, row_c()], joined, all_c, 2), Ok(Bounded::Different { exact: true, .. })));
+}
+
+#[test]
+fn a_reference_is_asserted_between_two_scanned_tables() {
+    // `p(k)`, a key, and `c(id, a)` whose `a` references it (`Schema::references`)
+    let tables = |nullable_a: bool| {
+        let p = table("p", &["INTEGER"], &[false], &[&[0]]);
+        let mut c = table("c", &["INTEGER", "INTEGER"], &[false, nullable_a], &[&[0]]);
+        c["references"] = json!([{ "columns": [1], "table": 0, "to": [0] }]);
+        vec![p, c]
+    };
+    let joined = project(
+        join(scan(1), scan(0), "INNER", pred("=", vec![col(1, "INTEGER"), col(2, "INTEGER")])),
+        vec![col(0, "INTEGER")],
+    );
+    let all = project(scan(1), vec![col(0, "INTEGER")]);
+    assert_eq!(run(Semantics::Sets, tables(false), joined.clone(), all.clone()), Ok(Outcome::Equivalent));
+    // Under bags the pinned cvc5 (c445480c) times out on the join, where 249a95c0 proved it in
+    // 0.02 s: that one wrote a join with a keyed table as a filter, and this one learns the same as
+    // lemmas beside the product. So the join is only never refuted; `NOT EXISTS` is proved.
+    let joined_bags = run(Semantics::Bags, tables(false), joined.clone(), all.clone());
+    assert!(matches!(joined_bags, Ok(Outcome::Equivalent | Outcome::Unknown(_))), "{joined_bags:?}");
+    // `SELECT id FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.k = c.a)` against no row
+    let parentless = project(
+        filter(
+            scan(1),
+            pred(
+                "NOT",
+                vec![json!({ "operator": "EXISTS", "type": "BOOLEAN", "operand": [], "query":
+                    project(filter(scan(0), pred("=", vec![col(2, "INTEGER"), col(1, "INTEGER")])), vec![lit("1", "INTEGER")]) })],
+            ),
+        ),
+        vec![col(0, "INTEGER")],
+    );
+    let none = project(filter(scan(1), lit("false", "BOOLEAN")), vec![col(0, "INTEGER")]);
+    for sem in [Semantics::Bags, Semantics::Sets] {
+        assert_eq!(run(sem, tables(false), parentless.clone(), none.clone()), Ok(Outcome::Equivalent), "{sem:?}");
+    }
+    let mut bare = tables(false);
+    bare[1].as_object_mut().unwrap().remove("references");
+    assert!(matches!(run(Semantics::Bags, bare, parentless, none), Ok(Outcome::Different { exact: true, .. })));
+    // A NULL `a` needs no parent: the join drops that row.
+    match run(Semantics::Bags, tables(true), joined.clone(), all.clone()) {
+        Ok(Outcome::Different { model, exact: true }) => assert!(model.summary().contains("NULL"), "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+    // Without the reference, a row of `c` with no parent tells them apart.
+    let mut bare = tables(false);
+    bare[1].as_object_mut().unwrap().remove("references");
+    assert!(matches!(run(Semantics::Bags, bare, joined, all), Ok(Outcome::Different { exact: true, .. })));
+}
+
+#[test]
 fn an_aggregate_without_group_by_has_one_row_over_an_empty_table_and_one_by_a_key_none() {
     // `SELECT 1 FROM (SELECT COUNT(*) FROM t)` has one row whatever t holds, so it is the same
     // query over another table s; with `GROUP BY b` the two differ when one table is empty, and

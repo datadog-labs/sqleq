@@ -243,6 +243,19 @@ fn lower_inner(
     ddl_catalog: Option<catalog::Catalog>,
     source: CatalogSource,
 ) -> Result<Value> {
+    let (mut input, declared) = lower_pair(src, ddl_catalog, source)?;
+    // 7. The constraints of the tables the plan holds that no prover reads off the keys and
+    //    nullability: `CHECK` and `FOREIGN KEY`.
+    attach_constraints(&mut input, &declared, source);
+    Ok(input)
+}
+
+/// Steps 1-6 of [`lower_inner`]: the plan, and the declared catalog it was lowered against.
+fn lower_pair(
+    src: &str,
+    ddl_catalog: Option<catalog::Catalog>,
+    source: CatalogSource,
+) -> Result<(Value, catalog::Catalog)> {
     // 1-2. Split out the `declare ... function` DSL lines, parse, build the declared catalog, reduce
     //      the DML, collect the two queries.
     let (fns, declared, queries, seen, stores, unread) =
@@ -261,7 +274,268 @@ fn lower_inner(
     if let Some(e) = misaligned {
         return Err(e);
     }
-    Ok(input)
+    Ok((input, declared))
+}
+
+/// The `CHECK` and `FOREIGN KEY` constraints of the tables in `input`'s schemas, as two fields of each
+/// table's schema (`ir::Schema`), which only `sqleq-cvc5` reads. Each field is emitted only where it is
+/// not empty, so every other schema is what it always was.
+///
+/// * `violations`: for each `CHECK (c)` of the table ([`catalog::Table::checks`]), the condition of
+///   `SELECT 1 FROM t WHERE NOT (c)` as the frontend lowers it. Postgres refuses a row on which `c` is
+///   false, which is a row that query returns, so no row of the table meets the condition. Lowered
+///   through the whole pipeline, after the pair's own DDL, so it is read as a query is: every refusal a
+///   query's condition meets, it meets (the two queries differ, so none is relaxed for being one
+///   plan), and a `WHERE` that a rewrite reads two-valued is still exactly the rows `c` is false on.
+///   One that does not lower, or that reads a function Postgres may not evaluate alike on every call
+///   ([`immutable_check`]), is left out.
+/// * `references`: for each `FOREIGN KEY` ([`catalog::Table::references`]) to a table in the plan, its
+///   columns and the parent's, where each pair of columns has one IR type whose `=` is identity under
+///   the default collation, as the reference's equality is.
+///
+/// Leaving a constraint out only widens the instances a proof quantifies over.
+fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: CatalogSource) {
+    let names: Vec<Option<String>> = input["schemas"]
+        .as_array()
+        .map(|a| a.iter().map(|s| s["name"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    // Under an inferred catalog a schema holds only the columns the queries read, so the declared
+    // table's column positions are not the plan's.
+    if source == CatalogSource::Inferred {
+        return;
+    }
+    let at = |name: &str| names.iter().position(|n| n.as_deref() == Some(name));
+    // A schema the declared table's columns line up with, one for one.
+    let schemas = input["schemas"].clone();
+    let aligned = |si: usize, t: &catalog::Table| {
+        schemas[si]["types"].as_array().is_some_and(|ts| ts.len() == t.cols.len())
+    };
+    // The `CHECK`s of the tables the two queries scan only: sqleq-cvc5 asserts a table's when it
+    // scans it, and lowering each costs a pass of the pipeline.
+    let mut scanned = BTreeSet::new();
+    scans(&input["queries"], &mut scanned);
+    for t in &declared.tables {
+        let Some(si) = at(&t.name).filter(|&si| aligned(si, t)) else { continue };
+        let violations: Vec<Value> = if scanned.contains(&si) {
+            t.checks
+                .iter()
+                .filter(|c| immutable_check(c, t))
+                .filter_map(|c| check_violation(t, c, declared, source, &schemas[si]))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut references = Vec::new();
+        for r in &t.references {
+            let Some(parent) = declared.tables.get(r.table) else { continue };
+            let Some(pi) = at(&parent.name).filter(|&pi| aligned(pi, parent)) else { continue };
+            // One declared type, and not only one emitted type: a TIMESTAMP column and a
+            // TIMESTAMPTZ one are both emitted as TIMESTAMP, and Postgres matches them under the
+            // writer's `TimeZone`.
+            let identity = r.cols.iter().zip(&r.to).all(|(&c, &p)| {
+                let (ct, pt) = (&schemas[si]["types"][c], &schemas[pi]["types"][p]);
+                ct == pt
+                    && t.cols.get(c).map(|(_, ty)| ty) == parent.cols.get(p).map(|(_, ty)| ty)
+                    && matches!(ct.as_str(), Some("INTEGER" | "BOOLEAN" | "DATE" | "TIME" | "TIMESTAMP" | "VARCHAR"))
+                    && t.collations.get(c) == Some(&collation::Collation::Default)
+                    && parent.collations.get(p) == Some(&collation::Collation::Default)
+            });
+            if identity {
+                references.push(json!({ "columns": r.cols, "table": pi, "to": r.to }));
+            }
+        }
+        if !violations.is_empty() {
+            input["schemas"][si]["violations"] = json!(violations);
+        }
+        if !references.is_empty() {
+            input["schemas"][si]["references"] = json!(references);
+        }
+    }
+}
+
+/// Every table index a plan's relations scan, subqueries included.
+fn scans(v: &Value, out: &mut BTreeSet<usize>) {
+    match v {
+        Value::Object(o) => {
+            if let Some(i) = o.get("scan").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()) {
+                out.insert(i);
+            }
+            o.values().for_each(|x| scans(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| scans(x, out)),
+        _ => {}
+    }
+}
+
+/// The lowered condition of `SELECT 1 FROM t WHERE NOT (check)`, against the catalog the pair was
+/// lowered against, without reading the DDL again: see [`attach_constraints`]. `None` when it does
+/// not lower, when the table it scans is not `schema`, the plan's, column for column, or when it
+/// reads text as a date, a time or a timestamp that is not a plain ISO literal ([`settled_text`]).
+fn check_violation(
+    t: &catalog::Table,
+    check: &sqlparser::ast::Expr,
+    declared: &catalog::Catalog,
+    source: CatalogSource,
+    schema: &Value,
+) -> Option<Value> {
+    let table = t.path.iter().map(|p| format!("\"{}\"", p.replace('"', "\"\""))).collect::<Vec<_>>().join(".");
+    let sql = format!("SELECT 1 FROM {table} WHERE NOT ({check});\nSELECT 2 FROM {table} WHERE NOT ({check});\n");
+    let (ir, _) = lower_pair(&sql, Some(declared.clone()), source).ok()?;
+    let filter = ir["queries"][0].get("project")?.get("source")?.get("filter")?;
+    let scan = usize::try_from(filter.get("source")?.get("scan")?.as_u64()?).ok()?;
+    let read = &ir["schemas"][scan];
+    if read["name"].as_str() != Some(t.name.as_str()) || read["types"] != schema["types"] {
+        return None;
+    }
+    filter.get("condition").filter(|c| settled_text(c)).cloned()
+}
+
+/// Whether every text a lowered condition reads as a value of another type than a number, a boolean
+/// or text is a `DATE`, `TIME` or `TIMESTAMP` literal of the plain ISO form ([`iso_text`]), and no
+/// value of such a type is read back as text. Postgres reads a `CHECK`'s literal once, when the
+/// constraint is made, under that session's settings: `CHECK (d > 'today')` is stored as the day it
+/// was made, `'01/02/2020'` as January or February by its `DateStyle`, and a `timetz` (opaque here)
+/// takes its `TimeZone`'s offset. The plan would read the literal at the query, as the same symbol a
+/// query's `'today'` is.
+fn settled_text(e: &Value) -> bool {
+    fn ty(v: &Value) -> Option<&str> {
+        v.get("type").and_then(Value::as_str)
+    }
+    // A literal's value: an operator with no operands, not a column and not a subquery.
+    fn text(v: &Value) -> Option<&str> {
+        let o = v.as_object()?;
+        let operand = o.get("operand").and_then(Value::as_array).map_or(0, Vec::len);
+        if operand != 0 || o.contains_key("column") || o.contains_key("query") {
+            return None;
+        }
+        o.get("operator").and_then(Value::as_str)
+    }
+    // A type whose text Postgres reads the same under every setting.
+    let plain = |t: Option<&str>| matches!(t, None | Some("INTEGER" | "REAL" | "BOOLEAN" | "VARCHAR"));
+    match e {
+        Value::Object(o) => {
+            let operand: &[Value] = o.get("operand").and_then(Value::as_array).map_or(&[], Vec::as_slice);
+            if let Some(t) = ty(e).filter(|t| !plain(Some(t))) {
+                // ISO text read as a date, a time or a timestamp, and nothing else: an empty
+                // `iso_text` for a VARBINARY or an INTERVAL
+                if text(e).is_some_and(|v| v != "NULL" && !iso_text(v, t)) {
+                    return false;
+                }
+                let read = |x: &Value| text(x).is_some_and(|v| v == "NULL" || iso_text(v, t));
+                if operand.iter().any(|x| ty(x) == Some("VARCHAR") && !read(x)) {
+                    return false;
+                }
+            }
+            if ty(e) == Some("VARCHAR") && operand.iter().any(|x| !plain(ty(x))) {
+                return false;
+            }
+            o.values().all(settled_text)
+        }
+        Value::Array(a) => a.iter().all(settled_text),
+        _ => true,
+    }
+}
+
+/// Whether `v` is a `ty` (`DATE`, `TIME` or `TIMESTAMP`) in the ISO form every `DateStyle` reads
+/// alike, with no zone and no special word: `2019-07-27`, `10:30` or `10:30:00.5`, and the two
+/// joined by a space or a `T`; a `TIMESTAMP` may be a bare date, its midnight.
+fn iso_text(v: &str, ty: &str) -> bool {
+    let digits = |p: &str, lo: usize, hi: usize| (lo..=hi).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    let date = |p: &str| {
+        let d: Vec<&str> = p.split('-').collect();
+        d.len() == 3 && digits(d[0], 4, 4) && digits(d[1], 1, 2) && digits(d[2], 1, 2)
+    };
+    let time = |p: &str| {
+        let (hms, frac) = p.split_once('.').unwrap_or((p, "0"));
+        let t: Vec<&str> = hms.split(':').collect();
+        (2..=3).contains(&t.len()) && digits(t[0], 1, 2) && t[1..].iter().all(|x| digits(x, 2, 2)) && digits(frac, 1, 9)
+            && (t.len() == 3 || !p.contains('.'))
+    };
+    match ty {
+        "DATE" => date(v),
+        "TIME" => time(v),
+        "TIMESTAMP" => date(v) || v.split_once([' ', 'T']).is_some_and(|(d, t)| date(d) && time(t)),
+        _ => false,
+    }
+}
+
+/// Whether a `CHECK` of `t` reads only what is the same on every call: no subquery (Postgres takes
+/// none in a `CHECK`), no function but a short list Postgres marks `IMMUTABLE` (unqualified or in
+/// `pg_catalog`), no cast but to a number or a boolean, no `||`, and no column of a type whose
+/// conversions read a setting: `timestamptz` and `timetz` (`TimeZone`), and `money`
+/// (`lc_monetary`). Postgres checks a row when it is written, under that session's settings; a
+/// `CHECK` that reads the clock, casts a date to text under the `DateStyle` of the day, or compares
+/// a `timetz` with a `time` under the `TimeZone` of the day can hold of a row then and not at the
+/// query: `CHECK (tz > TIME '10:00')` is stored as `tz > ('10:00'::time)::timetz`, a `STABLE` cast.
+fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
+    use sqlparser::ast::{visit_expressions, BinaryOperator, Expr, InTarget};
+    use std::ops::ControlFlow;
+    const IMMUTABLE: [&str; 24] = [
+        "abs", "length", "char_length", "character_length", "octet_length", "lower", "upper", "btrim", "ltrim",
+        "rtrim", "coalesce", "nullif", "greatest", "least", "round", "floor", "ceil", "ceiling", "mod", "sign",
+        "position", "strpos", "substr", "replace",
+    ];
+    // The type's name, without its modifiers: `INT` and not `INTERVAL` or `INT4RANGE`.
+    let numeric_cast = |t: &sqlparser::ast::DataType| {
+        let t = t.to_string().to_ascii_uppercase();
+        let name = t.split('(').next().unwrap_or("").trim();
+        [
+            "INT", "INTEGER", "BIGINT", "SMALLINT", "INT2", "INT4", "INT8", "NUMERIC", "DECIMAL", "DEC", "REAL",
+            "DOUBLE PRECISION", "DOUBLE", "FLOAT", "FLOAT4", "FLOAT8", "BOOL", "BOOLEAN",
+        ]
+        .contains(&name)
+    };
+    // A text literal read as a date, a time or a timestamp with no zone: `DATE '2020-01-01'`, or
+    // `'2020-01-01'::date` as the pair file's route spells it. The literal's form is checked on the
+    // lowered condition ([`settled_text`]).
+    let unzoned = |t: &sqlparser::ast::DataType| {
+        use sqlparser::ast::{DataType, TimezoneInfo};
+        let plain = |z: &TimezoneInfo| matches!(z, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone);
+        match t {
+            DataType::Date => true,
+            DataType::Time(_, z) | DataType::Timestamp(_, z) => plain(z),
+            _ => false,
+        }
+    };
+    let quoted = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::SingleQuotedString(_)));
+    // The type as the DDL spells it: `TIMESTAMPTZ`, `TIME WITH TIME ZONE`, `MONEY`.
+    let settled = |declared: &str| {
+        let d = declared.to_ascii_uppercase();
+        !(d.contains("WITH TIME ZONE") || d.starts_with("TIMETZ") || d.starts_with("TIMESTAMPTZ") || d.starts_with("MONEY"))
+    };
+    let zoned = |name: &str| {
+        t.cols.iter().zip(&t.declared_types).any(|((c, ty), declared)| {
+            c.eq_ignore_ascii_case(name) && (ty == "TIMESTAMPTZ" || !settled(declared))
+        })
+    };
+    visit_expressions(check, |e| match e {
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::In { target: InTarget::Subquery(_) | InTarget::Table { .. }, .. }
+        | Expr::BinaryOp { op: BinaryOperator::StringConcat, .. } => ControlFlow::Break(()),
+        Expr::Function(f) => {
+            let parts: Vec<String> =
+                f.name.0.iter().filter_map(|p| p.as_ident()).map(|i| i.value.to_ascii_lowercase()).collect();
+            let known = match parts.as_slice() {
+                [n] => IMMUTABLE.contains(&n.as_str()),
+                [s, n] => s == "pg_catalog" && IMMUTABLE.contains(&n.as_str()),
+                _ => false,
+            };
+            if known && parts.len() == f.name.0.len() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }
+        Expr::Cast { data_type, expr, .. } if !(numeric_cast(data_type) || (unzoned(data_type) && quoted(expr))) => {
+            ControlFlow::Break(())
+        }
+        Expr::TypedString(ts) if !(numeric_cast(&ts.data_type) || unzoned(&ts.data_type)) => ControlFlow::Break(()),
+        Expr::Identifier(i) if zoned(&i.value) => ControlFlow::Break(()),
+        Expr::CompoundIdentifier(is) if is.last().is_some_and(|i| zoned(&i.value)) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_continue()
 }
 
 /// Whether a run performs the parameter-alignment checks of [`params`].

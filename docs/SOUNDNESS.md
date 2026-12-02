@@ -152,7 +152,8 @@ is the unsound direction, so what the reader cannot follow loses facts rather th
 - An `ALTER TABLE` operation it does not read, one that adds, drops, renames or retypes a column
   among them, leaves the table *unread*: a query over it is refused.
 - A dropped constraint whose name it does not know, which may be the name Postgres generated for an
-  unnamed key or, from Postgres 18, a `NOT NULL`'s, takes every key and `NOT NULL` of the table.
+  unnamed key, `CHECK` or `FOREIGN KEY` or, from Postgres 18, a `NOT NULL`'s, takes every key,
+  `NOT NULL`, `CHECK` and `FOREIGN KEY` of the table.
 - A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other
   table's rows, which neither binds. The inheriting table, whose columns are partly its parent's,
   is unread, and a key added to a partitioned table alone (`ALTER TABLE ONLY`), which its partitions
@@ -175,6 +176,77 @@ transaction (`PREPARE TRANSACTION`), a `ROLLBACK TO` a savepoint the transaction
 a rolled-back transaction that holds a query or a data-modifying statement, which in a pair file may
 be the pair itself, run against what the `ROLLBACK` then undid. `sqleq-fuzz` does not run a DDL
 that holds a transaction statement: it answers `error`.
+
+### `CHECK` and `FOREIGN KEY` constraints
+
+The plan carries both, for `sqleq-cvc5` alone (`lib::attach_constraints`): `sqleq-solver`, the QED
+prover and the JVM bridge read none of it. Each shrinks the instances a cvc5 proof quantifies over,
+so only what Postgres holds every row to after every statement is carried, and anything else is left
+out, which costs proofs and nothing more.
+
+**Only after a DDL the reader follows whole.** Postgres has many statements that can undo a
+`CHECK` or a reference: a rule or a trigger can cancel a cascade, a partition or a child can bring
+rows no constraint checked, a setting can turn a foreign key's triggers off, a domain can drop a
+column and its `CHECK`, a transaction can roll a constraint back. The reader models none of them.
+It carries `CHECK`s and references only when every statement of the DDL is one whose whole effect on
+them it follows (`catalog::modelled`), and none at all, for any table, otherwise:
+
+| followed | anything else, for instance |
+|---|---|
+| `CREATE TABLE` of a permanent table that lists its columns, with its column and table constraints | `CREATE RULE`, `CREATE TRIGGER`, `CREATE FUNCTION` |
+| `CREATE INDEX` | `DROP INDEX`, `ALTER INDEX` |
+| `ALTER TABLE … ADD`, `VALIDATE`, `DROP` or `RENAME` `CONSTRAINT`, `RENAME TO`, `RENAME COLUMN` | any other `ALTER TABLE` operation, `ALTER TABLE ONLY` |
+| `DROP TABLE` | `SET`, `BEGIN`, `CREATE DOMAIN`, `CREATE VIEW`, `PARTITION`, `INHERITS`, a temporary table |
+| the pair's queries and DML | a statement the parser rejects |
+
+```sql
+CREATE TABLE customers (id INTEGER PRIMARY KEY);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id));
+-- the reference is carried. With this, nothing is: the rule cancels the cascade, and raises nothing
+CREATE RULE keep AS ON DELETE TO orders WHERE old.id > 0 DO INSTEAD NOTHING;
+```
+
+The VeriEQL benchmarks' DDL is `CREATE TABLE` only, so the list costs nothing there. Within it:
+
+- A `CHECK (c)` is the condition of `SELECT 1 FROM t WHERE NOT (c)`, lowered through the whole
+  pipeline against the pair's catalog, and no row meets it. Postgres refuses a row on which `c` is
+  false and takes one on which it is NULL, which are exactly the rows that query returns and those
+  it does not: a `CHECK (a > 0)` over a nullable `a` admits a NULL. Only a table the pair scans
+  carries its `CHECK`s, and none does under `--catalog inferred`, whose schemas hold only the
+  columns the queries read, so the declared table's column positions are not the plan's. Left out:
+  a `CHECK` added `NOT VALID`, which the rows before it may break; one that does not lower; and one
+  that reads a subquery, a function outside a short list Postgres marks `IMMUTABLE`, a cast to
+  anything but a number, a boolean or a date, time or timestamp without a zone, `||`, or a
+  column of a type whose conversions read a setting, `timestamptz` and `timetz` (`TimeZone`) or
+  `money` (`lc_monetary`). Postgres checks a row when it is written, under that session's clock and
+  settings: `CHECK (d >= CURRENT_DATE)` held of a row then, not at the query, and
+  `CHECK (tz > TIME '10:00')` over a `timetz` is stored as `tz > ('10:00'::time)::timetz`, a cast
+  that reads the `TimeZone` of the row's session. A literal is read once, when the constraint is
+  made: `CHECK (d > 'today')` is stored as the day it was made, and `CHECK (d > '01/02/2020')` as
+  January or February by that session's `DateStyle`. So a `CHECK` is left out when any text it
+  reads as a date, a time or a timestamp is not a literal of the plain ISO form, `2020-01-02` or
+  `2020-01-02 10:30:00`, with no zone and no special word (`'today'`, `'now'`, `'tomorrow'`), typed
+  (`DATE 'today'`) or not.
+- A `FOREIGN KEY` is read as `MATCH SIMPLE`, the default: a row whose referencing columns are all
+  non-NULL has a parent row holding those values. `MATCH FULL` holds a row to more, so this holds of
+  it too. Its referenced columns, and the key on them that Postgres requires, are read at the
+  statement that makes it, as Postgres reads them; with no column list, they are the parent's
+  primary key then. Postgres ties the reference to one unique index of the parent, the first made
+  on its columns, and drops the reference with that index (`DROP ... CASCADE`); which index that is,
+  within one statement, follows rules of Postgres's own, so the reader ties it to every key on its
+  columns there when it was made, and drops it with any of them. That only loses references
+  Postgres kept. An index made again later does not bring it back. Left out: a `DEFERRABLE` one,
+  checked at commit, so a query inside the transaction can read a row with no parent; one added
+  `NOT VALID`; one whose parent the reader does not read; and one between columns not of one
+  declared type whose `=` is identity under the default collation (integers, booleans, dates,
+  times, timestamps and text: a `timestamp` against a `timestamptz` matches under the writer's
+  `TimeZone`).
+
+  The DDL is taken as all that ran: a session, or a trigger function, that runs
+  `SET session_replication_role = replica` or `ALTER TABLE ... DISABLE TRIGGER ALL` outside it (as
+  `pg_restore --disable-triggers` does) can write rows no foreign key checked, and the reader reads
+  neither sessions nor function bodies.
+- Neither is read on a table another inherits from, whose scans read its children's rows.
 
 ### Dates and timestamps are not one integer
 
