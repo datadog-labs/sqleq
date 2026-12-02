@@ -4174,6 +4174,19 @@ fn lower_group_key(
             });
         }
     }
+    // The lookup below reads a bare name as a column of a query around before it reads it as a
+    // select alias. MySQL, as Postgres, reads the alias there.
+    if let (true, Expr::Identifier(id)) = (crate::dialect::current().is_mysql(), e) {
+        let name = fold_name(id);
+        let around = matches!(scope.try_resolve(None, &name), Ok(Some((level, _))) if !own_level(scope, level));
+        let alias = |it: &SelectItem| matches!(it, SelectItem::ExprWithAlias { alias, .. } if fold_name(alias) == name);
+        if around && s.projection.iter().any(alias) {
+            return Err(unsupported(format!(
+                "in the MySQL dialect, the GROUP BY key {name}, which is a select alias and a column of a query \
+                 around: MySQL groups by the select item"
+            )));
+        }
+    }
     let err = match lower_expr(cat, scope, fns, e) {
         Ok(v) => return Ok(v),
         Err(err) => err,
@@ -4217,7 +4230,117 @@ fn alias_target<'a>(fns: &Fns, s: &'a Select, id: &sqlparser::ast::Ident) -> Res
     }
 }
 
+/// Whether `level` is a column of one of this query's own `FROM` items.
+fn own_level(scope: &Scope, level: usize) -> bool {
+    scope.inner().iter().any(|b| level >= b.offset && level < b.offset + b.cols.len())
+}
+
+/// A plain column reference, as the qualifier and the name [`Scope::try_resolve`] takes.
+fn column_name(e: &Expr) -> Option<(Option<String>, String)> {
+    match e {
+        Expr::Nested(x) => column_name(x),
+        Expr::Identifier(id) => Some((None, fold_name(id))),
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [q, c] => Some((Some(fold_name(q)), fold_name(c))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// In the MySQL dialect: refuse a column of this query that its `HAVING` names where MySQL would
+/// not read that column there.
+///
+/// MySQL looks a name of `HAVING` up among the select items, then among the `GROUP BY` keys, then
+/// in the queries around, and never among the columns of the query's own tables. In
+///
+/// ```text
+/// SELECT id FROM t WHERE b IN (SELECT v.id FROM v GROUP BY v.id HAVING a > 0)
+/// ```
+///
+/// the `a` is `t.a` where `t` has one, and an error where it has none, though `v` has an `a`, which
+/// its key `v.id` determines. The lowering reads the name as Postgres does: off `v` first. The two
+/// agree where the column the lowering reads is the one column, of that name, among the select
+/// items and the `GROUP BY` keys: then MySQL finds it there, and finds nothing else. Any other
+/// column of this query named in `HAVING` is refused. One named inside an aggregate of this query
+/// is read off the tables by both. One named inside a subquery of `HAVING` may be the subquery's
+/// own, which this does not follow, so it is held to the same rule wherever this query has a column
+/// that answers to it.
+fn mysql_having_names(scope: &Scope, fns: &Fns, s: &Select, h: &Expr) -> Result<()> {
+    use sqlparser::ast::{Visit, Visitor};
+    use std::collections::BTreeSet;
+
+    // The column each select item and each key is, under the name it is a column by. `None` is a
+    // name that does not resolve, which then anchors nothing.
+    let mut anchors: HashMap<String, BTreeSet<Option<usize>>> = HashMap::new();
+    for e in s.projection.iter().filter_map(item_expr).chain(group_by_exprs(s)?) {
+        if let Some((qual, name)) = column_name(e) {
+            let level = scope.try_resolve(qual.as_deref(), &name).ok().flatten().map(|(level, _)| level);
+            anchors.entry(name).or_default().insert(level);
+        }
+    }
+
+    struct Names<'a> {
+        scope: &'a Scope,
+        fns: &'a Fns,
+        anchors: HashMap<String, BTreeSet<Option<usize>>>,
+        /// How many subqueries, and how many aggregates of this query, the walk is inside.
+        queries: usize,
+        aggregates: usize,
+    }
+    impl Visitor for Names<'_> {
+        type Break = String;
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<String> {
+            self.queries += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<String> {
+            self.queries -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+            if self.queries == 0 && is_agg_call(self.fns, e) {
+                self.aggregates += 1;
+            }
+            let (Expr::Identifier(_) | Expr::CompoundIdentifier(_)) = e else { return ControlFlow::Continue(()) };
+            let Some((qual, name)) = column_name(e) else { return ControlFlow::Continue(()) };
+            if self.queries == 0 && self.aggregates > 0 {
+                return ControlFlow::Continue(());
+            }
+            // A name that does not resolve here is the lowering's to refuse, or a subquery's own.
+            let Ok(Some((level, _))) = self.scope.try_resolve(qual.as_deref(), &name) else {
+                return ControlFlow::Continue(());
+            };
+            if !own_level(self.scope, level) {
+                return ControlFlow::Continue(());
+            }
+            match self.anchors.get(&name) {
+                Some(found) if found.len() == 1 && found.contains(&Some(level)) => ControlFlow::Continue(()),
+                _ => ControlFlow::Break(name),
+            }
+        }
+        fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+            if self.queries == 0 && is_agg_call(self.fns, e) {
+                self.aggregates -= 1;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    match h.visit(&mut Names { scope, fns, anchors, queries: 0, aggregates: 0 }) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(name) => Err(unsupported(format!(
+            "in the MySQL dialect, HAVING names the column {name}, which is not the one column of that name among \
+             the select items and the GROUP BY keys: MySQL looks a name of HAVING up there and in the queries \
+             around, and not among the columns of the query's own tables"
+        ))),
+    }
+}
+
 fn lower_aggregate(cat: &Catalog, scope: &Scope, fns: &Fns, rel: Value, s: &Select) -> Result<(Value, OutCols)> {
+    if let (true, Some(h)) = (crate::dialect::current().is_mysql(), &s.having) {
+        mysql_having_names(scope, fns, s, h)?;
+    }
     let keys = group_by_exprs(s)?;
     let mut key_vals: Vec<Value> = keys
         .iter()

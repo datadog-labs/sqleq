@@ -22,9 +22,14 @@ the command line, the IR or the library's API.
   short list, and the spellings only MySQL has (`IFNULL`, `IF`, `<=>`, `LIMIT a, b`). It also
   refuses what MySQL does to a value the plan has no word for: a sum of decimals past the 65
   digits a `DECIMAL` holds, a comparison of two numbers of two scales where neither is a constant
-  (joined on, an `INT` and a `DECIMAL(10,2)` are cut to one type), a whole number from 2^63 up to
-  2^64 (unsigned), and a null test on a
-  date where a `DATE` column is `NOT NULL` (MySQL finds the zero date). A line that names a
+  (joined on, an `INT` and a `DECIMAL(10,2)` are cut to one type), a comparison of a column with
+  a constant its type may not hold (`2.5` for an `INT`, a second's fraction for a `DATETIME`:
+  read off a key, the column is compared with the constant rounded), a whole number from 2^63 up
+  to 2^64 (unsigned), a null test on a date where a `DATE` column is `NOT NULL`, and a scalar
+  subquery that returns a date off a column (MySQL reads the zero date as NULL in both). And it
+  refuses a name MySQL looks up elsewhere than the lowering does: a column two tables of the query
+  have, named without its table, and a column of the query's own tables in `HAVING` that is not
+  among the select items and the `GROUP BY` keys. A line that names a
   dialect and is not the header (`-- Dialect: mysql`, `--dialect: mysql`) is a setup error and
   not a comment. The plan says `"dialect": "mysql"`; `sqleq-solver` and `sqleq-cvc5` repeat it in their answer, and
   `sqleq-check` takes no proof that names another dialect than its pair. `sqleq-check` runs

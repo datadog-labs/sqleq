@@ -312,6 +312,20 @@ fn an_unaliased_item_has_no_name_the_query_can_say() {
 fn what_mysql_means_otherwise_is_refused() {
     let whole = "SELECT id FROM Emp";
     for (a, b, fragment) in [
+        // Statements MySQL does not take, which the parser reads as something.
+        ("SELECT id, * FROM Emp", "SELECT id, Emp.* FROM Emp", "`*` after another select item"),
+        ("SELECT e.id FROM Emp e, Emp e", whole, "two tables named e in one FROM"),
+        ("SELECT COUNT(*) AS n FROM Emp JOIN Emp ON 1 = 1", "SELECT COUNT(*) AS n FROM Emp", "two tables named Emp"),
+        // A table and a derived table of one name it takes, and reads a column off one of them.
+        ("SELECT e.id FROM Emp e JOIN (SELECT id FROM Dept) e ON 1 = 1", whole, "two tables named e in one FROM"),
+        (
+            "WITH c AS (SELECT id FROM Emp), c AS (SELECT id FROM Dept) SELECT id FROM c",
+            whole,
+            "two WITH queries named c",
+        ),
+        // `GROUP BY (1)` is a position to MySQL, as `GROUP BY 1` is.
+        ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY (1)", "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept", "a number in parentheses"),
+        ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept, ((2))", "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept", "a number in parentheses"),
         // Division of two integers is a decimal; the remainder and `DIV` are not read either.
         ("SELECT id FROM Emp WHERE id / 2 = 1", whole, "`/`"),
         ("SELECT id FROM Emp WHERE id % 2 = 1", whole, "`%`"),
@@ -339,7 +353,7 @@ fn what_mysql_means_otherwise_is_refused() {
         // A number is a condition, true where it is not 0, and a condition is the integer 1 or 0.
         ("SELECT id FROM Emp WHERE dept", whole, "a value read as a condition"),
         ("SELECT id FROM Emp WHERE NOT dept", whole, "a value read as a condition"),
-        ("SELECT id FROM Emp e JOIN Dept d ON d.id", whole, "a value read as a condition"),
+        ("SELECT e.id FROM Emp e JOIN Dept d ON d.id", whole, "a value read as a condition"),
         ("SELECT CASE WHEN dept THEN 1 ELSE 0 END AS c FROM Emp", "SELECT 1 AS c FROM Emp", "a value read as a condition"),
         ("SELECT salary > 10 AS rich FROM Emp", "SELECT salary >= 10 AS rich FROM Emp", "a condition read as a value"),
         ("SELECT SUM(dept = 1) AS n FROM Emp", "SELECT COUNT(*) AS n FROM Emp", "a condition read as a value"),
@@ -444,8 +458,8 @@ fn what_mysql_means_otherwise_is_refused() {
     // without LIMIT is run.
     for (a, b) in [
         ("SELECT 1 AS one FROM Emp HAVING COUNT(*) > 0", "SELECT 1 AS one FROM Emp HAVING COUNT(id) > 0"),
-        ("SELECT id FROM Emp WHERE id IN (9223372036854775807, dept)", whole),
-        ("SELECT id FROM Emp WHERE salary IN (18446744073709551616, 1.5)", whole),
+        ("SELECT id FROM Emp WHERE id + 0 IN (9223372036854775807, dept)", whole),
+        ("SELECT id FROM Emp WHERE salary + 0 IN (18446744073709551616, 1.5)", whole),
         ("SELECT id FROM Emp WHERE dept IN (SELECT id FROM Dept ORDER BY id)", whole),
         ("SELECT id FROM Emp WHERE dept = (SELECT id FROM Dept ORDER BY id LIMIT 1)", whole),
     ] {
@@ -482,7 +496,7 @@ fn a_decimal_is_computed_on_while_the_result_fits_one() {
     }
     // Sorting them, taking the least of them and comparing them with a constant loses nothing.
     for (a, b) in [
-        ("SELECT id FROM d WHERE a > 5 OR b < 0.5", "SELECT id FROM d WHERE b < 0.5 OR a > 5"),
+        ("SELECT id FROM d WHERE a > 5 OR b < 5", "SELECT id FROM d WHERE b < 5 OR a > 5"),
         ("SELECT MAX(a) AS m, MIN(b) AS n FROM d", "SELECT MAX(a) AS m, MIN(b) AS n FROM d WHERE TRUE"),
         ("SELECT DISTINCT a, b FROM d", "SELECT a, b FROM d GROUP BY a, b"),
         ("SELECT id + 1 AS s FROM d", "SELECT 1 + id AS s FROM d"),
@@ -521,6 +535,268 @@ fn a_decimal_is_computed_on_while_the_result_fits_one() {
     );
     assert_eq!(kind, "unsupported", "{why}");
     assert!(why.contains("fewer than 22 digits"), "{why}");
+}
+
+/// MySQL looks a name up in an order of its own. One that two tables of a query have, without its
+/// table, it rejects in `WHERE` and reads off the select list in `GROUP BY`, `HAVING` and `ORDER BY`.
+/// One in `HAVING` it looks for among the select items, the `GROUP BY` keys and the queries around,
+/// and never among the columns of the query's own tables. The lowering reads a name as PostgreSQL
+/// does, off the nearest table that has it, so a name is read only where both find the same column.
+#[test]
+fn a_name_is_read_where_mysql_finds_the_column_the_plan_reads() {
+    let whole = "SELECT id FROM Emp";
+    // Emp and Dept both have an id and a name.
+    let both = "without its table";
+    for (a, b) in [
+        ("SELECT e.id FROM Emp e JOIN Dept d ON d.id = e.dept WHERE name = 'x'", whole),
+        ("SELECT d.name FROM Emp e JOIN Dept d ON d.id = e.dept GROUP BY e.id, d.name HAVING name = 'x'", whole),
+        ("SELECT d.name, COUNT(*) AS c FROM Emp e JOIN Dept d ON d.id = e.dept GROUP BY d.id, name", whole),
+        ("SELECT d.name FROM Emp e JOIN Dept d ON d.id = e.dept ORDER BY id LIMIT 1", whole),
+        ("SELECT e.id FROM Emp e JOIN Dept d ON d.id = id", whole),
+        // Two tables of the queries around have it, and the subquery's own has not.
+        ("SELECT e.id FROM Emp e JOIN Emp g ON g.id = e.id WHERE EXISTS (SELECT 1 FROM Dept d WHERE d.id = dept)", whole),
+    ] {
+        refused(a, b, both);
+    }
+    refused("SELECT x.id FROM (SELECT id, id FROM Emp) x", whole, "derived table with two columns named id");
+    for (a, b) in [
+        ("SELECT e.id, hired FROM Emp e JOIN Dept d ON d.id = e.dept WHERE salary > 1 AND dept = 2", whole),
+        ("SELECT id FROM Emp WHERE EXISTS (SELECT 1 FROM Dept WHERE Dept.id = dept)", whole),
+        // The subquery's own table has the name, and that is the one both read.
+        ("SELECT id FROM Emp WHERE EXISTS (SELECT 1 FROM Dept WHERE id = dept)", whole),
+        ("SELECT e.id FROM Emp e JOIN Emp g ON g.id = e.id WHERE EXISTS (SELECT 1 FROM Dept d WHERE d.id = e.dept)", whole),
+    ] {
+        mysql(a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+
+    let having = "HAVING names the column";
+    for (a, b) in [
+        // A column the key determines, in no list: to MySQL the query around's, or an error.
+        ("SELECT id FROM Emp WHERE dept IN (SELECT d.id FROM Dept d GROUP BY d.id HAVING name = 'x')", whole),
+        ("SELECT id FROM Emp e WHERE EXISTS (SELECT f.dept FROM Emp f GROUP BY f.id HAVING f.salary > 0)", whole),
+        ("SELECT id FROM Emp WHERE EXISTS (SELECT Emp.dept FROM Emp GROUP BY Emp.id HAVING Emp.salary > 0)", whole),
+        ("SELECT dept FROM Emp GROUP BY id HAVING salary > 0", "SELECT dept FROM Emp WHERE salary > 0 GROUP BY id"),
+        ("SELECT COUNT(*) AS c FROM Emp HAVING salary > 0", "SELECT COUNT(*) AS c FROM Emp WHERE salary > 0"),
+        ("SELECT dept FROM Emp GROUP BY dept HAVING MAX(salary) > 0 AND salary > 0", "SELECT dept FROM Emp GROUP BY dept"),
+        // The select item of that name is another column than the one the tables give.
+        (
+            "SELECT id FROM Emp e WHERE EXISTS (SELECT e.name FROM Dept d GROUP BY d.id, d.name HAVING name = 'x')",
+            whole,
+        ),
+        // From a subquery of HAVING, too; and there a name that may be the subquery's own is held
+        // to the same rule.
+        ("SELECT dept FROM Emp GROUP BY dept HAVING EXISTS (SELECT 1 FROM Dept d WHERE d.id = salary)", whole),
+        (
+            "SELECT dept FROM Emp GROUP BY dept HAVING COUNT(*) > (SELECT COUNT(*) FROM Emp WHERE salary > 100)",
+            "SELECT dept FROM Emp GROUP BY dept",
+        ),
+    ] {
+        refused(a, b, having);
+    }
+    let grouped = "SELECT dept FROM Emp GROUP BY dept";
+    for (a, b) in [
+        ("SELECT dept, COUNT(*) AS c FROM Emp GROUP BY dept HAVING dept > 1 AND COUNT(*) > 1", "SELECT dept, COUNT(*) AS c FROM Emp GROUP BY dept"),
+        ("SELECT e.dept FROM Emp e GROUP BY e.dept HAVING dept > 1", grouped),
+        ("SELECT dept FROM Emp GROUP BY dept HAVING Emp.dept > 1", grouped),
+        // A select item is where MySQL finds a column its key determines.
+        ("SELECT id, salary FROM Emp GROUP BY id HAVING salary > 0", "SELECT id, salary FROM Emp WHERE salary > 0"),
+        // Inside an aggregate a name is read off the tables by both.
+        ("SELECT dept FROM Emp GROUP BY dept HAVING SUM(salary) > 10 AND MAX(id) > 1", grouped),
+        ("SELECT dept FROM Emp GROUP BY dept HAVING COUNT(*) > (SELECT COUNT(*) FROM Dept d WHERE d.id > 1)", grouped),
+        ("SELECT dept FROM Emp GROUP BY dept HAVING COUNT(*) >= (SELECT COUNT(*) FROM Emp f WHERE f.dept = dept)", grouped),
+    ] {
+        mysql(a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+
+    // A GROUP BY key that is a select alias, where no table of the query has the name and a query
+    // around has: MySQL, as PostgreSQL, groups by the select item.
+    refused(
+        "SELECT id FROM Emp WHERE EXISTS (SELECT d.id AS salary FROM Dept d GROUP BY salary HAVING COUNT(*) > 1)",
+        whole,
+        "a select alias and a column of a query around",
+    );
+    for (a, b) in [
+        ("SELECT d.id AS k FROM Dept d GROUP BY k", "SELECT d.id AS k FROM Dept d"),
+        // Where the query's own table has the name, the column is the key to both.
+        ("SELECT id FROM Emp WHERE EXISTS (SELECT d.id AS name FROM Dept d GROUP BY name, d.id)", whole),
+    ] {
+        mysql(a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+}
+
+/// Where MySQL reads a column off a key it converts the constant the column is compared with to
+/// the column's type first, and several of its paths keep what the conversion rounded or cut:
+/// `MAX(n)` under `n BETWEEN 1.5 AND 2.5` over a key on `n` is NULL where a row has 2. A constant
+/// is compared with a column only where every such column of the pair holds it as written.
+#[test]
+fn a_constant_is_compared_with_a_column_that_holds_it() {
+    let ddl = "CREATE TABLE k (id INT PRIMARY KEY, n INT, s VARCHAR(5), p DECIMAL(5,2), x DATETIME, KEY (n), KEY (s));";
+    // What every integer column of a pair holds is what its narrowest does.
+    let tiny = "CREATE TABLE k (id INT PRIMARY KEY, t TINYINT, KEY (t));";
+    let whole = "SELECT id FROM k";
+    let held = "holds as written";
+    for a in [
+        "SELECT MAX(n) AS m FROM k WHERE n BETWEEN 1.5 AND 2.5",
+        "SELECT id FROM k WHERE n = 1.5",
+        "SELECT id FROM k WHERE n IN (1, 2.5)",
+        "SELECT id FROM k WHERE 2.5 > n",
+        // Ten digits: more than every INT holds.
+        "SELECT id FROM k WHERE n > 9999999999",
+        "SELECT id FROM k WHERE 9999999999 IN (SELECT n FROM k)",
+        "SELECT id FROM k WHERE s = 'abcdefgh'",
+        "SELECT id FROM k WHERE s IN ('a', 'abcdef')",
+        "SELECT id FROM k WHERE s < 'abcdefgh'",
+        "SELECT id FROM k WHERE s LIKE 'abcdef%'",
+        "SELECT id FROM k WHERE p = 1.005",
+        "SELECT id FROM k WHERE p > 1000",
+        "SELECT id FROM k WHERE x = TIMESTAMP '2020-01-01 00:00:00.5'",
+        "SELECT id FROM k WHERE x >= TIMESTAMP '2020-01-01 00:00:00.000'",
+        // A constant the query computes, and one MySQL puts in the place of a subquery.
+        "SELECT id FROM k WHERE n = 1 + 0.5",
+        "SELECT id FROM k WHERE n = COALESCE(NULL, 2.5)",
+        "SELECT id FROM k WHERE n = CASE WHEN 1 = 1 THEN 2.5 ELSE 0 END",
+        "SELECT id FROM k WHERE n = (SELECT 2.5)",
+        "SELECT id FROM k WHERE (SELECT n) = 2.5",
+        // The column of a derived table, and a key of a grouped query, may be the table's.
+        "SELECT z.id FROM (SELECT id, n FROM k) z WHERE z.n = 2.5",
+        "SELECT n FROM k GROUP BY n HAVING n > 2.5",
+    ] {
+        let (kind, why) = refusal_of(mysql_over(ddl, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains(held), "{a}\n  refused for: {why}");
+    }
+    // What MySQL puts in the place of any other subquery over no table is not followed.
+    for a in [
+        "SELECT id FROM k WHERE n = (SELECT 2 LIMIT 1)",
+        "SELECT id FROM k WHERE n = (SELECT 2 UNION SELECT 2)",
+        "SELECT id FROM k WHERE n + (SELECT 2 LIMIT 1) = 3",
+        "SELECT id FROM k WHERE (SELECT 2 LIMIT 1) IN (SELECT n FROM k)",
+    ] {
+        let (kind, why) = refusal_of(mysql_over(ddl, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains("a subquery that reads no table"), "{a}\n  refused for: {why}");
+    }
+    for a in [
+        "SELECT MAX(n) AS m FROM k WHERE n BETWEEN 1 AND 3",
+        "SELECT id FROM k WHERE n = 999999999 OR n IN (1, 2) OR n = -5",
+        "SELECT id FROM k WHERE 999999999 IN (SELECT n FROM k)",
+        "SELECT id FROM k WHERE s = 'abcde' OR s LIKE 'abc%' OR s < 'b' OR s IN ('a', '')",
+        "SELECT id FROM k WHERE p = 1.5 OR p < 999 OR p IN (1.25, 2) OR p = NULL",
+        "SELECT id FROM k WHERE x = TIMESTAMP '2020-01-01 00:00:00'",
+        "SELECT id FROM k WHERE n = (SELECT 2) OR n = 1 + 1 OR n = COALESCE(NULL, 2)",
+        // Two constants MySQL compares once, as the two values.
+        "SELECT id FROM k WHERE 1.5 < 2.5 AND 'abcdefgh' <> 'b'",
+        // A value the query computes is in no key.
+        "SELECT id FROM k WHERE n + 0 > 2.5 AND COALESCE(n, 0) = 1.5 AND -n < 0.5",
+        "SELECT id FROM k WHERE (SELECT MAX(n) FROM k) > 2.5",
+        "SELECT id FROM k WHERE CASE WHEN id = 1 THEN s ELSE s END = 'abcdefgh'",
+    ] {
+        mysql_over(ddl, a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+    // Three digits: more than every TINYINT holds, and the pair has one.
+    for a in [
+        "SELECT id FROM k WHERE t BETWEEN -300 AND 1",
+        "SELECT id FROM k WHERE 300 IN (SELECT t FROM k)",
+        "SELECT id FROM k WHERE id = 100",
+    ] {
+        let (kind, why) = refusal_of(mysql_over(tiny, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains(held), "{a}\n  refused for: {why}");
+    }
+    for a in ["SELECT id FROM k WHERE t BETWEEN -99 AND 1", "SELECT id FROM k WHERE 99 IN (SELECT t FROM k)"] {
+        mysql_over(tiny, a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+    // What the widest types hold.
+    let wide = "CREATE TABLE k (id BIGINT PRIMARY KEY, x DATETIME(3), s TEXT, p DECIMAL(40,10));";
+    let long = "x".repeat(300);
+    for a in [
+        "SELECT id FROM k WHERE id = 123456789012345678".to_string(),
+        "SELECT id FROM k WHERE x = TIMESTAMP '2020-01-01 00:00:00.5' OR x < TIMESTAMP '2020-01-01 00:00:00.125'".to_string(),
+        format!("SELECT id FROM k WHERE s = '{long}'"),
+        "SELECT id FROM k WHERE p > 123456789012345678901234567890.0123456789".to_string(),
+    ] {
+        mysql_over(wide, &a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+    for a in [
+        "SELECT id FROM k WHERE id = 1234567890123456789",
+        "SELECT id FROM k WHERE x = TIMESTAMP '2020-01-01 00:00:00.1234'",
+        "SELECT id FROM k WHERE p > 0.12345678901",
+    ] {
+        let (kind, why) = refusal_of(mysql_over(wide, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains(held), "{a}\n  refused for: {why}");
+    }
+}
+
+/// A `DATETIME(n)` keeps `n` digits of a second, and MySQL rounds a value with more to the digits
+/// of a key it looks the value up by. Two dates and times that are not constants are compared
+/// where both keep one known number of digits.
+#[test]
+fn two_times_are_compared_where_they_keep_the_same_digits_of_a_second() {
+    let two = "CREATE TABLE e (id INT PRIMARY KEY, a DATETIME, b DATETIME(6), KEY (a));";
+    let whole = "SELECT id FROM e";
+    for a in [
+        "SELECT id FROM e WHERE a = b",
+        "SELECT x.id FROM e x JOIN e y ON x.a < y.b",
+        "SELECT x.id FROM e x JOIN e y ON x.a = y.a",
+        "SELECT id FROM e WHERE a IN (SELECT b FROM e)",
+        "SELECT id FROM e WHERE a = CASE WHEN id = 1 THEN b ELSE a END",
+        "SELECT x.id FROM e x JOIN (SELECT MAX(b) AS m FROM e) z ON x.a = z.m",
+        "SELECT id FROM e WHERE TIMESTAMP '2020-01-01 00:00:00' IN (SELECT a FROM e)",
+    ] {
+        let (kind, why) = refusal_of(mysql_over(two, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains("keep the same digits of a second"), "{a}\n  refused for: {why}");
+    }
+    // Against a constant with no more digits than either keeps.
+    mysql_over(two, "SELECT id FROM e WHERE a > TIMESTAMP '2020-01-01 00:00:00' AND b <= TIMESTAMP '2020-01-01 00:00:00'", whole)
+        .unwrap();
+    for one in [
+        "CREATE TABLE e (id INT PRIMARY KEY, a DATETIME, b DATETIME, KEY (a));",
+        "CREATE TABLE e (id INT PRIMARY KEY, a DATETIME(6) NOT NULL, b DATETIME(6));",
+    ] {
+        for a in [
+            "SELECT id FROM e WHERE a = b",
+            "SELECT x.id FROM e x JOIN e y ON x.a < y.b",
+            "SELECT id FROM e WHERE a IN (SELECT b FROM e)",
+            "SELECT id FROM e WHERE a = CASE WHEN id = 1 THEN b ELSE a END",
+            "SELECT x.id FROM e x JOIN (SELECT MAX(b) AS m FROM e) z ON x.a = z.m",
+        ] {
+            mysql_over(one, a, whole).unwrap_or_else(|e| panic!("{one}\n{a}\n  refused: {e}"));
+        }
+    }
+}
+
+/// A `DATE` or `DATETIME` column may hold the zero date. Where a scalar subquery returns it into an
+/// expression MySQL reads NULL: `d = (SELECT MIN(d) FROM s)` finds no row where the least `d` is
+/// the zero date, and the same rows joined find it.
+#[test]
+fn a_scalar_subquery_returns_no_date_off_a_column() {
+    let ddl = "CREATE TABLE s (id INT PRIMARY KEY, d DATE NOT NULL, n DATE, t DATETIME);";
+    let whole = "SELECT id FROM s";
+    for a in [
+        "SELECT id FROM s WHERE d = (SELECT MIN(d) FROM s)",
+        "SELECT id FROM s WHERE n < (SELECT MAX(n) FROM s)",
+        "SELECT id FROM s x WHERE t = (SELECT y.t FROM s y WHERE y.id = x.id)",
+        "SELECT id FROM s WHERE (SELECT MAX(n) FROM s) IS NULL",
+        "SELECT id, (SELECT MAX(n) FROM s) AS m FROM s",
+        "SELECT id FROM s WHERE d = CASE WHEN id = 1 THEN (SELECT MIN(n) FROM s) ELSE d END",
+        "SELECT z.id FROM (SELECT id, (SELECT MIN(n) FROM s) AS m FROM s) z WHERE z.m < DATE '2020-01-01'",
+    ] {
+        let (kind, why) = refusal_of(mysql_over(ddl, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains("a scalar subquery that returns a DATE or a DATETIME off a column"), "{a}\n  refused for: {why}");
+    }
+    for a in [
+        // The same rows, joined and looked up: there MySQL reads the date.
+        "SELECT s.id FROM s JOIN (SELECT MIN(d) AS m FROM s) z ON s.d = z.m",
+        "SELECT id FROM s WHERE d IN (SELECT MIN(d) FROM s)",
+        // A date the subquery spells, and a value that is no date.
+        "SELECT id FROM s WHERE d = (SELECT DATE '2020-01-01')",
+        "SELECT id FROM s WHERE id = (SELECT MAX(id) FROM s)",
+    ] {
+        mysql_over(ddl, a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
 }
 
 /// Where MySQL joins on a comparison of two numbers, or looks one up among the rows of a subquery, it
@@ -565,9 +841,9 @@ fn two_numbers_are_compared_where_they_are_of_one_scale() {
     }
     for (a, b) in [
         ("SELECT id FROM Emp WHERE salary = 100", whole),
-        ("SELECT id FROM Emp WHERE salary > 1.5 AND dept < 2.5 AND -1 <= salary", whole),
-        ("SELECT id FROM Emp WHERE salary = 100000000 OR salary = 99999999.995", whole),
-        ("SELECT id FROM Emp WHERE salary IN (1, 2.5) OR salary BETWEEN 1 AND 2.125", whole),
+        ("SELECT id FROM Emp WHERE salary > 1.5 AND dept < 2 AND -1 <= salary", whole),
+        ("SELECT id FROM Emp WHERE salary = 10000000 OR salary = 99999999.99", whole),
+        ("SELECT id FROM Emp WHERE salary IN (1, 2.5) OR salary BETWEEN 1 AND 2.12", whole),
         ("SELECT id FROM Emp WHERE salary = 1 + 2 OR salary < COALESCE(NULL, 5)", whole),
         ("SELECT id FROM Emp WHERE dept = id", whole),
         ("SELECT e.id FROM Emp e JOIN Dept d ON d.id = e.dept", whole),
@@ -636,7 +912,6 @@ fn a_null_test_on_a_date_is_read_where_no_date_column_is_not_null() {
         // Nor after a join, a derived table, an aggregate or a CASE.
         ("SELECT f.id FROM f LEFT JOIN s ON s.id = f.id WHERE s.d IS NULL", "SELECT id FROM f WHERE id NOT IN (SELECT id FROM s)"),
         ("SELECT x.id FROM (SELECT id, d AS e FROM s) x WHERE x.e IS NULL", "SELECT id FROM s WHERE FALSE"),
-        ("SELECT id FROM s WHERE (SELECT MAX(d) FROM s) IS NULL", "SELECT id FROM s WHERE FALSE"),
         ("SELECT id FROM s WHERE CASE WHEN id = 1 THEN n ELSE d END IS NULL", "SELECT id FROM s WHERE FALSE"),
         ("SELECT f.id FROM f WHERE EXISTS (SELECT 1 FROM s WHERE s.d IS NULL AND s.id = f.id)", "SELECT id FROM f WHERE FALSE"),
     ] {
@@ -677,6 +952,13 @@ fn a_token_mysql_reads_otherwise_is_refused() {
         (r"SELECT id FROM Emp WHERE name LIKE 'a\_b'", "a backslash in a string"),
         // Numbers: an exponent is a double, hexadecimal a string of bytes.
         ("SELECT id FROM Emp WHERE id = 1e2", "the number 1e2"),
+        // `1e` is one name to MySQL and `1.e` nothing; the parser reads a number and its alias.
+        ("SELECT 1e FROM Emp", "right after a number"),
+        ("SELECT 1.e FROM Emp", "right after a number"),
+        ("SELECT 1a FROM Emp", "does not begin with a digit"),
+        // The parser reads `LIMIT ALL` as no limit.
+        ("SELECT id FROM Emp LIMIT ALL", "LIMIT ALL"),
+        ("SELECT id FROM Emp ORDER BY id limit all", "LIMIT ALL"),
         // A literal longer than a DECIMAL is a double somewhere past it, and equal to its neighbours.
         (
             "SELECT id FROM Emp WHERE id = 123456789012345678901234567890123456789012345678901234567890123456",
@@ -728,7 +1010,7 @@ fn a_token_mysql_reads_otherwise_is_refused() {
     mysql_over(ddl, "SELECT `rank`, `key` --\tthe two\n--\nFROM t", "SELECT `RANK`, `KEY` FROM t --\r\n").unwrap();
     // A number of 65 digits, or of 30 after the point, is the number it spells.
     for n in ["12345678901234567890123456789012345678901234567890123456789012345", "0.000000000000000000000000000001"] {
-        mysql(&format!("SELECT id FROM Emp WHERE id = {n}"), whole).unwrap();
+        mysql(&format!("SELECT id FROM Emp WHERE id + 0 = {n}"), whole).unwrap();
     }
 }
 
