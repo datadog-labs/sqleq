@@ -13,6 +13,14 @@ the command line, the IR or the library's API.
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
   unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but
   0, the one the pins were blessed at.
+- **`sqleq-fuzz` draws values its small domain left out** (#329): a negative integer and one of
+  two digits, a fraction, a string of more than one character or in upper case.
+  And a column of a range, a multirange, a `bit(n)` or `bit varying`, an enum or a composite type
+  now holds values of that type: it was drawn as an integer or a string, PostgreSQL rejected every
+  such row, and the table stayed empty, or NULL in that column. A pair that differs only on such a
+  value got `no-counterexample`: `abs(a)` against `a`, `round(x)` against `x`, `upper(r) IS NULL`
+  against `r IS NULL`. They are drawn on the PostgreSQL engine in another `--trials / 4` trials,
+  from a stream of their own after every other trial, so a pair can only gain a counterexample.
 
 ### Changed
 
