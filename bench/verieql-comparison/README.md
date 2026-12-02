@@ -1,6 +1,6 @@
 # VeriEQL comparison
 
-Seven solvers on VeriEQL's three benchmark sets. Result: a page with an answer table per set
+Eleven solvers on VeriEQL's three benchmark sets. Result: a page with an answer table per set
 (proved, refuted, no counterexample up to k rows, gave up, timeout, unsupported, error, wrong
 proofs) and cactus plots, unsat and sat apart.
 
@@ -10,8 +10,8 @@ SAMPLE=2000 sh bench/verieql-comparison/run.sh    # LeetCode on 2,000 random pai
 open target/verieql-comparison/report/index.html
 ```
 
-Without `SAMPLE`, all 23,994 LeetCode pairs: ~10 h (VeriEQL 2.5 h, sqleq-fuzz ~3 h, SQLSolver 1.5 h,
-each cvc5 axis 1 h).
+Without `SAMPLE`, all 23,994 LeetCode pairs: ~14 h (ParSEval 2.7 h, VeriEQL 2.5 h, sqleq-fuzz ~3 h,
+SQLSolver 1.5 h, SQLution 1 h, each cvc5 axis 1 h, the rest minutes).
 
 `setup.sh` repeats the steps that built the original run's tools on macOS arm64. It has not yet
 run on a clean machine, and its Linux downloads are untested. Tools you already have go in
@@ -28,6 +28,22 @@ run on a clean machine, and its Linux downloads are untested. Tools you already 
 | `sqleq_cvc5` | cvc5 (pinned by `tools/build_cvc5.sh`), a proof over tables of any size |
 | `sqleq_cvc5_bounded` | cvc5 looking for a counterexample of at most k rows a table, k = 0, 1, 2, … until the time is up |
 | `verieql` | VeriEQL in its own timeout mode: bound 1, 2, 3, … until the time is up |
+| `polygon` | Polygon (PLDI 2025), counterexamples up to a fixed bound, with its authors' bounds per set |
+| `sqlution` | SQLution (VLDB 2027), bounded verification: bound 1, 2, 3, … until the time is up; `patches/sqlution-sqleq-input.patch` reads the case files |
+| `sqlwitness` | SQLWitness (SIGMOD 2027), counterexamples it generates and confirms on PostgreSQL 17 |
+| `parseval` | ParSEval (PVLDB 2025), test databases from the queries' plans, run on PostgreSQL 17 |
+
+The last four only refute, and each has its own runner, `run_TOOL.sh SET`, which writes one line a
+pair in one format:
+
+```json
+{"case": "all/00012.sql", "verdict": "NEQ", "k": 2, "seconds": 0.41,
+ "cex": ["INSERT INTO \"shops\" (\"id\", \"city\") VALUES (1, NULL);"], "note": ""}
+```
+
+`verdict` is `EQ`, `NEQ`, `BOUNDED` (no counterexample up to `k` rows a table), `UNKNOWN`, `TIMEOUT`,
+`UNSUPPORTED` or `ERROR`. Polygon reads VeriEQL's own schema and constraints; the other three read the
+case files.
 
 All get the same seconds per pair (`T`, default 10), and the same pairs at once (`J`, default 16).
 They run one after the other: every limit is wall clock, so two at once would cost each other answers.
@@ -38,9 +54,10 @@ They run one after the other: every limit is wall clock, so two at once would co
    digest) and writes each pair as a case file, `cases/<problem>/<index>.sql`.
 2. `make_sample.py leetcode N SEED`, if `SAMPLE=N`.
 3. `run_sqleq.sh SET fuzz`: sqleq-fuzz's counterexamples, for the truth.
-4. The seven solvers: `run_sqleq.sh SET <axis>`, `run_sqlsolver.sh`, `qed_original.py`, `verieql_run.sh`.
+4. The solvers: `run_sqleq.sh SET <axis>`, `run_sqlsolver.sh`, `qed_original.py`, `verieql_run.sh`,
+   `run_polygon.sh`, `run_sqlution.sh`, `run_sqlwitness.sh`, `run_parseval.sh`.
 5. `replay_cex.py`: every counterexample (VeriEQL's, this run's and its published 600 s run's;
-   cvc5's) runs on PostgreSQL 17 under the pair's schema, keys and constraints. Foreign keys are
+   cvc5's; the four tools') runs on PostgreSQL 17 under the pair's schema, keys and constraints. Foreign keys are
    checked once every row is in, so rows may come in any order.
    `pg_accepts.py`: the pairs with a query Postgres rejects even on empty tables. Nothing here can
    refute those, so their proofs count as unchecked.
@@ -86,3 +103,6 @@ QED_PROVER=$HOME/qed/target/release/qed-prover
 | VeriEQL, its code and its benchmarks | CC BY-NC-SA 4.0 (non-commercial) | downloaded at run time, never committed; the page names pairs by case file only |
 | SQLSolver | Apache-2.0 | cloned by `setup.sh`; `patches/` is our reader for sqleq's case files |
 | QED's prover and parser | MIT | cloned by `setup.sh` |
+| Polygon | CC BY 4.0 (its Zenodo artifact; the GitHub repository has no licence) | downloaded by `setup.sh` |
+| SQLution | Apache-2.0 | cloned by `setup.sh`; `patches/` is our reader for sqleq's case files |
+| SQLWitness, ParSEval | Apache-2.0 | cloned by `setup.sh` |

@@ -11,6 +11,7 @@
       KIND   verieql  SOURCE is a VeriEQL .out (its NEQ lines carry the counterexample as SQL)
              c | b    SOURCE is a sqleq-check --jsonl run; c replays the cvc5 axis's exact models,
                       b cvc5-bounded's
+             tool     SOURCE is a run_TOOL.sh run: each NEQ line's "cex" is a list of INSERTs
 
 Each output line: {"case", "outcome", "detail"}, outcome one of
   differ          the two queries' results differ as bags: a real counterexample
@@ -55,6 +56,11 @@ if KIND == "verieql":
         case = manifest[pos]["case"]
         ins = [s.strip() for s in d["counterexample"].split(";\n") if s.strip().upper().startswith("INSERT")]
         todo[case] = ("sql", ins)
+elif KIND == "tool":
+    for l in open(SOURCE):
+        d = json.loads(l)
+        if d.get("verdict") == "NEQ" and d.get("cex") is not None:   # [] is the empty database
+            todo[d["case"]] = ("sql", d["cex"])
 else:
     for l in open(SOURCE):
         d = json.loads(l)

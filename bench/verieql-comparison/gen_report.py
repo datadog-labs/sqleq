@@ -65,11 +65,19 @@ SOLVERS = [
     ("sqleq_cvc5", "sqleq_cvc5", 3, False),
     ("sqleq_cvc5_bounded", "sqleq_cvc5_bounded", 4, False),
     ("verieql", "verieql", 5, False),
+    # the tools with a runner of their own (run_TOOL.sh); Polygon, by VeriEQL's authors, on VeriEQL's hue
+    ("polygon", "polygon", 5, "dot"),
+    ("sqlution", "sqlution", 6, False),
+    ("sqlwitness", "sqlwitness", 7, False),
+    ("parseval", "parseval", 8, False),
     # dotted: cvc5 without the CHECK and FOREIGN KEY constraints, when a run has it
     ("sqleq_cvc5_nocons", "sqleq_cvc5, no CHECK/FK", 3, "dot"),
     ("sqleq_cvc5_bounded_nocons", "sqleq_cvc5_bounded, no CHECK/FK", 4, "dot"),
 ]
 SOLVERS = [x for x in SOLVERS if any(x[0] in ss["solvers"] for ss in S["sets"].values())]
+WORDS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+N_SOLVERS = sum(1 for k, *_ in SOLVERS if not k.endswith("_nocons"))
+N_WORD = WORDS[N_SOLVERS] if N_SOLVERS < len(WORDS) else str(N_SOLVERS)
 
 
 def thin(ts, bins=240):
@@ -113,10 +121,13 @@ def summary_table(kind):
     rows = []
     head = "".join(f'<th scope="col" class="num">{esc(lbl)}<span class="sub">{pairs_label(S["sets"][s])}</span></th>'
                    for s, lbl in SETS)
-    best = {s: max(S["sets"][s]["solvers"][k][kind] for k, *_ in SOLVERS) for s, _ in SETS}
+    best = {s: max(S["sets"][s]["solvers"][k][kind] for k, *_ in SOLVERS if k in S["sets"][s]["solvers"]) for s, _ in SETS}
     for k, lbl, slot, dashed in SOLVERS:
         cells = ""
         for s, _ in SETS:
+            if k not in S["sets"][s]["solvers"]:   # not run on this set
+                cells += '<td class="num zero">–</td>'
+                continue
             v = S["sets"][s]["solvers"][k][kind]
             cls = "num best" if v == best[s] and v > 0 else "num"
             cells += f'<td class="{cls}">{n(v)}</td>'
@@ -171,7 +182,7 @@ def outcome_legend():
 def outcome_rows(set_):
     """(label, outcomes, is_group) for the chart and the table: the solvers, then the solvers taken together."""
     ss = S["sets"][set_]
-    rows = [(lbl, ss["solvers"][k]["outcomes"], False, k) for k, lbl, *_ in SOLVERS if "outcomes" in ss["solvers"][k]]
+    rows = [(lbl, ss["solvers"][k]["outcomes"], False, k) for k, lbl, *_ in SOLVERS if "outcomes" in ss["solvers"].get(k, {})]
     rows += [(g["label"], g["outcomes"], True, key) for key, g in ss.get("groups", {}).items()]
     return rows
 
@@ -235,7 +246,7 @@ def outcome_note(ss):
     oc, N = g["outcomes"], ss["pairs"]
     solved = oc["proved"] + oc["refuted"]
     fz = ss["sat"] - oc["refuted"]
-    return (f'<p class="note">The seven solvers together solve <strong>{n(solved)}</strong> of the {n(N)} pairs '
+    return (f'<p class="note">The {N_WORD} solvers together solve <strong>{n(solved)}</strong> of the {n(N)} pairs '
             f'({pct(solved, N)}). Of the rest, {n(oc["unsolved"] + oc["wrong"] + oc["unconfirmed"])} are read by some solver '
             f'that answers nothing correct, and <strong>{n(oc["rejected"])}</strong> are rejected by every solver.'
             + (f' sqleq-fuzz, not a solver here, shows {n(fz)} more pairs to differ.' if fz > 0 else "") + '</p>')
@@ -287,6 +298,8 @@ def answer_table(set_):
     head = "".join(f'<th scope="col" class="num" title="{esc(d)}">{esc(l)}</th>' for _, l, d in COLS)
     body = []
     for k, lbl, slot, dashed in SOLVERS:
+        if k not in ss["solvers"]:   # not run on this set
+            continue
         v = ss["solvers"][k]
         c = v["counts"]
         vals = {"unsat": v["unsat"], "sat": v["sat"], "sat_unconfirmed": v["sat_unconfirmed"],
@@ -348,7 +361,7 @@ def set_panel(set_, label):
     bp = ss["bounded_pairwise"]
     wrong = []
     for k, lbl, *_ in SOLVERS:
-        w = ss["solvers"][k]["wrong_proofs"]
+        w = ss["solvers"].get(k, {}).get("wrong_proofs")
         if w:
             shown = ", ".join(f"<code>{esc(x)}</code>" for x in w[:12])
             more = f" and {len(w) - 12} more" if len(w) > 12 else ""
@@ -359,7 +372,7 @@ def set_panel(set_, label):
                   + (f' On a sample, a wrong proof is a rare event: the counts here are a rough guide to the full set, not a scaled copy of it.' if ss.get("pairs_in_set", ss["pairs"]) != ss["pairs"] else '')
                   + f'</p><ul class="cases">{"".join(wrong)}</ul>') if wrong else \
         '<p class="note">No solver proves a pair that Postgres shows to differ.</p>'
-    unchecked = [(lbl, ss["solvers"][k].get("unchecked_proofs", 0)) for k, lbl, *_ in SOLVERS]
+    unchecked = [(lbl, ss["solvers"].get(k, {}).get("unchecked_proofs", 0)) for k, lbl, *_ in SOLVERS]
     unchecked = [(l, c) for l, c in unchecked if c]
     if unchecked:
         r = ss["pg_rejects"]
@@ -418,7 +431,7 @@ tabs = "".join(f'<button type="button" role="tab" id="tab-{s}" aria-controls="se
                for s, l in SETS)
 
 page = f'''<meta charset="utf-8">
-<title>Seven Solvers on VeriEQL</title>
+<title>{N_WORD.capitalize()} Solvers on VeriEQL</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap">
@@ -427,7 +440,7 @@ page = f'''<meta charset="utf-8">
 :root {{
   --bg: #fcfcfb; --fg: #0b0b0b; --fg2: #52514e; --muted: #77766f; --rule: #e4e3de; --tint: #f3f2ee;
   --bad: #d03b3b; --accent: #2a78d6;
-  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
   --o-proved: #1b64be; --o-refuted: #84b9f3; --o-wrong: #dc3c3d; --o-unconfirmed: #fbb315; --o-unsolved: #9e9d96; --o-rejected: #dcdbd5;
   --sans: "IBM Plex Sans", system-ui, sans-serif; --mono: "IBM Plex Mono", ui-monospace, monospace;
   --display: "Space Grotesk", "IBM Plex Sans", system-ui, sans-serif;
@@ -435,12 +448,12 @@ page = f'''<meta charset="utf-8">
 @media (prefers-color-scheme: dark) {{ :root:not([data-theme="light"]) {{
   --bg: #1a1a19; --fg: #f0efec; --fg2: #c3c2b7; --muted: #9a998f; --rule: #34342f; --tint: #232321;
   --bad: #e66767; --accent: #3987e5;
-  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; color-scheme: dark;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263; color-scheme: dark;
   --o-proved: #84b9f3; --o-refuted: #2370cd; --o-unsolved: #75746d; --o-rejected: #3b3b37; }} }}
 :root[data-theme="dark"] {{
   --bg: #1a1a19; --fg: #f0efec; --fg2: #c3c2b7; --muted: #9a998f; --rule: #34342f; --tint: #232321;
   --bad: #e66767; --accent: #3987e5;
-  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; color-scheme: dark;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263; color-scheme: dark;
   --o-proved: #84b9f3; --o-refuted: #2370cd; --o-unsolved: #75746d; --o-rejected: #3b3b37; }}
 body {{ background: var(--bg); color: var(--fg); font: 15px/1.55 var(--sans); }}
 .wrap {{ max-width: 1040px; margin: 0 auto; padding-block: 32px 64px;
@@ -540,7 +553,7 @@ dl.truth dt {{ font-weight: 600; }} dl.truth dd {{ margin: 0; color: var(--fg2);
 <div class="wrap">
 <header style="display:grid;gap:10px">
   <div class="eyebrow">{esc(META["date"])} · {T:g} s a pair · {esc(META["machine"])}</div>
-  <h1>Seven Solvers on VeriEQL</h1>
+  <h1>{N_WORD.capitalize()} Solvers on VeriEQL</h1>
   <p class="lede">{META["lede"]}</p>
 </header>
 

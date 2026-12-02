@@ -1,8 +1,8 @@
 {
  "date": "(filled in by gen_report.py)",
  "machine": "(filled in by gen_report.py)",
- "lede": "Each solver ran alone on VeriEQL's three benchmark sets: Calcite ({calcite}), literature ({literature}) and LeetCode ({leetcode}). Every solver had the same {t} s per pair and the same pairs. The two <em>_original</em> tools are SQLSolver and QED with their own SQL front ends. The four <em>sqleq_</em> solvers read the pairs through sqleq's frontend. VeriEQL ran as its authors run it, raising the bound 1, 2, 3, … until the time runs out, and sqleq_cvc5_bounded does the same.",
- "truth": "<dt>Known different</dt><dd>A sqleq-fuzz counterexample. Or a counterexample from VeriEQL (this run or its published 600 s run) or from cvc5, replayed on PostgreSQL 17 under the pair's schema with its keys, NOT NULL, CHECK and FOREIGN KEY constraints, where the two queries return different results.</dd><dt>Known equivalent</dt><dd>Some solver proves it, and it is not known to differ. No other proof of equivalence exists for these pairs, so a wrong proof that nothing refutes still counts.</dd><dt>Wrong proof</dt><dd>A proof of a pair known to differ.</dd><dt>Refuted</dt><dd>A counterexample that Postgres confirms. One Postgres cannot run (a MySQL-only query) counts when another source shows the pair differs.</dd><dt>Refuted, unconfirmed</dt><dd>A counterexample that breaks one of the pair's constraints, or on which the two queries return the same result: a wrong answer, even for a pair that differs. Or one Postgres cannot run, of a pair no other source shows to differ.</dd><dt>No cex ≤ k</dt><dd>No counterexample with at most k rows in each table. VeriEQL timed out after checking bound k, or sqleq_cvc5_bounded ruled out every database up to k rows. It is no proof.</dd><dt>Timeout</dt><dd>No answer within {t} s. A claim that took longer counts here too, since SQLSolver's limit is soft.</dd>",
+ "lede": "Each solver ran alone on VeriEQL's three benchmark sets: Calcite ({calcite}), literature ({literature}) and LeetCode ({leetcode}). Every solver had the same {t} s per pair and the same pairs. The two <em>_original</em> tools are SQLSolver and QED with their own SQL front ends. The four <em>sqleq_</em> solvers read the pairs through sqleq's frontend. VeriEQL ran as its authors run it, raising the bound 1, 2, 3, … until the time runs out, and sqleq_cvc5_bounded does the same. Four newer tools that only refute, Polygon, SQLution, SQLWitness and ParSEval, ran through runners of ours with their authors' settings and the same time.",
+ "truth": "<dt>Known different</dt><dd>A sqleq-fuzz counterexample. Or a counterexample from VeriEQL (this run or its published 600 s run) or from cvc5 or one of the four newer tools, replayed on PostgreSQL 17 under the pair's schema with its keys, NOT NULL, CHECK and FOREIGN KEY constraints, where the two queries return different results.</dd><dt>Known equivalent</dt><dd>Some solver proves it, and it is not known to differ. No other proof of equivalence exists for these pairs, so a wrong proof that nothing refutes still counts.</dd><dt>Wrong proof</dt><dd>A proof of a pair known to differ.</dd><dt>Refuted</dt><dd>A counterexample that Postgres confirms. One Postgres cannot run (a MySQL-only query) counts when another source shows the pair differs.</dd><dt>Refuted, unconfirmed</dt><dd>A counterexample that breaks one of the pair's constraints, or on which the two queries return the same result: a wrong answer, even for a pair that differs. Or one Postgres cannot run, of a pair no other source shows to differ.</dd><dt>No cex ≤ k</dt><dd>No counterexample with at most k rows in each table. VeriEQL timed out after checking bound k, or sqleq_cvc5_bounded ruled out every database up to k rows. It is no proof.</dd><dt>Timeout</dt><dd>No answer within {t} s. A claim that took longer counts here too, since SQLSolver's limit is soft.</dd>",
  "solvers": {
   "sqlsolver_original": {
    "what": "SQLSolver (SIGMOD 2024) in Java, with its own SQL front end (Calcite, MySQL grammar)",
@@ -32,6 +32,22 @@
    "what": "VeriEQL (OOPSLA 2024): bounded model checking with Z3, its own timeout mode, bound 1, 2, 3, …",
    "build": "493cbb8, Python 3.11, z3 4.12.1 with VeriEQL's patched z3py files; pairs handed out from one queue"
   },
+  "polygon": {
+   "what": "Polygon (PLDI 2025, by VeriEQL's authors): counterexamples by a search over under-approximations of each query",
+   "build": "Zenodo artifact 15059866 (2025-03-20, CC BY 4.0); Python 3.11, its requirements as of that day (z3-solver 4.14.1); bound 3 on literature, 2 on Calcite, 2 to 5 by problem on LeetCode, as its authors' runners set them"
+  },
+  "sqlution": {
+   "what": "SQLution (VLDB 2027): bounded verification over U-expressions, on SQLSolver's code",
+   "build": "504c0b8 plus <code>patches/sqlution-sqleq-input.patch</code>; z3 4.15.4, JDK 21; bound 1, 2, … up to 40"
+  },
+  "sqlwitness": {
+   "what": "SQLWitness (SIGMOD 2027): counterexamples generated for the schema and confirmed on the database",
+   "build": "bab1326; Python 3.11; its defaults (stop risk 0.05), seed 0; its queries run on PostgreSQL 17"
+  },
+  "parseval": {
+   "what": "ParSEval (PVLDB 2025): test databases generated from the two queries' plans",
+   "build": "88cfe24 (v1.0.1); Python 3.11; its defaults, seed 0; its queries run on PostgreSQL 17"
+  },
   "sqleq_cvc5_nocons": {
    "what": "sqleq_cvc5 as first run, before the CHECK/FK commit: no CHECK or FOREIGN KEY reaches cvc5",
    "build": "cvc5 c445480c; a sqleq without the CHECK/FK commit (#306's head)"
@@ -44,15 +60,18 @@
  "caveats": [
   "LeetCode is a random sample, drawn with seed {seed} by <code>make_sample.py</code>, the same pairs for every solver. A full run takes VeriEQL about 2.5 hours at 10 s and 16 pairs at once, since most pairs use the whole time.",
   "Every limit is {t} s, but enforced differently. sqleq-check kills its provers at the deadline. cvc5 stops itself at {t} s, and is killed at 1.25 × {t} s. QED's runner kills it at {t} s, and VeriEQL stops its own checks at {t} s. SQLSolver's limit is soft: its wrapper kills a pair only at {t} + 20 s. Any answer after {t} s counts as a timeout, for every solver.",
-  "sqlsolver_original runs a JVM per pair, and each JVM also compiles and collects garbage on threads of its own, so at the same number of pairs at once it loads the machine more than the others.",
+  "sqlsolver_original runs a JVM per pair, and each JVM also compiles and collects garbage on threads of its own, so at the same number of pairs at once it loads the machine more than the others. So do SQLution's JVMs, one a worker: during its LeetCode run the load average stayed around 25 on 18 cores.",
   "QED's parser cannot read FOREIGN KEY, so its runner removes the FK clauses: from all 397 Calcite pairs, 1 literature pair and 10,773 LeetCode pairs. Dropping a constraint cannot make a proof wrong. The parser keeps CHECK constraints, which sqleq hands cvc5 but not QED, so qed_original sees more constraints than sqleq_qed.",
-  "sqlsolver_original's times include reading the file, Calcite parsing and planning (about 1.2 s even for a trivial pair), but not the start of the JVM.",
+  "sqlsolver_original's times include reading the file, Calcite parsing and planning (about 1.2 s even for a trivial pair), but not the start of the JVM. SQLution's times leave out its JVM's start too: one JVM a worker, warmed up once, restarted after a pair it cannot stop.",
   "VeriEQL reads the queries as MySQL. Postgres rejects some of them (IF, IFNULL, SUM of a boolean, a column outside GROUP BY, …), so those counterexamples cannot be checked. The page counts them when another source shows the pair differs, and as unconfirmed otherwise. So are VeriEQL's refutations by symbolic reasoning, which come without a counterexample, and counterexamples whose TIME values VeriEQL writes as integers.",
   "The replay checks each FOREIGN KEY once every row is in (DEFERRABLE INITIALLY DEFERRED, then SET CONSTRAINTS ALL IMMEDIATE), so rows may come in any order and a table may refer to itself in a cycle.",
-  "Times are wall clock, with several pairs at once (see the top of the page). Each QED call starts z3 and cvc5 side by side, so QED uses about twice the cores.",
+  "Times are wall clock, with several pairs at once (see the top of the page). Each QED call starts z3 and cvc5 side by side, so QED uses about twice the cores. ParSEval also runs every query it generates data for on a PostgreSQL server, so its pairs ran about three times slower at 16 at once than at 4 at once: on Calcite that turned 103 pairs it gave up on, and 2 it refuted, into timeouts.",
   "sqleq-fuzz is a source of truth here, not a solver in the tables. It runs first, at 20 s a pair (FUZZ_T in config.sh), on the same case files and the same frontend.",
   "Literature pair all/00011: VeriEQL's file has a corrected query (March 2026), and sqleq's case file has the old one.",
   "The cvc5 pin includes c445480c, which reads the rows of a filter as known rows. It is not part of cvc5/cvc5#13196 and is not reviewed yet.",
+  "Polygon, SQLution, SQLWitness and ParSEval only refute. Polygon and SQLution answer “no counterexample up to k rows”; SQLWitness and ParSEval stop when their own search does, and count as unsolved. None of their counterexamples is checked by the tool here (Polygon's and SQLution's never were, and the authors' MySQL check is not run): each is replayed on Postgres like the others, and one on which the queries agree is a wrong refutation.",
+  "SQLWitness and ParSEval compare two results under ORDER BY as lists, so rows that tie on the sort key, in another order, count as a difference. As bags the results are equal, so the replay counts those refutations as wrong.",
+  "SQLWitness and ParSEval run the queries on PostgreSQL 17, and VeriEQL's queries are MySQL: a pair Postgres rejects is unsupported for them. SQLution reads the case files but not their CHECK constraints, which its schema reader cannot parse. Polygon reads VeriEQL's own constraints, without <code>imply</code>, <code>inc</code> and <code>consec</code> (LeetCode only), which its encoder has not got.",
   "VeriEQL's benchmarks are CC BY-NC-SA 4.0. This page names pairs by case file only and quotes none of them."
  ]
 }

@@ -7,7 +7,7 @@
 # run.sh: the whole comparison on VeriEQL's three sets, after setup.sh. Every step resumes, so
 # run it again after an interruption.
 #
-#   sh run.sh                          # 10 s a pair, 16 at once, all pairs (~10 h, 2.5 of them VeriEQL's)
+#   sh run.sh                          # 10 s a pair, 16 at once, all pairs (~14 h on 18 cores)
 #   SAMPLE=2000 sh run.sh              # LeetCode on a random sample of 2,000 pairs (~1 h in all)
 #   SETS=literature T=5 J=8 sh run.sh  # a quick look
 #
@@ -18,6 +18,7 @@
 set -eu
 BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
 stamp() { echo "$(date '+%H:%M:%S') $*"; }
+NEW_TOOLS="polygon sqlution sqlwitness parseval"   # each with its run_TOOL.sh
 mkdir -p "$RUNS" "$DATA"
 
 # 1. VeriEQL's published pairs and answers, as sqleq case files (downloaded, never committed)
@@ -56,17 +57,21 @@ for set in $SETS; do
   export CASES=$C
   # 3. the truth's counterexamples: sqleq-fuzz on Postgres
   stamp "fuzz $set"; sh "$BENCH/run_sqleq.sh" "$set" fuzz
-  # 4. the seven solvers
+  # 4. the solvers
   for ax in sqleq-solver qed cvc5 cvc5-bounded; do stamp "$ax $set"; sh "$BENCH/run_sqleq.sh" "$set" "$ax"; done
   stamp "sqlsolver_original $set"; sh "$BENCH/run_sqlsolver.sh" "$set"
   stamp "qed_original $set"; python3 -I "$BENCH/qed_original.py" "$set" "$T" "$J" > "$RUNS/$set/qed_original.log" 2>&1
   stamp "verieql $set"; sh "$BENCH/verieql_run.sh" "$set"
+  for t in $NEW_TOOLS; do stamp "$t $set"; sh "$BENCH/run_$t.sh" "$set"; done
   # 5. every counterexample replayed on Postgres under the pair's schema and constraints
   P=$CASES_ROOT/$set/$set.out   # VeriEQL's published run, 600 s a pair
   python3 -I "$BENCH/replay_cex.py" "$set" verieql "$RUNS/$set/verieql.out" "$RUNS/$set/replay-verieql.jsonl"
   python3 -I "$BENCH/replay_cex.py" "$set" verieql "$P" "$RUNS/$set/replay-verieql-600.jsonl"
   python3 -I "$BENCH/replay_cex.py" "$set" c "$RUNS/$set/cvc5.jsonl" "$RUNS/$set/replay-cvc5.jsonl"
   python3 -I "$BENCH/replay_cex.py" "$set" b "$RUNS/$set/cvc5-bounded.jsonl" "$RUNS/$set/replay-cvc5-bounded.jsonl"
+  for t in $NEW_TOOLS; do
+    python3 -I "$BENCH/replay_cex.py" "$set" tool "$RUNS/$set/$t.jsonl" "$RUNS/$set/replay-$t.jsonl"
+  done
   # the pairs no replay can check: a query Postgres rejects even on empty tables
   python3 -I "$BENCH/pg_accepts.py" "$set" "$RUNS/$set/cvc5.jsonl" "$RUNS/$set/pg-rejects.jsonl"
 done

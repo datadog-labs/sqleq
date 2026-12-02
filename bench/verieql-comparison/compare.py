@@ -34,21 +34,29 @@ RUNS = os.environ["RUNS"]            # set by config.sh
 DATA = os.environ["DATA"]
 CASES_ROOT = os.environ["CASES_ROOT"]
 SETS = os.environ.get("SETS", "calcite literature leetcode").split()
+# tools with a runner of their own (run_TOOL.sh), each writing $RUNS/SET/TOOL.jsonl in one format:
+# {"case", "verdict": EQ|NEQ|BOUNDED|UNKNOWN|TIMEOUT|UNSUPPORTED|ERROR, "k", "seconds", "cex", "note"}
+TOOLS = ["polygon", "sqlution", "sqlwitness", "parseval"]
 SOLVERS = ["sqlsolver_original", "sqleq_sqlsolver", "qed_original", "sqleq_qed",
-           "sqleq_cvc5", "sqleq_cvc5_bounded", "verieql",
+           "sqleq_cvc5", "sqleq_cvc5_bounded", "verieql"] + TOOLS + [
            "sqleq_cvc5_nocons", "sqleq_cvc5_bounded_nocons"]   # the last two: a cvc5 run without CHECK/FK, if there is one
 # the replay of each solver's own counterexamples
 OWN_REPLAY = {"verieql": "verieql", "sqleq_cvc5": "cvc5", "sqleq_cvc5_bounded": "cvc5-bounded",
-              "sqleq_cvc5_nocons": "cvc5-nocons", "sqleq_cvc5_bounded_nocons": "cvc5-bounded-nocons"}
+              "sqleq_cvc5_nocons": "cvc5-nocons", "sqleq_cvc5_bounded_nocons": "cvc5-bounded-nocons",
+              **{t: t for t in TOOLS}}
 CLASSES = ["proved", "refuted", "bounded", "unknown", "timeout", "unsupported", "error", "missing"]
 # every pair, once per solver, by what came of it: a correct proof, a confirmed counterexample, a wrong
 # answer, an answer nothing can check, no answer (timeout, gave up, no cex <= k, error), or refused
 OUTCOMES = ["proved", "refuted", "wrong", "unconfirmed", "unsolved", "rejected"]
 # solvers taken together: a pair counts by the best outcome any of them reaches (OUTCOMES order)
-GROUPS = [("all", "All seven solvers", ["sqlsolver_original", "sqleq_sqlsolver", "qed_original", "sqleq_qed",
-                                        "sqleq_cvc5", "sqleq_cvc5_bounded", "verieql"]),
-          ("sqleq", "sqleq's four solvers", ["sqleq_sqlsolver", "sqleq_qed", "sqleq_cvc5", "sqleq_cvc5_bounded"]),
-          ("others", "The other three tools", ["sqlsolver_original", "qed_original", "verieql"])]
+# (a label counts the members a run has: "All eleven solvers", "The other seven tools")
+GROUPS = [("all", "All {n} solvers", ["sqlsolver_original", "sqleq_sqlsolver", "qed_original", "sqleq_qed",
+                                       "sqleq_cvc5", "sqleq_cvc5_bounded", "verieql"] + TOOLS),
+          ("sqleq", "sqleq's {n} solvers", ["sqleq_sqlsolver", "sqleq_qed", "sqleq_cvc5", "sqleq_cvc5_bounded"]),
+          ("others", "The other {n} tools", ["sqlsolver_original", "qed_original", "verieql"] + TOOLS)]
+WORDS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+TOOL_ANSWER = {"EQ": "proved", "NEQ": "refuted", "BOUNDED": "bounded", "UNKNOWN": "unknown", "TIMEOUT": "timeout",
+               "UNSUPPORTED": "unsupported", "ERROR": "error"}
 
 
 def jl(p):
@@ -163,6 +171,15 @@ def load(set_):
             a = "error"
         V[r["case"]] = (a, r.get("seconds"), k)
     A["verieql"] = V
+    for t in TOOLS:
+        rows = jl(f"{RUNS}/{set_}/{t}.jsonl")
+        if rows:
+            A[t] = {}
+            for r in rows:
+                a, k = TOOL_ANSWER.get(r.get("verdict"), "error"), r.get("k")
+                if a == "timeout" and (k or 0) >= 1:   # out of time after ruling out every database up to k rows
+                    a = "bounded"
+                A[t][key(set_, r["case"])] = (a, r.get("seconds"), k)
     # a claim past the budget is a timeout
     for s in A:
         for n, (a, t, k) in list(A[s].items()):
@@ -175,7 +192,7 @@ def truth(set_, names):
     fz = f"{RUNS}/{set_}/fuzz.jsonl"   # sqleq-fuzz (run_sqleq.sh SET fuzz)
     fuzz = {key(set_, r["name"]) for r in jl(fz) if r.get("f_verdict") == "counterexample"}
     rep = {}
-    for f in ("verieql", "verieql-600", "cvc5", "cvc5-bounded", "cvc5-nocons", "cvc5-bounded-nocons"):
+    for f in ("verieql", "verieql-600", "cvc5", "cvc5-bounded", "cvc5-nocons", "cvc5-bounded-nocons", *TOOLS):
         rep[f] = {r["case"]: r["outcome"] for r in jl(f"{RUNS}/{set_}/replay-{f}.jsonl")}
     differ = fuzz | {n for f in rep.values() for n, o in f.items() if o == "differ"}
     vneq = set(rep["verieql"]) | set(rep["verieql-600"])
@@ -353,7 +370,7 @@ def main():
             ms = [m for m in members if m in OUT]
             if len(ms) > 1:
                 best = Counter(min((OUT[m][n] for m in ms), key=rank.get) for n in names)
-                S["groups"][g] = {"label": label, "members": ms, "outcomes": {o: best.get(o, 0) for o in OUTCOMES}}
+                S["groups"][g] = {"label": label.format(n=WORDS[len(ms)] if len(ms) < len(WORDS) else len(ms)), "members": ms, "outcomes": {o: best.get(o, 0) for o in OUTCOMES}}
         # why sqleq rejects pairs: its frontend's reasons, then each prover's own refusals of lowered pairs
         rows = sqleq_rows(set_, "cvc5") or sqleq_rows(set_, "sqleq-solver")
         if rows:

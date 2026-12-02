@@ -1,0 +1,19 @@
+#!/bin/sh
+# Unless explicitly stated otherwise all files in this repository are licensed under the
+# Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-Present Datadog, Inc.
+
+# run_sqlution.sh SET: SQLution (bounded verification, bound 1, 2, ... until $T s) on one set, into
+# $RUNS/SET/sqlution.jsonl (resumes). $J JVMs, one a worker, from the checkout that
+# patches/sqlution-sqleq-input.patch patched; a pair with no answer at T + 5 s is a TIMEOUT.
+#
+#   sh run_sqlution.sh literature
+set -eu
+BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
+SET=$1
+if [ -n "$SQLUTION_JAVA_HOME" ]; then export JAVA_HOME=$SQLUTION_JAVA_HOME; fi
+mkdir -p "$RUNS/$SET"
+s=$(date +%s)
+python3 -I "$BENCH/sqlution_run.py" "$SET" 2>> "$RUNS/$SET/sqlution.log"
+echo "sqlution $SET done in $(( $(date +%s) - s ))s, $(wc -l < "$RUNS/$SET/sqlution.jsonl") rows"

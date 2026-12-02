@@ -44,11 +44,15 @@ cd - >/dev/null
 # ---- VeriEQL: Python 3.11 (its z3py files need z3-solver 4.12.1), the authors' patched z3 bindings
 step "VeriEQL (CC BY-NC-SA 4.0, non-commercial use only: https://creativecommons.org/licenses/by-nc-sa/4.0/)"
 clone https://github.com/VeriEQL/VeriEQL "$VERIEQL_DIR" "$VERIEQL_COMMIT"
-if [ ! -x "$VERIEQL_PY" ]; then
+python311() {  # $PYTHON, fetched into $TOOLS/python unless config.local.sh names one
+  [ -x "$PYTHON" ] && return 0
   fetch "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.11.18%2B20261026-$PY_TRIPLE-install_only.tar.gz" "$TOOLS/dl/python.tgz"
   tar -xzf "$TOOLS/dl/python.tgz" -C "$TOOLS"                          # -> $TOOLS/python
+}
+if [ ! -x "$VERIEQL_PY" ]; then
+  python311
   V=$(dirname "$(dirname "$VERIEQL_PY")")
-  "$TOOLS/python/bin/python3" -m venv "$V"
+  "$PYTHON" -m venv "$V"
   "$V/bin/pip" install -q -r "$BENCH/verieql-requirements.txt"
   "$V/bin/pip" install -q --no-deps z3-solver==4.12.1.0
   cp "$VERIEQL_DIR"/z3py_libs/*.py "$V"/lib/python3.11/site-packages/z3/
@@ -101,5 +105,57 @@ if [ ! -s "$SQLSOLVER_Z3_JAR" ]; then
   Z=$(dirname "$SQLSOLVER_Z3_LIB")
   rm -rf "$Z" && mkdir -p "$Z" && unzip -q "$TOOLS/dl/z3-4.16.0.zip" -d "$Z" && mv "$Z"/z3-4.16.0-*/* "$Z"/
 fi
+
+# ---- Polygon: the authors' Zenodo artifact (CC BY 4.0; the GitHub repository has no licence), its
+# unpinned requirements as of the artifact's day; z3-solver's own z3 binary is the one it runs
+step "Polygon"
+if [ ! -d "$POLYGON_DIR" ]; then
+  fetch https://zenodo.org/api/records/15059866/files/polygon-artifact-evaluation.zip/content "$TOOLS/dl/polygon.zip"
+  echo "8ad6a0961698a987cacfcd765e208c0ad7ec5302c35830e2098fe1c16bd834fe  $TOOLS/dl/polygon.zip" | shasum -a 256 -c -s
+  mkdir -p "$(dirname "$POLYGON_DIR")" && unzip -q "$TOOLS/dl/polygon.zip" -d "$(dirname "$POLYGON_DIR")"
+fi
+if [ ! -x "$POLYGON_PY" ]; then
+  python311; V=$(dirname "$(dirname "$POLYGON_PY")")
+  "$PYTHON" -m venv "$V"
+  "$V/bin/pip" install -q --upgrade pip
+  "$V/bin/pip" install -q --uploaded-prior-to 2025-03-20T00:00:00Z -r "$POLYGON_DIR/requirements.txt"
+fi
+
+# ---- SQLWitness (Apache-2.0), with its PostgreSQL extra, at the versions this comparison ran
+step "SQLWitness"
+clone https://github.com/wanteatfruit/SQLWitness "$SQLWITNESS_DIR" bab13266a12694e890d9f85033a396b7d92641c4
+if [ ! -x "$SQLWITNESS_PY" ]; then
+  python311; V=$(dirname "$(dirname "$SQLWITNESS_PY")")
+  "$PYTHON" -m venv "$V"
+  "$V/bin/pip" install -q --upgrade pip
+  "$V/bin/pip" install -q "$SQLWITNESS_DIR[postgres]" sqlglot==23.12.1 SQLAlchemy==2.0.58 pydantic==2.14.4 \
+    lark==1.3.1 python-dateutil==2.9.0.post0 PyYAML==6.0.4 psycopg2-binary==2.9.13
+fi
+
+# ---- ParSEval (Apache-2.0): its uv.lock's runtime pins; the driver reads its src/ in place
+step "ParSEval"
+clone https://github.com/sfu-db/ParSEval "$PARSEVAL_DIR" 88cfe245bcf249a5b0df561a6b09c116ff2a2896
+if [ ! -x "$PARSEVAL_PY" ]; then
+  python311; V=$(dirname "$(dirname "$PARSEVAL_PY")")
+  "$PYTHON" -m venv "$V"
+  "$V/bin/pip" install -q --no-deps sqlglot==23.12.1 sqlalchemy==2.0.49 z3-solver==4.16.0.0 pymysql==1.2.0 \
+    psycopg2-binary==2.9.13 typing-extensions==4.15.0
+  [ "$(uname -s)" = Linux ] && "$V/bin/pip" install -q --no-deps greenlet==3.5.0
+fi
+
+# ---- SQLution (Apache-2.0): a reader for sqleq's case files (patches/), built with its Gradle wrapper;
+# z3 4.15.4, the one it ships for Linux (lib/), downloaded for macOS
+step "SQLution"
+clone https://github.com/haoran-ding/SQLution "$SQLUTION_DIR" 504c0b8a951435c94512b0b7fc9e3547910c6743
+if [ ! -x "$SQLUTION_DIR/sqlution/bin/sqleq-sqlution" ]; then
+  git -C "$SQLUTION_DIR" apply "$BENCH/patches/sqlution-sqleq-input.patch"
+  (cd "$SQLUTION_DIR/sqlution" && JAVA_HOME=${SQLUTION_JAVA_HOME:-${JAVA_HOME:-}} ./gradlew --no-daemon -q :api:sqleqLibs)
+fi
+if [ "$(uname -s)" = Darwin ] && [ ! -d "$SQLUTION_Z3_LIB" ]; then
+  fetch https://github.com/Z3Prover/z3/releases/download/z3-4.15.4/z3-4.15.4-arm64-osx-13.7.6.zip "$TOOLS/dl/z3-4.15.4.zip"
+  echo "8bb3439772cafd75240d61abf255e89122850bab93563d1283b048359ab4e88f  $TOOLS/dl/z3-4.15.4.zip" | shasum -a 256 -c -s
+  Z=$(dirname "$SQLUTION_Z3_LIB")
+  rm -rf "$Z" && mkdir -p "$Z" && unzip -q "$TOOLS/dl/z3-4.15.4.zip" -d "$Z" && mv "$Z"/z3-4.15.4-*/* "$Z"/
+fi   # on Linux: SQLUTION_Z3_LIB=$SQLUTION_DIR/sqlution/lib (untested)
 
 step "done; now: SAMPLE=2000 sh $BENCH/run.sh"
