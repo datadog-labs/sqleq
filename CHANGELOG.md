@@ -71,6 +71,17 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **The cvc5 axes' test of temporal values agrees with what the encoder computes** (#379). A
+  function the frontend names after a temporal or an opaque operand (`q_arith_sub_varbinary_date`)
+  and types `VARBINARY` was taken for arithmetic the encoder interprets, and a pair with one over
+  a date was `unsupported`. Only `+`, `-`, `*`, `/`, `%` and the frontend's functions over INTEGER
+  and REAL are arithmetic to it; any other is a function it does not interpret, and such a pair
+  is encoded. Three shapes the frontend never writes, each of which the encoder read as a day
+  counted as a number and proved equal to `1`, are now `unsupported` in a plan that has them: a
+  column reference that states another type than its column has, where either is temporal; a
+  `CAST` between a temporal type and another; and interpreted arithmetic over a temporal operand.
+  `docs/CVC5.md` says what the test covers: values and the sorts that carry them, so a `NULL`
+  that states a type is still the NULL of any type.
 - **`COALESCE`, `NULLIF`, `GREATEST` and `LEAST` over dates and timestamps have their arguments'
   common type** (#378). With a `date`, a `timestamp` or a `timestamptz` argument the call was typed
   opaque and its arguments were left as written. A `timestamp` and a `timestamptz` are both
