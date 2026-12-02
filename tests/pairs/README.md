@@ -78,7 +78,7 @@ reads looks exactly like one that holds.
 | `truth:` | a person; `--bless` never writes it | `equivalent` or `not-equivalent` |
 | `expect <axis>:` | `--bless` | what that axis said, as one word from the table below |
 | `binding:` | a person | `index` (the default), `gather` or `gather-generated`: how the truth binds `$N` across the two sides ([below](#the-gather-rule)) |
-| `cvc5-bound:` | `--bless` | beside an `expect cvc5-bounded:` pin, the bound it was answered at: `--expect pinned` asks the pair at that bound |
+| `cvc5-bound:` | `--bless` | beside an `expect cvc5-bounded:` pin, the bound it was answered at: `--expect pinned` asks the pair at that bound. A pin without it fails lint |
 | `catalog:` | a person | `declared` (the default), `inferred` or `inferred-seeded`. A pair that uses `$N` needs an inferred catalog: under the declared one the frontend refuses a bare placeholder. |
 | `origin:` | a person; required | why the pair is here — the defect, and the commit or PR that fixed it |
 | `witness:` | a person | for a non-equivalent pair, an instance on which the two sides differ. Required unless the pair pins `expect fuzz: counterexample` under `binding: index`, or `expect fuzz: counterexample-gather` under `binding: gather`. |

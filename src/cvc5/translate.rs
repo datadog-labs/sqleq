@@ -469,6 +469,7 @@ impl Encoder {
     /// Encode both sides and assert that they differ, or record that no assertion is needed because
     /// their shapes already differ. Returns that note, when the two shapes differ.
     fn problem(&mut self, input: &Input) -> R<Option<String>> {
+        let values = value_types(input)?;
         self.tables = vec![None; input.schemas.len()];
         let q1 = self.rel(&input.queries[0], 0, &input.schemas)?;
         let q2 = self.rel(&input.queries[1], 0, &input.schemas)?;
@@ -484,7 +485,7 @@ impl Encoder {
                 format!("the two queries' columns differ in sort: {} against {}", self.elem(&s1)?, self.elem(&s2)?)
             }));
         }
-        if let Some(note) = temporal_mismatch(input) {
+        if let Some(note) = temporal_mismatch(input, &values) {
             return Ok(Some(note));
         }
         let q1 = Rel { term: q1 };
@@ -3156,27 +3157,283 @@ fn strict_function(op: &str) -> bool {
         || op.starts_with("q_cast_")
 }
 
-/// A column the two queries return at two IR types of one sort, where one of them is temporal, as
-/// a note. INTEGER, DATE, TIME and TIMESTAMP are all `Int`, each a count in its own unit, and an
+/// A column the two queries return at two types of one sort, where one of them is temporal, as a
+/// note. INTEGER, DATE, TIME and TIMESTAMP are all `Int`, each a count in its own unit, and an
 /// INTEGER is read as a REAL beside one ([`Encoder::widen`]), so the sorts alone would compare the
 /// day `DATE '1970-01-02'` is with the integer `1`. Postgres returns each column at its own type,
-/// and has no `=` between a date and an integer. A column NULL in every row is the NULL of any
-/// type ([`Encoder::coerce_null_columns`]), and is left out.
-fn temporal_mismatch(input: &Input) -> Option<String> {
-    let temporal = |t: &Option<Type>| matches!(t, Some(Type::Date | Type::Time | Type::Timestamp));
+/// and never returns a date and an integer, or a date and a timestamp, as one column. The types
+/// are the values' ([`value_types`]), not the IR's: `COALESCE(DATE '1970-01-02')`, which the IR
+/// types VARBINARY, is a date. A column NULL in every row is the NULL of any type
+/// ([`Encoder::coerce_null_columns`]), and is left out.
+fn temporal_mismatch(input: &Input, values: &[Vec<ValueType>; 2]) -> Option<String> {
     let [a, b] = &input.queries;
-    let (ta, tb) = (a.output_types(&input.schemas), b.output_types(&input.schemas));
-    if ta.len() != tb.len() {
+    let [va, vb] = values;
+    if va.len() != vb.len() {
         return None;
     }
-    ta.iter().zip(&tb).enumerate().find_map(|(i, (x, y))| {
+    va.iter().zip(vb).enumerate().find_map(|(i, (x, y))| {
+        let (ValueType::Of { ty: x, .. }, ValueType::Of { ty: y, .. }) = (*x, *y) else { return None };
         if x == y || !(temporal(x) || temporal(y)) || always_null(a, i, &input.schemas) || always_null(b, i, &input.schemas)
         {
             return None;
         }
-        let name = |t: &Option<Type>| t.map_or("of no one type", |t| t.name());
-        Some(format!("the two queries' columns differ in type: {} against {} (column {})", name(x), name(y), i + 1))
+        Some(format!("the two queries' columns differ in type: {} against {} (column {})", x.name(), y.name(), i + 1))
     })
+}
+
+fn temporal(t: Type) -> bool {
+    matches!(t, Type::Date | Type::Time | Type::Timestamp)
+}
+
+/// The type of the value the encoding computes for an expression or a column, where the IR may
+/// state less. The frontend types `COALESCE` and `NULLIF`, which it lowers as calls, VARBINARY,
+/// and the encoding gives such a node its operands' sort ([`Encoder::result_sort`],
+/// [`Encoder::as_type`]): over dates `Int`, which is also an integer's, a time's and a
+/// timestamp's, each a count in its own unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueType {
+    /// A NULL literal: the NULL of any type.
+    Null,
+    /// A value of type `ty`; `hidden` where the IR states VARBINARY for it.
+    Of { ty: Type, hidden: bool },
+}
+
+impl ValueType {
+    fn of(ty: Type) -> ValueType {
+        ValueType::Of { ty, hidden: false }
+    }
+
+    /// The value of an expression the IR types `ty` and the encoding computes as `self`: VARBINARY
+    /// keeps the computed value ([`Encoder::as_type`]), any other type is its own, and a computed
+    /// value that clashes with it ([`clash`]) is refused.
+    fn stated(self, op: &str, ty: Type) -> Result<ValueType, String> {
+        match self {
+            ValueType::Of { ty: t, .. } if ty == Type::Varbinary && t != Type::Varbinary => {
+                Ok(ValueType::Of { ty: t, hidden: true })
+            }
+            ValueType::Null if ty == Type::Varbinary => Ok(ValueType::Null),
+            v => {
+                meet(op, ValueType::of(ty), v)?;
+                Ok(ValueType::of(ty))
+            }
+        }
+    }
+}
+
+/// Two values that meet in one operation -- compared, unified, or made one column -- where the
+/// encoding would read a count in one unit as a count in another: one temporal, the other of
+/// another type, and either both counted in `Int` or `Real` (an INTEGER, a REAL, a DATE, a TIME, a
+/// TIMESTAMP), or the temporal one stated VARBINARY, which the encoding would inject into the
+/// opaque sort as it would an integer. A NULL literal meets anything. The frontend never lets two
+/// temporal types meet but through a conversion it names; a VARBINARY node is where it loses track.
+fn clash(a: ValueType, b: ValueType) -> Option<(Type, Type)> {
+    let (ValueType::Of { ty: x, hidden: hx }, ValueType::Of { ty: y, hidden: hy }) = (a, b) else {
+        return None;
+    };
+    let counted = |t: Type| matches!(t, Type::Integer | Type::Real) || temporal(t);
+    let hidden = (hx && temporal(x)) || (hy && temporal(y));
+    (x != y && (temporal(x) || temporal(y)) && ((counted(x) && counted(y)) || hidden)).then_some((x, y))
+}
+
+fn meet(op: &str, a: ValueType, b: ValueType) -> Result<(), String> {
+    match clash(a, b) {
+        Some((x, y)) => Err(format!("`{op}` between a {} and a {}, which the plan does not convert", x.name(), y.name())),
+        None => Ok(()),
+    }
+}
+
+/// The value of a `CASE`, `COALESCE` or `NULLIF` the IR types `ty`, over its branches' values, as
+/// [`Encoder::result_sort`] reads it: `ty`'s own, unless `ty` is VARBINARY, when it is the
+/// branches' type -- REAL if one is real and the rest are integers. Branches of two types of which
+/// one is temporal are refused: `COALESCE(d, ts)` would take a day and a microsecond for one unit.
+fn branches_value(op: &str, ty: Type, branches: &[ValueType]) -> Result<ValueType, String> {
+    if ty != Type::Varbinary {
+        for b in branches {
+            meet(op, ValueType::of(ty), *b)?;
+        }
+        return Ok(ValueType::of(ty));
+    }
+    let mut found: Option<Type> = None;
+    for b in branches {
+        let ValueType::Of { ty: t, .. } = *b else { continue };
+        found = Some(match found {
+            None => t,
+            Some(f) if f == t => f,
+            Some(Type::Integer | Type::Real) if matches!(t, Type::Integer | Type::Real) => Type::Real,
+            Some(f) if temporal(f) || temporal(t) => {
+                return Err(format!("`{op}` over a {} and a {}, which the plan types VARBINARY", f.name(), t.name()))
+            }
+            Some(_) => Type::Varbinary,
+        });
+    }
+    Ok(match found {
+        None => ValueType::Null,
+        Some(Type::Varbinary) => ValueType::of(Type::Varbinary),
+        Some(t) => ValueType::Of { ty: t, hidden: true },
+    })
+}
+
+/// The values of the two queries' output columns ([`ValueType`]), or a refusal where two values
+/// meet that the encoding would read in two units as one ([`clash`]), or a temporal value the plan
+/// types VARBINARY reaches an operation that reads it by that type: arithmetic, a cast, a function.
+/// `COALESCE(ts) > COALESCE(DATE '1970-01-02')` is such a meeting; Postgres converts the date to a
+/// timestamp, and the plan, which types both sides VARBINARY, has no conversion between them.
+fn value_types(input: &Input) -> R<[Vec<ValueType>; 2]> {
+    let [a, b] = &input.queries;
+    let va = rel_values(a, &[], &input.schemas).map_err(unsupported)?;
+    let vb = rel_values(b, &[], &input.schemas).map_err(unsupported)?;
+    Ok([va, vb])
+}
+
+/// The values of `r`'s output columns, `outer` being the enclosing rows' (a subquery's
+/// expressions read them first, as [`Row::base`] counts).
+fn rel_values(r: &Relation, outer: &[ValueType], schemas: &[Schema]) -> Result<Vec<ValueType>, String> {
+    let row = |cols: &[ValueType]| -> Vec<ValueType> { outer.iter().chain(cols).copied().collect() };
+    Ok(match r {
+        Relation::Scan(i) => schemas.get(*i).map(|s| s.types.iter().map(|t| ValueType::of(*t)).collect()).unwrap_or_default(),
+        Relation::Distinct(source) | Relation::Sort { source, .. } => rel_values(source, outer, schemas)?,
+        Relation::Filter { source, condition } => {
+            let cols = rel_values(source, outer, schemas)?;
+            expr_value(condition, &row(&cols), schemas)?;
+            cols
+        }
+        Relation::Project { source, target } => {
+            let env = row(&rel_values(source, outer, schemas)?);
+            target.iter().map(|e| expr_value(e, &env, schemas)).collect::<Result<_, _>>()?
+        }
+        Relation::Join { left, right, condition, .. } => {
+            let mut cols = rel_values(left, outer, schemas)?;
+            cols.extend(rel_values(right, outer, schemas)?);
+            expr_value(condition, &row(&cols), schemas)?;
+            cols
+        }
+        Relation::Group { source, keys, function } => {
+            let env = row(&rel_values(source, outer, schemas)?);
+            let mut cols: Vec<ValueType> = keys.iter().map(|k| expr_value(k, &env, schemas)).collect::<Result<_, _>>()?;
+            for f in function {
+                let args: Vec<ValueType> = f.operand.iter().map(|e| expr_value(e, &env, schemas)).collect::<Result<_, _>>()?;
+                // MIN, MAX and SUM fold their argument into a slot of the call's type, COUNT reads no
+                // value, and the rest read theirs through an uninterpreted function of its type
+                for a in &args {
+                    match f.operator.as_str() {
+                        "MIN" | "MAX" | "SUM" | "SINGLE_VALUE" | "ANY_VALUE" => meet(&f.operator, ValueType::of(f.ty), *a)?,
+                        "COUNT" => {}
+                        op => hidden_temporal(op, *a)?,
+                    }
+                }
+                cols.push(ValueType::of(f.ty));
+            }
+            cols
+        }
+        Relation::Values { schema, content } => {
+            let env = row(&[]);
+            let rows: Vec<Vec<ValueType>> = content
+                .iter()
+                .map(|cells| cells.iter().map(|e| expr_value(e, &env, schemas)).collect::<Result<_, _>>())
+                .collect::<Result<_, _>>()?;
+            let mut cols = Vec::with_capacity(schema.len());
+            for (c, ty) in schema.iter().enumerate() {
+                let cells: Vec<ValueType> = rows.iter().filter_map(|r| r.get(c).copied()).collect();
+                // a column of no row is of its type, as the encoding's empty table is
+                cols.push(if cells.is_empty() { ValueType::of(*ty) } else { branches_value("VALUES", *ty, &cells)? });
+            }
+            cols
+        }
+        Relation::Union(sides)
+        | Relation::Except(sides)
+        | Relation::Intersect(sides)
+        | Relation::IntersectAll(sides)
+        | Relation::ExceptAll(sides) => {
+            let (l, r) = (rel_values(&sides[0], outer, schemas)?, rel_values(&sides[1], outer, schemas)?);
+            let mut cols = Vec::with_capacity(l.len());
+            for (x, y) in l.iter().zip(&r) {
+                cols.push(match (*x, *y) {
+                    (ValueType::Null, v) | (v, ValueType::Null) => v,
+                    (ValueType::Of { ty: a, hidden: ha }, ValueType::Of { ty: b, hidden: hb }) => {
+                        // a set operation's branches meet column by column, whatever the IR says
+                        if a != b && (temporal(a) || temporal(b)) {
+                            return Err(format!("a set operation over a {} and a {} in one column", a.name(), b.name()));
+                        }
+                        ValueType::Of { ty: if a == b { a } else { Type::Varbinary }, hidden: ha || hb }
+                    }
+                });
+            }
+            cols
+        }
+    })
+}
+
+/// A refusal for a temporal value the plan types VARBINARY, where `op` reads its operand by the
+/// type the plan states.
+fn hidden_temporal(op: &str, v: ValueType) -> Result<(), String> {
+    match v {
+        ValueType::Of { ty, hidden: true } if temporal(ty) => {
+            Err(format!("`{op}` over a {}, which the plan types VARBINARY", ty.name()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The value of `e` over a row whose columns' values are `row` ([`rel_values`]).
+fn expr_value(e: &Expr, row: &[ValueType], schemas: &[Schema]) -> Result<ValueType, String> {
+    match e {
+        Expr::Column { index, ty } => match row.get(*index as usize) {
+            Some(ValueType::Null) => Ok(ValueType::Null),
+            Some(v) if *ty == Type::Varbinary => v.stated("a column", *ty),
+            _ => Ok(ValueType::of(*ty)),
+        },
+        Expr::Literal { value, ty } => Ok(if value == "NULL" { ValueType::Null } else { ValueType::of(*ty) }),
+        Expr::Cast { ty, operand } => {
+            let v = expr_value(operand, row, schemas)?;
+            hidden_temporal("CAST", v)?;
+            Ok(if v == ValueType::Null { ValueType::Null } else { ValueType::of(*ty) })
+        }
+        Expr::Subquery { operator, ty, operand, query } => {
+            let cols = rel_values(query, row, schemas)?;
+            match operator.as_str() {
+                "IN" => {
+                    for (o, c) in operand.iter().zip(&cols) {
+                        meet("IN", expr_value(o, row, schemas)?, *c)?;
+                    }
+                    Ok(ValueType::of(*ty))
+                }
+                "$SCALAR_QUERY" => cols.first().copied().unwrap_or(ValueType::Null).stated("a scalar subquery", *ty),
+                _ => Ok(ValueType::of(*ty)),
+            }
+        }
+        Expr::Call { operator, ty, operand } => {
+            let op = operator.as_str();
+            let vs: Vec<ValueType> = operand.iter().map(|e| expr_value(e, row, schemas)).collect::<Result<_, _>>()?;
+            match op {
+                // `[cond, then, ..., else]`: the branches are the thens and the else
+                "CASE" => {
+                    let branches: Vec<ValueType> = vs.iter().skip(1).step_by(2).copied().chain(vs.last().copied()).collect();
+                    branches_value(op, *ty, &branches)
+                }
+                "COALESCE" => branches_value(op, *ty, &vs),
+                "NULLIF" if vs.len() == 2 => {
+                    meet(op, vs[0], vs[1])?;
+                    branches_value(op, *ty, &vs)
+                }
+                "=" | "<>" | "<" | "<=" | ">" | ">=" | "IS DISTINCT FROM" | "IS NOT DISTINCT FROM" if vs.len() == 2 => {
+                    meet(op, vs[0], vs[1])?;
+                    Ok(ValueType::of(*ty))
+                }
+                "IS NULL" | "IS NOT NULL" | "AND" | "OR" | "NOT" | "IS TRUE" | "IS NOT TRUE" => Ok(ValueType::of(*ty)),
+                _ => {
+                    for v in &vs {
+                        hidden_temporal(op, *v)?;
+                    }
+                    let arithmetic = matches!(op, "+" | "-" | "*" | "/" | "%") || op.starts_with("q_arith_");
+                    if *ty == Type::Varbinary && arithmetic {
+                        branches_value(op, *ty, &vs)
+                    } else {
+                        Ok(ValueType::of(*ty))
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The day an ISO date `Y-M-D` names (a four-digit year, a month and a day of one or two digits),

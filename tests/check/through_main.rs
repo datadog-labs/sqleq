@@ -147,6 +147,9 @@ fn a_cvc5_bounded_pin_is_checked_at_the_bound_its_header_names() {
         let ran = r.main_env(&extra, "frontend,cvc5-bounded", &env);
         assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
         assert_eq!(bounds(), ["--bound=2"], "{extra:?}");
+        // and the run says it asks at that bound, not the command line's
+        assert!(ran.out.contains("asking sqleq-cvc5 (bags, at most 2 rows a table)"), "{}", ran.out);
+        assert!(ran.out.contains("a pin's cvc5-bound, else at most"), "{}", ran.out);
     }
     // Outside pinned mode --cvc5-bound decides.
     let argv: Vec<String> = ["--expect", "report-only", "--axes", "frontend,cvc5-bounded", "--cvc5-bound", "3"]

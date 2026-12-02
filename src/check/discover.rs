@@ -215,13 +215,46 @@ impl Cvc5Driver {
     }
 
     /// What the header line and the report call this configuration: `sqleq-cvc5 (bags)`, with the
-    /// options when there are any.
+    /// bound and the options when there are any.
     pub fn describe(&self) -> String {
+        self.describe_with(self.bound.map(|n| format!("at most {} a table", rows(n))))
+    }
+
+    /// [`Self::describe`] before a run under `--expect pinned`, which asks a pair at the bound its
+    /// `cvc5-bound:` line names, and at the driver's only where the pair names none.
+    pub fn describe_pinned(&self) -> String {
+        self.describe_with(self.bound.map(|n| format!("a pin's cvc5-bound, else at most {} a table", rows(n))))
+    }
+
+    /// [`Self::describe`] for a run that asked its cases at the bounds `bounds` counts. One bound
+    /// reads as `describe` does; several are each named with how many cases were asked at it,
+    /// `sqleq-cvc5 (bags, at most 1 row a table for 2 cases, 3 rows for 695)`.
+    pub fn describe_at(&self, bounds: &std::collections::BTreeMap<u32, usize>) -> String {
+        if bounds.len() <= 1 {
+            let bound = bounds.keys().next().copied().or(self.bound);
+            return Cvc5Driver { bound, ..self.clone() }.describe();
+        }
+        let each: Vec<String> = bounds
+            .iter()
+            .enumerate()
+            .map(|(i, (n, k))| match i {
+                0 => format!("at most {} a table for {k} case{}", rows(*n), if *k == 1 { "" } else { "s" }),
+                _ => format!("{} for {k}", rows(*n)),
+            })
+            .collect();
+        self.describe_with(Some(each.join(", ")))
+    }
+
+    fn describe_with(&self, bound: Option<String>) -> String {
         let mut what = vec![self.semantics.clone()];
-        what.extend(self.bound.map(|n| format!("at most {n} row{} a table", if n == 1 { "" } else { "s" })));
+        what.extend(bound);
         what.extend((!self.options.is_empty()).then(|| self.options.join(" ")));
         format!("sqleq-cvc5 ({})", what.join(", "))
     }
+}
+
+fn rows(n: u32) -> String {
+    format!("{n} row{}", if n == 1 { "" } else { "s" })
 }
 
 /// sqleq-cvc5: explicit override -> `--bin-dir` -> `$SQLEQ_CVC5_BIN` -> PATH -> this repo's own
@@ -406,4 +439,18 @@ pub fn stale_build(binary: &str) -> Option<String> {
         return Some(format!("{binary} is older than {}", rel.display()));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bounded_driver_names_every_bound_a_run_asked_at() {
+        let d = Cvc5Driver { bin: "x".into(), semantics: "bags".into(), options: Vec::new(), mem_bytes: None, bound: Some(3) };
+        assert_eq!(d.describe(), "sqleq-cvc5 (bags, at most 3 rows a table)");
+        assert_eq!(d.describe_pinned(), "sqleq-cvc5 (bags, a pin's cvc5-bound, else at most 3 rows a table)");
+        assert_eq!(d.describe_at(&[(1, 1)].into()), "sqleq-cvc5 (bags, at most 1 row a table)");
+        assert_eq!(d.describe_at(&[(1, 2), (3, 695)].into()), "sqleq-cvc5 (bags, at most 1 row a table for 2 cases, 3 rows for 695)");
+    }
 }
