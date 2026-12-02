@@ -239,7 +239,7 @@ fn run(name: String, job: serde_json::Value, dry: bool, cap: Duration, grace: Du
     // Before tier 0: under a dialect this build does not know, nothing is said, not even that two
     // identical plans are equal.
     let dialect = match ir::dialect(&ir) {
-        Ok(d) => Some(d.name()).filter(|_| d != sqleq::Dialect::Postgres),
+        Ok(d) => (d != sqleq::Dialect::Postgres).then(|| d.name()),
         Err(e) => {
             return (Row { refused: Some(e.to_string()), ms: t0.elapsed().as_millis(), ..blank("NOTRANS", None) }, false)
         }

@@ -337,7 +337,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     // Before tier 0: under a dialect this build does not know, nothing is said, not even that two
     // identical plans are equal.
     match ir::dialect(&ir) {
-        Ok(d) => row.dialect = Some(d.name()).filter(|_| d != sqleq::Dialect::Postgres),
+        Ok(d) => row.dialect = (d != sqleq::Dialect::Postgres).then(|| d.name()),
         Err(e) => {
             row.verdict = "NOTRANS";
             row.refused = Some(e.to_string());

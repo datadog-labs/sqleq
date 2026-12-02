@@ -115,7 +115,7 @@ pub fn attach(case: &mut Case, rec: &Value, sets: bool) {
         return;
     }
     // A proof or a model is about the pair as the case's dialect reads it, or it is not this case's.
-    if let Some(why) = Some(()).filter(|_| matches!(bucket, PROVED | PROVED_LITERAL | MODEL)).and_then(|_| super::other_dialect(rec, case.dialect)) {
+    if let Some(why) = super::other_dialect(rec, case.dialect).filter(|_| matches!(bucket, PROVED | PROVED_LITERAL | MODEL)) {
         case.c_bucket = Some(ERROR.into());
         case.c_note = why;
         return;
