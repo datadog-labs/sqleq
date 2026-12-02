@@ -29,6 +29,8 @@ SQLSolver 1.5 h, SQLution 1 h, each cvc5 axis 1 h, the rest minutes).
 `setup.sh` repeats the steps that built the original run's tools on macOS arm64. It has not yet
 run on a clean machine, and its Linux downloads are untested. Tools you already have go in
 `config.local.sh` (below): setup builds nothing that is there, and leaves their checkouts as they are.
+Each download is checked against its SHA-256, each clone is at a full commit, and each Python tool's
+packages come from its `*-requirements.txt`, with hashes: the versions the original run's venvs held.
 
 ## The solvers
 
