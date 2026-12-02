@@ -321,6 +321,32 @@ joins it row by row against `IrDriver`'s results and a file of fuzz verdicts (on
 `normalize_check.rs` evaluates each side before and after normalization, and both sides of every
 proved pair, on small random databases that respect the schemas' column types and constraints,
 using the module's concrete evaluator.
+`bounded_check.rs` runs the bounded refuter (below) over a job file and prints one line per pair.
+It replays every exact instance on the same evaluator, and fails when a replay does not give the
+multiplicities the model does.
+
+### The bounded refuter (a prototype)
+
+`solver::bounded` searches where the ladder proves: for a database on which the two translated
+terms differ. It is the idea of SQLution (Ding et al., "Bound to be Complete: Efficient Verification
+for SQL Equivalence via U-Expressions") over this module's terms. Each table gets `b` symbolic rows
+and stays a function from rows to multiplicities, so the bound is on a table's distinct rows and
+not on how often each occurs. Every `Σ` then ranges over a finite set of tuples read off its body
+(a table's rows, the values its equalities pin), and what is left is a quantifier-free question for
+Z3: an output row the two sides give different multiplicities.
+
+No axis calls it, and it decides nothing. What it returns is one of three things:
+
+- an **instance** of the terms: integers, NULLs, text and the temporal types are interpreted, and
+  a value of any other type is a placeholder that only equality reads, so the module's evaluator
+  can replay it. It is a counterexample of the *terms*. Whether Postgres agrees is for something
+  that runs the pair, as with a `sqleq-cvc5` model;
+- a **candidate**: the pair reads a function the IR leaves uninterpreted (a cast, a division, an
+  operator on non-integers), and the model chose what it returns;
+- **no instance** with at most `b` distinct rows per table, each at most
+  `Config::max_multiplicity` times (64 by default), and integers of 64 bits. That is not a proof.
+
+Foreign keys are not in the IR, so an instance may break one.
 
 ### Building
 

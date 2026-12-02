@@ -24,7 +24,9 @@
 //! one row, over which a `LIMIT` keeps everything, and `opaque` replaces the same slice (or opaque
 //! aggregate) of equal sources on the two sides by one shared table before translation.
 //! `eval` evaluates a term on a small concrete database, which is how the tests check that a
-//! rewrite preserves meaning. SQLSolver's LIA* rung is not rewritten. What it adds is mostly
+//! rewrite preserves meaning. `bounded` stands apart from the ladder, and nothing in it calls it: a
+//! prototype of a bounded search for a database on which the two terms differ.
+//! SQLSolver's LIA* rung is not rewritten. What it adds is mostly
 //! reasoning across summands (a disjoint `OR` against a `UNION ALL`), and its integer reading of
 //! dates and timestamps does not hold in Postgres: `'infinity'::date + 1` is `infinity`. The IR
 //! names every temporal operation and conversion (`q_arith_add_date_integer`,
@@ -33,6 +35,7 @@
 
 pub mod alpha;
 pub mod bagsolver;
+pub mod bounded;
 pub mod card;
 pub mod eval;
 pub mod ic;

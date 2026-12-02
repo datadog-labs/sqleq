@@ -227,6 +227,11 @@ path = "tests/solver/bag_rung.rs"
 required-features = ["solver"]
 
 [[test]]
+name = "solver_bounded"
+path = "tests/solver/bounded.rs"
+required-features = ["solver"]
+
+[[test]]
 name = "solver_correlated"
 path = "tests/solver/correlated.rs"
 required-features = ["solver"]
@@ -292,6 +297,11 @@ path = "tests/cvc5/encoding.rs"
 required-features = ["cvc5"]
 
 # sqleq-solver's diagnostic and gate programs.
+[[example]]
+name = "bounded_check"
+path = "examples/solver/bounded_check.rs"
+required-features = ["solver"]
+
 [[example]]
 name = "normalize_check"
 path = "examples/solver/normalize_check.rs"
