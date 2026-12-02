@@ -7,7 +7,7 @@
 """Replay counterexamples on PostgreSQL 17, under the schema the converter wrote (CHECKs and FKs included).
 
     python3 -I replay_cex.py SET KIND SOURCE OUT.jsonl
-      SET    calcite | literature | leetcode
+      SET    calcite | literature | leetcode | spider | sparksql | sparksql_eq
       KIND   verieql  SOURCE is a VeriEQL .out (its NEQ lines carry the counterexample as SQL)
              c | b    SOURCE is a sqleq-check --jsonl run; c replays the cvc5 axis's exact models,
                       b cvc5-bounded's
@@ -20,7 +20,8 @@ Each output line: {"case", "outcome", "detail"}, outcome one of
   query-fails     a query fails on Postgres (MySQL only syntax, say)
   not-replayable  a value Postgres has not got
 The pair's schema, constraints and queries come from target/verieql/SET/SET.out, line for line with
-manifest.jsonl, so every source is keyed by the same case path.
+manifest.jsonl, so every source is keyed by the same case path. For SQLution's sets they come from
+the case file itself: their SET.out tells VeriEQL and Polygon more than the case file states.
 """
 import atexit, importlib.util, json, os, re, shutil, subprocess, sys, tempfile
 
@@ -32,7 +33,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("conv", os.path.join(HERE, "make_cases.py"))
 conv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(conv)
-conv.choose(SET)   # the set's own schema rules, as make_cases.py wrote the cases
+NEW = SET not in conv.DIGESTS   # one of SQLution's sets, from make_cases_sqlution.py
+conv.choose("calcite" if NEW else SET)   # the set's own schema rules, as make_cases.py wrote the cases
+if NEW:
+    spec = importlib.util.spec_from_file_location("sqlution_cases", os.path.join(HERE, "make_cases_sqlution.py"))
+    new = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(new)
 
 manifest = [json.loads(l) for l in open(f"{ROOT}/{SET}/manifest.jsonl")]
 pairs = [json.loads(l) for l in open(f"{ROOT}/{SET}/{SET}.out")]
@@ -92,15 +98,21 @@ def drop_unread_parents(schema, queries):
     """A FOREIGN KEY whose parent table neither query reads constrains nothing the queries see: any
     child row can be given a parent. The replay leaves its REFERENCES out (the child's NOT NULL stays)."""
     text = " ".join(queries).upper()
-    for ct in schema.fks:
-        schema.fks[ct] = [(cc, pt, pc) for cc, pt, pc in schema.fks[ct]
-                          if re.search(r"\b" + re.escape(pt.upper()) + r"\b", text)]
+    for ct in schema.fks:   # each reference has its parent table second, in either converter's Schema
+        schema.fks[ct] = [fk for fk in schema.fks[ct]
+                          if re.search(r"\b" + re.escape(fk[1].upper()) + r"\b", text)]
+
+
+# psql prints a NULL as nothing, as it prints '', and joins fields with |, which a text may hold: a row
+# (NULL, '') would read as ('', NULL). A NULL is printed as a mark and fields are joined by the unit
+# separator, neither of which a counterexample's text holds.
+NULL_MARK, FIELD_SEP = "\x01NULL\x01", "\x1f"
 
 
 def psql(script):
-    r = subprocess.run([f"{PG}/psql", "-h", sock, "-U", "postgres", "-X", "-q", "-At", "-v",
-                        "ON_ERROR_STOP=1", "-d", "postgres"], input=script, text=True, capture_output=True,
-                       timeout=60)
+    r = subprocess.run([f"{PG}/psql", "-h", sock, "-U", "postgres", "-X", "-q", "-At", "-F", FIELD_SEP,
+                        "-P", f"null={NULL_MARK}", "-v", "ON_ERROR_STOP=1", "-d", "postgres"],
+                       input=script, text=True, capture_output=True, timeout=60)
     return r.returncode, r.stdout, r.stderr
 
 
@@ -136,10 +148,14 @@ with open(OUT, "w") as out:
             out.write(json.dumps({"case": case, "outcome": "not-replayable", "detail": "no such case"}) + "\n")
             continue
         try:
-            schema = conv.Schema(d.get("schema") or {})
-            for c in sorted(d.get("constraint") or [], key=lambda c: not (isinstance(c, dict) and "primary" in c)):
-                schema.add(c)
-            drop_unread_parents(schema, d["pair"])
+            if NEW:
+                schema, pair = new.read_case(f"{ROOT}/{SET}/cases/{case}")
+                drop_unread_parents(schema, pair)
+            else:
+                schema, pair = conv.Schema(d.get("schema") or {}), d["pair"]
+                for c in sorted(d.get("constraint") or [], key=lambda c: not (isinstance(c, dict) and "primary" in c)):
+                    schema.add(c)
+                drop_unread_parents(schema, pair)
             ddl = schema.ddl()
             # a FOREIGN KEY is checked once every row is in (SET CONSTRAINTS ALL IMMEDIATE below): rows
             # may come in any order, and a table may refer to itself in a cycle
@@ -162,7 +178,7 @@ with open(OUT, "w") as out:
             out.write(json.dumps({"case": case, "outcome": "not-replayable", "detail": str(e)}) + "\n")
             continue
         inserts.append("SET CONSTRAINTS ALL IMMEDIATE;")
-        a, b = (conv.statement(q) for q in d["pair"])
+        a, b = (conv.statement(q) for q in pair)
         try:
             rc, _, err = psql("BEGIN;\n" + ddl + "\n" + "\n".join(inserts) + "\nROLLBACK;\n")
             if rc != 0:

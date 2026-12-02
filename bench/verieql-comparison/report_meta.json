@@ -1,7 +1,7 @@
 {
  "date": "(filled in by gen_report.py)",
  "machine": "(filled in by gen_report.py)",
- "lede": "Each solver ran alone on VeriEQL's three benchmark sets: Calcite ({calcite}), literature ({literature}) and LeetCode ({leetcode}). Every solver had the same {t} s per pair and the same pairs. The two <em>_original</em> tools are SQLSolver and QED with their own SQL front ends. The four <em>sqleq_</em> solvers read the pairs through sqleq's frontend. VeriEQL ran as its authors run it, raising the bound 1, 2, 3, … until the time runs out, and sqleq_cvc5_bounded does the same. Four newer tools that only refute, Polygon, SQLution, SQLWitness and ParSEval, ran through runners of ours with their authors' settings and the same time.",
+ "lede": "Each solver ran alone on {sets}. Every solver had the same {t} s per pair and the same pairs. The two <em>_original</em> tools are SQLSolver and QED with their own SQL front ends. The four <em>sqleq_</em> solvers read the pairs through sqleq's frontend. VeriEQL ran as its authors run it, raising the bound 1, 2, 3, … until the time runs out, and sqleq_cvc5_bounded does the same. Four newer tools that only refute, Polygon, SQLution, SQLWitness and ParSEval, ran through runners of ours with their authors' settings and the same time.",
  "truth": "<dt>Known different</dt><dd>A sqleq-fuzz counterexample. Or a counterexample from VeriEQL (this run or its published 600 s run) or from cvc5 or one of the four newer tools, replayed on PostgreSQL 17 under the pair's schema with its keys, NOT NULL, CHECK and FOREIGN KEY constraints, where the two queries return different results.</dd><dt>Known equivalent</dt><dd>Some solver proves it, and it is not known to differ. No other proof of equivalence exists for these pairs, so a wrong proof that nothing refutes still counts.</dd><dt>Wrong proof</dt><dd>A proof of a pair known to differ.</dd><dt>Refuted</dt><dd>A counterexample that Postgres confirms. One Postgres cannot run (a MySQL-only query) counts when another source shows the pair differs.</dd><dt>Refuted, unconfirmed</dt><dd>A counterexample that breaks one of the pair's constraints, or on which the two queries return the same result: a wrong answer, even for a pair that differs. Or one Postgres cannot run, of a pair no other source shows to differ.</dd><dt>No cex ≤ k</dt><dd>No counterexample with at most k rows in each table. VeriEQL timed out after checking bound k, or sqleq_cvc5_bounded ruled out every database up to k rows. It is no proof.</dd><dt>Timeout</dt><dd>No answer within {t} s. A claim that took longer counts here too, since SQLSolver's limit is soft.</dd>",
  "solvers": {
   "sqlsolver_original": {
@@ -57,6 +57,11 @@
    "build": "cvc5 c445480c; a sqleq without the CHECK/FK commit (#306's head)"
   }
  },
+ "sets": {
+  "spider": "Spider's dev set, as SQLution ships it: for each question, Spider's gold query and DAIL-SQL's prediction (GPT-4, self-consistency), on one of 20 databases with their keys and foreign keys. No label: a prediction may or may not be equivalent.",
+  "sparksql": "The Spark SQL set of SQLution's paper: each of SQLSolver's 127 Spark SQL pairs gives its first query, and SQLution's authors wrote a mutant of it meant to differ (a dropped disjunct, a filter moved across an outer join, …). All on one schema of six tables.",
+  "sparksql_eq": "SQLSolver's 127 Spark SQL pairs as SQLSolver has them: two queries from a test of one of Spark SQL's optimizer rules, which rewrites one into the other. The schema is the Spark SQL mutants' one."
+ },
  "caveats": [
   "LeetCode is a random sample, drawn with seed {seed} by <code>make_sample.py</code>, the same pairs for every solver. A full run takes VeriEQL about 2.5 hours at 10 s and 16 pairs at once, since most pairs use the whole time.",
   "Every limit is {t} s, but enforced differently. sqleq-check kills its provers at the deadline. cvc5 stops itself at {t} s, and is killed at 1.25 × {t} s. QED's runner kills it at {t} s, and VeriEQL stops its own checks at {t} s. SQLSolver's limit is soft: its wrapper kills a pair only at {t} + 20 s. Any answer after {t} s counts as a timeout, for every solver.",
@@ -72,6 +77,45 @@
   "Polygon, SQLution, SQLWitness and ParSEval only refute. Polygon and SQLution answer “no counterexample up to k rows”; SQLWitness and ParSEval stop when their own search does, and count as unsolved. None of their counterexamples is checked by the tool here (Polygon's and SQLution's never were, and the authors' MySQL check is not run): each is replayed on Postgres like the others, and one on which the queries agree is a wrong refutation.",
   "SQLWitness and ParSEval compare two results under ORDER BY as lists, so rows that tie on the sort key, in another order, count as a difference. As bags the results are equal, so the replay counts those refutations as wrong.",
   "SQLWitness and ParSEval run the queries on PostgreSQL 17, and VeriEQL's queries are MySQL: a pair Postgres rejects is unsupported for them. SQLution reads the case files but not their CHECK constraints, which its schema reader cannot parse. Polygon reads VeriEQL's own constraints, without <code>imply</code>, <code>inc</code> and <code>consec</code> (LeetCode only), which its encoder has not got.",
-  "VeriEQL's benchmarks are CC BY-NC-SA 4.0. This page names pairs by case file only and quotes none of them."
+  "VeriEQL's benchmarks are CC BY-NC-SA 4.0. This page names pairs by case file only and quotes none of them.",
+  {
+   "sets": [
+    "spider"
+   ],
+   "text": "Spider: {spider_left_out} of SQLution's 1,034 pairs are left out, those whose two queries are the same text (up to surrounding spaces and a final semicolon): every solver proves them. Many of the rest are still equivalent on their face, a prediction that spells the gold query differently. SQLution's text of Spider is not Spider's own: its authors changed quotes and some queries for their parser."
+  },
+  {
+   "sets": [
+    "spider",
+    "sparksql",
+    "sparksql_eq"
+   ],
+   "text": "SQLution's sets are read as SQLution has them, in SQLite's dialect (Spider) or Spark's and MySQL's (Spark SQL): what Postgres cannot read is unsupported for sqleq, SQLWitness and ParSEval. Every solver gets the same text; SQLution's paper gave VeriEQL a Spark SQL file rewritten for it. VeriEQL and Polygon read a foreign key as false on NULL and know no key but a primary one, so they never try a NULL in a foreign key or UNIQUE column, which the case files allow."
+  },
+  {
+   "sets": [
+    "sparksql",
+    "sparksql_eq"
+   ],
+   "text": "A Spark SQL label is its source's claim: SQLution's authors wrote each mutant to differ from its query, and each of SQLSolver's pairs comes from a test of a Spark optimizer rule. Each set's tab checks the label against the answers; it decides nothing."
+  },
+  {
+   "sets": [
+    "spider",
+    "sparksql",
+    "sparksql_eq"
+   ],
+   "text": "Spider's queries and schemas are CC BY-SA 4.0 and DAIL-SQL's predictions Apache-2.0; the Spark SQL pairs are Apache-2.0 (SQLSolver's, from Apache Spark's tests, and SQLution's mutants). They are read from SQLution's checkout, never committed. This page names their pairs by case file only and quotes none of them."
+  },
+  {
+   "sets": [
+    "spider",
+    "sparksql",
+    "sparksql_eq"
+   ],
+   "text": "Polygon runs at bound 2 with k = 16 on SQLution's sets, as SQLution's own Polygon runner for Spark SQL sets it."
+  },
+  "A counterexample is one run of each query on Postgres. Where a query leaves its rows open, a <code>LIMIT</code> with no <code>ORDER BY</code> that fixes them, or a window over ties, two runs may pick different rows, so a difference is not always one the queries must have. In the Spark SQL rules set, the two pairs known to differ are of this kind (<code>all/00050.sql</code>, a <code>LIMIT</code> over a window with ties, which can return rows the other query never does; <code>all/00061.sql</code>, a <code>LIMIT 10</code> with no <code>ORDER BY</code> pushed into a join, whose possible results are the same as the other query's).",
+  "The replay prints a NULL as a mark, apart from an empty text: a counterexample whose queries return <code>(NULL, '')</code> and <code>('', NULL)</code> differs."
  ]
 }

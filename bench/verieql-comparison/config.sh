@@ -20,7 +20,7 @@ TOOLS=${TOOLS:-$WORK/tools}
 # the experiment
 T=${T:-10}                       # seconds per pair, every solver
 J=${J:-16}                       # pairs at once
-SETS=${SETS:-literature calcite leetcode}
+SETS=${SETS:-literature calcite leetcode}   # VeriEQL's; SQLution's: spider sparksql sparksql_eq
 SAMPLE=${SAMPLE:-}               # e.g. 2000: compare LeetCode on a random sample of that many pairs
 SEED=${SEED:-20261124}
 CVC5_BOUND=${CVC5_BOUND:-40}     # cvc5-bounded's cap; it steps 0, 1, 2, ... until the time is up

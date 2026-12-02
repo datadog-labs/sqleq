@@ -41,21 +41,48 @@ def _sqleq_commit():
     return r.stdout.strip() or "(unknown)"
 
 
-_fill = {s: _size(s) for s in ("calcite", "literature", "leetcode")}
-_fill.update(seed=os.environ.get("SEED", ""), t=os.environ.get("T", "10"), sqleq=_sqleq_commit())
+# the sets, in tab order: VeriEQL's, then SQLution's (make_cases_sqlution.py)
+ALL_SETS = [("leetcode", "LeetCode"), ("calcite", "Calcite"), ("literature", "Literature"),
+            ("spider", "Spider"), ("sparksql", "Spark SQL mutants"), ("sparksql_eq", "Spark SQL rules")]
+SQLUTION_SETS = ("spider", "sparksql", "sparksql_eq")
+
+
+def _and(xs):
+    return xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " and " + xs[-1]
+
+
+def _sets_text():
+    """The lede's list of sets with their sizes: "VeriEQL's three benchmark sets: Calcite (397 pairs), …"."""
+    words = "zero one two three".split()
+    name = dict(ALL_SETS, literature="literature")
+    out = []
+    for keys, many, one in ((("calcite", "literature", "leetcode"), "VeriEQL's {} benchmark sets: ", "VeriEQL's benchmark set "),
+                            (SQLUTION_SETS, "{} of SQLution's: ", "SQLution's ")):
+        present = [f"{name[k]} ({_size(k)})" for k in keys if k in S["sets"]]
+        if present:
+            out.append((many.format(words[len(present)]) if len(present) > 1 else one) + _and(present))
+    return " and on ".join(out)
+
+
+_fill = {s: _size(s) for s, _ in ALL_SETS}
+_fill.update(seed=os.environ.get("SEED", ""), t=os.environ.get("T", "10"), sqleq=_sqleq_commit(), sets=_sets_text())
+_left = S["sets"].get("spider", {}).get("left_out", {}).get("same_text")
+_fill.update(spider_left_out=f"{_left['n']:,}" if _left else "none")
 _sampled = any(ss.get("pairs_in_set", ss["pairs"]) != ss["pairs"] for ss in S["sets"].values())
 META["lede"] = META["lede"].format(**_fill)
 META["truth"] = META["truth"].format(**_fill)
 for _s in META["solvers"].values():
     _s["build"] = _s["build"].format(**_fill)
-META["caveats"] = [c.format(**_fill) for c in META["caveats"] if _sampled or "{seed}" not in c]
+# a caveat is a string, or {"sets": [...], "text": ...}: shown when the run has one of those sets
+META["caveats"] = [(c if isinstance(c, str) else c["text"]).format(**_fill) for c in META["caveats"]
+                   if (_sampled or "{seed}" not in str(c)) and (isinstance(c, str) or any(x in S["sets"] for x in c["sets"]))]
 OUT = os.environ["REPORT"]
 os.makedirs(OUT, exist_ok=True)
 os.makedirs(OUT, exist_ok=True)
 T = S["timeout_s"]
 
-SETS = [(k, l) for k, l in [("leetcode", "LeetCode"), ("calcite", "Calcite"), ("literature", "Literature")]
-        if k in S["sets"]]   # the sets this run has ($SETS)
+SETS = [(k, l) for k, l in ALL_SETS if k in S["sets"]]   # the sets the summary has
+ON = "VeriEQL and SQLution" if any(k in S["sets"] for k in SQLUTION_SETS) else "VeriEQL"
 SOLVERS = [
     # key, label, family slot (1-based hue), dashed (the original tool)
     ("sqlsolver_original", "sqlsolver_original", 1, True),
@@ -356,6 +383,42 @@ def why_html(ss):
     timed out, past such a database's size.</p>'''
 
 
+def about_html(set_, ss):
+    """What one of SQLution's sets is, what was left out of it, and its source's label against the answers."""
+    about = META.get("sets", {}).get(set_)
+    if not about and not ss.get("labels") and not ss.get("left_out"):
+        return ""
+    bits = [about] if about else []
+    for v in ss.get("left_out", {}).values():
+        bits.append(f'{n(v["n"])} more pairs of the set are left out: {esc(v["why"])}.')
+    for why, c in ss.get("sqlution_excluded", {}).items():
+        bits.append(f'SQLution\'s paper leaves out {n(c)} of these pairs ({esc(why.split(" (")[0])}); they are kept here.')
+    out = f'<p class="note">{" ".join(bits)}</p>'
+    L = ss.get("labels")
+    if not L:
+        return out
+    word = {"NEQ": "not equivalent", "EQ": "equivalent"}
+    are = lambda x: f'{n(x)} {"is" if x == 1 else "are"}'
+    truth = " ".join(f'Of the {n(L["counts"][l])} pairs labelled {word.get(l, l)}, Postgres shows {n(t["differ"])} to differ, '
+                     f'{are(t["unsat"])} known equivalent and {are(t["open"])} open.' for l, t in L["truth"].items())
+    label = dict((k, lbl) for k, lbl, *_ in SOLVERS)
+    rows, cases = [], []
+    for s, v in L["against"].items():
+        rows.append(f'<tr><th scope="row">{esc(label.get(s, s))}</th>'
+                    + "".join(f'<td class="num">{n(len(v[x])) if v[x] else "–"}</td>' for x in ("proved_neq", "refuted_eq")) + '</tr>')
+        for x, what in (("proved_neq", "proves"), ("refuted_eq", "refutes")):
+            if v[x]:
+                more = f" and {len(v[x]) - 12} more" if len(v[x]) > 12 else ""
+                cases.append(f'<li><strong>{esc(label.get(s, s))}</strong> {what} ({len(v[x])}): '
+                             + ", ".join(f"<code>{esc(c)}</code>" for c in v[x][:12]) + f'{more}</li>')
+    table = (f'<table class="grid pairwise"><thead><tr><th scope="col">Solver</th><th scope="col" class="num">Proves a pair '
+             f'labelled not equivalent</th><th scope="col" class="num">Refutes, confirmed, a pair labelled equivalent</th></tr>'
+             f'</thead><tbody>{"".join(rows)}</tbody></table><ul class="cases">{"".join(cases)}</ul>'
+             if rows else '<p class="note">No solver answers against the label.</p>')
+    return (out + f'<h3>The source\'s label</h3><p class="note">{truth} The label is the source\'s claim, not the truth '
+            f'here, and decides nothing on this page.</p>{table}')
+
+
 def set_panel(set_, label):
     ss = S["sets"][set_]
     bp = ss["bounded_pairwise"]
@@ -384,7 +447,7 @@ def set_panel(set_, label):
     return f'''
 <section class="set" id="set-{set_}" data-set="{set_}">
   <h2>{label} <span class="count">{pairs_label(ss)}</span></h2>
-  <p class="status">Status known for {n(ss["unsat"] + ss["sat"])} pairs:
+  {about_html(set_, ss)}<p class="status">Status known for {n(ss["unsat"] + ss["sat"])} pairs:
     <strong>{n(ss["unsat"])}</strong> equivalent (proved by some solver, never refuted) and
     <strong>{n(ss["sat"])}</strong> different (a counterexample that Postgres confirms).
     {f'VeriEQL alone refutes {n(ss["vonly"])} more, with queries Postgres cannot run.' if ss["vonly"] else ""}</p>
@@ -431,7 +494,7 @@ tabs = "".join(f'<button type="button" role="tab" id="tab-{s}" aria-controls="se
                for s, l in SETS)
 
 page = f'''<meta charset="utf-8">
-<title>{N_WORD.capitalize()} Solvers on VeriEQL</title>
+<title>{N_WORD.capitalize()} Solvers on {ON}</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap">
@@ -553,7 +616,7 @@ dl.truth dt {{ font-weight: 600; }} dl.truth dd {{ margin: 0; color: var(--fg2);
 <div class="wrap">
 <header style="display:grid;gap:10px">
   <div class="eyebrow">{esc(META["date"])} · {T:g} s a pair · {esc(META["machine"])}</div>
-  <h1>{N_WORD.capitalize()} Solvers on VeriEQL</h1>
+  <h1>{N_WORD.capitalize()} Solvers on {ON}</h1>
   <p class="lede">{META["lede"]}</p>
 </header>
 

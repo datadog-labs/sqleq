@@ -4,12 +4,15 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2026-Present Datadog, Inc.
 
-# run.sh: the whole comparison on VeriEQL's three sets, after setup.sh. Every step resumes, so
-# run it again after an interruption.
+# run.sh: the whole comparison, after setup.sh: VeriEQL's three sets, or SQLution's three when named.
+# Every step resumes, so run it again after an interruption.
 #
 #   sh run.sh                          # 10 s a pair, 16 at once, all pairs (~14 h on 18 cores)
 #   SAMPLE=2000 sh run.sh              # LeetCode on a random sample of 2,000 pairs (~1 h in all)
 #   SETS=literature T=5 J=8 sh run.sh  # a quick look
+#   SETS="spider sparksql sparksql_eq" sh run.sh   # SQLution's sets (~1 h), into the same WORK
+#
+# The page covers every set $WORK has results for, not only this run's $SETS.
 #
 # A work directory ($WORK) holds one LeetCode run, the full set or one sample: run.sh stops rather
 # than mix them. For another sample, or the full set after a sample, use another WORK.
@@ -21,9 +24,12 @@ stamp() { echo "$(date '+%H:%M:%S') $*"; }
 NEW_TOOLS="polygon sqlution sqlwitness parseval"   # each with its run_TOOL.sh
 mkdir -p "$RUNS" "$DATA"
 
-# 1. VeriEQL's published pairs and answers, as sqleq case files (downloaded, never committed)
+# 1. the pairs as sqleq case files: VeriEQL's published ones (downloaded), SQLution's (from its
+#    checkout); never committed
+verieql_set() { case $1 in literature|calcite|leetcode) return 0 ;; *) return 1 ;; esac; }
 for set in $SETS; do
-  [ -s "$CASES_ROOT/$set/manifest.jsonl" ] || python3 -I "$BENCH/make_cases.py" "$set"
+  if verieql_set "$set"; then conv=make_cases.py; else conv=make_cases_sqlution.py; fi
+  [ -s "$CASES_ROOT/$set/manifest.jsonl" ] || python3 -I "$BENCH/$conv" "$set"
 done
 # 2. the LeetCode sample, if asked for; never mixed with another sample or the full set
 if echo " $SETS " | grep -q " leetcode "; then
@@ -64,9 +70,11 @@ for set in $SETS; do
   stamp "verieql $set"; sh "$BENCH/verieql_run.sh" "$set"
   for t in $NEW_TOOLS; do stamp "$t $set"; sh "$BENCH/run_$t.sh" "$set"; done
   # 5. every counterexample replayed on Postgres under the pair's schema and constraints
-  P=$CASES_ROOT/$set/$set.out   # VeriEQL's published run, 600 s a pair
+  P=$CASES_ROOT/$set/$set.out   # VeriEQL's published run, 600 s a pair (VeriEQL's sets only)
   python3 -I "$BENCH/replay_cex.py" "$set" verieql "$RUNS/$set/verieql.out" "$RUNS/$set/replay-verieql.jsonl"
-  python3 -I "$BENCH/replay_cex.py" "$set" verieql "$P" "$RUNS/$set/replay-verieql-600.jsonl"
+  if verieql_set "$set"; then
+    python3 -I "$BENCH/replay_cex.py" "$set" verieql "$P" "$RUNS/$set/replay-verieql-600.jsonl"
+  fi
   python3 -I "$BENCH/replay_cex.py" "$set" c "$RUNS/$set/cvc5.jsonl" "$RUNS/$set/replay-cvc5.jsonl"
   python3 -I "$BENCH/replay_cex.py" "$set" b "$RUNS/$set/cvc5-bounded.jsonl" "$RUNS/$set/replay-cvc5-bounded.jsonl"
   for t in $NEW_TOOLS; do
@@ -77,7 +85,7 @@ for set in $SETS; do
 done
 unset CASES REPLAY_CASES
 
-# 6. tables, cactus plots, the page
+# 6. tables, cactus plots, the page: every set with results under $RUNS
 python3 -I "$BENCH/compare.py" "$T" > "$DATA/summary.txt"
 python3 -I "$BENCH/gen_report.py"
 cat "$DATA/summary.txt"

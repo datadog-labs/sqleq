@@ -1,14 +1,27 @@
 # VeriEQL comparison
 
-Eleven solvers on VeriEQL's three benchmark sets. Result: a page with an answer table per set
-(proved, refuted, no counterexample up to k rows, gave up, timeout, unsupported, error, wrong
-proofs) and cactus plots, unsat and sat apart.
+Eleven solvers on VeriEQL's three benchmark sets and, when named, three of SQLution's. Result: a
+page with an answer table per set (proved, refuted, no counterexample up to k rows, gave up, timeout,
+unsupported, error, wrong proofs) and cactus plots, unsat and sat apart.
 
 ```sh
 sh bench/verieql-comparison/setup.sh              # once: every tool at its pin, under target/verieql-comparison/tools
 SAMPLE=2000 sh bench/verieql-comparison/run.sh    # LeetCode on 2,000 random pairs: ~1 h on 18 cores
+SETS="spider sparksql sparksql_eq" sh bench/verieql-comparison/run.sh   # SQLution's sets, same WORK: ~1 h
 open target/verieql-comparison/report/index.html
 ```
+
+| set | pairs | what |
+|---|---|---|
+| `literature`, `calcite`, `leetcode` | 64, 397, 23,994 | VeriEQL's, the default `SETS` |
+| `spider` | 908 | Spider dev: the gold query, then DAIL-SQL's prediction (1,034, less 126 pairs of one text) |
+| `sparksql` | 127 | SQLSolver's Spark SQL queries, each with SQLution's mutant: labelled NEQ (SQLution's paper's set) |
+| `sparksql_eq` | 127 | SQLSolver's Spark SQL pairs, from Spark's optimizer rule tests: labelled EQ |
+
+A label is the source's claim. The page checks it against the answers in each set's tab; it is not
+the truth. SQLution's checkout also has Cubes and BIRD, which are not run: Cubes is built from
+CUBES's AGPL-3.0 benchmarks, relicensed by others (a grey area), and asks to tell 100 queries apart,
+not a pair; BIRD's predictions come from a source SQLution does not name.
 
 Without `SAMPLE`, all 23,994 LeetCode pairs: ~14 h (ParSEval 2.7 h, VeriEQL 2.5 h, sqleq-fuzz ~3 h,
 SQLSolver 1.5 h, SQLution 1 h, each cvc5 axis 1 h, the rest minutes).
@@ -51,17 +64,20 @@ They run one after the other: every limit is wall clock, so two at once would co
 ## What `run.sh` does
 
 1. `make_cases.py SET`: downloads VeriEQL's published results for the set (pinned commit, checked
-   digest) and writes each pair as a case file, `cases/<problem>/<index>.sql`.
+   digest) and writes each pair as a case file, `cases/<problem>/<index>.sql`. For SQLution's sets,
+   `make_cases_sqlution.py SET` reads SQLution's checkout (checked digests) and writes
+   `cases/all/<id>.sql`, and the same pairs as VeriEQL's JSON lines for VeriEQL and Polygon.
 2. `make_sample.py leetcode N SEED`, if `SAMPLE=N`.
 3. `run_sqleq.sh SET fuzz`: sqleq-fuzz's counterexamples, for the truth.
 4. The solvers: `run_sqleq.sh SET <axis>`, `run_sqlsolver.sh`, `qed_original.py`, `verieql_run.sh`,
    `run_polygon.sh`, `run_sqlution.sh`, `run_sqlwitness.sh`, `run_parseval.sh`.
-5. `replay_cex.py`: every counterexample (VeriEQL's, this run's and its published 600 s run's;
-   cvc5's; the four tools') runs on PostgreSQL 17 under the pair's schema, keys and constraints. Foreign keys are
-   checked once every row is in, so rows may come in any order.
+5. `replay_cex.py`: every counterexample (VeriEQL's, this run's and, on VeriEQL's sets, its published
+   600 s run's; cvc5's; the four tools') runs on PostgreSQL 17 under the pair's schema, keys and
+   constraints, as the case file states them. Foreign keys are checked once every row is in, so rows
+   may come in any order.
    `pg_accepts.py`: the pairs with a query Postgres rejects even on empty tables. Nothing here can
    refute those, so their proofs count as unchecked.
-6. `compare.py`, then `gen_report.py`.
+6. `compare.py`, then `gen_report.py`: every set the WORK has results for, not only this run's.
 
 Every step resumes: run `run.sh` again after an interruption.
 
@@ -78,7 +94,8 @@ WORK=/data/cmp SAMPLE=500 SEED=7 sh run.sh   # elsewhere, another sample
 ```
 
 A `WORK` holds one LeetCode run: the full set, or one sample. `run.sh` stops rather than mix
-them, so a new sample, or the full set after a sample, needs another `WORK`.
+them, so a new sample, or the full set after a sample, needs another `WORK`. SQLution's sets can
+join a `WORK` that has VeriEQL's: the page then shows all six.
 
 Tools built somewhere else go in `config.local.sh` (not committed), for example:
 
@@ -91,7 +108,7 @@ QED_PROVER=$HOME/qed/target/release/qed-prover
 
 | path | what |
 |---|---|
-| `verieql/SET/` | the case files, `manifest.jsonl`, VeriEQL's published `SET.out` |
+| `verieql/SET/` | the case files, `manifest.jsonl`, VeriEQL's published `SET.out`; for SQLution's sets, `SET.out` is the pairs in VeriEQL's format, and `left_out.json` the ids left out |
 | `runs/SET/` | one file per solver (`cvc5.jsonl`, `sqlsolver_original.csv`, `verieql.jsonl`, …) and the replays |
 | `data/summary.txt` | the tables as text; `summary.json` and `cactus.json` as data |
 | `report/index.html` | the page, with `report/cactus.json` |
@@ -101,8 +118,10 @@ QED_PROVER=$HOME/qed/target/release/qed-prover
 | what | license | here |
 |---|---|---|
 | VeriEQL, its code and its benchmarks | CC BY-NC-SA 4.0 (non-commercial) | downloaded at run time, never committed; the page names pairs by case file only |
+| Spider (its queries and schemas), in SQLution's checkout | CC BY-SA 4.0; DAIL-SQL's predictions Apache-2.0 | read from the checkout at run time, never committed; pairs named by case file only |
+| SQLution's Spark SQL sets | Apache-2.0: SQLSolver's pairs, from Apache Spark's tests, and SQLution's mutants | the same |
 | SQLSolver | Apache-2.0 | cloned by `setup.sh`; `patches/` is our reader for sqleq's case files |
 | QED's prover and parser | MIT | cloned by `setup.sh` |
 | Polygon | CC BY 4.0 (its Zenodo artifact; the GitHub repository has no licence) | downloaded by `setup.sh` |
-| SQLution | Apache-2.0 | cloned by `setup.sh`; `patches/` is our reader for sqleq's case files |
+| SQLution | Apache-2.0 (its own code; the checkout also holds VeriEQL's, Polygon's and benchmark data under their own licences) | cloned by `setup.sh`; `patches/` is our reader for sqleq's case files |
 | SQLWitness, ParSEval | Apache-2.0 | cloned by `setup.sh` |

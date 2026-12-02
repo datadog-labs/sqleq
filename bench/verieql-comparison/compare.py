@@ -4,9 +4,12 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2026-Present Datadog, Inc.
 
-"""Every solver on VeriEQL's three sets: one answer per pair and solver, the truth, tables, cactus data.
+"""Every solver on every set with results: one answer per pair and solver, the truth, tables, cactus data.
 
     python3 -I compare.py [TIMEOUT_S] > summary.txt      # writes ../data/summary.json and ../data/cactus.json
+
+The sets are those of ALL_SETS that $RUNS has a directory for and $CASES_ROOT a manifest of, whatever
+the run's $SETS: SQLution's sets, run into a WORK that holds VeriEQL's, join them on the page.
 
 Answers (each tool's own words mapped onto these):
   proved      the tool claims the two queries are equivalent (unsat)
@@ -25,6 +28,9 @@ Truth, as Postgres 17 sees it (sqleq's reference semantics):
               Postgres rejects, a value it has not got): different per VeriEQL alone
   A proof of a `differ` pair is wrong. A pair counts as unsat when some tool proves it and it is
   neither `differ` nor `vonly`.
+
+Labels: SQLution's sets carry their source's claim, EQ or NEQ (manifest.jsonl). It is checked against
+the answers apart, as `labels`, and never enters the truth.
 """
 import csv, json, os, sys
 from collections import Counter
@@ -33,7 +39,8 @@ T = float(sys.argv[1]) if len(sys.argv) > 1 else 10.0
 RUNS = os.environ["RUNS"]            # set by config.sh
 DATA = os.environ["DATA"]
 CASES_ROOT = os.environ["CASES_ROOT"]
-SETS = os.environ.get("SETS", "calcite literature leetcode").split()
+ALL_SETS = ["literature", "calcite", "leetcode", "spider", "sparksql", "sparksql_eq"]   # VeriEQL's, SQLution's
+SETS = [s for s in ALL_SETS if os.path.isdir(f"{RUNS}/{s}") and os.path.exists(f"{CASES_ROOT}/{s}/manifest.jsonl")]
 # tools with a runner of their own (run_TOOL.sh), each writing $RUNS/SET/TOOL.jsonl in one format:
 # {"case", "verdict": EQ|NEQ|BOUNDED|UNKNOWN|TIMEOUT|UNSUPPORTED|ERROR, "k", "seconds", "cex", "note"}
 TOOLS = ["polygon", "sqlution", "sqlwitness", "parseval"]
@@ -281,15 +288,36 @@ def why_bounded(set_, names, A, differ, rep):
         return "an empty table" if 0 in sizes else "tables of different sizes" if len(set(sizes)) > 1 else "every table the same size"
 
     both_read = [n for n in names if rows.get(n, {}).get("lowered") and vstate.get(n) not in ("NIE", "NSE", "SYN", "unsupported", None)]
-    only_v, only_c = v_good - c_good, c_good - v_good
+    only_v, only_c = v_good - c_good, c_good - v_good   # counted in sorted order below: ties keep one order
     return {
         "both_read": len(both_read), "both_read_verieql": len(v_good & set(both_read)), "both_read_cvc5b": len(c_good & set(both_read)),
-        "verieql_only": len(only_v), "verieql_only_cvc5b": dict(Counter(c_answer(n) for n in only_v).most_common()),
-        "refusals": dict(Counter(refusal(rows.get(n, {})) for n in only_v if not rows.get(n, {}).get("lowered")).most_common()),
-        "cvc5b_only": len(only_c), "cvc5b_only_verieql": dict(Counter(v_answer(n) for n in only_c).most_common()),
-        "cvc5b_cex": dict(Counter(shape(n) for n in c_good).most_common()),
+        "verieql_only": len(only_v), "verieql_only_cvc5b": dict(Counter(c_answer(n) for n in sorted(only_v)).most_common()),
+        "refusals": dict(Counter(refusal(rows.get(n, {})) for n in sorted(only_v) if not rows.get(n, {}).get("lowered")).most_common()),
+        "cvc5b_only": len(only_c), "cvc5b_only_verieql": dict(Counter(v_answer(n) for n in sorted(only_c)).most_common()),
+        "cvc5b_cex": dict(Counter(shape(n) for n in sorted(c_good)).most_common()),
         "cvc5b_only_beyond_verieql": sum(1 for n in only_c if vstate.get(n) == "TMO" and shape(n) != "every table the same size"),
     }
+
+
+def labels(set_, names, A, OUT, differ, unsat):
+    """The source's labels against the truth and the answers, or None for an unlabelled set.
+    truth: per label, how many pairs the truth shows to differ, shows equivalent, or leaves open.
+    against: per solver, its proofs of NEQ-labelled pairs and its confirmed refutations of EQ-labelled ones."""
+    lab = {m["case"]: m["label"] for m in jl(f"{CASES_ROOT}/{set_}/manifest.jsonl") if m.get("label")}
+    lab = {n: lab[n] for n in names if n in lab}
+    if not lab:
+        return None
+    truth = {l: {"differ": sum(1 for n, x in lab.items() if x == l and n in differ),
+                 "unsat": sum(1 for n, x in lab.items() if x == l and n in unsat),
+                 "open": sum(1 for n, x in lab.items() if x == l and n not in differ and n not in unsat)}
+             for l in sorted(set(lab.values()))}
+    against = {}
+    for s in OUT:
+        proved_neq = sorted(n for n, l in lab.items() if l == "NEQ" and A[s].get(n, ("",))[0] == "proved")
+        refuted_eq = sorted(n for n, l in lab.items() if l == "EQ" and OUT[s][n] == "refuted")
+        if proved_neq or refuted_eq:
+            against[s] = {"proved_neq": proved_neq, "refuted_eq": refuted_eq}
+    return {"counts": dict(Counter(lab.values())), "truth": truth, "against": against}
 
 
 def main():
@@ -381,6 +409,19 @@ def main():
                 "by_prover": {s: sum(1 for n in names if A[s].get(n, ("",))[0] == "unsupported" and lowered(rows.get(n, {})))
                               for s in ("sqleq_sqlsolver", "sqleq_qed", "sqleq_cvc5", "sqleq_cvc5_bounded") if s in A}}
         S["replay"] = {f: dict(Counter(o.values())) for f, o in rep.items()}
+        lab = labels(set_, names, A, OUT, differ, unsat)
+        if lab:
+            S["labels"] = lab
+        nameset = set(names)
+        ex = Counter(m["sqlution_excluded"] for m in jl(f"{CASES_ROOT}/{set_}/manifest.jsonl")
+                     if m.get("sqlution_excluded") and m["case"] in nameset)
+        if ex:   # pairs SQLution's paper leaves out, kept here: why, and how many
+            S["sqlution_excluded"] = dict(ex)
+        lo = f"{CASES_ROOT}/{set_}/left_out.json"
+        left = {k: {"why": v["why"], "n": len(v["ids"])} for k, v in (json.load(open(lo)) if os.path.exists(lo) else {}).items()
+                if v["ids"]}
+        if left:   # pairs make_cases_sqlution.py left out: how many, and why
+            S["left_out"] = left
         summary["sets"][set_] = S
         print(f"== {set_}: {len(names)} of {full} pairs; sat (Postgres) {len(differ)}, unsat {len(unsat)}, VeriEQL-only NEQ {len(vonly)}")
         for s in S["solvers"]:
@@ -398,6 +439,13 @@ def main():
             print("  sqleq rejects:", S["sqleq_rejects"])
         print("  bounded pairwise:", S["bounded_pairwise"])
         print("  replays:", S["replay"])
+        if S.get("labels"):
+            L = S["labels"]
+            print(f"  labels {L['counts']}; truth on them {L['truth']}; against them "
+                  + (", ".join(f"{s} {len(v['proved_neq'])} proved NEQ, {len(v['refuted_eq'])} refuted EQ"
+                               for s, v in L["against"].items()) or "nothing"))
+        for k, v in S.get("left_out", {}).items():
+            print(f"  left out {v['n']} pairs: {v['why']}")
     json.dump(summary, open(f"{DATA}/summary.json", "w"), indent=1)
     json.dump(cactus, open(f"{DATA}/cactus.json", "w"))
 

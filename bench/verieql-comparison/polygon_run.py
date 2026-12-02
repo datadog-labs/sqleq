@@ -4,7 +4,7 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2026-Present Datadog, Inc.
 
-"""Run Polygon (Zhao, Wang and Wang, PLDI 2025) on one of VeriEQL's sets, a pair at a time per worker.
+"""Run Polygon (Zhao, Wang and Wang, PLDI 2025) on one set, a pair at a time per worker.
 
     $POLYGON_PY -I polygon_run.py SET OUT.jsonl   # every pair, T s each, J at once (resumes)
     $POLYGON_PY -P -s polygon_run.py --pair DIR    # one pair, DIR/pair.json -> DIR/result.json: what a worker runs
@@ -14,7 +14,8 @@ queries differ, keeping at most k rows of each operator's output and widening th
 Each pair runs `Environment(schema, constraints, bound, default_k, time_budget=T).check(q1, q2)` in
 a fresh process of its own session, killed with its z3s at T + 3 s. bound and k are Polygon's own
 runners': literature 3 and 4 (evaluation/literature/run.py), calcite 2 and 16 (calcite/online.py),
-LeetCode 2 (3 to 5 for six problems) and 4, order by 2 (leetcode/online.py). Polygon's MySQL check
+LeetCode 2 (3 to 5 for six problems) and 4, order by 2 (leetcode/online.py). On SQLution's sets, 2
+and 16, as SQLution's own Polygon runner for Spark SQL (benchmarks/sparksql/run_polygon.py). Polygon's MySQL check
 of a counterexample is skipped: replay_cex.py replays it on PostgreSQL. A worker runs with
 PYTHONHASHSEED=0 (Polygon encodes a string as its Python hash), so -P -s instead of -I, which
 would ignore that variable; both keep the script's and the current directory out of sys.path.
@@ -68,7 +69,7 @@ def settings(set_, problem):
     """(bound, default_k) as Polygon's runner for the set has them."""
     if set_ == "literature":
         return 3, dict.fromkeys(OPS, 4)
-    if set_ == "calcite":
+    if set_ in ("calcite", "spider", "sparksql", "sparksql_eq"):
         return 2, dict.fromkeys(OPS, 16)
     bound = {619: 3, 1050: 3, 1398: 3, 1661: 4, 596: 5, 1149: 5}.get(int(problem) if problem.isdigit() else 0, 2)
     return bound, {**dict.fromkeys(OPS, 4), "order by": 2}
@@ -206,7 +207,7 @@ def load_conv(set_):
     spec = importlib.util.spec_from_file_location("conv", os.path.join(HERE, "make_cases.py"))
     conv = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(conv)
-    conv.choose(set_)   # the set's types, as the case files have them
+    conv.choose(set_ if set_ in conv.DIGESTS else "calcite")   # the set's types; SQLution's sets have Calcite's
     return conv
 
 
