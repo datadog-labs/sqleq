@@ -561,7 +561,7 @@ fn a_reference_is_asserted_between_two_scanned_tables() {
     );
     let all = project(scan(1), vec![col(0, "INTEGER")]);
     assert_eq!(run(Semantics::Sets, tables(false), joined.clone(), all.clone()), Ok(Outcome::Equivalent));
-    // Under bags the pinned cvc5 (28dd0643) times out on the join, where 249a95c0 proved it in
+    // Under bags the pinned cvc5 (c445480c) times out on the join, where 249a95c0 proved it in
     // 0.02 s: that one wrote a join with a keyed table as a filter, and this one learns the same as
     // lemmas beside the product. So the join is only never refuted; `NOT EXISTS` is proved.
     let joined_bags = run(Semantics::Bags, tables(false), joined.clone(), all.clone());

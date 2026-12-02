@@ -843,6 +843,8 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 /// Postgres would refuse, such as a second `PRIMARY KEY`, is read as if it had taken effect. A
 /// statement a `ROLLBACK` undid is not read at all (`in_effect`).
 pub fn build(ddl: &[Ddl]) -> Catalog {
+    // A transaction statement, or one the parser rejected, is not one the reader follows whole.
+    let modelled = ddl.iter().all(|d| matches!(d, Ddl::Parsed(st) if modelled(st)) && transaction(d).is_none());
     // Before anything is read, the order-free readers of domains, collations and row types
     // included: only what no `ROLLBACK` undid.
     let (kept, unfollowed) = in_effect(ddl);
@@ -883,12 +885,9 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
         search_path: false,
         next_id: 0,
         next_key: 0,
-        step: 0,
-        replica: false,
-        replica_at: 0,
+        modelled,
     };
     for (d, losses) in ddl.iter().zip(rejected) {
-        b.step += 1;
         match d {
             Ddl::Parsed(st) => b.statement(st),
             Ddl::Rejected(_) => losses.into_iter().for_each(|r| b.rejected(r)),
@@ -960,25 +959,6 @@ struct Building {
     partitioned: bool,
     /// Another table inherits from it, so a scan of it reads that table's rows too.
     inherited: bool,
-    /// It may have a unique index the reader could not place on it (made on a name that names it
-    /// and others), which Postgres may have tied a foreign key to.
-    untracked_unique: bool,
-    /// How many `DROP INDEX` statements may have dropped such an index.
-    untracked_lost: usize,
-    /// Its foreign keys' own triggers are off (`DISABLE TRIGGER ALL`, or `DISABLE` or
-    /// `ENABLE REPLICA` of one of its `RI_ConstraintTrigger`s), and the [`Builder::step`] they last went off at (0
-    /// for never). Rows written while they are off meet no check, and turning them on again checks
-    /// nothing: Postgres still lists the foreign key as validated.
-    ri_off: bool,
-    ri_off_at: u64,
-    /// Row security is on: a query reads only the rows a policy lets it. On a parent, a query may
-    /// read a child row whose parent it cannot see.
-    row_security: bool,
-    /// Its row-level `BEFORE` triggers on `DELETE` or `UPDATE`, which can cancel the delete or
-    /// update a foreign key's cascade makes, and the steps one of each was last made at.
-    blockers: Vec<Blocker>,
-    delete_blocked_at: u64,
-    update_blocked_at: u64,
 }
 
 /// What an `INSERT` that omits a column stores in it.
@@ -993,14 +973,6 @@ enum ColumnDefault {
     Generated,
 }
 
-/// A row-level `BEFORE` trigger on `DELETE` (`delete`) or `UPDATE` (`update`), by name (`None`
-/// for one the reader could not read, which no `DROP TRIGGER` removes).
-struct Blocker {
-    name: Option<String>,
-    delete: bool,
-    update: bool,
-}
-
 /// A `FOREIGN KEY` while [`build`] reads the DDL: the parent, its columns and the key on them are
 /// read when the statement that declares it is, as Postgres reads them; at the end, only whether
 /// the parent still has that key.
@@ -1011,34 +983,14 @@ struct PendingReference {
     /// The parent's columns, as Postgres folds their names; empty for its primary key, until the
     /// statement is read and they are the primary key's at that point.
     to: Vec<String>,
-    /// `ON DELETE CASCADE`: deleting a parent row deletes its children, which a child's
-    /// `BEFORE DELETE` trigger can cancel.
-    cascades_delete: bool,
-    /// `ON DELETE SET NULL` or `SET DEFAULT`, or an `ON UPDATE` action that changes the children
-    /// (`CASCADE`, `SET NULL`, `SET DEFAULT`): an update of the children a child's `BEFORE UPDATE`
-    /// trigger can cancel.
-    updates_child: bool,
-    /// The [`Builder::step`] it was made at, once resolved.
-    made_at: u64,
-    /// It did not hold when it was made: its triggers or a cascade's were off, or a child trigger
-    /// could cancel its cascade.
-    broken: bool,
-}
-
-/// What a `FOREIGN KEY`'s actions ask of the child: `(cascades_delete, updates_child)`.
-fn fk_actions(f: &sqlparser::ast::ForeignKeyConstraint) -> (bool, bool) {
-    use sqlparser::ast::ReferentialAction as A;
-    let changes = |a: &Option<A>| matches!(a, Some(A::Cascade | A::SetNull | A::SetDefault));
-    (matches!(f.on_delete, Some(A::Cascade)), matches!(f.on_delete, Some(A::SetNull | A::SetDefault)) || changes(&f.on_update))
 }
 
 enum Parent {
     /// As the statement names it, until [`Builder::resolve_references`] reads it.
     Named(ObjectName),
-    /// The [`Rel::id`] it names; the [`Key::seq`] of the keys it holds only while all are there
-    /// ([`Building::referenced`]); and, when the parent may have a unique index the reader cannot
-    /// place, its [`Building::untracked_lost`] then.
-    Rel { id: usize, keys: Vec<u64>, untracked: Option<usize> },
+    /// The [`Rel::id`] it names, and the [`Key::seq`] of the keys it holds only while all are there
+    /// ([`Building::referenced`]).
+    Rel { id: usize, keys: Vec<u64> },
 }
 
 /// A `PRIMARY KEY` or `UNIQUE` constraint, or a unique index.
@@ -1054,16 +1006,13 @@ struct Key {
     /// A unique index's, rather than a constraint's. An unnamed one's name is the one Postgres
     /// generated, which the reader does not work out, so any `DROP INDEX` may be of it.
     index: bool,
-    /// When its index was made, among every key of the DDL ([`Builder::number_keys`]): Postgres
-    /// ties a foreign key to the first index made on its columns. 0 until numbered.
+    /// The key among every key of the DDL ([`Builder::number_keys`]), so that a foreign key tied to
+    /// it knows when it is gone. 0 until numbered.
     seq: u64,
     /// Whether the provers read it as a key ([`Table::keys`]). A unique index under an operator
     /// class or a collation, or made `IF NOT EXISTS`, is no key to them, but Postgres may tie a
     /// foreign key to it, so it is kept for that.
     prover: bool,
-    /// Made `IF NOT EXISTS`: Postgres made nothing if a relation of its name was there, which the
-    /// reader need not know of (a `serial`'s sequence).
-    maybe: bool,
 }
 
 /// The keys one `CREATE TABLE` declares, as Postgres makes them. Declarations that would be the
@@ -1146,13 +1095,13 @@ struct Builder {
     next_id: usize,
     /// The last [`Key::seq`] given.
     next_key: u64,
-    /// The statement being read, counted from 1: when a foreign key was made, against when its
-    /// triggers went off.
-    step: u64,
-    /// `SET session_replication_role = replica` is in force: no foreign key's trigger fires, on
-    /// any table; and the step it was last set at.
-    replica: bool,
-    replica_at: u64,
+    /// Every statement so far is one whose whole effect on a table's `CHECK`s and `FOREIGN KEY`s
+    /// this reader follows ([`modelled`]). Once one is not, no table keeps a `CHECK` or a reference
+    /// ([`Builder::finish`]). Postgres has many statements that can undo one -- a trigger, a rule,
+    /// row security, a partition, a setting, a domain, a transaction -- and this reader models none
+    /// of them: it reads a DDL of only the statements it follows whole, and carries no `CHECK` and no
+    /// reference from any other.
+    modelled: bool,
 }
 
 impl Builder {
@@ -1217,44 +1166,7 @@ impl Builder {
             Statement::CreateTable(ct) => self.create_table(ct),
             Statement::CreateView(v) => self.create_unread(&v.name, v.temporary || self.reads_temporary(&v.query)),
             Statement::CreateIndex(ci) => self.create_index(ci),
-            Statement::CreateTrigger(tr) => {
-                self.triggered(&tr.table_name);
-                use sqlparser::ast::{TriggerEvent, TriggerObject, TriggerObjectKind, TriggerPeriod};
-                let row = matches!(
-                    tr.trigger_object,
-                    Some(TriggerObjectKind::For(TriggerObject::Row) | TriggerObjectKind::ForEach(TriggerObject::Row))
-                );
-                let delete = tr.events.iter().any(|e| matches!(e, TriggerEvent::Delete));
-                let update = tr.events.iter().any(|e| matches!(e, TriggerEvent::Update(_)));
-                if tr.period == Some(TriggerPeriod::Before) && row && (delete || update) {
-                    self.blocked(&tr.table_name, last_name(&tr.name), delete, update);
-                }
-            }
-            Statement::DropTrigger(dt) => {
-                let name = last_name(&dt.trigger_name);
-                for i in dt.table_name.as_ref().map(|t| self.targets(t)).unwrap_or_default() {
-                    if let Some(t) = self.table(i) {
-                        t.blockers.retain(|b| b.name.is_none() || b.name != name);
-                    }
-                }
-                self.read_as_rejected(st);
-            }
-            // `session_replication_role = replica` turns every foreign key's triggers off.
-            Statement::Set(sqlparser::ast::Set::SingleAssignment { variable, values, .. })
-                if last_name(variable).as_deref() == Some("session_replication_role") =>
-            {
-                let to = values.first().map(|v| v.to_string().trim_matches('\'').to_ascii_lowercase());
-                self.replica = to.as_deref() == Some("replica");
-                if self.replica {
-                    self.replica_at = self.step;
-                }
-            }
-            Statement::Reset(r)
-                if matches!(&r.reset, sqlparser::ast::Reset::ALL)
-                    || matches!(&r.reset, sqlparser::ast::Reset::ConfigurationParameter(n) if last_name(n).as_deref() == Some("session_replication_role")) =>
-            {
-                self.replica = false;
-            }
+            Statement::CreateTrigger(tr) => self.triggered(&tr.table_name),
             Statement::AlterTable(at) => self.alter_table(at),
             Statement::Drop { object_type, names, .. } => match object_type {
                 ObjectType::Table | ObjectType::View | ObjectType::MaterializedView => {
@@ -1367,14 +1279,11 @@ impl Builder {
         self.resolve_references();
     }
 
-    /// Number the keys made since the last call, in the order Postgres makes their indexes: a
-    /// statement's primary key first, as `CREATE TABLE` makes it first, then the rest as written.
+    /// Number the keys made since the last call ([`Key::seq`]).
     fn number_keys(&mut self) {
         let mut next = self.next_key;
         for t in self.rels.iter_mut().filter_map(|r| r.table.as_mut()) {
-            let mut new: Vec<&mut Key> = t.keys.iter_mut().filter(|k| k.seq == 0).collect();
-            new.sort_by_key(|k| !k.primary);
-            for k in new {
+            for k in t.keys.iter_mut().filter(|k| k.seq == 0) {
                 next += 1;
                 k.seq = next;
             }
@@ -1398,17 +1307,8 @@ impl Builder {
             for (k, pending) in r.table.iter().flat_map(|t| t.references.iter().enumerate()) {
                 if let Parent::Named(name) = &pending.parent {
                     let found = self.resolve(name).and_then(|j| {
-                        let parent = self.rels[j].table.as_ref()?;
-                        let (to, keys) = parent.referenced(&pending.to)?;
-                        let untracked = parent.untracked_unique.then_some(parent.untracked_lost);
-                        let child = r.table.as_ref()?;
-                        let blocked = |delete: bool| child.blockers.iter().any(|b| if delete { b.delete } else { b.update });
-                        let broken = child.ri_off
-                            || parent.ri_off
-                            || self.replica
-                            || (pending.cascades_delete && blocked(true))
-                            || (pending.updates_child && blocked(false));
-                        Some((Parent::Rel { id: self.rels[j].id, keys, untracked }, to, broken))
+                        let (to, keys) = self.rels[j].table.as_ref()?.referenced(&pending.to)?;
+                        Some((Parent::Rel { id: self.rels[j].id, keys }, to))
                     });
                     resolved.push((i, k, found));
                 }
@@ -1417,11 +1317,9 @@ impl Builder {
         for (i, k, found) in resolved.into_iter().rev() {
             let Some(t) = self.rels[i].table.as_mut() else { continue };
             match found {
-                Some((parent, to, broken)) => {
+                Some((parent, to)) => {
                     t.references[k].parent = parent;
                     t.references[k].to = to;
-                    t.references[k].made_at = self.step;
-                    t.references[k].broken = broken;
                 }
                 None => {
                     t.references.remove(k);
@@ -1457,14 +1355,6 @@ impl Builder {
             references: Vec::new(),
             partitioned: ct.partition_by.is_some(),
             inherited: false,
-            untracked_unique: false,
-            untracked_lost: 0,
-            ri_off: false,
-            ri_off_at: 0,
-            row_security: false,
-            blockers: Vec::new(),
-            delete_blocked_at: 0,
-            update_blocked_at: 0,
         };
         for c in &ct.columns {
             let cname = crate::dml::fold_ident(&c.name);
@@ -1500,7 +1390,6 @@ impl Builder {
                         index: false,
                         seq: 0,
                         prover: true,
-                        maybe: false,
                     }),
                     // `PRIMARY KEY` is a key *and* implies `NOT NULL`; the second holds even when
                     // the first is deferrable.
@@ -1512,7 +1401,6 @@ impl Builder {
                         index: false,
                         seq: 0,
                         prover: true,
-                        maybe: false,
                     }),
                     ColumnOption::NotNull => b.not_null[idx] = true,
                     ColumnOption::Check(c) => {
@@ -1529,10 +1417,6 @@ impl Builder {
                                 cols: vec![idx],
                                 parent: Parent::Named(f.foreign_table.clone()),
                                 to: f.referred_columns.iter().map(crate::dml::fold_ident).collect(),
-                                cascades_delete: fk_actions(f).0,
-                                updates_child: fk_actions(f).1,
-                                made_at: 0,
-                                broken: false,
                             });
                         }
                     }
@@ -1562,13 +1446,9 @@ impl Builder {
         }
         let name = ci.name.as_ref().and_then(last_name);
         let Some(i) = self.resolve(&ci.table_name) else {
-            // A unique index on a table the reader cannot place: one that Postgres may have tied a
+            // A unique index on a table the reader cannot place, which Postgres may have tied a
             // foreign key of any of them to.
-            for i in self.targets(&ci.table_name) {
-                if let Some(t) = self.table(i) {
-                    t.untracked_unique = true;
-                }
-            }
+            self.modelled = false;
             return;
         };
         let Some(t) = self.table(i) else { return };
@@ -1578,7 +1458,7 @@ impl Builder {
         let key = key_columns(&ci.columns, &t.table.cols).filter(|_| !ci.if_not_exists);
         if let Some(cols) = key.clone().or_else(|| index_columns(&ci.columns, &t.table.cols)) {
             let prover = key.is_some();
-            t.keys.push(Key { cols, name, primary: false, enforced: true, index: true, seq: 0, prover, maybe: ci.if_not_exists });
+            t.keys.push(Key { cols, name, primary: false, enforced: true, index: true, seq: 0, prover });
         }
     }
 
@@ -1640,16 +1520,8 @@ impl Builder {
             for new in at.operations.iter().filter_map(renamed_to) {
                 self.rename_index(&at.name, &new);
             }
-            // Each table the name may be is marked, as a trigger on it would be: none of them can
-            // be cleared.
-            let step = self.step;
-            for op in at.operations.iter().filter(|op| unsettles_references(op) == Some(true)) {
-                for j in self.targets(&at.name) {
-                    if let Some(t) = self.table(j) {
-                        t.unsettle_references(op, step);
-                    }
-                }
-            }
+            // Not one the reader follows: it may have been about any relation of the name.
+            self.modelled = false;
             if !at.operations.iter().all(only_adds_facts) {
                 for i in self.targets(&at.name) {
                     self.unread(i);
@@ -1666,7 +1538,6 @@ impl Builder {
         }
         // Set by an operation with no arm below, which may have changed more than this table.
         let mut unmodeled = false;
-        let step = self.step;
         for op in &at.operations {
             // A rename is of the relation, its columns read or not. One left under its old name
             // would leave the new name to whichever other relation answers to it.
@@ -1754,7 +1625,6 @@ impl Builder {
                 Op::DropIndex { name } => {
                     let name = Some(key_name(name));
                     t.drop_keys(|k| k.name == name);
-                    t.untracked_lost += 1;
                 }
                 Op::RenameConstraint { old_name, new_name } => {
                     let (old, new) = (key_name(old_name), key_name(new_name));
@@ -1770,7 +1640,6 @@ impl Builder {
                         }
                     }
                 }
-                op if unsettles_references(op).is_some() => t.unsettle_references(op, step),
                 op if changes_nothing_read(op) => {}
                 _ => {
                     self.unread(i);
@@ -1809,25 +1678,6 @@ impl Builder {
         let name = last_name(name);
         for t in self.tables() {
             t.drop_keys(|k| k.name == name || (k.index && k.name.is_none()));
-            // It may be an index the reader took no key from, on any table.
-            t.untracked_lost += 1;
-        }
-    }
-
-    /// A row-level `BEFORE` trigger on `name` for `DELETE`, `UPDATE` or both: on each table it may
-    /// name.
-    fn blocked(&mut self, name: &ObjectName, trigger: Option<String>, delete: bool, update: bool) {
-        let step = self.step;
-        for i in self.targets(name) {
-            if let Some(t) = self.table(i) {
-                t.blockers.push(Blocker { name: trigger.clone(), delete, update });
-                if delete {
-                    t.delete_blocked_at = step;
-                }
-                if update {
-                    t.update_blocked_at = step;
-                }
-            }
         }
     }
 
@@ -1840,8 +1690,9 @@ impl Builder {
         }
     }
 
-    /// A loss of facts read off a statement the parser rejected.
+    /// A loss of facts read off a statement the parser rejected, or one read as such.
     fn rejected(&mut self, r: Rejection) {
+        self.modelled = false;
         match r {
             Rejection::Created(n) => self.create_unread(&n, false),
             Rejection::CreatedTemp(n) => self.create_unread(&n, true),
@@ -1866,27 +1717,12 @@ impl Builder {
             }
             Rejection::Inherited(n) => self.inherited_from(&n),
             Rejection::Dropped(n) => self.drop_relation(&n),
-            // A trigger the parser rejected may be a row-level BEFORE one on either event.
-            Rejection::Trigger(n) => {
-                self.triggered(&n);
-                self.blocked(&n, None, true, true);
-            }
-            Rejection::Rule(n) => self.triggered(&n),
-            Rejection::AnyTrigger => {
-                let step = self.step;
-                for t in self.tables() {
-                    t.table.has_trigger = true;
-                    t.blockers.push(Blocker { name: None, delete: true, update: true });
-                    (t.delete_blocked_at, t.update_blocked_at) = (step, step);
-                }
-            }
+            Rejection::Trigger(n) => self.triggered(&n),
+            Rejection::AnyTrigger => self.tables().for_each(|t| t.table.has_trigger = true),
             Rejection::Index(n) => self.drop_index(&n),
             Rejection::AnyTable => (0..self.rels.len()).for_each(|i| self.unread(i)),
             // A constraint's index is dropped only with the constraint.
-            Rejection::AnyIndex => self.tables().for_each(|t| {
-                t.drop_keys(|k| k.index);
-                t.untracked_lost += 1;
-            }),
+            Rejection::AnyIndex => self.tables().for_each(|t| t.drop_keys(|k| k.index)),
             Rejection::Domain(_) | Rejection::AnyDomain => {}
             Rejection::SearchPath => self.search_path = true,
         }
@@ -1921,7 +1757,7 @@ impl Builder {
             }
         }
         // The index each read table takes in the catalog, by its relation's id, and what a reference
-        // to it reads: its columns, how many keys it lost, and whether a reference to it may hold.
+        // to it reads: its columns and its keys.
         let mut index = HashMap::new();
         for r in self.rels.iter().filter(|r| r.table.is_some()) {
             index.insert(r.id, index.len());
@@ -1933,14 +1769,7 @@ impl Builder {
                 let t = r.table.as_ref()?;
                 let cols = t.table.cols.iter().map(|(n, _)| n.clone()).collect();
                 let keys = t.keys.iter().filter(|k| k.enforced).map(|k| k.seq).collect();
-                let facts = ParentFacts {
-                    cols,
-                    keys,
-                    untracked_lost: t.untracked_lost,
-                    hidden: t.row_security,
-                    ri_off_at: t.ri_off_at,
-                };
-                Some((r.id, facts))
+                Some((r.id, ParentFacts { cols, keys }))
             })
             .collect();
         let mut tables = Vec::new();
@@ -1948,18 +1777,16 @@ impl Builder {
         for r in self.rels {
             match r.table {
                 Some(t) => {
-                    let child = ChildFacts {
-                        ri_off_at: t.ri_off_at.max(self.replica_at),
-                        delete_blocked_at: t.delete_blocked_at,
-                        update_blocked_at: t.update_blocked_at,
-                    };
-                    let references = if t.inherited {
+                    let references = if t.inherited || !self.modelled {
                         Vec::new()
                     } else {
-                        t.references.iter().filter_map(|p| resolve_reference(p, &index, &parents, &child)).collect()
+                        t.references.iter().filter_map(|p| resolve_reference(p, &index, &parents)).collect()
                     };
                     let mut table = t.finish();
                     table.references = references;
+                    if !self.modelled {
+                        table.checks.clear();
+                    }
                     tables.push(table)
                 }
                 None => unread.push(r.path),
@@ -1974,50 +1801,16 @@ struct ParentFacts {
     cols: Vec<String>,
     /// The [`Key::seq`] of each key it has at the end.
     keys: Vec<u64>,
-    untracked_lost: usize,
-    /// Row security is on at the end: a query may not see a child row's parent.
-    hidden: bool,
-    /// [`Building::ri_off_at`].
-    ri_off_at: u64,
-}
-
-/// What a `FOREIGN KEY` reads of its child at the end: the last steps its triggers went off at
-/// (`session_replication_role` included) and a trigger that can cancel a cascade was made at.
-struct ChildFacts {
-    ri_off_at: u64,
-    delete_blocked_at: u64,
-    update_blocked_at: u64,
 }
 
 /// A [`PendingReference`] as a [`Reference`]: to a parent the DDL still has, read, that still has
-/// the key Postgres tied the reference to ([`Building::referenced`]), over as many of its columns
-/// as the reference has of its own. Postgres drops a reference with that key's index (`CASCADE`):
-/// dropped and made again, it is another index, and a reference Postgres no longer has. Another key
-/// on the same columns dropped leaves it, as it does in Postgres. When the parent may have a unique
-/// index the reader takes no key from, Postgres may have tied the reference to that one instead,
-/// so any `DROP INDEX` since takes the reference too.
-fn resolve_reference(
-    p: &PendingReference,
-    index: &HashMap<usize, usize>,
-    parents: &HashMap<usize, ParentFacts>,
-    child: &ChildFacts,
-) -> Option<Reference> {
-    let Parent::Rel { id, keys: ref tied, untracked } = p.parent else { return None };
+/// every key Postgres may have tied the reference to ([`Building::referenced`]), over as many of
+/// its columns as the reference has of its own. Postgres drops a reference with that key's index
+/// (`CASCADE`): dropped and made again, it is another index, and a reference Postgres no longer has.
+fn resolve_reference(p: &PendingReference, index: &HashMap<usize, usize>, parents: &HashMap<usize, ParentFacts>) -> Option<Reference> {
+    let Parent::Rel { id, keys: ref tied } = p.parent else { return None };
     let table = *index.get(&id)?;
-    let parent = parents.get(&id).filter(|f| {
-        !f.hidden && tied.iter().all(|k| f.keys.contains(k)) && untracked.is_none_or(|n| n == f.untracked_lost)
-    })?;
-    // Broken since it was made: its triggers off on either side, or a child trigger made that can
-    // cancel its cascade. Orphans written then stay, whatever is turned back on.
-    let since = |at: u64| at >= p.made_at;
-    if p.broken
-        || since(child.ri_off_at)
-        || since(parent.ri_off_at)
-        || (p.cascades_delete && since(child.delete_blocked_at))
-        || (p.updates_child && since(child.update_blocked_at))
-    {
-        return None;
-    }
+    let parent = parents.get(&id).filter(|f| tied.iter().all(|k| f.keys.contains(k)))?;
     let to: Vec<usize> = p.to.iter().map(|n| parent.cols.iter().position(|c| c == n)).collect::<Option<_>>()?;
     if to.is_empty() || to.len() != p.cols.len() {
         return None;
@@ -2044,14 +1837,13 @@ impl Building {
             TableConstraint::PrimaryKeyUsingIndex(c) | TableConstraint::UniqueUsingIndex(c) => {
                 let index = Some(key_name(&c.index_name));
                 let primary = matches!(con, TableConstraint::PrimaryKeyUsingIndex(_));
-                match self.keys.iter_mut().find(|k| k.index && k.name == index) {
-                    Some(k) => {
-                        k.name = lower(&c.name).or(index);
-                        k.index = false;
-                        k.primary |= primary;
-                        k.enforced &= enforced_per_statement(c.characteristics.as_ref());
-                    }
-                    None => self.untracked_unique = true,
+                // An index the reader took no key from gives a constraint whose name the reader
+                // does not know, so dropping it takes every key ([`Building::drop_constraint`]).
+                if let Some(k) = self.keys.iter_mut().find(|k| k.index && k.name == index) {
+                    k.name = lower(&c.name).or(index);
+                    k.index = false;
+                    k.primary |= primary;
+                    k.enforced &= enforced_per_statement(c.characteristics.as_ref());
                 }
                 return;
             }
@@ -2073,10 +1865,6 @@ impl Building {
                         cols,
                         parent: Parent::Named(f.foreign_table.clone()),
                         to: f.referred_columns.iter().map(crate::dml::fold_ident).collect(),
-                        cascades_delete: fk_actions(f).0,
-                        updates_child: fk_actions(f).1,
-                        made_at: 0,
-                        broken: false,
                     });
                 }
                 return;
@@ -2085,9 +1873,7 @@ impl Building {
             _ => return,
         };
         if let Some(cols) = key_columns(parts, &self.table.cols) {
-            self.keys.push(Key { cols, name, primary, enforced, index: false, seq: 0, prover: true, maybe: false });
-        } else {
-            self.untracked_unique = true;
+            self.keys.push(Key { cols, name, primary, enforced, index: false, seq: 0, prover: true });
         }
     }
 
@@ -2111,34 +1897,20 @@ impl Building {
         }
     }
 
-    /// What [`unsettles_references`] says `op` does to the table, read at `step`.
-    fn unsettle_references(&mut self, op: &AlterTableOperation, step: u64) {
-        use AlterTableOperation as Op;
-        match op {
-            Op::DisableTrigger { .. } | Op::EnableReplicaTrigger { .. } => {
-                self.ri_off = true;
-                self.ri_off_at = step;
-            }
-            Op::EnableTrigger { .. } | Op::EnableAlwaysTrigger { .. } => self.ri_off = false,
-            Op::EnableRowLevelSecurity => self.row_security = true,
-            Op::DisableRowLevelSecurity => self.row_security = false,
-            _ => {}
-        }
-    }
-
     /// Drop the keys `gone` picks: the one place a key leaves a table, so that a foreign key tied
     /// to it goes too ([`resolve_reference`]).
     fn drop_keys(&mut self, gone: impl Fn(&Key) -> bool) {
         self.keys.retain(|k| !gone(k));
     }
 
-    /// What a `FOREIGN KEY` to this table refers to, as Postgres picks it when it makes the
-    /// reference: with no columns named (`to` empty), the primary key; else the first index made
-    /// on exactly the columns `to` names, in any order, that holds at every statement. The
-    /// columns by name, and the [`Key::seq`] of the keys the reference holds only while all of
-    /// them are there: that one, and, before it, each made `IF NOT EXISTS`, which Postgres tied the
-    /// reference to instead if it made it. `None` when there is no such key, a reference Postgres
-    /// refuses.
+    /// What a `FOREIGN KEY` to this table refers to when it is made: with no columns named (`to`
+    /// empty), the primary key; else a key on exactly the columns `to` names, in any order, that
+    /// holds at every statement. The columns by name, and the [`Key::seq`] of the keys the
+    /// reference holds only while all of them are there: every key on those columns. Postgres ties
+    /// it to one of them, the index made first, and which that is the reader does not work out --
+    /// within one statement Postgres orders them by rules of its own -- so the reference goes with
+    /// any of them, which can only lose it where Postgres kept it. `None` when there is no such key,
+    /// a reference Postgres refuses.
     fn referenced(&self, to: &[String]) -> Option<(Vec<String>, Vec<u64>)> {
         if to.is_empty() {
             let primary = self.keys.iter().find(|k| k.primary && k.enforced)?;
@@ -2151,7 +1923,7 @@ impl Building {
         if set.len() != to.len() {
             return None;
         }
-        let mut on: Vec<&Key> = self
+        let tied: Vec<u64> = self
             .keys
             .iter()
             .filter(|k| {
@@ -2159,13 +1931,10 @@ impl Building {
                 c.sort_unstable();
                 k.enforced && c == set
             })
+            .map(|k| k.seq)
             .collect();
-        on.sort_by_key(|k| k.seq);
-        let first = on.iter().position(|k| !k.maybe).map_or(on.len(), |i| i + 1);
-        let tied: Vec<u64> = on[..first].iter().map(|k| k.seq).collect();
         (!tied.is_empty()).then(|| (to.to_vec(), tied))
     }
-
 
     fn finish(self) -> Table {
         let Building { mut table, not_null, defaults, domain_default, mut keys, inherited, checks, .. } = self;
@@ -2221,6 +1990,57 @@ fn last_name(n: &ObjectName) -> Option<String> {
     n.0.last().and_then(|p| p.as_ident()).map(key_name)
 }
 
+/// Whether `st` is a statement whose whole effect on a table's `CHECK`s and `FOREIGN KEY`s
+/// [`build`] follows ([`Builder::modelled`]): a `CREATE TABLE` of a permanent table that lists its
+/// columns, with its column and table constraints; `CREATE INDEX`; an `ALTER TABLE` that adds,
+/// validates, drops or renames constraints, or renames the table or a column; `DROP TABLE`; and a
+/// query or a DML statement, which a pair file's two are. A statement of these that names no
+/// relation the reader has is caught where it is read.
+///
+/// ```sql
+/// CREATE TABLE customers (id INTEGER PRIMARY KEY);
+/// CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id));
+/// -- the reference is carried. Add any other statement, and it is not:
+/// CREATE RULE keep AS ON DELETE TO orders WHERE old.id > 0 DO INSTEAD NOTHING;
+/// ```
+pub fn modelled(st: &Statement) -> bool {
+    use AlterTableOperation as Op;
+    match st {
+        Statement::CreateTable(ct) => {
+            let like = ct.columns.iter().any(|c| c.name.quote_style.is_none() && c.name.value.eq_ignore_ascii_case("like"));
+            let temp = created_at(&ct.name, ct.temporary).is_none_or(|(_, temp)| temp);
+            !temp
+                && !like
+                && !ct.columns.is_empty()
+                && ct.query.is_none()
+                && ct.like.is_none()
+                && ct.clone.is_none()
+                && ct.inherits.is_none()
+                && ct.partition_by.is_none()
+                && ct.partition_of.is_none()
+        }
+        Statement::CreateIndex(_) => true,
+        Statement::AlterTable(at) => {
+            !at.only
+                && at.operations.iter().all(|op| {
+                    matches!(
+                        op,
+                        Op::AddConstraint { .. }
+                            | Op::ValidateConstraint { .. }
+                            | Op::DropConstraint { .. }
+                            | Op::RenameConstraint { .. }
+                            | Op::RenameTable { .. }
+                            | Op::RenameColumn { .. }
+                    )
+                })
+        }
+        Statement::Drop { object_type: ObjectType::Table, .. } => true,
+        // A pair file's two queries come with its DDL, and a row they write meets every constraint.
+        Statement::Query(_) | Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => true,
+        _ => false,
+    }
+}
+
 /// An `ALTER TABLE` operation that cannot lose a fact the catalog holds: an added constraint or
 /// `NOT NULL`, and what [`changes_nothing_read`] lists.
 fn only_adds_facts(op: &AlterTableOperation) -> bool {
@@ -2231,28 +2051,8 @@ fn only_adds_facts(op: &AlterTableOperation) -> bool {
     ) || changes_nothing_read(op)
 }
 
-/// Whether an `ALTER TABLE` operation bears on the table's foreign keys: `Some(true)` for one that
-/// turns their own triggers off (`DISABLE TRIGGER ALL`, or `DISABLE` or `ENABLE REPLICA` of one
-/// of their `RI_ConstraintTrigger`s) or row security on, `Some(false)` for one that turns either back. `None`
-/// for any other, a user trigger's (`DISABLE TRIGGER USER`, or one by name) included: Postgres
-/// still checks the foreign key. All of them change nothing else the catalog reads.
-fn unsettles_references(op: &AlterTableOperation) -> Option<bool> {
-    use AlterTableOperation as Op;
-    let ri = |name: &sqlparser::ast::Ident| {
-        name.value.eq_ignore_ascii_case("all") || name.value.starts_with("RI_ConstraintTrigger")
-    };
-    match op {
-        Op::DisableTrigger { name } | Op::EnableReplicaTrigger { name } if ri(name) => Some(true),
-        Op::EnableTrigger { name } | Op::EnableAlwaysTrigger { name } if ri(name) => Some(false),
-        Op::EnableRowLevelSecurity => Some(true),
-        Op::DisableRowLevelSecurity => Some(false),
-        _ => None,
-    }
-}
-
 /// An `ALTER TABLE` operation that changes nothing the catalog reads: ownership, constraint
-/// validation, triggers, rules, row security, replication and logging. Those of them that bear on a
-/// foreign key are also marked on the table ([`unsettles_references`]).
+/// validation, triggers, rules, row security, replication and logging.
 fn changes_nothing_read(op: &AlterTableOperation) -> bool {
     use AlterTableOperation as Op;
     matches!(

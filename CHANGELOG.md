@@ -19,12 +19,14 @@ the command line, the IR or the library's API.
 - **The cvc5 axes assert a table's `CHECK` and `FOREIGN KEY` constraints.** The plan carries
   them as two optional fields of a table's schema, `violations` and `references`, which only
   `sqleq-cvc5` reads, ordinary and bounded tables alike. Only what Postgres holds every row the
-  queries read to is carried: none under `--catalog inferred`, which reads no DDL; no `CHECK` that
-  reads the clock, a setting or a text other than a plain ISO date, time or timestamp; no reference
-  whose index (the one Postgres ties it to) is gone, whose own triggers were off at any point since
-  it was made, whose cascade a child's `BEFORE` trigger can cancel, or whose parent has row security
-  on (`docs/SOUNDNESS.md`). The pairs in `tests/pairs/constraints/` that are equivalent only under
-  one move from `model` to `proved`.
+  queries read to is carried, and only after a DDL of statements the reader follows whole:
+  `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE` that adds, validates, drops or renames a constraint
+  or renames the table or a column, and `DROP TABLE`. Any other statement (a rule, a trigger, a
+  setting, a partition, a domain, a transaction) and no table keeps either. None under
+  `--catalog inferred`, which reads no DDL; no `CHECK` that reads the clock, a setting or a text
+  other than a plain ISO date, time or timestamp, nor a `timestamptz`, `timetz` or `money` column;
+  no reference once any key on its columns is gone (`docs/SOUNDNESS.md`). The pairs in
+  `tests/pairs/constraints/` that are equivalent only under one move from `model` to `proved`.
 - **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
   unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but

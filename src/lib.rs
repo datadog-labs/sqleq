@@ -461,10 +461,12 @@ fn iso_text(v: &str, ty: &str) -> bool {
 
 /// Whether a `CHECK` of `t` reads only what is the same on every call: no subquery (Postgres takes
 /// none in a `CHECK`), no function but a short list Postgres marks `IMMUTABLE` (unqualified or in
-/// `pg_catalog`), no cast but to a number or a boolean, no `||`, and no `timestamptz` column.
-/// Postgres checks a row when it is written, under that session's settings; a `CHECK` that reads the
-/// clock, casts a date to text under the `DateStyle` of the day, or compares a `timestamptz` under the
-/// `TimeZone` of the day can hold of a row then and not at the query.
+/// `pg_catalog`), no cast but to a number or a boolean, no `||`, and no column of a type whose
+/// conversions read a setting: `timestamptz` and `timetz` (`TimeZone`), and `money`
+/// (`lc_monetary`). Postgres checks a row when it is written, under that session's settings; a
+/// `CHECK` that reads the clock, casts a date to text under the `DateStyle` of the day, or compares
+/// a `timetz` with a `time` under the `TimeZone` of the day can hold of a row then and not at the
+/// query: `CHECK (tz > TIME '10:00')` is stored as `tz > ('10:00'::time)::timetz`, a `STABLE` cast.
 fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
     use sqlparser::ast::{visit_expressions, BinaryOperator, Expr, InTarget};
     use std::ops::ControlFlow;
@@ -496,7 +498,16 @@ fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
         }
     };
     let quoted = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::SingleQuotedString(_)));
-    let zoned = |name: &str| t.cols.iter().any(|(c, ty)| ty == "TIMESTAMPTZ" && c.eq_ignore_ascii_case(name));
+    // The type as the DDL spells it: `TIMESTAMPTZ`, `TIME WITH TIME ZONE`, `MONEY`.
+    let settled = |declared: &str| {
+        let d = declared.to_ascii_uppercase();
+        !(d.contains("WITH TIME ZONE") || d.starts_with("TIMETZ") || d.starts_with("TIMESTAMPTZ") || d.starts_with("MONEY"))
+    };
+    let zoned = |name: &str| {
+        t.cols.iter().zip(&t.declared_types).any(|((c, ty), declared)| {
+            c.eq_ignore_ascii_case(name) && (ty == "TIMESTAMPTZ" || !settled(declared))
+        })
+    };
     visit_expressions(check, |e| match e {
         Expr::Subquery(_)
         | Expr::Exists { .. }

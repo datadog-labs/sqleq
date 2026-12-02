@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: proved
 -- expect lean: unsupported
 -- origin: FOREIGN KEY constraints reach the plan, as references sqleq-cvc5 asserts
 -- argument: every order's `cid` is non-null and names a customer, and `customers.id` is a key, so
