@@ -93,6 +93,8 @@ They run one after the other: every limit is wall clock, so two at once would co
 
 Every step resumes: run `run.sh` again after an interruption.
 
+`test_converters.py` checks the two converters on made-up input, with no download; CI runs it.
+
 Truth: a pair differs if sqleq-fuzz or a replayed counterexample shows it. It is equivalent if some
 solver proves it and nothing shows it differs. A proof of a pair that differs is a wrong proof.
 

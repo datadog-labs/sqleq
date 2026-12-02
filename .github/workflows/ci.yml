@@ -164,6 +164,11 @@ jobs:
             exit 1
           fi
 
+      # bench/verieql-comparison/ runs other projects' tools on data it downloads, so nothing above
+      # touches it. Its two converters are tested here on made-up input, with no download.
+      - name: bench converters
+        run: python3 -I bench/verieql-comparison/test_converters.py
+
   fuzz:
     name: sqleq-fuzz
     # Not `ubuntu-latest`: the PostgreSQL the build fetches links `libxml2.so.2`, which Ubuntu 26.04
