@@ -288,6 +288,12 @@ pub fn run_case(item: &Item, ctx: &Ctx) -> Case {
     let path = case.path.clone();
     let row = case.row.clone();
     let is_sql = case.has_pair();
+    let dialect = case.dialect;
+    // sqleq-lean reads the pair file itself, and reads it as PostgreSQL.
+    let lean_reads = !dialect.is_mysql();
+    if ctx.lean.is_some() && is_sql && !lean_reads {
+        lean::unsupported_dialect(&mut case);
+    }
     let mut done: BTreeMap<String, f64> = BTreeMap::new();
     let since = |t0: Instant| t0.elapsed().as_secs_f64();
 
@@ -302,14 +308,14 @@ pub fn run_case(item: &Item, ctx: &Ctx) -> Case {
                     None => fuzz::Pair::File(path),
                 };
                 let r = if remaining > 0.0 {
-                    fuzz::fuzz_one(bin, pair, remaining, seed)
+                    fuzz::fuzz_one(bin, pair, remaining, seed, dialect)
                 } else {
                     fuzz::Answer { word: "timeout".into(), note: String::new(), ms: 0, raw: None }
                 };
                 (r, since(t0))
             })
         });
-        let ln = ctx.lean.filter(|_| is_sql).map(|bin| {
+        let ln = ctx.lean.filter(|_| is_sql && lean_reads).map(|bin| {
             let (path, row, workdir) = (&path, &row, &workdir);
             s.spawn(move || (lean_one(bin, path, row.as_ref(), workdir, deadline), since(t0)))
         });

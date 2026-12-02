@@ -163,6 +163,10 @@ pub enum TranslateError {
     /// recurses over the plan, so a bound is what keeps a deep plan a refusal instead of a stack
     /// overflow, which aborts the whole process.
     TooDeep,
+    /// Not part of `IrToRel`'s taxonomy: `unknown-dialect:<name>` -- a plan whose `dialect` field
+    /// names a dialect this build has no reading of (see [`dialect`]). Its operators may mean what
+    /// they do not mean here, so nothing is said about it.
+    UnknownDialect(String),
 }
 
 impl std::fmt::Display for TranslateError {
@@ -194,6 +198,7 @@ impl std::fmt::Display for TranslateError {
             TranslateError::DedupNotIdentity(ty) => write!(f, "dedup-not-identity:{ty}"),
             TranslateError::ExtremumNotIdentity(ty) => write!(f, "extremum-not-identity:{ty}"),
             TranslateError::TooDeep => write!(f, "nesting-too-deep"),
+            TranslateError::UnknownDialect(name) => write!(f, "unknown-dialect:{name}"),
         }
     }
 }
@@ -677,12 +682,33 @@ pub fn depth(v: &Value, cap: usize) -> usize {
     deepest
 }
 
+/// The dialect the plan `v` was lowered under: what its `dialect` field names, and PostgreSQL where
+/// it has none, which is every plan written before the field was.
+///
+/// The field does not change what an operator means: the frontend gives a plan node the name of a
+/// PostgreSQL operation only where the pair's dialect means the same by it ([`crate::mysql`]). So a
+/// reader of the plan has nothing to do differently under a dialect it knows. What the field is for
+/// is the other case, a name this build has never heard of, which is refused (`unknown-dialect`),
+/// and the answer: a prover echoes the dialect it read, so that whoever asked can tell an answer
+/// about the pair as MySQL reads it from one about the pair as PostgreSQL does.
+pub fn dialect(v: &Value) -> Result<crate::Dialect, TranslateError> {
+    match v.get("dialect") {
+        None => Ok(crate::Dialect::Postgres),
+        Some(name) => name
+            .as_str()
+            .and_then(crate::Dialect::parse)
+            .ok_or_else(|| TranslateError::UnknownDialect(name.as_str().map_or_else(|| name.to_string(), str::to_string))),
+    }
+}
+
 impl Input {
-    /// Refuses a plan nested deeper than [`MAX_DEPTH`] (`nesting-too-deep`) before reading it.
+    /// Refuses a plan nested deeper than [`MAX_DEPTH`] (`nesting-too-deep`) before reading it, and
+    /// one lowered under a dialect this build does not know ([`dialect`]).
     pub fn parse(v: &Value) -> Result<Input, TranslateError> {
         if depth(v, MAX_DEPTH) > MAX_DEPTH {
             return Err(TranslateError::TooDeep);
         }
+        dialect(v)?;
         let schemas: Vec<Schema> = v
             .get("schemas")
             .and_then(Value::as_array)

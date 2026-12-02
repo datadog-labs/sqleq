@@ -54,6 +54,10 @@ struct Row {
     refused: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// The dialect the plan was lowered under, when it is not PostgreSQL ([`ir::dialect`]): the
+    /// answer is about the pair as that dialect reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dialect: Option<&'static str>,
 }
 
 /// The fields of a job line read before its plan is: the plan itself is skipped without recursing
@@ -204,7 +208,7 @@ fn write_row(out: &mut std::fs::File, row: &Row) -> std::io::Result<()> {
 /// The row for a job whose plan is nested past [`ir::MAX_DEPTH`].
 fn too_deep(name: String) -> (Row, bool) {
     let refused = Some(TranslateError::TooDeep.to_string());
-    (Row { name, verdict: "NOTRANS", ms: 0, killed: false, literal: None, refused, error: None }, false)
+    (Row { name, verdict: "NOTRANS", ms: 0, killed: false, literal: None, refused, error: None, dialect: None }, false)
 }
 
 fn usage_error(arg: &str) -> ! {
@@ -215,14 +219,32 @@ fn usage_error(arg: &str) -> ! {
 /// One job. The second value is whether the row's thread is still running (a `HANG`).
 fn run(name: String, job: serde_json::Value, dry: bool, cap: Duration, grace: Duration) -> (Row, bool) {
     let t0 = Instant::now();
-    let row = |verdict: &'static str| Row { name: name.clone(), verdict, ms: 0, killed: false, literal: None, refused: None, error: None };
+    let blank = |verdict: &'static str, dialect: Option<&'static str>| Row {
+        name: name.clone(),
+        verdict,
+        ms: 0,
+        killed: false,
+        literal: None,
+        refused: None,
+        error: None,
+        dialect,
+    };
 
     let ir = job.get("ir").cloned().unwrap_or(serde_json::Value::Null);
     if ir.is_null() {
         // The row exists even when the frontend declined it, so both drivers cover the same names.
         let refused = job.get("refusal").and_then(|r| r.as_str()).unwrap_or("frontend").to_string();
-        return (Row { refused: Some(refused), ms: t0.elapsed().as_millis(), ..row("NOIR") }, false);
+        return (Row { refused: Some(refused), ms: t0.elapsed().as_millis(), ..blank("NOIR", None) }, false);
     }
+    // Before tier 0: under a dialect this build does not know, nothing is said, not even that two
+    // identical plans are equal.
+    let dialect = match ir::dialect(&ir) {
+        Ok(d) => Some(d.name()).filter(|_| d != sqleq::Dialect::Postgres),
+        Err(e) => {
+            return (Row { refused: Some(e.to_string()), ms: t0.elapsed().as_millis(), ..blank("NOTRANS", None) }, false)
+        }
+    };
+    let row = |verdict: &'static str| blank(verdict, dialect);
     // Tier 0 on the raw IR, before anything is parsed: two identical trees are equal whatever the
     // prover would say. Recorded as `literal` because a syntactic coincidence is not a proof.
     if prove::identical_sides(&ir) {

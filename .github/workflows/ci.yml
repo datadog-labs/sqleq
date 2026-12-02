@@ -147,13 +147,15 @@ jobs:
           cargo doc --no-deps --no-default-features --features internals --document-private-items
 
       # The pinned pairs on the frontend axis. A non-equivalent pair that lowers to the same IR on
-      # both sides fails here, with no prover anywhere in the job.
+      # both sides fails here, with no prover anywhere in the job. Those written in MySQL
+      # (tests/pairs-mysql) name their dialect in the file: a construct MySQL gives another meaning
+      # that starts to lower moves its `refuse:unsupported` here.
       - run: cargo build --no-default-features --bin sqleq-frontend --bin sqleq-check
       - name: pinned pairs (frontend)
         run: |
           test -x target/debug/sqleq-frontend
           target/debug/sqleq-check --expect pinned --axes frontend \
-            --frontend target/debug/sqleq-frontend tests/pairs examples/*.sql
+            --frontend target/debug/sqleq-frontend tests/pairs tests/pairs-mysql examples/*.sql
 
       # No path from the machine something was developed on survives into the tree. On a GitHub
       # runner such a path cannot exist, which is exactly what makes the check worth running here.
@@ -332,6 +334,17 @@ jobs:
           cargo doc --no-deps --no-default-features --features mysql
           cargo doc --no-deps --no-default-features --features mysql --document-private-items
 
+      # The pinned pairs written in MySQL, judged by the server above: `sqleq-check` names the
+      # MySQL engine for each from its `-- dialect: mysql` header. The frontend runs beside it, so
+      # a pair the frontend finds reflexive and MySQL tells apart is an alarm here, and the truth
+      # of every pair, a claim about MySQL 8.4, is checked against the one axis that can refute it.
+      - run: cargo build --no-default-features --features mysql --bin sqleq-frontend --bin sqleq-fuzz --bin sqleq-check
+      - name: pinned pairs (frontend and fuzz, MySQL)
+        run: |
+          test -x target/debug/sqleq-fuzz
+          target/debug/sqleq-check --expect pinned --axes frontend,fuzz \
+            --frontend target/debug/sqleq-frontend --fuzz-bin target/debug/sqleq-fuzz tests/pairs-mysql
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
@@ -486,11 +499,12 @@ jobs:
 
       # The pinned pairs on sqleq-solver. It proves from the frontend's IR, so this job builds the
       # frontend binary too; the frontend's own pins are checked again on the way, at no extra cost.
+      # The pairs written in MySQL are among them: a proof of one that MySQL tells apart fails here.
       - name: pinned pairs (sqleq-solver)
         run: |
           target/debug/sqleq-check --expect pinned --axes sqleq-solver \
             --frontend target/debug/sqleq-frontend --sqleq-solver-bin target/debug/sqleq-solver \
-            tests/pairs examples/*.sql
+            tests/pairs tests/pairs-mysql examples/*.sql
 
   lean:
     name: sqleq-lean

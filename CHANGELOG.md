@@ -9,6 +9,30 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`--dialect mysql`** on `sqleq-frontend` and `sqleq-check`, and a `-- dialect: mysql` header in
+  a case file: the pair is read as MySQL 8.4 reads it, under its default `sql_mode` and the
+  collation `utf8mb4_0900_bin`. The default is `postgres`, and a PostgreSQL pair lowers to the
+  plan it lowered to before. This first step is sound by refusal. It reads what the two dialects
+  mean alike (joins, `IN`, `EXISTS`, `COUNT`, `SUM`, `MIN` and `MAX`, `CASE`, `COALESCE`, set
+  operations, typed date literals) and what MySQL reads otherwise and a plan can state: a `NULL` sorts first,
+  a string may be in double quotes, a column is named in any case, a name may be in backticks.
+  It refuses, by name, everything MySQL computes otherwise than the plan's operator of that name:
+  `/`, `%` and `DIV`, `||`, a string compared with a number or a date, a number used as a
+  condition and a condition used as a number, `AVG`, a product of decimals, every function but a
+  short list, and the spellings only MySQL has (`IFNULL`, `IF`, `<=>`, `LIMIT a, b`). It also
+  refuses what MySQL does to a value the plan has no word for: a sum of decimals past the 65
+  digits a `DECIMAL` holds, a comparison of two numbers of two scales where neither is a constant
+  (joined on, an `INT` and a `DECIMAL(10,2)` are cut to one type), a whole number from 2^63 up to
+  2^64 (unsigned), and a null test on a
+  date where a `DATE` column is `NOT NULL` (MySQL finds the zero date). A line that names a
+  dialect and is not the header (`-- Dialect: mysql`, `--dialect: mysql`) is a setup error and
+  not a comment. The plan says `"dialect": "mysql"`; `sqleq-solver` and `sqleq-cvc5` repeat it in their answer, and
+  `sqleq-check` takes no proof that names another dialect than its pair. `sqleq-check` runs
+  `sqleq-fuzz --engine mysql` on a MySQL pair, and never the Postgres engine, and it takes a fuzz
+  answer only when its `engine:` line names the engine of the pair's dialect; the Lean axis and
+  the JVM fork answer `unsupported`. See
+  [docs/SOUNDNESS.md](docs/SOUNDNESS.md#a-pair-written-in-mysql), and the pairs under
+  [`tests/pairs-mysql`](tests/pairs-mysql/README.md).
 - **`sqleq-fuzz --engine mysql`** runs a pair of `SELECT` statements on a MySQL 8.4 server and
   reads them as MySQL does: `1 / 2` is `0.5000`, `a || b` is `a OR b`, a `NULL` sorts first, and
   `'1.0' = 1` holds. Its verdict is a claim about MySQL 8.4 under its default `sql_mode` and the
@@ -18,9 +42,7 @@ the command line, the IR or the library's API.
   it. It runs only what parses as a `SELECT` over the pair's own tables that calls built-in
   functions of their arguments, each one through `PREPARE`, and no mutation, parameter, view or
   routine: those pairs are `NOT-COMPARABLE`. A `FLOAT` or a `DOUBLE` is compared as a number, to
-  a tolerance.
-  `sqleq-check` does not run it yet, and the frontend still reads Postgres only. See
-  [docs/fuzz.md](docs/fuzz.md#the-mysql-engine).
+  a tolerance. See [docs/fuzz.md](docs/fuzz.md#the-mysql-engine).
 - **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
   unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but

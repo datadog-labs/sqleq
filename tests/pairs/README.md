@@ -79,6 +79,7 @@ reads looks exactly like one that holds.
 | `expect <axis>:` | `--bless` | what that axis said, as one word from the table below |
 | `binding:` | a person | `index` (the default), `gather` or `gather-generated`: how the truth binds `$N` across the two sides ([below](#the-gather-rule)) |
 | `catalog:` | a person | `declared` (the default), `inferred` or `inferred-seeded`. A pair that uses `$N` needs an inferred catalog: under the declared one the frontend refuses a bare placeholder. |
+| `dialect:` | a person | `postgres` (the default) or `mysql`: the SQL the pair is written in, and so the database its truth is a claim about. The pairs written in MySQL are in [`tests/pairs-mysql`](../pairs-mysql/README.md). |
 | `origin:` | a person; required | why the pair is here — the defect, and the commit or PR that fixed it |
 | `witness:` | a person | for a non-equivalent pair, an instance on which the two sides differ. Required unless the pair pins `expect fuzz: counterexample` under `binding: index`, or `expect fuzz: counterexample-gather` under `binding: gather`. |
 | `argument:` | a person | for an equivalent pair, why it is one. Required unless a prover's pin is `proved` or `proved-literal` (cvc5's `proved` excepted, while the axis is experimental), the frontend's is `emit-reflexive` or `reflexive`, or Lean's is `proved-gather` under `binding: gather`, or `proved-gather-generated` (or `proved-gather`) under `binding: gather-generated`. |
@@ -121,7 +122,7 @@ carries a `witness:` instead.
 | a pinned answer that moved, either way | fails; `--bless` takes the new answer |
 | an axis that ran with no `expect` line | fails; `--bless` adds one |
 | `timeout` or `missing` (no answer, as when the frontend crashed instead of refusing) | fails; shrink the pair, raise `--timeout`, or fix the crash |
-| a header error: no `truth` or `origin`, an unknown key, axis or word, a `truth`, `binding` or `catalog` that is not one of its values, an `expect` line of more than one word, a duplicate, a directive below the SQL, a pin that contradicts `truth` without a marker, a marker on one that contradicts nothing, or no evidence for the truth | fails; `--bless` skips the file |
+| a header error: no `truth` or `origin`, an unknown key, axis or word, a `truth`, `binding`, `catalog` or `dialect` that is not one of its values, an `expect` line of more than one word, a duplicate, a directive below the SQL, a pin that contradicts `truth` without a marker, a marker on one that contradicts nothing, or no evidence for the truth | fails; `--bless` skips the file |
 | a line for an axis this run did not ask | not checked |
 
 An improvement fails too. That is deliberate: the review of the diff is the point, and a proof
