@@ -10,7 +10,7 @@
   },
   "sqleq_sqlsolver": {
    "what": "sqleq-solver, sqleq's Rust rewrite of SQLSolver's prover, on sqleq's frontend",
-   "build": "sqleq {sqleq}; Z3 vendored by the z3 crate 0.22"
+   "build": "sqleq {sqleq}; Z3 5.4.1, vendored by the z3 crate 0.25"
   },
   "qed_original": {
    "what": "QED (VLDB 2024) with its own SQL parser (Calcite)",
