@@ -374,13 +374,24 @@ Postgres refuses, so the query does not run, and the pair is `unsupported`: `'00
 no year 0), `'2019-02-29'`, `'2019-13-01'`.
 
 A day is an integer to cvc5, as is a time or a timestamp, each in its own unit, so the sorts alone
-would compare a date with a number. Postgres does not: it returns a `date` beside an `integer`, and
-has no `=` between them. A pair whose two queries return a temporal type and another type in one
-column is therefore `no-proof`, the two rows incomparable:
+would compare a date with a number. Postgres never returns a `date` and an `integer` as one
+column, or a `date` and a `timestamp`. A pair whose two queries return a temporal type and another
+type in one column is therefore `no-proof`, the two rows incomparable:
 
 ```sql
 SELECT DATE '1970-01-02' FROM t;   -- (nullable.some 1)
 SELECT 1 FROM t;                   -- (nullable.some 1) too, but an integer: no-proof
+```
+
+The type is the value's, not the plan's. The frontend types `COALESCE` and `NULLIF` `VARBINARY`,
+and the encoding gives them their operands' sort, so `COALESCE(DATE '1970-01-02')` is a date
+here too, and `COALESCE(d, d)` against `d` is proved. Where such a value meets another type inside
+a query, the pair is `unsupported`: the plan has no conversion between the two, and the encoding
+would read a day as a microsecond.
+
+```sql
+SELECT a FROM t WHERE COALESCE(ts) > COALESCE(DATE '1970-01-02');  -- unsupported
+SELECT COALESCE(d, ts) FROM t;                                      -- unsupported
 ```
 
 A column that is NULL in every row is left out, as it is the NULL of any type.

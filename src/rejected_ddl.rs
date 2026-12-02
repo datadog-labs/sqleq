@@ -39,13 +39,9 @@ pub enum Rejection {
     Inherited(ObjectName),
     /// `DROP TABLE`.
     Dropped(ObjectName),
-    /// `CREATE TRIGGER … ON t`: DML on the table may store or touch other rows than it writes, and
-    /// a row-level `BEFORE DELETE` or `BEFORE UPDATE` trigger can cancel a foreign key's cascade.
+    /// `CREATE TRIGGER … ON t`, or a rule on `t` for an event other than `SELECT`: DML on the table
+    /// may store or touch other rows than it writes.
     Trigger(ObjectName),
-    /// A rule on `t` for an event other than `SELECT`: DML on the table may store or touch other
-    /// rows than it writes. Unlike a trigger it cannot break a foreign key: Postgres refuses a
-    /// cascade a rule rewrote ("referential integrity query ... gave unexpected result").
-    Rule(ObjectName),
     /// `DROP INDEX` or `ALTER INDEX`: the index's key may be gone.
     Index(ObjectName),
     /// `ALTER DOMAIN`: the domain's default may have changed.
@@ -355,7 +351,7 @@ impl Reader<'_> {
             return None;
         }
         let table = self.name()?;
-        Some(vec![if select { Rejection::Altered(table) } else { Rejection::Rule(table) }])
+        Some(vec![if select { Rejection::Altered(table) } else { Rejection::Trigger(table) }])
     }
 
     /// `SELECT … INTO name`, which makes a table of the query's columns as `CREATE TABLE name AS`
@@ -578,9 +574,9 @@ mod tests {
         );
         assert_eq!(
             read("CREATE OR REPLACE RULE r AS ON INSERT TO t DO INSTEAD NOTHING"),
-            [Rejection::Rule(name("t"))]
+            [Rejection::Trigger(name("t"))]
         );
-        assert_eq!(read("CREATE RULE r AS ON UPDATE TO t DO ALSO NOTIFY t"), [Rejection::Rule(name("t"))]);
+        assert_eq!(read("CREATE RULE r AS ON UPDATE TO t DO ALSO NOTIFY t"), [Rejection::Trigger(name("t"))]);
         // A rule `ON SELECT` makes the table a view.
         assert_eq!(
             read(r#"CREATE RULE "_RETURN" AS ON SELECT TO v DO INSTEAD SELECT 1 AS a"#),

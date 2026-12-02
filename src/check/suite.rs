@@ -446,6 +446,11 @@ pub fn lint(h: &Header) -> Vec<String> {
     if let Some(v) = h.text.get(CVC5_BOUND).filter(|_| h.cvc5_bound().is_none()) {
         errs.push(format!("`{CVC5_BOUND}: {v}` is not a number of rows, 1 or more"));
     }
+    // A cvc5-bounded answer holds at one bound, so its pin carries that bound. `--bless` writes it;
+    // a pin without one was written by hand, and would be asked at whatever bound a run has.
+    if h.expect.iter().any(|(axis, _)| axis == "cvc5-bounded") && !h.text.contains_key(CVC5_BOUND) {
+        errs.push(format!("`expect cvc5-bounded:` with no `{CVC5_BOUND}:` line naming the bound it holds at"));
+    }
     if h.text.get("origin").is_none_or(|o| o.is_empty()) {
         errs.push("no `origin:` line saying why this pair is pinned".to_string());
     }
@@ -790,6 +795,7 @@ mod tests {
             ("`binding: sideways` is not one of", with(&EQ_OK, &["-- binding: sideways"])),
             ("`cvc5-bound: 0` is not a number of rows", with(&NEQ_OK, &["-- cvc5-bound: 0"])),
             ("`cvc5-bound: three` is not a number of rows", with(&NEQ_OK, &["-- cvc5-bound: three"])),
+            ("with no `cvc5-bound:` line", with(&NEQ_OK, &["-- expect cvc5-bounded: no-model"])),
             // A contradicting pin can only have been written by hand; it is caught without the axis.
             ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect qed: proved"])),
             ("contradicts `truth: equivalent`", with(&EQ_OK, &["-- expect fuzz: counterexample"])),

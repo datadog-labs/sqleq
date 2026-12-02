@@ -238,6 +238,60 @@ fn a_date_is_never_equal_to_a_number() {
 }
 
 #[test]
+fn a_date_the_plan_types_varbinary_is_still_a_date() {
+    // The frontend types `COALESCE` and `NULLIF` VARBINARY, and the encoding gives them their
+    // operands' sort: over dates `Int`. `SELECT COALESCE(DATE '1970-01-02', DATE '1970-01-03') FROM
+    // t` against `SELECT 1 FROM t` is a date against an integer all the same, under both semantics,
+    // and so is a NULLIF of dates against one of integers.
+    let day = |text: &str| call("q_conv_varchar_date", "DATE", vec![lit(text, "VARCHAR")]);
+    let coalesce = |args: Vec<Value>| call("COALESCE", "VARBINARY", args);
+    let one = project(scan(0), vec![lit("1", "INTEGER")]);
+    for r in both(t(), project(scan(0), vec![coalesce(vec![day("1970-01-02"), day("1970-01-03")])]), one.clone()) {
+        match r {
+            Ok(Outcome::Incomparable(note)) => assert!(note.contains("DATE against INTEGER"), "{note}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let nullif = |a: Value, b: Value, ty: &str| project(scan(0), vec![call("NULLIF", ty, vec![a, b])]);
+    let dates = nullif(day("1970-01-02"), day("1970-01-03"), "VARBINARY");
+    let ints = nullif(lit("1", "INTEGER"), lit("2", "INTEGER"), "INTEGER");
+    assert!(matches!(run(Semantics::Bags, t(), dates, ints), Ok(Outcome::Incomparable(_))));
+    // Inside one query: a timestamp and a day compared through two VARBINARY nodes, with no
+    // conversion between them, would read `1 < ts < 2` over Int, which nothing satisfies, and prove
+    // the filter empty. Postgres keeps the row `ts = '1970-01-02 12:00:00'`. Refused.
+    let s = vec![table("s", &["INTEGER", "TIMESTAMP"], &[true, true], &[])];
+    let ts = coalesce(vec![col(1, "TIMESTAMP")]);
+    let between = pred(
+        "AND",
+        vec![
+            pred(">", vec![ts.clone(), coalesce(vec![day("1970-01-02")])]),
+            pred("<", vec![ts, coalesce(vec![day("1970-01-03")])]),
+        ],
+    );
+    let a = project(filter(scan(0), between), vec![col(0, "INTEGER")]);
+    let none = project(filter(scan(0), lit("false", "BOOLEAN")), vec![col(0, "INTEGER")]);
+    for r in both(s.clone(), a, none) {
+        match r {
+            Err(Failure::Refused(Refusal::Unsupported(m))) => assert!(m.contains("TIMESTAMP and a DATE"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    // A COALESCE of a date and a timestamp would take a day and a microsecond for one unit.
+    let d = vec![table("d", &["DATE", "TIMESTAMP"], &[true, true], &[])];
+    let mixed = project(scan(0), vec![coalesce(vec![col(0, "DATE"), col(1, "TIMESTAMP")])]);
+    assert!(matches!(
+        run(Semantics::Bags, d.clone(), mixed, project(scan(0), vec![col(1, "TIMESTAMP")])),
+        Err(Failure::Refused(Refusal::Unsupported(_)))
+    ));
+    // A COALESCE of dates is a date: `COALESCE(d, d)` is `d`, proved where the IR's types alone
+    // would have called them incomparable.
+    let same = project(scan(0), vec![coalesce(vec![col(0, "DATE"), col(0, "DATE")])]);
+    for r in both(d, same, project(scan(0), vec![col(0, "DATE")])) {
+        assert_eq!(r, Ok(Outcome::Equivalent));
+    }
+}
+
+#[test]
 fn integer_division_truncates_toward_zero() {
     // `a + 10 / 2` against `a + 5`, with the division as the frontend names it.
     let div = call("q_arith_div_integer_integer", "INTEGER", vec![lit("10", "INTEGER"), lit("2", "INTEGER")]);
@@ -519,6 +573,26 @@ fn a_check_is_asserted_as_the_rows_it_rejects() {
     }
 }
 
+#[test]
+fn a_check_that_would_read_a_day_as_a_microsecond_is_left_out() {
+    // `CHECK (COALESCE(ts) <= COALESCE(DATE '1970-01-02'))`, whose violation the frontend writes
+    // over two VARBINARY nodes with no conversion between them: asserted, it would read `ts <= 1`,
+    // a microsecond for a day. Left out, as a CHECK the encoding cannot read is; `CHECK (a > 0)`
+    // beside it is asserted.
+    let day = call("q_conv_varchar_date", "DATE", vec![lit("1970-01-02", "VARCHAR")]);
+    let coalesce = |e: Value| call("COALESCE", "VARBINARY", vec![e]);
+    let mut s = table("t", &["INTEGER", "TIMESTAMP"], &[false, true], &[&[0]]);
+    s["violations"] = json!([
+        pred(">", vec![coalesce(col(1, "TIMESTAMP")), coalesce(day)]),
+        pred("<=", vec![col(0, "INTEGER"), lit("0", "INTEGER")]),
+    ]);
+    let all = project(scan(0), vec![col(0, "INTEGER")]);
+    let input = Input::parse(&json!({ "schemas": [s], "queries": [all.clone(), all] })).unwrap();
+    let text = solo(|| smt2(&input, &opts(Semantics::Bags))).unwrap();
+    assert!(!text.contains("CHECK 0"), "{text}");
+    assert!(text.contains("; t: CHECK 1: no row breaks it"), "{text}");
+}
+
 /// A bounded table keeps its CHECKs and references, as an unbounded one does: with `CHECK (a > 0)`,
 /// `WHERE a > 0` changes nothing up to the bound, and with `c.a` referencing `p`, the join keeps
 /// every row of `c`. Without them, one row tells the queries apart.
@@ -561,7 +635,7 @@ fn a_reference_is_asserted_between_two_scanned_tables() {
     );
     let all = project(scan(1), vec![col(0, "INTEGER")]);
     assert_eq!(run(Semantics::Sets, tables(false), joined.clone(), all.clone()), Ok(Outcome::Equivalent));
-    // Under bags the pinned cvc5 (28dd0643) times out on the join, where 249a95c0 proved it in
+    // Under bags the pinned cvc5 (c445480c) times out on the join, where 249a95c0 proved it in
     // 0.02 s: that one wrote a join with a keyed table as a filter, and this one learns the same as
     // lemmas beside the product. So the join is only never refuted; `NOT EXISTS` is proved.
     let joined_bags = run(Semantics::Bags, tables(false), joined.clone(), all.clone());

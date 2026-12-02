@@ -841,9 +841,13 @@ pub struct Cvc5Meta {
     pub semantics: String,
     pub options: Vec<String>,
     pub timeout_ms: Option<u64>,
-    /// cvc5-bounded's: the most rows a table holds.
+    /// cvc5-bounded's: the most rows a table holds, when every case was asked at that one bound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<u32>,
+    /// cvc5-bounded's: how many cases were asked at each bound. Under `--expect pinned` a pair is
+    /// asked at the bound its `cvc5-bound:` line names, so a run may ask at several.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub bounds: BTreeMap<u32, usize>,
 }
 
 #[derive(Serialize)]

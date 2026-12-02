@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: proved
 -- expect lean: unsupported
 -- origin: a two-column FOREIGN KEY to the parent's primary key, columns left implicit
 -- argument: both columns are NOT NULL, so every row of `c` has the parent row the key makes unique
