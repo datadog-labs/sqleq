@@ -46,8 +46,8 @@ use regex::Regex;
 use crate::fuzz::forms::{table_forms, RowData};
 use crate::fuzz::gather::{self, Gather};
 use crate::fuzz::gen::{
-    array_element_type, cast_target, clocks, randval, randval_cast, randval_col, randval_need, specials,
-    CastTarget, Val,
+    self, array_element_type, cast_target, clocks, extended_scalars, randval, randval_cast, randval_col,
+    randval_extended, randval_need, specials, CastTarget, Shape, Val,
 };
 use crate::fuzz::limits::{self, Count};
 use crate::fuzz::links;
@@ -62,6 +62,8 @@ const SPECIAL_STREAM: u64 = 0x5bec_1a15_5eed_0f0f;
 const WIDE_STREAM: u64 = 0x71de_11e7_5eed_0a0a;
 /// The stream of the trials that bind a table's parameters to one of its rows, apart too.
 const ROW_STREAM: u64 = 0x20b0_c0de_5eed_0c0c;
+/// The stream of the trials that draw the extended values, apart from every other as well.
+const EXTENDED_STREAM: u64 = 0xe87e_4ded_5eed_0e0e;
 
 /// The block of trials a trial is in. Each block after the ordinary one is appended to the ones
 /// before it and draws from a stream of its own, so adding one changes no earlier trial.
@@ -73,11 +75,12 @@ enum Block {
     Special,
     Wide,
     Row,
+    Extended,
 }
 
 /// The block of trial `i`, given how many trials each block before the last has. Whatever is past
-/// them is a row trial.
-fn trial_block(i: usize, ordinary: usize, literal: usize, special: usize, wide: usize) -> Block {
+/// them is an extended trial.
+fn trial_block(i: usize, ordinary: usize, literal: usize, special: usize, wide: usize, row: usize) -> Block {
     if i < ordinary {
         Block::Ordinary
     } else if i < ordinary + literal {
@@ -86,8 +89,10 @@ fn trial_block(i: usize, ordinary: usize, literal: usize, special: usize, wide: 
         Block::Special
     } else if i < ordinary + literal + special + wide {
         Block::Wide
-    } else {
+    } else if i < ordinary + literal + special + wide + row {
         Block::Row
+    } else {
+        Block::Extended
     }
 }
 use crate::fuzz::patterns as pat;
@@ -615,6 +620,10 @@ pub struct Timing {
     /// bind parameters from one of its rows. Apart from `trials`: a row trial can only add a
     /// counterexample, and is never one of the trials a pair is said to agree on.
     pub row_trials: usize,
+    /// The extended trials the pair was given after those, where a column or a parameter is of a
+    /// type that has extended values ([`gen::extended`]). Apart from `trials` as the row trials
+    /// are, and for the same reason.
+    pub extended_trials: usize,
     pub rows_tried: usize,
     pub rows_kept: usize,
     /// Per table: the rows drawn for it over every trial, and the ones Postgres accepted.
@@ -774,6 +783,27 @@ fn readable(db: &mut Db, candidates: &[(String, String)]) -> Option<Vec<bool>> {
         })
         .collect();
     (read.len() == candidates.len()).then_some(read)
+}
+
+/// [`readable`], with an answer for every candidate: where the server cannot say of all of them
+/// together, it is asked type by type, and a candidate of a type it still cannot say of is taken
+/// for one the type does not read.
+fn readable_each(db: &mut Db, candidates: &[(String, String)]) -> Vec<bool> {
+    if let Some(read) = readable(db, candidates) {
+        return read;
+    }
+    let mut read = vec![false; candidates.len()];
+    let types: BTreeSet<&String> = candidates.iter().map(|(ty, _)| ty).collect();
+    for ty in types {
+        let of_type: Vec<usize> = (0..candidates.len()).filter(|&i| &candidates[i].0 == ty).collect();
+        let asked: Vec<(String, String)> = of_type.iter().map(|&i| candidates[i].clone()).collect();
+        if let Some(answers) = readable(db, &asked) {
+            for (i, answer) in of_type.into_iter().zip(answers) {
+                read[i] = answer;
+            }
+        }
+    }
+    read
 }
 
 fn qi(s: &str) -> String {
@@ -948,6 +978,8 @@ struct Target {
     types: Vec<String>,
     /// For each of the generator's columns, its declared type.
     col_types: Vec<Option<String>>,
+    /// For each of the generator's columns, its type's oid and its typmod.
+    col_oids: Vec<(i64, i32)>,
 }
 
 /// The relation the table keyed `key` is in Postgres, found by its name as the queries find it: in
@@ -991,7 +1023,8 @@ fn relation(db: &mut Db, oid: i64, model: Option<&Table>) -> Result<(Target, Tab
         .query(
             "SELECT c.oid::regclass::text, n.nspname::text, a.attname::text, a.attgenerated::text, \
                     a.attidentity::text, format_type(a.atttypid, a.atttypmod), a.attnotnull, \
-                    coalesce(pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%', false) \
+                    coalesce(pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%', false), \
+                    a.atttypid::int8, a.atttypmod \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              LEFT JOIN pg_attribute a \
                     ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
@@ -1010,6 +1043,7 @@ fn relation(db: &mut Db, oid: i64, model: Option<&Table>) -> Result<(Target, Tab
         overriding: false,
         types: Vec::new(),
         col_types: Vec::new(),
+        col_oids: Vec::new(),
     };
     let mut table = Table::default();
     for r in &rows {
@@ -1043,6 +1077,7 @@ fn relation(db: &mut Db, oid: i64, model: Option<&Table>) -> Result<(Target, Tab
         tg.cols.push((!generated).then(|| qi(&att)));
         tg.types.push(ty.clone());
         tg.col_types.push(Some(ty));
+        tg.col_oids.push((r.get(8), r.get(9)));
     }
     db.trips += 1;
     let keys = db
@@ -1096,6 +1131,155 @@ fn descendants(db: &mut Db, roots: &[i64]) -> Result<Vec<(i64, i64)>, String> {
         )
         .map_err(|e| msg(&e))?;
     Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+}
+
+/// What the catalog holds of one type at one typmod, as far as the extended values of a column go
+/// ([`gen::extended`]).
+struct TypeFacts {
+    /// The type as `format_type` names it, the typmod included.
+    name: String,
+    /// `pg_type.typtype`: `b` for a base type, `c` a composite, `d` a domain, `e` an enum, `r` a
+    /// range, `m` a multirange, `p` a pseudo-type.
+    typtype: String,
+    /// `pg_type.typcategory`, of which only `V`, a bit string, is read.
+    category: String,
+    /// A domain's base type, and the typmod the domain gives it.
+    base: (i64, i32),
+    /// An array's element type, and 0 for any other type.
+    elem: i64,
+    /// A range's subtype, and 0 for any other type.
+    subtype: i64,
+    /// A multirange's range type, and 0 for any other type.
+    range: i64,
+    /// An enum's labels, in their order.
+    labels: Vec<String>,
+    /// A composite's fields, in their order: the type and the typmod of each.
+    fields: Vec<(i64, i32)>,
+}
+
+/// What the catalog holds of each of `keys`, a type's oid and a typmod, and of every type those
+/// are made of, however far down: a domain's base type, an array's element type, a range's
+/// subtype, a multirange's range type, a composite's field types.
+///
+/// An array is one whose element type names it as its array type, which `oidvector` and
+/// `int2vector` are not, for all that they have an element type. One query, under a savepoint of
+/// its own: where it fails, or a row of it cannot be read, there are no facts, and so no extended
+/// values, and the transaction is as usable as it was.
+fn type_facts(db: &mut Db, keys: &BTreeSet<(i64, i32)>) -> HashMap<(i64, i32), TypeFacts> {
+    if keys.is_empty() {
+        return HashMap::new();
+    }
+    let (oids, typmods): (Vec<i64>, Vec<i32>) = keys.iter().copied().unzip();
+    let rows = db.guarded(|db| {
+        db.trips += 1;
+        db.c
+            .query(
+                "WITH RECURSIVE need(typ, typmod) AS ( \
+                    SELECT u.typ::oid, u.typmod FROM unnest($1::int8[], $2::int4[]) AS u(typ, typmod) \
+                    UNION \
+                    SELECT k.typ, k.typmod FROM need n JOIN pg_type t ON t.oid = n.typ \
+                     CROSS JOIN LATERAL ( \
+                        SELECT t.typbasetype, t.typtypmod WHERE t.typtype = 'd' \
+                        UNION ALL \
+                        SELECT e.oid, n.typmod FROM pg_type e WHERE e.oid = t.typelem AND e.typarray = t.oid \
+                        UNION ALL \
+                        SELECT r.rngsubtype, -1 FROM pg_range r WHERE r.rngtypid = t.oid \
+                        UNION ALL \
+                        SELECT r.rngtypid, -1 FROM pg_range r WHERE r.rngmultitypid = t.oid \
+                        UNION ALL \
+                        SELECT a.atttypid, a.atttypmod FROM pg_attribute a \
+                         WHERE t.typtype = 'c' AND a.attrelid = t.typrelid AND a.attnum > 0 \
+                           AND NOT a.attisdropped) AS k(typ, typmod)) \
+                 SELECT n.typ::int8, n.typmod, format_type(n.typ, n.typmod), t.typtype::text, \
+                        t.typcategory::text, t.typbasetype::int8, t.typtypmod, \
+                        coalesce((SELECT e.oid::int8 FROM pg_type e \
+                                   WHERE e.oid = t.typelem AND e.typarray = t.oid), 0), \
+                        coalesce((SELECT r.rngsubtype::int8 FROM pg_range r WHERE r.rngtypid = t.oid), 0), \
+                        coalesce((SELECT r.rngtypid::int8 FROM pg_range r WHERE r.rngmultitypid = t.oid), 0), \
+                        ARRAY(SELECT e.enumlabel::text FROM pg_enum e WHERE e.enumtypid = t.oid \
+                               ORDER BY e.enumsortorder), \
+                        ARRAY(SELECT a.atttypid::int8 FROM pg_attribute a \
+                               WHERE t.typtype = 'c' AND a.attrelid = t.typrelid AND a.attnum > 0 \
+                                 AND NOT a.attisdropped ORDER BY a.attnum), \
+                        ARRAY(SELECT a.atttypmod FROM pg_attribute a \
+                               WHERE t.typtype = 'c' AND a.attrelid = t.typrelid AND a.attnum > 0 \
+                                 AND NOT a.attisdropped ORDER BY a.attnum) \
+                 FROM need n JOIN pg_type t ON t.oid = n.typ",
+                &[&oids, &typmods],
+            )
+            .map_err(|e| msg(&e))
+    });
+    let read = |r: &postgres::Row| -> Result<((i64, i32), TypeFacts), postgres::Error> {
+        let (field_types, field_typmods): (Vec<i64>, Vec<i32>) = (r.try_get(11)?, r.try_get(12)?);
+        let facts = TypeFacts {
+            name: r.try_get(2)?,
+            typtype: r.try_get(3)?,
+            category: r.try_get(4)?,
+            base: (r.try_get(5)?, r.try_get(6)?),
+            elem: r.try_get(7)?,
+            subtype: r.try_get(8)?,
+            range: r.try_get(9)?,
+            labels: r.try_get(10)?,
+            fields: field_types.into_iter().zip(field_typmods).collect(),
+        };
+        Ok(((r.try_get(0)?, r.try_get(1)?), facts))
+    };
+    let Ok(rows) = rows else {
+        return HashMap::new();
+    };
+    rows.iter().filter_map(|r| read(r).ok()).collect()
+}
+
+/// The type at `key`, an oid and a typmod, as [`gen::extended`] reads one: a domain as the type it
+/// is over. Nothing for an array, whose column is read by its element type ([`column_shape`]), for
+/// a pseudo-type, or for a type the catalog was not asked about.
+fn shape_of(facts: &HashMap<(i64, i32), TypeFacts>, key: (i64, i32), depth: usize) -> Option<Shape> {
+    // A type is made of others to no great depth, and a bound keeps a catalog that says otherwise
+    // from being followed without end.
+    if depth > 8 {
+        return None;
+    }
+    let f = facts.get(&key)?;
+    let below = |key: (i64, i32)| shape_of(facts, key, depth + 1);
+    match f.typtype.as_str() {
+        "d" => below(f.base),
+        "e" => Some(Shape::Enum(f.labels.clone())),
+        "r" => below((f.subtype, -1)).map(|s| Shape::Range(Box::new(s))),
+        "m" => below((facts.get(&(f.range, -1))?.subtype, -1)).map(|s| Shape::Multirange(Box::new(s))),
+        "c" => f.fields.iter().map(|k| below(*k)).collect::<Option<Vec<_>>>().map(Shape::Composite),
+        "b" if f.elem == 0 && f.category == "V" => Some(Shape::Bits(f.name.clone())),
+        "b" if f.elem == 0 => Some(Shape::Base(f.name.clone(), vtype_of(&f.name).map(|(vt, _)| vt))),
+        _ => None,
+    }
+}
+
+/// What an extended trial reads a column by, whose type is at `key`: the type, or for a column the
+/// generator draws arrays for (`array`) its element type, as [`gen::extended`] reads one, and that
+/// type's name, which a candidate value is checked against. Nothing where the generator and the
+/// catalog disagree on whether the column is an array (a domain over an array type is none to the
+/// generator), since a value of the one is no value of the other.
+fn column_shape(
+    facts: &HashMap<(i64, i32), TypeFacts>,
+    key: (i64, i32),
+    array: bool,
+) -> Option<(Shape, String)> {
+    let f = facts.get(&key)?;
+    if (f.elem != 0) != array {
+        return None;
+    }
+    // An array's typmod is its elements'.
+    let key = if array { (f.elem, key.1) } else { key };
+    Some((shape_of(facts, key, 0)?, facts.get(&key)?.name.clone()))
+}
+
+/// What an extended trial draws a column from.
+#[derive(Clone, Debug, Default)]
+struct Extended {
+    /// The extended values the column's declared type reads, or its element type for an array
+    /// column. Empty for a column that has none.
+    pool: Vec<Val>,
+    /// Whether the type has no ordinary domain, so that these are all the values the column takes.
+    only: bool,
 }
 
 fn insert_sql(t: &Target, rows: &[&Vec<Val>]) -> Option<String> {
@@ -2551,8 +2735,74 @@ fn run_pair(
         }
     }
     let row_trials = if row_links.is_empty() { 0 } else { cfg.trials / 4 };
+
+    // The values no trial above draws (`gen::extended`, #329). Ordinary ones the small domains
+    // leave out: a negative integer and one of two digits, a fraction, a string of more than one
+    // character or in upper case. And every value of a column whose type the
+    // generator has no domain for, a range, a multirange, a bit string, an enum or a composite,
+    // or a domain over one: such a column is drawn as an integer or a string, Postgres rejects
+    // each row that holds one, and its table stays empty, or NULL wherever the column is.
+    //
+    // What a column's type is made of is read off the catalog (`type_facts`), and a value is kept
+    // only where the column's declared type reads it (`readable`), so that `ab` is no value of a
+    // `varchar(1)` and `-1` none of a domain whose check refuses it. Where a column or a
+    // parameter has any, a last `--trials / 4` trials, after every other and from a stream of
+    // their own, draw them: a column in about half its cells, or in every cell that is not NULL
+    // where its type has no ordinary domain, and a parameter of a number or a string type about
+    // half the time. These trials count toward nothing, as the row trials do not, so a pair can
+    // only gain a counterexample. Not under the gather rule, nor for a pair whose parameters do
+    // not line up, as for the row trials.
+    let mut extended_pools: BTreeMap<String, Vec<Extended>> = BTreeMap::new();
+    let mut extended_params = false;
+    if gathered.is_none() && misaligned.is_none() {
+        let keys: BTreeSet<(i64, i32)> =
+            targets.iter().flat_map(|(_, tg)| tg.col_oids.iter().copied()).collect();
+        let facts = type_facts(db, &keys);
+        // Per type, typmod and whether the generator draws arrays for the column: the values, and
+        // the name of the type each is checked against.
+        let mut by_type: BTreeMap<((i64, i32), bool), (Extended, String)> = BTreeMap::new();
+        for (t, tg) in &targets {
+            for (c, key) in tables[t].cols.iter().zip(&tg.col_oids) {
+                if by_type.contains_key(&(*key, c.array)) {
+                    continue;
+                }
+                if let Some((shape, name)) = column_shape(&facts, *key, c.array) {
+                    let drawn = Extended {
+                        pool: gen::extended(&shape),
+                        only: !matches!(shape, Shape::Base(..)),
+                    };
+                    by_type.insert((*key, c.array), (drawn, name));
+                }
+            }
+        }
+        let candidates: Vec<(String, String)> = by_type
+            .values()
+            .flat_map(|(drawn, name)| drawn.pool.iter().map(move |v| (name.clone(), scalar_text(v))))
+            .collect();
+        let mut read = readable_each(db, &candidates).into_iter();
+        for (drawn, _) in by_type.values_mut() {
+            drawn.pool.retain(|_| read.next().unwrap_or(false));
+        }
+        for (t, tg) in &targets {
+            let pools: Vec<Extended> = tables[t]
+                .cols
+                .iter()
+                .zip(&tg.col_oids)
+                .map(|(c, key)| by_type.get(&(*key, c.array)).map(|(drawn, _)| drawn.clone()).unwrap_or_default())
+                .collect();
+            if pools.iter().any(|drawn| !drawn.pool.is_empty()) {
+                extended_pools.insert(t.clone(), pools);
+            }
+        }
+        // A parameter that counts rows keeps its count, and takes none.
+        extended_params = pgtypes.keys().any(|n| {
+            !neutral.contains_key(n) && ptext.get(n).is_some_and(|ty| !extended_scalars(ty).is_empty())
+        });
+    }
+    let extended_trials = if extended_pools.is_empty() && !extended_params { 0 } else { cfg.trials / 4 };
     timing.trials = cfg.total_trials() + literal_trials + special_trials + wide_trials;
     timing.row_trials = row_trials;
+    timing.extended_trials = extended_trials;
 
     let mut full_rng = StdRng::seed_from_u64(cfg.seed);
     let mut small_rng = StdRng::seed_from_u64(cfg.seed ^ SMALL_STREAM);
@@ -2560,10 +2810,12 @@ fn run_pair(
     let mut special_rng = StdRng::seed_from_u64(cfg.seed ^ SPECIAL_STREAM);
     let mut wide_rng = StdRng::seed_from_u64(cfg.seed ^ WIDE_STREAM);
     let mut row_rng = StdRng::seed_from_u64(cfg.seed ^ ROW_STREAM);
+    let mut extended_rng = StdRng::seed_from_u64(cfg.seed ^ EXTENDED_STREAM);
     // Set once a special trial has run into the statement timeout: the rest of them are skipped.
-    // And the same for the row trials.
+    // And the same for the row trials, and for the extended trials.
     let mut special_over = false;
     let mut row_over = false;
+    let mut extended_over = false;
     let small_trials = cfg.trials / 4;
     let mut last_err: Option<String> = None;
     let mut ok_trials = 0usize;
@@ -2576,16 +2828,29 @@ fn run_pair(
         return Verdict::Error(e);
     }
 
-    // What the trials before the row trials found, which the row trials leave as it is.
+    // What the trials before the row and the extended trials found, which those leave as it is.
     let mut before_rows: Option<(Option<String>, usize)> = None;
-    for i in 0..timing.trials + row_trials {
-        let block = trial_block(i, cfg.total_trials(), literal_trials, special_trials, wide_trials);
+    for i in 0..timing.trials + row_trials + extended_trials {
+        let block =
+            trial_block(i, cfg.total_trials(), literal_trials, special_trials, wide_trials, row_trials);
         let (literal, special, wide, row) =
             (block == Block::Literal, block == Block::Special, block == Block::Wide, block == Block::Row);
+        let extended = block == Block::Extended;
+        // A row trial and an extended trial count toward nothing the verdict rests on: neither is
+        // one of the trials that ran, and what one raises is not reported.
+        let uncounted = row || extended;
         if (special && special_over) || (row && row_over) {
             continue;
         }
-        if row && before_rows.is_none() {
+        // The extended trials are given up once one of them has run into the statement timeout,
+        // and are not begun where a special or a row trial has: a statement that one value keeps
+        // running may be kept running by another. Nor are they begun where no trial before them
+        // ran both sides: the pair's verdict is then the error those raised, which is no verdict
+        // to turn into a counterexample.
+        if extended && (special_over || row_over || extended_over || ok_trials == 0) {
+            continue;
+        }
+        if uncounted && before_rows.is_none() {
             before_rows = Some((last_err.clone(), ok_trials));
         }
         let t_trial = Instant::now();
@@ -2613,7 +2878,9 @@ fn run_pair(
             .chain(zone.map(|z| format!("TimeZone: {z}")))
             .collect();
         let small = block == Block::Ordinary && i % 5 == 4 && i / 5 < small_trials;
-        let rng: &mut StdRng = if row {
+        let rng: &mut StdRng = if extended {
+            &mut extended_rng
+        } else if row {
             &mut row_rng
         } else if wide {
             &mut wide_rng
@@ -2644,13 +2911,17 @@ fn run_pair(
             } else {
                 literal_pools.get(t).filter(|_| literal)
             };
+            // An extended trial draws each column its own way (`randval_extended`), and from no
+            // other pool.
+            let extended_cols = extended_pools.get(t).filter(|_| extended);
             for _ in 0..size {
                 let row: Vec<Val> = table
                     .cols
                     .iter()
                     .enumerate()
-                    .map(|(j, c)| match pools.map(|p| &p[j]) {
-                        Some(pool) if !pool.is_empty() && rng.random_bool(0.5) => {
+                    .map(|(j, c)| match (extended_cols, pools.map(|p| &p[j])) {
+                        (Some(cols), _) => randval_extended(c, &cols[j].pool, cols[j].only, rng),
+                        (None, Some(pool)) if !pool.is_empty() && rng.random_bool(0.5) => {
                             pool.choose(rng).unwrap().clone()
                         }
                         _ => randval_col(c, rng),
@@ -2745,6 +3016,25 @@ fn run_pair(
                     (None, None, None) => Vec::new(),
                 }
             };
+            // The extended values of that type, read by the same three. A parameter's type is
+            // known by its name alone, so only a number or a string type has any.
+            let extended_vals: Vec<Val> = if !extended {
+                Vec::new()
+            } else {
+                let text = match (cast, loc, pg) {
+                    (Some(CastTarget::V(_)), _, _) => {
+                        pcast.get(&n).map(|t| if is_array { array_element_type(t) } else { t.clone() })
+                    }
+                    (Some(_), _, _) => None,
+                    (None, Some((t, idx, _, _)), _) => targets
+                        .iter()
+                        .find(|(k, _)| k == t)
+                        .and_then(|(_, tg)| tg.col_types.get(*idx).cloned().flatten()),
+                    (None, None, Some(_)) => ptext.get(&n).cloned(),
+                    (None, None, None) => None,
+                };
+                text.map_or(Vec::new(), |t| extended_scalars(&t))
+            };
             let mut pick = |rng: &mut StdRng| -> Val {
                 if need == Some(typing::Need::NumericString) {
                     return randval_need(typing::Need::NumericString, rng);
@@ -2752,6 +3042,10 @@ fn run_pair(
                 // On a special trial, about half the time, one of them.
                 if !special_vals.is_empty() && rng.random_bool(0.5) {
                     return special_vals.choose(rng).unwrap().clone();
+                }
+                // And on an extended trial, one of those.
+                if !extended_vals.is_empty() && rng.random_bool(0.5) {
+                    return extended_vals.choose(rng).unwrap().clone();
                 }
                 if col_survives_cast && !present.is_empty() && rng.random_bool(0.75) {
                     present.choose(rng).unwrap().clone()
@@ -2872,8 +3166,9 @@ fn run_pair(
             .filter_map(|(k, t)| insert_sql(t, &rowdata[k].iter().collect::<Vec<_>>()))
             .collect();
         // A row trial's rows are not counted among the ones the verdict rests on, here and below:
-        // whether a table was empty on every trial is said of the trials that count.
-        if !row {
+        // whether a table was empty on every trial is said of the trials that count. Nor are an
+        // extended trial's.
+        if !uncounted {
             timing.rows_tried += rowdata.values().map(Vec::len).sum::<usize>();
         }
         let batched = all.is_empty()
@@ -2913,7 +3208,7 @@ fn run_pair(
         for t in &loaded {
             kept.entry(t.clone()).or_default();
         }
-        if !row {
+        if !uncounted {
             timing.rows_kept += kept.values().map(Vec::len).sum::<usize>();
             for t in &loaded {
                 let e = timing.rows_by_table.entry(t.clone()).or_default();
@@ -3022,6 +3317,13 @@ fn run_pair(
                         timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
                         continue;
                     }
+                    // And an extended trial's a negative integer, from which a recursion that
+                    // counts down to zero never gets there.
+                    if extended {
+                        extended_over = true;
+                        timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
+                        continue;
+                    }
                     return Verdict::Error(e.msg);
                 }
                 // The gather rule's one outcome beside two result sets: one side raises and the other
@@ -3075,13 +3377,13 @@ fn run_pair(
                             let w = describe_gather(&binds, &arrays, &kept, &session, Some(raised));
                             return Verdict::NotEquivalentGather(w);
                         }
-                        Some(_) if special || row || (boundary_trial && last_err.is_some()) => {}
+                        Some(_) if special || uncounted || (boundary_trial && last_err.is_some()) => {}
                         Some(w) => {
                             last_err =
                                 Some(format!("{who} alone raised {code}: {} (skipped: {w})", e.msg))
                         }
                     }
-                } else if !e.msg.is_empty() && !special && !row && (!boundary_trial || last_err.is_none()) {
+                } else if !e.msg.is_empty() && !special && !uncounted && (!boundary_trial || last_err.is_none()) {
                     last_err = Some(e.msg);
                 }
                 timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
@@ -3100,8 +3402,9 @@ fn run_pair(
         }
         // A row trial is not counted among the trials that ran. Where every earlier trial raised,
         // the pair's verdict is that error, and a trial added here can only turn a verdict into a
-        // counterexample.
-        if !row {
+        // counterexample. An extended trial is not counted either, and none runs where every
+        // earlier trial raised.
+        if !uncounted {
             ok_trials += 1;
         }
         if misaligned.is_some() {
@@ -3142,9 +3445,9 @@ fn run_pair(
                         }
                         Err(e) => {
                             unknown = true;
-                            // Not from a row trial, which leaves the verdict of the trials before
-                            // it as it found it.
-                            if !row {
+                            // Not from a row or an extended trial, which leaves the verdict of
+                            // the trials before it as it found it.
+                            if !uncounted {
                                 last_err = Some(format!("uncomparable: {e}"));
                             }
                         }
@@ -3160,7 +3463,7 @@ fn run_pair(
                 verdict = Some(Verdict::NotEquivalentGather(w));
             } else if real {
                 verdict = Some(Verdict::NotEquivalent(describe(&binds, &kept, clock)));
-            } else if row {
+            } else if uncounted {
                 // Counted for the trials before it only.
             } else if unknown {
                 timing.uncomparable += 1;
@@ -3178,10 +3481,11 @@ fn run_pair(
         }
     }
     timing.typed_params = typed.len();
-    // A row trial adds a counterexample or nothing: what the earlier trials found stands.
+    // A row trial adds a counterexample or nothing, and so does an extended trial: what the
+    // earlier trials found stands.
     debug_assert!(
         before_rows.as_ref().is_none_or(|(err, ok)| *err == last_err && *ok == ok_trials),
-        "a row trial changed what the trials before it found"
+        "a row or an extended trial changed what the trials before it found"
     );
 
     if let Some(why) = &probe {
@@ -3563,10 +3867,46 @@ create table "s"."t" ("a" INTEGER);"#;
         {
             let earlier = total + literal + special + wide;
             for i in 0..earlier {
-                assert_eq!(trial_block(i, total, literal, special, wide), before(i, total, literal, special), "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, 40), before(i, total, literal, special), "{i}");
             }
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide), Block::Row, "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, 40), Block::Row, "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_extended_trials_change_the_block_of_no_earlier_trial() {
+        // The classification as it was before there were extended trials, written out: whatever
+        // was past the wide trials was a row trial.
+        let before = |i: usize, total: usize, literal: usize, special: usize, wide: usize| {
+            if i < total {
+                Block::Ordinary
+            } else if i < total + literal {
+                Block::Literal
+            } else if i < total + literal + special {
+                Block::Special
+            } else if i < total + literal + special + wide {
+                Block::Wide
+            } else {
+                Block::Row
+            }
+        };
+        for (total, literal, special, wide, row) in [
+            (150, 30, 30, 30, 30),
+            (150, 0, 30, 0, 30),
+            (150, 30, 0, 30, 0),
+            (150, 0, 0, 0, 30),
+            (150, 0, 0, 0, 0),
+            (5, 1, 1, 1, 1),
+        ] {
+            let earlier = total + literal + special + wide + row;
+            for i in 0..earlier {
+                assert_eq!(trial_block(i, total, literal, special, wide, row), before(i, total, literal, special, wide), "{i}");
+            }
+            // Whatever is past them is an extended trial, with row trials before it or without.
+            for i in earlier..earlier + 40 {
+                assert_eq!(trial_block(i, total, literal, special, wide, row), Block::Extended, "{i}");
             }
         }
     }

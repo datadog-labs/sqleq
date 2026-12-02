@@ -1152,6 +1152,232 @@ fn a_special_trial_that_does_not_end_is_not_an_error() {
     assert_kind!(&q("d + 1"), &q("1 + d"), ddl, "NO-COUNTEREXAMPLE");
 }
 
+// -- Values the small domains leave out, and types they have none for (issue #329) ---------------
+//
+// Each non-equivalent pair here agrees on every trial but the extended ones: on every value of the
+// small domains, or over a table Postgres accepted no drawn row of. Its counterexample shows the
+// value that tells the two apart.
+
+/// The pair's counterexample, or `None` when no Postgres is there to ask.
+fn refuted(a: &str, b: &str, ddl: &str) -> Option<String> {
+    match outcome(a, b, ddl)?.verdict {
+        Verdict::NotEquivalent(w) => Some(w),
+        v => panic!("no counterexample: {}\n  A: {a}\n  B: {b}", v.label()),
+    }
+}
+
+const MOOD: &str = "CREATE TYPE mood AS ENUM ('sad', 'ok')";
+
+#[test]
+fn a_negative_or_a_two_digit_integer_tells_apart_what_no_ordinary_value_does() {
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
+    // `abs(a)` is `a` on 0, 1 and 2.
+    if let Some(w) = refuted("SELECT id, a FROM t", "SELECT id, abs(a) FROM t", ddl) {
+        assert!(w.contains("'-1'") || w.contains("'-2'") || w.contains("'-10'"), "{w}");
+    }
+    // As text, 10 is below 2, and no integer of one digit is ordered otherwise than as a number.
+    if let Some(w) = refuted("SELECT id FROM t WHERE a::text < '2'", "SELECT id FROM t WHERE a < 2", ddl) {
+        assert!(w.contains(",'10')"), "{w}");
+    }
+    // A parameter takes one too: `abs($1)` is `$1` on 0, 1 and 2.
+    if let Some(w) = refuted("SELECT id FROM t WHERE a >= $1", "SELECT id FROM t WHERE a >= abs($1)", ddl) {
+        assert!(w.contains("$1='-"), "{w}");
+    }
+}
+
+#[test]
+fn a_fraction_tells_apart_what_no_ordinary_value_does() {
+    // `round(x)` is `x` on 0, 1 and 2, and on -1.
+    for ty in ["NUMERIC", "NUMERIC(10,2)", "DOUBLE PRECISION", "REAL"] {
+        let ddl = format!("CREATE TABLE t (id INTEGER PRIMARY KEY, x {ty})");
+        if let Some(w) = refuted("SELECT id, x FROM t", "SELECT id, round(x) FROM t", &ddl) {
+            assert!(w.contains("0.5'") || w.contains("'1.5'"), "{ty}: {w}");
+        }
+    }
+}
+
+#[test]
+fn a_longer_or_an_upper_case_string_tells_apart_what_no_ordinary_value_does() {
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)";
+    if let Some(w) = refuted("SELECT id, a FROM t", "SELECT id, left(a, 1) FROM t", ddl) {
+        assert!(w.contains("'ab'") || w.contains("'ba'") || w.contains("'abc'"), "{w}");
+    }
+    if let Some(w) = refuted("SELECT id, a FROM t", "SELECT id, lower(a) FROM t", ddl) {
+        assert!(w.contains("'A'"), "{w}");
+    }
+    // A `varchar(1)` holds none of the longer ones, and still the upper-case one.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a VARCHAR(1))";
+    if let Some(w) = refuted("SELECT id, a FROM t", "SELECT id, lower(a) FROM t", ddl) {
+        assert!(w.contains("'A'"), "{w}");
+    }
+}
+
+#[test]
+fn a_range_column_holds_ranges() {
+    // Drawn as an integer, every range was rejected, and the column held NULL alone. `upper(r)` is
+    // NULL for a range with no upper bound and for the empty one.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, r INT4RANGE)";
+    let (a, b) = ("SELECT id FROM t WHERE upper(r) IS NULL", "SELECT id FROM t WHERE r IS NULL");
+    if let Some(w) = refuted(a, b, ddl) {
+        assert!(w.contains("'[0,)'") || w.contains("'empty'") || w.contains("'(,)'"), "{w}");
+    }
+    // Over a date and a timestamp as well, and a multirange.
+    for ty in ["DATERANGE", "TSRANGE", "TSTZRANGE", "NUMRANGE", "INT8RANGE"] {
+        let ddl = format!("CREATE TABLE t (id INTEGER PRIMARY KEY, r {ty})");
+        assert_kind!(a, b, &ddl, "NOT-EQUIVALENT");
+    }
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, r INT4MULTIRANGE)";
+    if let Some(w) = refuted("SELECT id FROM t WHERE isempty(r)", "SELECT id FROM t WHERE false", ddl) {
+        assert!(w.contains("'{}'"), "{w}");
+    }
+}
+
+#[test]
+fn a_bit_string_column_holds_bit_strings() {
+    // Drawn as a string, every row was rejected, and the table was empty on every trial.
+    // `~b # B'1000'` keeps the first bit of `b` and flips the other three.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, b BIT(4) NOT NULL)";
+    if let Some(w) = refuted("SELECT b FROM t", "SELECT ~b # B'1000' FROM t", ddl) {
+        assert!(w.contains("'0000'") || w.contains("'1111'") || w.contains("'1010'"), "{w}");
+    }
+    // A `bit varying` reads the `b` drawn for it as the empty bit string, and held that alone.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, b BIT VARYING(8) NOT NULL)";
+    if let Some(w) = refuted("SELECT id FROM t", "SELECT id FROM t WHERE length(b) = 0", ddl) {
+        assert!(w.contains(",'1')") || w.contains(",'10')"), "{w}");
+    }
+}
+
+#[test]
+fn an_enum_column_holds_its_labels() {
+    let ddl = format!("{MOOD}; CREATE TABLE t (id INTEGER PRIMARY KEY, m mood NOT NULL)");
+    if let Some(w) = refuted("SELECT id FROM t", "SELECT id FROM t WHERE m = 'sad'", &ddl) {
+        assert!(w.contains("'ok'"), "{w}");
+    }
+}
+
+#[test]
+fn a_composite_column_holds_rows() {
+    // A row with one field NULL is neither NULL nor NOT NULL.
+    let ddl = "CREATE TYPE pt AS (x INTEGER, y INTEGER); CREATE TABLE t (id INTEGER PRIMARY KEY, c pt)";
+    if let Some(w) = refuted("SELECT id FROM t WHERE c IS NOT NULL", "SELECT id FROM t WHERE NOT (c IS NULL)", ddl) {
+        assert!(w.contains("'(,0)'"), "{w}");
+    }
+}
+
+#[test]
+fn a_domain_or_an_array_takes_what_its_type_is_made_of_takes() {
+    // A domain over an enum, which has no `=` of its own, and an array of an enum, which was drawn
+    // as `{"a"}`.
+    let ddl = format!("{MOOD}; CREATE DOMAIN feeling AS mood; CREATE TABLE t (id INTEGER PRIMARY KEY, m feeling NOT NULL)");
+    assert_kind!("SELECT id FROM t", "SELECT id FROM t WHERE m::mood = 'sad'", &ddl, "NOT-EQUIVALENT");
+    let ddl = format!("{MOOD}; CREATE TABLE t (id INTEGER PRIMARY KEY, ms mood[] NOT NULL)");
+    if let Some(w) = refuted("SELECT id FROM t", "SELECT id FROM t WHERE 'sad' = ANY(ms)", &ddl) {
+        assert!(w.contains(r#"'{"ok"}'"#) || w.contains(r#"'{"ok","ok"}'"#) || w.contains(r#"'{"ok","ok","ok"}'"#), "{w}");
+    }
+    // An integer array takes negative elements, and a domain over an integer what its check admits.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, xs INTEGER[] NOT NULL)";
+    assert_kind!("SELECT id FROM t", "SELECT id FROM t WHERE xs[1] >= 0", ddl, "NOT-EQUIVALENT");
+    let ddl = "CREATE DOMAIN amount AS integer CHECK (VALUE <> -1); CREATE TABLE t (id INTEGER PRIMARY KEY, a amount)";
+    if let Some(w) = refuted("SELECT id, a FROM t", "SELECT id, abs(a) FROM t", ddl) {
+        assert!((w.contains(",'-2')") || w.contains(",'-10')")) && !w.contains(",'-1')"), "{w}");
+    }
+}
+
+#[test]
+fn an_extended_value_refutes_nothing_equivalent() {
+    let int = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
+    let pt = "CREATE TYPE pt AS (x INTEGER, y INTEGER); CREATE TABLE t (id INTEGER PRIMARY KEY, c pt)";
+    let mood = format!("{MOOD}; CREATE TABLE t (id INTEGER PRIMARY KEY, m mood NOT NULL)");
+    for (ddl, a, b) in [
+        (int, "SELECT id, a FROM t", "SELECT id, a + 0 FROM t"),
+        (int, "SELECT id FROM t WHERE NOT (a < $1)", "SELECT id FROM t WHERE a >= $1"),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, x NUMERIC)", "SELECT id, x FROM t", "SELECT id, x + 0 FROM t"),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, x REAL)", "SELECT sum(x) FROM t", "SELECT sum(x + 0) FROM t"),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)", "SELECT id, a FROM t", "SELECT id, a || '' FROM t"),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)", "SELECT id FROM t WHERE a = $1", "SELECT id FROM t WHERE $1 = a"),
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, r INT4RANGE)",
+            "SELECT id FROM t WHERE r IS NOT NULL",
+            "SELECT id FROM t WHERE NOT (r IS NULL)",
+        ),
+        // `upper(r)` is NULL for no range, for one with no upper bound and for the empty one.
+        (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, r INT4RANGE)",
+            "SELECT id FROM t WHERE upper(r) IS NULL",
+            "SELECT id FROM t WHERE r IS NULL OR upper_inf(r) OR isempty(r)",
+        ),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, b BIT(4) NOT NULL)", "SELECT b FROM t", "SELECT ~(~b) FROM t"),
+        // An enum's labels are ordered as they were declared.
+        (mood.as_str(), "SELECT id FROM t WHERE m = 'sad'", "SELECT id FROM t WHERE m < 'ok'"),
+        // A field is a scalar, of which `IS NULL` and `IS NOT NULL` are each other's negation.
+        (pt, "SELECT id FROM t WHERE (c).x IS NULL", "SELECT id FROM t WHERE NOT ((c).x IS NOT NULL)"),
+    ] {
+        let Some(o) = outcome(a, b, ddl) else { return };
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}\n  A: {a}\n  B: {b}", o.verdict);
+        assert!(o.verdict.partial().is_none(), "{:?}", o.verdict.partial());
+        // The pair was given extended trials, and every trial it was given ran.
+        assert_eq!(o.timing.extended_trials, CFG.trials / 4, "\n  A: {a}\n  B: {b}");
+        let given = o.timing.trials + o.timing.row_trials + o.timing.extended_trials;
+        assert_eq!(o.timing.trial_ms.len(), given, "\n  A: {a}\n  B: {b}");
+    }
+}
+
+#[test]
+fn an_extended_trial_that_raises_is_not_reported() {
+    // `1 / (a + 1)` divides by zero at -1. The two agree wherever the first runs, and the run says
+    // so, with no partial verdict for the trials that raised.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
+    if let Some(o) = outcome("SELECT id, 1 / (a + 1) FROM t", "SELECT id, 1 / (1 + a) FROM t", ddl) {
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}", o.verdict);
+        assert!(o.verdict.partial().is_none(), "{:?}", o.verdict.partial());
+    }
+    // Where every trial before them raised, the extended trials are not run, and the pair's
+    // verdict is that error, as it was. No ordinary value is below zero, so each of those trials
+    // divides by a count of zero; a negative one is, and the two sides differ where they run.
+    assert_kind!(
+        "SELECT 1 / count(*) FROM t WHERE abs(a) > a",
+        "SELECT 2 / count(*) FROM t WHERE abs(a) > a",
+        ddl,
+        "ERROR"
+    );
+}
+
+#[test]
+fn an_extended_trial_that_does_not_end_is_not_an_error() {
+    // Each row counts a thousand million times what it holds above 2: nothing for an ordinary
+    // value, and eight thousand million rows for 10, which do not finish in time. The statement
+    // is cancelled at its time limit, which ends the extended trials and is no verdict on the pair.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
+    if let Some(o) = outcome(
+        "SELECT count(*) FROM (SELECT generate_series(1, (a - 2) * 1000000000::bigint) FROM t) AS s",
+        "SELECT coalesce(sum(greatest(a - 2, 0)) * 1000000000, 0) FROM t",
+        ddl,
+    ) {
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}", o.verdict);
+        assert!(o.verdict.partial().is_none(), "{:?}", o.verdict.partial());
+    }
+}
+
+#[test]
+fn a_pair_with_no_extended_value_runs_the_trials_it_ran_without() {
+    // A boolean and a uuid have none: every trial is one the pair ran before there were any.
+    let ddl = "CREATE TABLE t (id UUID PRIMARY KEY, b BOOLEAN)";
+    if let Some(o) = outcome("SELECT id FROM t WHERE b", "SELECT id FROM t WHERE b IS TRUE", ddl) {
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}", o.verdict);
+        assert_eq!(o.timing.extended_trials, 0);
+        assert_eq!(o.timing.trial_ms.len(), CFG.total_trials());
+    }
+    // An integer column has some, and its pair runs them after the trials it ran before, which
+    // are counted as they were.
+    let ddl = "CREATE TABLE t (id UUID PRIMARY KEY, a INTEGER)";
+    if let Some(o) = outcome("SELECT id FROM t WHERE a > 0", "SELECT id FROM t WHERE a >= 1", ddl) {
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}", o.verdict);
+        assert_eq!(o.timing.extended_trials, CFG.trials / 4);
+        assert_eq!(o.timing.trials, CFG.total_trials() + CFG.trials / 4);
+        assert_eq!(o.timing.trial_ms.len(), o.timing.trials + o.timing.extended_trials);
+    }
+}
+
 #[test]
 fn a_literal_held_against_an_expression_of_a_column_is_drawn_into_it() {
     // Each pair differs only at a row that holds a literal the pair never compares the bare column

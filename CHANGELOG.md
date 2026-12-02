@@ -29,6 +29,14 @@ the command line, the IR or the library's API.
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
   unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but
   0, the one the pins were blessed at.
+- **`sqleq-fuzz` draws values its small domain left out** (#329): a negative integer and one of
+  two digits, a fraction, a string of more than one character or in upper case.
+  And a column of a range, a multirange, a `bit(n)` or `bit varying`, an enum or a composite type
+  now holds values of that type: it was drawn as an integer or a string, PostgreSQL rejected every
+  such row, and the table stayed empty, or NULL in that column. A pair that differs only on such a
+  value got `no-counterexample`: `abs(a)` against `a`, `round(x)` against `x`, `upper(r) IS NULL`
+  against `r IS NULL`. They are drawn on the PostgreSQL engine in another `--trials / 4` trials,
+  from a stream of their own after every other trial, so a pair can only gain a counterexample.
 
 ### Changed
 
@@ -58,6 +66,70 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-solver` answers inside its cap where one normalization round runs for minutes** (#326).
+  Normalization's 25 seconds were read between rounds only, and one round on a term well inside
+  the size budget can run for minutes: `SELECT g, max(a) FROM t WHERE a IN (…) GROUP BY g` against
+  the same under `DISTINCT`, with 64 constants, and a full join under a `DISTINCT`, ended at the
+  driver's cap as `timeout`. The time is now read inside a round. The step it runs out in is
+  abandoned, and the rungs get the term the last finished step gave, which is equivalent to the
+  input as the term a round ends on is. The first pair now answers `no-proof` and the second is
+  proved, each inside the cap.
+- **A proof by `sqleq-solver`'s lifted attempt no longer depends on how fast a round ran** (#360).
+  The attempt normalizes with the squash lift for a second, read between rounds, and compares the
+  term it has then. A round that began inside the second and outgrew the size budget dropped the
+  attempt, with the term the round before it had left. So `SELECT DISTINCT g, max(a) FROM t WHERE
+  a IN (…) GROUP BY g` against the same without `DISTINCT` was proved for a list of 16 constants,
+  whose first round ends as the second does, and not for one of 32, whose first round is faster.
+  Such a round is now taken not to have started, and the term before it is compared.
+- **`SELECT … INTO p` among raw DDL's statements makes a table** (#352). PostgreSQL creates `p`
+  from the query's columns, as `CREATE TABLE p AS` does. The frontend did not read the statement,
+  so with a keyed `s.p` declared a bare `p` was read as `s.p`, and `SELECT DISTINCT id FROM p`
+  was proved to be `SELECT id FROM p` over a table with no key. The statement now makes a
+  relation whose columns are not read, temporary where it says `INTO TEMP`, and a pair over it
+  is refused. A pair file was not exposed: there the statement is a third query.
+- **A search path the DDL sets is no longer ignored** (#351). With `p` and `s.p` declared, `SET
+  search_path = s, public` makes a bare `p` the table `s.p` to PostgreSQL. The frontend did not
+  read the statement and took the bare name for the table declared bare, with its key, and it
+  gave that table the key of an `ALTER TABLE p ADD PRIMARY KEY (id)` that came after the `SET`.
+  Once the DDL sets a search path, a bare name that more than one declared relation answers to
+  is now refused in a query, and a later DDL statement about it leaves each of them unread. A
+  name only one relation has, and a name written with its schema, are read as before.
+- **A temporary table is no longer read as the table of its name** (#350). In the session that
+  made it, PostgreSQL reads a temporary relation in place of another of that name. The frontend
+  did not tell the two apart. A table, a view or a `CREATE TABLE … AS` made under `pg_temp` was a
+  relation of a schema named `pg_temp`, so a bare `p` was the permanent table, with its key. And
+  after `CREATE TEMP TABLE p (id INTEGER PRIMARY KEY)` beside a keyless `p`, `DROP TABLE p` left
+  the temporary table's key on the permanent one. Where a temporary relation and another share a
+  bare name, a pair that reads the name is now refused, whatever a later statement drops or
+  renames. A temporary relation alone is read by its bare name, however it was made temporary.
+- **An index renamed with `ALTER TABLE <index> RENAME TO` is renamed** (#348). PostgreSQL takes
+  `ALTER TABLE` on an index's name. The frontend looked the name up among the tables, found none
+  and changed nothing, so the key kept its old name, a `DROP INDEX` of the new one left it, and
+  `SELECT DISTINCT id FROM p` was proved to be `SELECT id FROM p`. The rename is now followed as
+  `ALTER INDEX … RENAME TO` is.
+- **A statement that a `ROLLBACK` undid is not read** (#349). The DDL's transaction statements
+  were not followed, so `BEGIN; ALTER TABLE p ADD PRIMARY KEY (id); ROLLBACK;` gave `p` a key,
+  and `SELECT DISTINCT id FROM p` was proved to be `SELECT id FROM p`. They are followed now, as
+  PostgreSQL runs them: `START TRANSACTION`, `ABORT`, savepoints with `ROLLBACK TO` and `RELEASE`,
+  `AND CHAIN`. Where a transaction is not followed, as a two-phase one is not, no table of the DDL
+  is read. `sqleq-lean` reads the same statements.
+- **`sqleq-check --bless` no longer overwrites a pin it has just added** (#346). A run that pinned
+  an axis with no `expect` line and re-pinned a later axis whose answer had moved wrote the second
+  where it had stood before the first went in above it. The header was left without the new line
+  and with two lines for the later axis, which every later pinned run refused.
+- **Two key declarations of one `CREATE TABLE` over the same columns are one key** (#345).
+  PostgreSQL makes one constraint and one index of them: `CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)`
+  is a primary key named `u`. The frontend kept two keys, so after `DROP CONSTRAINT u` the table
+  still had one, and `SELECT DISTINCT k FROM p` was proved to be `SELECT k FROM p`. They are now
+  folded as PostgreSQL folds them, with its name for the result. The keys of an `ALTER TABLE` are
+  not folded, as PostgreSQL makes an index for each.
+- **`ALTER TABLE c INHERIT p` leaves `p` no key wherever it is written** (#347). A scan of `p`
+  reads `c`'s rows from then on, so `p`'s key says nothing of what it reads. The statement was
+  read only where `INHERIT` was its one operation and the reader still read `c`'s columns. With
+  a second operation (`INHERIT p, ALTER COLUMN …`), on a `c` made with `LIKE` or altered before,
+  and on a foreign table, `p` kept its key, and `SELECT DISTINCT id FROM p` was proved to be
+  `SELECT id FROM p`. A table the reader has stopped reading is also still renamed by `RENAME TO`:
+  left under its old name, it gave the new one to another schema's table of that name.
 - **`a::char` is no longer one plan with `a::bpchar`** (#327). PostgreSQL reads a bare `char`,
   `character` or `nchar` as `character(1)`, which keeps the first character, and `bpchar` is the
   type with no length, which keeps the string. Both are one type to the IR, and the two casts

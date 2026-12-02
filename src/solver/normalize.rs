@@ -20,6 +20,7 @@
 //!   values, where `Add`/`Mul` also encode arithmetic and CASE selection over non-numeric values.
 //!   Rules that are identities of the multiplicity semiring are therefore never applied to values.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -39,6 +40,64 @@ pub enum NormalizeError {
     TooLarge,
 }
 
+/// The time a normalization may still take, read inside a round as well as between rounds: one
+/// round on a term within the size budget can run for minutes.
+///
+/// A [`Normalizer`] and the scratch ones it builds ([`Normalizer::local_rules`]) share one, so
+/// they stop together. Once it is out it stays out. A step that finds it out returns at once with
+/// whatever it has, which [`Normalizer::round`] drops: the round's answer is the term its last
+/// *finished* step gave.
+#[derive(Default)]
+struct Clock {
+    deadline: Option<Instant>,
+    out: Cell<bool>,
+    /// Calls of [`Clock::out`] since the time was last read: it is read on one in [`Clock::EVERY`].
+    asked: Cell<u32>,
+    /// For tests: out after this many more calls, whatever the time.
+    #[cfg(test)]
+    calls_left: Cell<Option<u64>>,
+}
+
+impl Clock {
+    /// A step asks once for each node it visits or each turn of its loop, which is far more often
+    /// than the time is worth reading.
+    const EVERY: u32 = 64;
+
+    fn until(deadline: Instant) -> Self {
+        Clock { deadline: Some(deadline), ..Clock::default() }
+    }
+
+    /// Whether the time is up, as a step asks from inside its work.
+    fn out(&self) -> bool {
+        #[cfg(test)]
+        if let Some(left) = self.calls_left.get() {
+            match left {
+                0 => self.out.set(true),
+                n => self.calls_left.set(Some(n - 1)),
+            }
+        }
+        if !self.out.get() && self.deadline.is_some() {
+            let asked = self.asked.get() + 1;
+            if asked == Self::EVERY {
+                self.asked.set(0);
+                self.read();
+            } else {
+                self.asked.set(asked);
+            }
+        }
+        self.out.get()
+    }
+
+    /// Whether the time is up, read now: what a round asks between its steps, some of which do
+    /// not ask themselves.
+    fn read(&self) -> bool {
+        if !self.out.get() && self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.out.set(true);
+        }
+        self.out.get()
+    }
+}
+
 pub struct Normalizer {
     /// Column count of every base var the current term mentions.
     pub widths: HashMap<u32, usize>,
@@ -53,9 +112,12 @@ pub struct Normalizer {
     /// a time: each sum's new body is charged its growth here, so many sums that each grow a little
     /// cannot together outgrow the budget unnoticed.
     size_now: std::cell::Cell<usize>,
-    /// Past this, [`Normalizer::normalize`] stops between rounds with the term it has, which is as
-    /// equivalent to the input as a fixpoint would be.
+    /// Past this, [`Normalizer::normalize`] starts no further round, and stops with the term it
+    /// has, which is as equivalent to the input as a fixpoint would be.
     deadline: Option<Instant>,
+    /// Past its deadline, a round stops where it is, with the term its last finished step gave
+    /// ([`Normalizer::round`]).
+    clock: Rc<Clock>,
     /// Whether each round also moves the factors every summand of a squash holds out of it
     /// ([`lift_squashes`]). Off by default: the ladder asks for it only after the normal form
     /// without it has failed (`prove::decide`), since it changes where factors sit and so which
@@ -63,6 +125,9 @@ pub struct Normalizer {
     lift: bool,
     /// Whether a lift has moved a factor that mentions a var ([`Normalizer::lifted_open`]).
     lifted_open: std::cell::Cell<bool>,
+    /// Whether a round that outgrows the size budget ends the normalization with the term the
+    /// round before it gave ([`Normalizer::keeping_the_last_round`]).
+    keep_last_round: bool,
 }
 
 impl Normalizer {
@@ -74,14 +139,39 @@ impl Normalizer {
             too_large: std::cell::Cell::new(false),
             size_now: std::cell::Cell::new(0),
             deadline: None,
+            clock: Rc::default(),
             lift: false,
             lifted_open: std::cell::Cell::new(false),
+            keep_last_round: false,
         }
     }
 
-    /// Stops rewriting at `deadline`, keeping the rounds done so far.
+    /// Stops rewriting at `deadline`, inside a round as between rounds, keeping the steps done so
+    /// far.
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
+        self.clock = Rc::new(Clock::until(deadline));
+        self
+    }
+
+    /// Starts no round at or after `deadline`, which may be sooner than the one a round is cut at
+    /// ([`Normalizer::with_deadline`], given first): a round that has begun still runs to that.
+    pub fn starting_no_round_after(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(self.deadline.map_or(deadline, |d| d.min(deadline)));
+        self
+    }
+
+    /// A round that outgrows the size budget ends the normalization with the term the round
+    /// before it gave, where one has finished, and not with [`NormalizeError::TooLarge`].
+    ///
+    /// For a normalization that a deadline may stop between two rounds
+    /// ([`Normalizer::with_deadline`]). Whether the deadline passes before a round starts or
+    /// during it is a matter of how fast the rounds before it ran. Without this, the first gives
+    /// the term those rounds left and the second, if that round outgrows the budget, gives
+    /// nothing, so the answer depends on the machine. With it both give the same term: that
+    /// round is taken not to have started.
+    pub fn keeping_the_last_round(mut self) -> Self {
+        self.keep_last_round = true;
         self
     }
 
@@ -135,59 +225,129 @@ impl Normalizer {
             return Err(NormalizeError::TooLarge);
         }
         let mut cur = self.rename_apart(&t);
+        // What a round that outgrows the budget is undone to: the state the round before it left,
+        // once one has finished.
+        let mut before = None;
         for _ in 0..MAX_ROUNDS {
-            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            if self.clock.read() || self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(cur);
             }
             let next = self.round(&cur);
+            // Cut inside the round: `next` is what its last finished step gave, and that is the
+            // answer, also where the last round is kept (only a round past the size budget is
+            // undone). Its own size is what counts: the step it was cut in may have gone past the
+            // budget on a term that was dropped, which the remembered flag cannot tell from this
+            // one.
+            if self.clock.out.get() {
+                if next.tree_size(self.max_tree + 1) > self.max_tree {
+                    return Err(NormalizeError::TooLarge);
+                }
+                return Ok(next);
+            }
             if self.over_budget(&next) {
-                return Err(NormalizeError::TooLarge);
+                return match before {
+                    Some(state) => {
+                        self.back_to(state);
+                        Ok(cur)
+                    }
+                    None => Err(NormalizeError::TooLarge),
+                };
             }
             if next == cur {
                 return Ok(next);
             }
             cur = next;
+            if self.keep_last_round {
+                before = Some((self.widths.clone(), self.lifted_open.get()));
+            }
         }
         Ok(cur)
+    }
+
+    /// Back to the state a round left, for a later round that is taken not to have started
+    /// ([`Normalizer::keeping_the_last_round`]): the vars there were then, whether a lift had
+    /// moved an open factor by then, and no memory of a term past the budget.
+    fn back_to(&mut self, (widths, lifted_open): (HashMap<u32, usize>, bool)) {
+        self.widths = widths;
+        self.lifted_open.set(lifted_open);
+        self.too_large.set(false);
     }
 
     /// One round: local rules, bound-var elimination, renaming apart. Public so tooling can trace
     /// how a term evolves; [`Normalizer::normalize`] is the entry point. A step whose result is past
     /// the size budget ends the round early, with that result, which is still equivalent to `t`.
+    ///
+    /// So does the deadline, wherever in a step it passes (`Clock`). The step it passes in
+    /// returns at once, and what it returns is dropped: the round answers with the term its last
+    /// finished step gave, renamed apart as a whole round's is (`Normalizer::cut_short`). Every
+    /// step maps a term to an equivalent one, so that term is equivalent to `t` by the steps that
+    /// did finish, and nothing is claimed of a step that was cut.
     pub fn round(&mut self, t: &UTerm) -> UTerm {
-        let mut next = simplify(t);
+        let clock = self.clock.clone();
+        // The last term a finished step gave: `t` until one has.
+        let mut done = t.clone();
+        // `$step` applied to `done`, which it becomes, unless the time ran out before it was done.
+        macro_rules! step {
+            ($step:expr) => {{
+                let next = $step;
+                if clock.read() {
+                    return self.cut_short(&done);
+                }
+                done = next;
+            }};
+        }
+        step!(simplify_in(&done, &clock));
         if self.lift {
             let mut open = false;
-            next = simplify(&lift_squashes(&next, &mut open));
+            step!(simplify_in(&lift_squashes(&done, &mut open), &clock));
             if open {
                 self.lifted_open.set(true);
             }
         }
-        if self.over_budget(&next) {
-            return next;
+        if self.over_budget(&done) {
+            return done;
         }
         if !self.ics.not_null.is_empty() {
-            next = self.remove_not_null(&next);
+            step!(self.remove_not_null(&done));
         }
         if !self.ics.keys.is_empty() {
-            next = self.drop_key_squash(&next);
-            next = self.eliminate_by_outer_key(&next);
+            step!(self.drop_key_squash(&done));
+            step!(self.eliminate_by_outer_key(&done));
         }
-        let next = canonicalize_congruence(&absorb(&next));
-        if self.over_budget(&next) {
-            return next;
+        step!(absorb(&done));
+        step!(canonicalize_congruence(&done));
+        if self.over_budget(&done) {
+            return done;
         }
-        let next = self.contradict_neg_sum(&next);
-        self.size_now.set(next.tree_size(self.max_tree + 1));
-        let next = self.eliminate_bound(&next);
-        if self.over_budget(&next) {
-            return next;
+        step!(self.contradict_neg_sum(&done));
+        self.size_now.set(done.tree_size(self.max_tree + 1));
+        step!(self.eliminate_bound(&done));
+        if self.over_budget(&done) {
+            return done;
         }
-        let next = self.merge_complements(&next, false);
-        if self.over_budget(&next) {
-            return next;
+        step!(self.merge_complements(&done, false));
+        if self.over_budget(&done) {
+            return done;
         }
-        let next = self.rename_apart(&next);
+        self.closed(&done)
+    }
+
+    /// The end of a round the deadline cut, with `done`, the term its last finished step gave: as
+    /// a whole round leaves a term, if it is within the size budget. Not every step is followed by
+    /// the size test, and renaming apart unfolds a term's sharing, which for a term past the
+    /// budget is the cost the budget is there to prevent. Such a term is returned as it is, and
+    /// [`Normalizer::normalize`] refuses it as too large, as it would have at the next test.
+    fn cut_short(&mut self, done: &UTerm) -> UTerm {
+        if done.tree_size(self.max_tree + 1) > self.max_tree {
+            return done.clone();
+        }
+        self.closed(done)
+    }
+
+    /// `t` as a round leaves a term, whether it ran to its end or the deadline cut it: its binders renamed apart, which the summation rules of the
+    /// next round and the rungs' comparison both need, and its set tables marked.
+    fn closed(&mut self, t: &UTerm) -> UTerm {
+        let next = self.rename_apart(t);
         // Squash spines strip set markers (`‖T(x)‖` inside a squash is `T(x)`), and removing a
         // squash can expose such an atom again; re-marking every round keeps one canonical form.
         if self.ics.keys.is_empty() {
@@ -206,6 +366,9 @@ impl Normalizer {
     /// survives. A chain of joins on keys is pinned so: `shop` by the sale's `shop_id`, and
     /// `district` by that shop's `district_id`.
     fn drop_key_squash(&self, t: &UTerm) -> UTerm {
+        if self.clock.out() {
+            return t.clone();
+        }
         match t {
             UTerm::Squash(c) => {
                 let inner = self.drop_key_squash(c);
@@ -270,6 +433,9 @@ impl Normalizer {
     /// The sum is then `Σ_{Y∖y} b[y := x]`. This is how `k IN (SELECT k FROM t WHERE p)` over `t`
     /// itself reads as `p`, and an `EXISTS` over the outer table's own key as its filter.
     fn eliminate_by_outer_key(&self, t: &UTerm) -> UTerm {
+        if self.clock.out() {
+            return t.clone();
+        }
         match t {
             UTerm::Mul(fs) => {
                 let factors: Vec<UTerm> = fs.iter().map(|f| self.eliminate_by_outer_key(f)).collect();
@@ -330,7 +496,7 @@ impl Normalizer {
             let tied = |x: u32| keys.iter().any(|k| k.iter().all(|&c| classes.same(&col(c, y), &col(c, x))));
             let Some(&(_, x)) = outer.iter().find(|(n, x)| *n == name && !bound.contains(x) && tied(*x)) else { continue };
             let rest: Vec<UVar> = vars.iter().filter(|v| **v != UVar::Base(y)).cloned().collect();
-            return mk_sum(rest, simplify(&body.rename_base(y, x)));
+            return mk_sum(rest, simplify_in(&body.rename_base(y, x), &self.clock));
         }
         s.clone()
     }
@@ -340,6 +506,9 @@ impl Normalizer {
     /// it -- is non-null, so its `[· = Null]` tests are 0 throughout the product. The product is 0
     /// whenever `T(x)` is, and when it is not, `x` is a row of `T`.
     fn remove_not_null(&self, t: &UTerm) -> UTerm {
+        if self.clock.out() {
+            return t.clone();
+        }
         match t {
             UTerm::Mul(fs) => {
                 let mut factors: Vec<UTerm> = fs.iter().map(|f| (**f).clone()).collect();
@@ -389,7 +558,7 @@ impl Normalizer {
     /// (`QueryUExprNormalizer.removeDeterminedBoundedVarByTuple`/`ByConst`), and single columns so
     /// fixed (`removeDeterminedBoundedColumnByConst`). Inner sums first.
     fn eliminate_bound(&mut self, t: &UTerm) -> UTerm {
-        if self.too_large.get() {
+        if self.too_large.get() || self.clock.out() {
             return t.clone();
         }
         match t {
@@ -426,8 +595,16 @@ impl Normalizer {
     /// The first bound var of `vars` that can be eliminated, or narrowed to a var of fewer columns
     /// (returned in its place), with the body it leaves behind.
     fn eliminate_one(&mut self, vars: &[UVar], body: &UTerm) -> Option<(usize, Option<UVar>, UTerm)> {
+        // Out of time: nothing more is eliminated, and no fresh var is minted for a body that
+        // would be dropped.
+        if self.clock.out() {
+            return None;
+        }
         let classes = Congruence::from_factors(&factors_of(body));
         for (pos, x) in vars.iter().enumerate() {
+            if self.clock.out() {
+                return None;
+            }
             let UVar::Base(xid) = *x else { continue };
             let Some(&width) = self.widths.get(&xid) else { continue };
             // By tuple: every column of x equals the same column of one other var y of the same
@@ -450,7 +627,7 @@ impl Normalizer {
                 if let Some(b) = cols.and_then(|cols| subst_cols(body, xid, &cols)) {
                     // Folded now, while the copies of each substituted term are still identical:
                     // the defining `[x.i = e]` has become `[e = e]`.
-                    let b = simplify(&b);
+                    let b = simplify_in(&b, &self.clock);
                     return (!self.charge(body, &b)).then_some((pos, None, b));
                 }
                 // By column: one column x.i equals a term e that does not mention x.i (other
@@ -468,7 +645,7 @@ impl Normalizer {
                         let Some(e) = subst_cols(&e, xid, &cols) else { continue };
                         cols[i] = e;
                         if let Some(b) = subst_cols(body, xid, &cols) {
-                            let b = simplify(&b);
+                            let b = simplify_in(&b, &self.clock);
                             if self.charge(body, &b) {
                                 return None;
                             }
@@ -531,6 +708,9 @@ impl Normalizer {
     /// negation is 0. `b` must be a count, so that no summand is negative. This is how a `LEFT JOIN`
     /// whose row an inner join has already matched loses its null-padded branch.
     fn contradict_neg_sum(&self, t: &UTerm) -> UTerm {
+        if self.clock.out() {
+            return t.clone();
+        }
         match t {
             UTerm::Mul(fs) => {
                 let factors: Vec<UTerm> = fs.iter().map(|f| self.contradict_neg_sum(f)).collect();
@@ -584,6 +764,9 @@ impl Normalizer {
         let classes = Congruence::from_factors(&others);
         let mut pick = vec![0usize; choices.len()];
         loop {
+            if self.clock.out() {
+                return false;
+            }
             let b = choices.iter().zip(&pick).fold((**body).clone(), |b, ((y, rows), &k)| b.rename_base(*y, rows[k]));
             if factors_of(&b).iter().all(|g| implied_nonzero(g, &held, &classes)) {
                 return true;
@@ -607,6 +790,9 @@ impl Normalizer {
     /// versus non-zero matters. There `N` need not be 0/1: with `X, N ≥ 0`, `X·N + X·¬N` is non-zero
     /// exactly when `X` is, since `N + ¬N ≥ 1`.
     fn merge_complements(&self, t: &UTerm, set_ctx: bool) -> UTerm {
+        if self.clock.out() {
+            return t.clone();
+        }
         match t {
             UTerm::Add(ts) => {
                 let mut parts: Vec<UTerm> = ts.iter().map(|c| self.merge_complements(c, set_ctx)).collect();
@@ -650,6 +836,9 @@ impl Normalizer {
             };
             let factors = factors_of(&body);
             for (ni, f) in factors.iter().enumerate() {
+                if self.clock.out() {
+                    return None;
+                }
                 // Only a negated sum -- the "no row matched" of an outer join. A negated predicate
                 // (`X·p + X·¬p`) would be as exact, but a product has many of those (every NULL
                 // test) and rebuilding a summand for each costs more than it finds.
@@ -667,6 +856,10 @@ impl Normalizer {
                     continue;
                 }
                 let (matched, matched_widths) = self.local_rules(&mk_sum(vars.clone(), mk_mul(rest.iter().cloned().chain([(**n).clone()]))));
+                // Out of time while rebuilding it: no merge is claimed on a term that was cut.
+                if self.clock.out.get() {
+                    return None;
+                }
                 let matched = unmark_set_tables(&matched, &self.ics);
                 let want = crate::solver::alpha::shape(&matched);
                 let hit = unmarked.iter().enumerate().find(|(pi, p)| {
@@ -689,9 +882,14 @@ impl Normalizer {
     /// Runs on a copy of the widths, since elimination may mint vars, and returns them with it.
     fn local_rules(&self, t: &UTerm) -> (UTerm, HashMap<u32, usize>) {
         let mut scratch = Normalizer::new(self.widths.clone(), self.max_tree).with_ics(self.ics.clone());
+        // One clock for both: the rebuild is part of the round's step, and stops with it.
+        scratch.clock = self.clock.clone();
         let mut cur = t.clone();
         for _ in 0..MAX_LOCAL_PASSES {
-            let mut next = simplify(&cur);
+            let mut next = simplify_in(&cur, &scratch.clock);
+            if scratch.clock.out.get() {
+                break;
+            }
             if scratch.over_budget(&next) {
                 // Too large to be the summand it is compared with; the caller's own budget check
                 // decides what happens to the round.
@@ -706,7 +904,7 @@ impl Normalizer {
             let next = scratch.contradict_neg_sum(&canonicalize_congruence(&next));
             scratch.size_now.set(next.tree_size(scratch.max_tree + 1));
             let next = scratch.eliminate_bound(&next);
-            if next == cur || scratch.too_large.get() {
+            if scratch.clock.out.get() || next == cur || scratch.too_large.get() {
                 break;
             }
             cur = next;
@@ -868,6 +1066,18 @@ fn rename_var(v: &UVar, map: &HashMap<u32, u32>) -> UVar {
 /// order and the numbering feed each other and the term oscillates instead of reaching a fixpoint.
 /// With stable sorts, children that tie keep their previous order.
 fn key(t: &UTerm) -> u64 {
+    key_in(t, &Clock::default())
+}
+
+/// [`key`] as a step of a round computes it, with the round's clock. The hash is of the term as a
+/// tree, so over a term whose subterms are shared it walks each as often as it occurs, which is
+/// where one pass can run for minutes on a term within the size budget. So it asks the clock at
+/// every node, and out of time it stops walking: what it returns then orders nothing, and the
+/// round drops the result of the step ([`Normalizer::round`]).
+///
+/// A sort takes each element's key once (`sort_by_cached_key`), not once for each comparison. The
+/// order is the one `sort_by_key` gives, both being stable sorts on the same keys.
+fn key_in(t: &UTerm, clock: &Clock) -> u64 {
     fn var(v: &UVar, h: &mut std::collections::hash_map::DefaultHasher) {
         match v {
             UVar::Base(id) => (*id == OUT_VAR_ID).hash(h),
@@ -877,7 +1087,10 @@ fn key(t: &UTerm) -> u64 {
             }
         }
     }
-    fn go(t: &UTerm, h: &mut std::collections::hash_map::DefaultHasher) {
+    fn go(t: &UTerm, h: &mut std::collections::hash_map::DefaultHasher, clock: &Clock) {
+        if clock.out() {
+            return;
+        }
         std::mem::discriminant(t).hash(h);
         match t {
             UTerm::Const(c) => c.hash(h),
@@ -888,22 +1101,22 @@ fn key(t: &UTerm) -> u64 {
             }
             UTerm::Pred { kind, args } => {
                 kind.hash(h);
-                args.iter().for_each(|a| go(a, h));
+                args.iter().for_each(|a| go(a, h, clock));
             }
             UTerm::Func { name, args } => {
                 name.hash(h);
-                args.iter().for_each(|a| go(a, h));
+                args.iter().for_each(|a| go(a, h, clock));
             }
-            UTerm::Add(ts) | UTerm::Mul(ts) => ts.iter().for_each(|c| go(c, h)),
-            UTerm::Squash(c) | UTerm::Neg(c) => go(c, h),
+            UTerm::Add(ts) | UTerm::Mul(ts) => ts.iter().for_each(|c| go(c, h, clock)),
+            UTerm::Squash(c) | UTerm::Neg(c) => go(c, h, clock),
             UTerm::Sum { vars, body } => {
                 vars.len().hash(h);
-                go(body, h);
+                go(body, h, clock);
             }
         }
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    go(t, &mut h);
+    go(t, &mut h, clock);
     h.finish()
 }
 
@@ -1037,6 +1250,16 @@ fn strip_squash(t: UTerm) -> UTerm {
 
 /// One bottom-up pass of local rules over multiplicity positions.
 pub fn simplify(t: &UTerm) -> UTerm {
+    simplify_in(t, &Clock::default())
+}
+
+/// [`simplify`] as a step of a round takes it: with the round's clock, which it asks at every
+/// node. Out of time, it returns the term it was given, at every level, and the round drops what
+/// comes back ([`Normalizer::round`]).
+fn simplify_in(t: &UTerm, clock: &Clock) -> UTerm {
+    if clock.out() {
+        return t.clone();
+    }
     match t {
         UTerm::Const(_) | UTerm::Var(_) | UTerm::Table { .. } => t.clone(),
         // The numeric `=` key depends on its operand's value alone, so a constant there may be any
@@ -1044,7 +1267,7 @@ pub fn simplify(t: &UTerm) -> UTerm {
         UTerm::Func { name, args } if name == NUMERIC_EQ_KEY => {
             let args = args
                 .iter()
-                .map(|a| match simplify_value(a) {
+                .map(|a| match simplify_value_in(a, clock) {
                     UTerm::Const(c) => UTerm::Const(c.numeric_canonical().unwrap_or(c)),
                     other => other,
                 })
@@ -1055,13 +1278,17 @@ pub fn simplify(t: &UTerm) -> UTerm {
         // operands are kept in the normal form's order. Nothing else is assumed of it, a `0` or a
         // `1` operand included (`translate::TIMES`).
         UTerm::Func { name, args } if is_times(name) => {
-            let mut args: Vec<UTerm> = args.iter().map(simplify_value).collect();
-            args.sort_by_key(key);
+            let mut args: Vec<UTerm> = args.iter().map(|a| simplify_value_in(a, clock)).collect();
+            args.sort_by_cached_key(|a| key_in(a, clock));
             UTerm::Func { name: name.clone(), args }
         }
-        UTerm::Func { name, args } => UTerm::Func { name: name.clone(), args: args.iter().map(simplify_value).collect() },
-        UTerm::Pred { kind, args } => simplify_pred(*kind, &args.iter().map(simplify_value).collect::<Vec<_>>()),
-        UTerm::Squash(c) => match strip_squash(simplify(c)) {
+        UTerm::Func { name, args } => {
+            UTerm::Func { name: name.clone(), args: args.iter().map(|a| simplify_value_in(a, clock)).collect() }
+        }
+        UTerm::Pred { kind, args } => {
+            simplify_pred(*kind, &args.iter().map(|a| simplify_value_in(a, clock)).collect::<Vec<_>>())
+        }
+        UTerm::Squash(c) => match strip_squash(simplify_in(c, clock)) {
             UTerm::Const(UConst::Int(n)) => int((n != 0) as i64),
             // Excluded middle: of `q` and `¬q` one is at least 1, so a sum of non-negative terms
             // that holds both is not zero. It is what `c IS NOT DISTINCT FROM c` comes to on a
@@ -1070,7 +1297,7 @@ pub fn simplify(t: &UTerm) -> UTerm {
             c if is_zero_one(&c) => c,
             c => UTerm::Squash(Rc::new(c)),
         },
-        UTerm::Neg(c) => match strip_squash(simplify(c)) {
+        UTerm::Neg(c) => match strip_squash(simplify_in(c, clock)) {
             UTerm::Const(UConst::Int(n)) => int((n == 0) as i64),
             // ¬¬x is "x ≠ 0", which is x itself only when x is already 0/1.
             UTerm::Neg(inner) if is_zero_one(&inner) => (*inner).clone(),
@@ -1079,13 +1306,28 @@ pub fn simplify(t: &UTerm) -> UTerm {
             // ¬a · ¬b. Pushing negation inward turns one opaque factor into several, which is what
             // lets a separately stated condition (`c IS NOT NULL` beside `c = $2`) collapse into it.
             UTerm::Add(ts) if ts.iter().all(|t| spine_nonneg(t)) => {
-                simplify_mul(ts.iter().map(|t| UTerm::Neg(t.clone())).collect())
+                simplify_mul(ts.iter().map(|t| UTerm::Neg(t.clone())).collect(), clock)
             }
             c => UTerm::Neg(Rc::new(c)),
         },
-        UTerm::Add(ts) => simplify_add(ts.iter().map(|c| simplify(c))),
-        UTerm::Mul(ts) => simplify_mul(ts.iter().map(|c| simplify(c)).collect()),
-        UTerm::Sum { vars, body } => simplify_sum(vars.clone(), simplify(body)),
+        // The parts first, and then the time again: ordering the parts of a wide sum or product,
+        // and distributing over them, is the costly half, and not worth doing for a result the
+        // round drops.
+        UTerm::Add(ts) => {
+            let parts: Vec<UTerm> = ts.iter().map(|c| simplify_in(c, clock)).collect();
+            if clock.out.get() {
+                return t.clone();
+            }
+            simplify_add(parts.into_iter(), clock)
+        }
+        UTerm::Mul(ts) => {
+            let parts: Vec<UTerm> = ts.iter().map(|c| simplify_in(c, clock)).collect();
+            if clock.out.get() {
+                return t.clone();
+            }
+            simplify_mul(parts, clock)
+        }
+        UTerm::Sum { vars, body } => simplify_sum(vars.clone(), simplify_in(body, clock)),
     }
 }
 
@@ -1160,7 +1402,7 @@ fn lift_from_squash(c: UTerm, open: &mut bool) -> UTerm {
         _ => UTerm::Add(rest.into_iter().map(Rc::new).collect()),
     };
     *open |= common.iter().any(|f| !is_closed(f));
-    simplify_mul(common.into_iter().chain([UTerm::Squash(Rc::new(inner))]).collect())
+    simplify_mul(common.into_iter().chain([UTerm::Squash(Rc::new(inner))]).collect(), &Clock::default())
 }
 
 /// A multiplicity by construction: built only from table atoms, predicates, squashes, negations and
@@ -1207,21 +1449,24 @@ fn pass_args(t: &UTerm, pass: &mut dyn FnMut(&UTerm) -> UTerm) -> UTerm {
 /// deduplicating 0/1 factors, ordering -- and never distribution, summation promotion, or constant
 /// arithmetic. Count-typed subterms ([`is_count`]) are multiplicities wherever they sit, so they get
 /// the full rules.
-fn simplify_value(t: &UTerm) -> UTerm {
+fn simplify_value_in(t: &UTerm, clock: &Clock) -> UTerm {
     if is_count(t) {
-        return simplify(t);
+        return simplify_in(t, clock);
+    }
+    if clock.out() {
+        return t.clone();
     }
     match t {
         UTerm::Add(ts) => {
             let mut flat: Vec<UTerm> = Vec::new();
-            for c in ts.iter().map(|c| simplify_value(c)) {
+            for c in ts.iter().map(|c| simplify_value_in(c, clock)) {
                 match c {
                     UTerm::Add(inner) => flat.extend(inner.iter().map(|x| (**x).clone())),
                     UTerm::Const(UConst::Int(0)) => {}
                     other => flat.push(other),
                 }
             }
-            flat.sort_by_key(key);
+            flat.sort_by_cached_key(|c| key_in(c, clock));
             match flat.len() {
                 0 => int(0),
                 1 => flat.pop().expect("len 1"),
@@ -1230,7 +1475,7 @@ fn simplify_value(t: &UTerm) -> UTerm {
         }
         UTerm::Mul(ts) => {
             let mut flat: Vec<UTerm> = Vec::new();
-            for c in ts.iter().map(|c| simplify_value(c)) {
+            for c in ts.iter().map(|c| simplify_value_in(c, clock)) {
                 match c {
                     UTerm::Mul(inner) => flat.extend(inner.iter().map(|x| (**x).clone())),
                     UTerm::Const(UConst::Int(0)) => return int(0),
@@ -1238,7 +1483,7 @@ fn simplify_value(t: &UTerm) -> UTerm {
                     other => flat.push(other),
                 }
             }
-            flat.sort_by_key(key);
+            flat.sort_by_cached_key(|c| key_in(c, clock));
             dedup_zero_one(&mut flat);
             match flat.len() {
                 0 => int(1),
@@ -1246,15 +1491,15 @@ fn simplify_value(t: &UTerm) -> UTerm {
                 _ => UTerm::Mul(flat.into_iter().map(Rc::new).collect()),
             }
         }
-        UTerm::Sum { vars, body } => match simplify_value(body) {
+        UTerm::Sum { vars, body } => match simplify_value_in(body, clock) {
             UTerm::Const(UConst::Int(0)) => int(0),
             b => UTerm::Sum { vars: vars.clone(), body: Rc::new(b) },
         },
-        other => simplify(other),
+        other => simplify_in(other, clock),
     }
 }
 
-fn simplify_add(parts: impl Iterator<Item = UTerm>) -> UTerm {
+fn simplify_add(parts: impl Iterator<Item = UTerm>, clock: &Clock) -> UTerm {
     let mut flat: Vec<UTerm> = Vec::new();
     let mut constant: i64 = 0;
     for p in parts {
@@ -1267,7 +1512,7 @@ fn simplify_add(parts: impl Iterator<Item = UTerm>) -> UTerm {
     if constant != 0 {
         flat.push(int(constant));
     }
-    flat.sort_by_key(key);
+    flat.sort_by_cached_key(|c| key_in(c, clock));
     match flat.len() {
         0 => int(0),
         1 => flat.pop().expect("len 1"),
@@ -1306,7 +1551,7 @@ fn point_spans(flat: &mut Vec<UTerm>) -> bool {
     false
 }
 
-fn simplify_mul(parts: Vec<UTerm>) -> UTerm {
+fn simplify_mul(parts: Vec<UTerm>, clock: &Clock) -> UTerm {
     let mut flat: Vec<UTerm> = Vec::new();
     let mut constant: i64 = 1;
     for p in parts {
@@ -1317,11 +1562,19 @@ fn simplify_mul(parts: Vec<UTerm>) -> UTerm {
             other => flat.push(other),
         }
     }
-    flat.sort_by_key(key);
+    flat.sort_by_cached_key(|c| key_in(c, clock));
+    // Out of time: the product as it stands, which is still the product it was given. The rules
+    // below hash and compare whole factors, and their result would be dropped.
+    if clock.out.get() {
+        if constant != 1 {
+            flat.push(int(constant));
+        }
+        return UTerm::Mul(flat.into_iter().map(Rc::new).collect());
+    }
     // A 0/1 factor is idempotent (x·x = x); anything else keeps its multiplicity.
     dedup_zero_one(&mut flat);
     if point_spans(&mut flat) {
-        return simplify_mul(flat);
+        return simplify_mul(flat, clock);
     }
     // Distribute over the first sum among the factors: Π·(a + b) → Π·a + Π·b.
     if let Some(pos) = flat.iter().position(|f| matches!(f, UTerm::Add(_))) {
@@ -2185,6 +2438,199 @@ mod tests {
             let t = sum_of_products(200, 50);
             let widths = HashMap::from([(OUT_VAR_ID, 1)]);
             assert!(Normalizer::new(widths, 1_000_000).normalize(&t).is_ok());
+        }
+
+        /// A term whose first round leaves 37 nodes and whose second leaves 117:
+        /// `Σx t(x)·¬(Σy u(y)·‖[y.0 = 1] + [y.0 = 2] + [y.0 = 3]‖·¬(Σz t(z)·‖[z.0 = 1] + …‖·[z.1 = y.1]))·[out.0 = x.0]`.
+        fn grows_in_its_second_round() -> (UTerm, HashMap<u32, usize>) {
+            let in_list = |c: UTerm| UTerm::Squash(Rc::new(UTerm::Add((1..=3).map(|k| Rc::new(eq(c.clone(), int(k)))).collect())));
+            let inner = sum(&[2], mul(vec![scan("t", 2), in_list(col(0, 2)), eq(col(1, 2), col(1, 1))]));
+            let outer = sum(&[1], mul(vec![scan("u", 1), in_list(col(0, 1)), not(inner)]));
+            let t = sum(&[0], mul(vec![scan("t", 0), not(outer), eq(col(0, OUT_VAR_ID), col(0, 0))]));
+            (t, HashMap::from([(0, 2), (1, 2), (2, 2), (OUT_VAR_ID, 1)]))
+        }
+
+        #[test]
+        fn a_round_that_outgrows_the_budget_is_taken_not_to_have_started_where_the_last_round_is_kept() {
+            // A normalization a deadline may stop between two rounds must give one term whichever
+            // side of the round's start the deadline falls on. Here the budget holds the first
+            // round's term and not the second's.
+            let (t, widths) = grows_in_its_second_round();
+            let budget = 100;
+            // The first round, as `normalize` runs it: what a deadline before the second leaves.
+            let mut one = Normalizer::new(widths.clone(), budget);
+            let start = one.rename_apart(&t);
+            let first = one.round(&start);
+            assert_ne!(first, start);
+            assert!(!one.over_budget(&first), "the first round is within the budget");
+            let second = one.round(&first);
+            assert!(second.tree_size(usize::MAX) > budget, "the second round is not: {}", second.tree_size(usize::MAX));
+            let mut stopped = Normalizer::new(widths.clone(), budget);
+            let before_the_second = stopped.round(&start);
+            // Left to start the second round, the normalization has nothing to give.
+            assert_eq!(Normalizer::new(widths.clone(), budget).normalize(&t), Err(NormalizeError::TooLarge));
+            // Keeping the last round, it gives the first round's term, with the vars it had then.
+            let mut kept = Normalizer::new(widths.clone(), budget).keeping_the_last_round();
+            assert_eq!(kept.normalize(&t), Ok(before_the_second));
+            assert_eq!(kept.widths, stopped.widths);
+            // And a term that fits is normalized as it is without the option.
+            let plain = Normalizer::new(widths.clone(), 1_000_000).normalize(&t);
+            assert!(plain.is_ok());
+            assert_eq!(Normalizer::new(widths, 1_000_000).keeping_the_last_round().normalize(&t), plain);
+        }
+
+        #[test]
+        fn a_first_round_that_outgrows_the_budget_has_no_round_to_fall_back_to() {
+            // `(s0 + … + s9)·x0·x1·x2·x3`: the first pass distributes the product over the sum, into
+            // ten products of five atoms, from an input of 16 nodes.
+            let sum = UTerm::Add((0..10).map(|i| Rc::new(atom(format!("s{i}")))).collect());
+            let t = UTerm::Mul([sum].into_iter().chain((0..4).map(|i| atom(format!("x{i}")))).map(Rc::new).collect());
+            let widths = HashMap::from([(OUT_VAR_ID, 1)]);
+            let budget = 40;
+            assert!(t.tree_size(usize::MAX) <= budget);
+            let mut one = Normalizer::new(widths.clone(), budget);
+            let start = one.rename_apart(&t);
+            let first = one.round(&start);
+            assert!(one.over_budget(&first), "the first round is past the budget");
+            let mut n = Normalizer::new(widths, budget).keeping_the_last_round();
+            assert_eq!(n.normalize(&t), Err(NormalizeError::TooLarge));
+        }
+    }
+
+    /// The deadline is read inside a round, where the time goes, not only between rounds (#326).
+    mod deadline_within_a_round {
+        use super::*;
+        use crate::solver::eval::{Db, Env};
+
+        fn widths() -> HashMap<u32, usize> {
+            HashMap::from([(0, 2), (1, 2), (2, 2), (3, 2), (OUT_VAR_ID, 1)])
+        }
+
+        /// A normalizer for `left_join` whose clock runs out the `calls`-th time a step asks it.
+        fn cut_after(calls: u64) -> Normalizer {
+            let mut n = Normalizer::new(widths(), 1_000_000).with_ics(u_keyed_on_0());
+            n.clock = Rc::new(Clock { calls_left: Cell::new(Some(calls)), ..Clock::default() });
+            n
+        }
+
+        /// Every binder of `t`, in the order met.
+        fn binders(t: &UTerm, out: &mut Vec<u32>) {
+            if let UTerm::Sum { vars, .. } = t {
+                out.extend(vars.iter().map(var_base));
+            }
+            for_each_child(t, &mut |c| binders(c, out));
+        }
+
+        /// `a` and `b` count the same rows for every output row, on small databases in which `u`
+        /// has its key: what "equivalent to the input" means for a normalized term.
+        fn assert_same_counts(a: &UTerm, wa: &HashMap<u32, usize>, b: &UTerm, wb: &HashMap<u32, usize>, why: &str) {
+            type Rows = Vec<Vec<UConst>>;
+            let c = UConst::Int;
+            let universe = vec![c(0), c(1), UConst::Null];
+            // The rows of `t` and of `u`.
+            let dbs: [(Rows, Rows); 3] = [
+                (vec![vec![c(0), c(0)], vec![c(0), c(1)], vec![c(1), c(1)]], vec![vec![c(1), c(0)]]),
+                (vec![vec![c(1), c(0)], vec![c(1), c(0)]], vec![vec![c(0), c(1)], vec![c(1), c(1)]]),
+                (vec![vec![c(0), UConst::Null]], vec![]),
+            ];
+            for (t, u) in dbs {
+                let tables: HashMap<String, Vec<Vec<UConst>>> = [("t".into(), t), ("u".into(), u)].into();
+                for out in &universe {
+                    let count = |term: &UTerm, w: &HashMap<u32, usize>| {
+                        let db = Db::new(tables.clone(), universe.clone(), w.clone());
+                        db.count(term, &mut Env::from([(OUT_VAR_ID, vec![out.clone()])])).unwrap()
+                    };
+                    assert_eq!(count(a, wa), count(b, wb), "{why}: out = {out:?} on {tables:?}\n{a:?}\n  vs\n{b:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_deadline_already_past_gives_the_input_renamed() {
+            let t = left_join(false);
+            let mut n = Normalizer::new(widths(), 1_000_000).with_ics(u_keyed_on_0()).with_deadline(Instant::now());
+            let got = n.normalize(&t).unwrap();
+            let mut m = Normalizer::new(widths(), 1_000_000).with_ics(u_keyed_on_0());
+            let want = m.rename_apart(&mark_set_tables(&t, &u_keyed_on_0()));
+            assert_eq!(got, want);
+        }
+
+        #[test]
+        fn a_round_cut_anywhere_answers_with_the_term_a_finished_step_gave() {
+            let t = left_join(false);
+            let mut uncut = cut_after(u64::MAX);
+            let whole = uncut.normalize(&t).unwrap();
+            assert_same_counts(&t, &widths(), &whole, &uncut.widths, "uncut");
+            let mut cuts = 0;
+            for calls in 0.. {
+                let mut n = cut_after(calls);
+                let got = n.normalize(&t).expect("a cut is not an error");
+                if !n.clock.out.get() {
+                    // Never asked that often: the whole normalization.
+                    assert_eq!(got, whole, "after {calls} calls");
+                    break;
+                }
+                cuts += 1;
+                // As a round leaves a term: every binder its own, and of a known width.
+                let mut bound = Vec::new();
+                binders(&got, &mut bound);
+                let distinct: HashSet<u32> = bound.iter().copied().collect();
+                assert_eq!(distinct.len(), bound.len(), "a binder twice, cut after {calls} calls: {got:?}");
+                assert!(bound.iter().all(|v| n.widths.contains_key(v)), "a binder of no width, cut after {calls} calls");
+                // And equivalent to the input, whichever step the cut fell in.
+                assert_same_counts(&t, &widths(), &got, &n.widths, &format!("cut after {calls} calls"));
+            }
+            assert!(cuts > 50, "only {cuts} cuts: the steps do not ask the clock");
+        }
+
+        #[test]
+        fn a_cut_whose_kept_term_outgrew_the_budget_is_not_renamed_apart() {
+            // `(a23 + b23) · (… · (a0 + b0))`: one pass distributes every level, each doubling the
+            // tree, so its result is far past the budget as a tree while it shares nearly all of
+            // itself. Where the deadline falls in the next step, that result is the term kept.
+            // Renaming it apart would unfold every shared copy.
+            let atom = |name: String| UTerm::Table { name, var: UVar::Base(OUT_VAR_ID) };
+            let mut t = UTerm::Add(vec![Rc::new(atom("a0".into())), Rc::new(atom("b0".into()))]);
+            for i in 1..24 {
+                let sum = UTerm::Add(vec![Rc::new(atom(format!("a{i}"))), Rc::new(atom(format!("b{i}")))]);
+                t = UTerm::Mul(vec![Rc::new(sum), Rc::new(t)]);
+            }
+            let kept = simplify(&t);
+            let budget = 100_000;
+            assert!(kept.tree_size(budget + 1) > budget, "the term is too small to test this");
+            let mut n = Normalizer::new(HashMap::from([(OUT_VAR_ID, 1)]), budget);
+            let started = Instant::now();
+            let got = n.cut_short(&kept);
+            assert!(got.tree_size(budget + 1) > budget, "returned as it is, for `normalize` to refuse");
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+        }
+
+        #[test]
+        fn the_rebuild_of_a_summand_stops_with_the_round() {
+            // `local_rules` runs a round's rules on a scratch normalizer, which has the same clock.
+            let n = cut_after(0);
+            let t = left_join(false);
+            let (got, _) = n.local_rules(&t);
+            assert_eq!(got, t, "no pass finished, so the term is as given");
+            assert!(n.clock.out.get());
+        }
+
+        #[test]
+        fn a_round_that_would_run_long_is_cut_at_the_deadline() {
+            // A sum of products of sums: each round distributes one level over every summand, and
+            // the term stays within the size budget for longer than the deadline allows.
+            let atom = |name: String| UTerm::Table { name, var: UVar::Base(OUT_VAR_ID) };
+            let pair = |k: usize, j: usize| UTerm::Add(vec![Rc::new(atom(format!("a{k}_{j}"))), Rc::new(atom(format!("b{k}_{j}")))]);
+            let product = |k: usize| UTerm::Mul((0..12).map(|j| Rc::new(pair(k, j))).collect());
+            let t = UTerm::Add((0..40).map(|k| Rc::new(product(k))).collect());
+            let started = Instant::now();
+            let budget = std::time::Duration::from_millis(100);
+            let mut n = Normalizer::new(HashMap::from([(OUT_VAR_ID, 1)]), 10_000_000).with_deadline(started + budget);
+            let got = n.normalize(&t);
+            let took = started.elapsed();
+            assert!(n.clock.out.get(), "normalized whole in {took:?}: the term is too small to test the cut");
+            assert!(got.is_ok(), "a cut is not an error: {got:?}");
+            assert!(took < std::time::Duration::from_secs(5), "took {took:?} past a deadline of {budget:?}");
         }
     }
 }

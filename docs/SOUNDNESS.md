@@ -129,8 +129,13 @@ INDEX` gives a key unless it is partial (`WHERE`), which makes it unique only ov
 covers, or says `IF NOT EXISTS`, under which Postgres creates nothing if the name is taken. A key is
 followed by its constraint's or index's name as Postgres compares names, an unquoted one folded to
 lower case and a quoted one as written, since reading `"Ix"` and `ix` as one name makes a rename of
-one rename both and a drop of the other miss. A rename that names indexes in two schemas drops
-both keys. `SERIAL` and an identity column are `NOT NULL`. And a key reaches a prover
+one rename both and a drop of the other miss. An index's rename is followed whichever statement
+makes it, `ALTER INDEX` or an `ALTER TABLE` of the index's name, which Postgres also takes. A rename
+that names indexes in two schemas drops both keys. Two key declarations of one `CREATE TABLE` over
+the same columns in the same order are one key, as they are one constraint and one index in Postgres
+(`CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)` is a primary key named `u`): read as two, a drop of the
+one name would leave the other.
+`SERIAL` and an identity column are `NOT NULL`. And a key reaches a prover
 only when every one of its columns is `NOT NULL`: a prover reads a key as "two rows agreeing on these
 columns are one row", and Postgres admits any number of rows whose `UNIQUE` column is NULL, so
 `SELECT u` and `SELECT DISTINCT u` over a nullable unique `u` are not one query. Nor is a key read
@@ -152,14 +157,25 @@ is the unsound direction, so what the reader cannot follow loses facts rather th
 - A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other
   table's rows, which neither binds. The inheriting table, whose columns are partly its parent's,
   is unread, and a key added to a partitioned table alone (`ALTER TABLE ONLY`), which its partitions
-  need not have, is not read.
+  need not have, is not read. `ALTER TABLE … INHERIT` is read wherever it is written: beside the
+  statement's other operations, on a foreign table, and on a table that is already unread. Such a
+  table is also still renamed by a `RENAME TO`, so that its new name is not read as another
+  schema's table.
 - In raw DDL, which is parsed a statement at a time, a statement the parser rejects is read off its
   first words, as a loss of what it names (`rejected_ddl`). An `ALTER TABLE` that may change
   columns leaves the table unread, pg_dump's `ALTER COLUMN … ADD GENERATED … (SEQUENCE NAME …)`
   makes the column an identity column, a `DROP INDEX` drops the index's key, and an `ALTER DOMAIN`
   makes the domain's default count as a sequence's.
 
-The DDL is taken as what the database ran, every statement in it having succeeded.
+The DDL is taken as what the database ran, every statement in it having succeeded. A statement that
+ran in a transaction that was then rolled back did not happen, and is not read: `BEGIN; ALTER TABLE
+t ADD PRIMARY KEY (id); ROLLBACK;` gives `t` no key. The transaction statements are followed as
+Postgres runs them (`catalog::in_effect`), savepoints included, and a `ROLLBACK` outside a
+transaction undoes nothing. Where one is not followed, no table of the DDL is read: a two-phase
+transaction (`PREPARE TRANSACTION`), a `ROLLBACK TO` a savepoint the transaction does not have, and
+a rolled-back transaction that holds a query or a data-modifying statement, which in a pair file may
+be the pair itself, run against what the `ROLLBACK` then undid. `sqleq-fuzz` does not run a DDL
+that holds a transaction statement: it answers `error`.
 
 ### `CHECK` and `FOREIGN KEY` constraints
 
@@ -796,7 +812,16 @@ what it is or refused:
   assumes the session's search path finds that table. A bare name two schemas declare, with no bare
   or `public` table of the name, is refused. A view, or a table whose columns the catalog does not
   read, keeps its name in this: `FROM t` with a view `t` and a table `s.t` is refused, not read as
-  `s.t`.
+  `s.t`. That order is the default path's, `public` first. Where the DDL sets a search path (`SET
+  search_path`, `SET SCHEMA`, `SET ROLE`, `ALTER ROLE … SET search_path`, a `set_config` of it),
+  Postgres looks a bare name up along that path, which the reader does not follow. From that
+  statement on, a bare name that more than one declared relation answers to is no relation's: a
+  query that reads it is refused, and a later DDL statement about it leaves each of them unread
+  (#351). With `p` and `s.p` declared, `SET search_path = s, public` makes a bare `p` the second,
+  and an `ALTER TABLE p ADD PRIMARY KEY (id)` after it gives the key to the second. A name only
+  one relation has is that relation whatever the path, and each is still read by its schema. One
+  path is not the input's to state: the default one starts with the schema named after the
+  session's user, so a schema of that name is searched before `public`.
   An `INSERT`'s target is replaced by its source, so it is put through the same check beside the
   relations the two sources read.
 - **A system relation is not the DDL's table.** Postgres searches `pg_catalog` before the search
@@ -813,13 +838,25 @@ what it is or refused:
   adds would lower that relation against the DDL. What it costs is refusals of tables Postgres
   would find: a user's table named `pg_*` read bare (read through its schema, `public.pg_x`, it
   lowers), a temporary table of such a name (the session's temporary schema is searched first), a
-  table a DDL creates as `pg_temp.t`, a new table a superuser adds to `information_schema`, and a
+  temporary table read as `pg_temp.t` (read by its bare name, it lowers), a new table a superuser
+  adds to `information_schema`, and a
   query over the catalog under an inferred catalog, which
   would type the catalog's columns from the query rather than from Postgres. A `WITH` binding named
   like a catalog relation is the binding, as in Postgres. Relations no input creates, a temporary
   table or one an extension installs into `pg_catalog`, stay outside the model, as everywhere: the
   DDL is taken as the tables there are. A `search_path` that names `pg_catalog` after the user's
   schemas would let a bare `pg_*` name reach the DDL's table, and no input states one (#91).
+- **A temporary relation is read in place of another of its name.** Postgres keeps a temporary
+  table or view beside a relation of that name that is not temporary, and in the session that made
+  it a bare name reads the temporary one. A relation is temporary where its statement says `TEMP`,
+  where it is made under `pg_temp`, and, for a view, where it reads a temporary relation. Alone, it
+  is read by its bare name. Beside another relation declared under that bare name, neither is
+  read, and a pair that reads the name is refused: which session a query runs in is not the
+  input's to say, and nor is which of the two a later `DROP TABLE` or `RENAME TO` is about. So
+  the refusal stands whatever follows. After `CREATE TABLE p (id INTEGER NOT NULL); CREATE TEMP
+  TABLE p (id INTEGER PRIMARY KEY); DROP TABLE p;` Postgres has the first table, and the catalog
+  read what it had left as that table, with the second one's key (#350). Beside a table declared
+  under its schema (`public.p`) the two have two names, and each is read.
 - **`ONLY` is a keyword.** In `FROM ONLY t`, `UPDATE ONLY t` or `DELETE FROM ONLY t` it leaves `t`'s
   inheritance children out. The parser reads it only in `TRUNCATE`, `ALTER TABLE` and `LOCK`, and
   elsewhere takes it as a table named `ONLY` with the alias `t`, which would resolve to a table or CTE
