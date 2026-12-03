@@ -106,7 +106,10 @@ the command line, the IR or the library's API.
   that is already up, named by `SQLEQ_MYSQL_URL`; it creates a database per pair there and drops
   it. It runs only what parses as a `SELECT` over the pair's own tables that calls built-in
   functions of their arguments, each one through `PREPARE`, and no mutation, parameter, view or
-  routine: those pairs are `NOT-COMPARABLE`. A `FLOAT` or a `DOUBLE` is compared as a number, to
+  routine: those pairs are `NOT-COMPARABLE`. Each instance is read by statements prepared for it,
+  since MySQL 8.4 may return other rows the second time it runs a prepared statement than the
+  first (a `WITH` query read in `FROM` and under `NOT IN` loses some, which made a counterexample
+  of an equivalent pair). A `FLOAT` or a `DOUBLE` is compared as a number, to
   a tolerance. See [docs/fuzz.md](docs/fuzz.md#the-mysql-engine).
 - **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
   other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is

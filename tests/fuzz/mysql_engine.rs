@@ -158,6 +158,22 @@ fn a_pair_is_read_as_mysql_reads_it() {
     my.expect("SELECT SUM(a > 1) FROM t", "SELECT SUM(IF(a > 1, 1, 0)) FROM t", NUMBERS, same);
 }
 
+/// MySQL 8.4 returns other rows the second time it runs a prepared statement than the first where
+/// a `WITH` query is read in `FROM` and under `NOT IN`: here it loses the row `NOT IN` has nothing
+/// to do with. Each instance is read by statements prepared for it, so the pair, equivalent on
+/// every instance, has no counterexample on the second.
+#[test]
+fn every_instance_is_read_by_statements_prepared_for_it() {
+    let Some(mut my) = My::open() else { return };
+    my.expect(
+        "WITH q AS (SELECT id, a, COUNT(*) AS c FROM t GROUP BY id) SELECT id, a FROM q WHERE c = 1 \
+         UNION SELECT id, a FROM t WHERE id NOT IN (SELECT id FROM q WHERE c = 1)",
+        "SELECT id, a FROM t",
+        NUMBERS,
+        "NO-COUNTEREXAMPLE",
+    );
+}
+
 /// Under `utf8mb4_0900_bin`: case and a trailing space are told apart, as Postgres tells them,
 /// and a string that is not compared so is not compared at all.
 #[test]
