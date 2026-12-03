@@ -5,12 +5,11 @@
 
 -- dialect: mysql
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: MySQL's IFNULL. Not read yet: the dialect reads no function but COUNT, SUM, MIN, MAX and
---   COALESCE
--- argument: IFNULL(a, b) is COALESCE(a, b)
+-- expect sqleq-solver: proved-literal
+-- origin: MySQL's ISNULL(), read as IS NULL where a condition stands
+-- argument: ISNULL(a) is 1 where a is NULL and 0 elsewhere, which is the truth of a IS NULL
 
 CREATE TABLE team (id INT PRIMARY KEY, title VARCHAR(40) NOT NULL);
 CREATE TABLE staff (
@@ -20,5 +19,5 @@ CREATE TABLE staff (
   pay DECIMAL(10,2),
   joined DATE
 );
-SELECT id, IFNULL(team, 0) AS t FROM staff;
-SELECT id, COALESCE(team, 0) AS t FROM staff;
+SELECT id FROM staff WHERE ISNULL(team);
+SELECT id FROM staff WHERE team IS NULL;

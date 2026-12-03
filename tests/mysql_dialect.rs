@@ -331,11 +331,10 @@ fn what_mysql_means_otherwise_is_refused() {
         ("SELECT id FROM Emp WHERE id % 2 = 1", whole, "`%`"),
         ("SELECT id FROM Emp WHERE id DIV 2 = 1", whole, "DIV"),
         ("SELECT id FROM Emp WHERE MOD(id, 2) = 1", whole, "the function MOD"),
-        // `||` is OR, `&&` is AND, `!` binds tighter than NOT, `<=>` is null-safe equality.
+        // `||` is OR, `&&` is AND, `!` binds tighter than NOT.
         ("SELECT name || 'x' AS n FROM Emp", "SELECT name AS n FROM Emp", "`||`"),
         ("SELECT id FROM Emp WHERE id = 1 && dept = 1", whole, "`&&`"),
         ("SELECT id FROM Emp WHERE ! (id = 1)", whole, "`!`"),
-        ("SELECT id FROM Emp WHERE dept <=> 1", whole, "`<=>`"),
         ("SELECT id FROM Emp WHERE id = 1 XOR dept = 1", whole, "XOR"),
         // A string against a number is compared as numbers, and a number against a string.
         ("SELECT id FROM Emp WHERE name = 1", whole, "a conversion from INTEGER to VARCHAR"),
@@ -369,9 +368,6 @@ fn what_mysql_means_otherwise_is_refused() {
         ("SELECT CASE WHEN id = 1 THEN name ELSE dept END AS c FROM Emp", "SELECT name AS c FROM Emp", "MySQL"),
         ("SELECT COALESCE(name, dept) AS c FROM Emp", "SELECT name AS c FROM Emp", "MySQL"),
         // MySQL's own functions, and PostgreSQL's under the same name, are not read.
-        ("SELECT IFNULL(dept, 0) AS d FROM Emp", "SELECT COALESCE(dept, 0) AS d FROM Emp", "the function IFNULL"),
-        ("SELECT IF(dept = 1, 1, 0) AS d FROM Emp", "SELECT 1 AS d FROM Emp", "the function IF"),
-        ("SELECT CONCAT(name, 'x') AS n FROM Emp", "SELECT name AS n FROM Emp", "the function CONCAT"),
         ("SELECT LENGTH(name) AS n FROM Emp", "SELECT 1 AS n FROM Emp", "the function LENGTH"),
         ("SELECT ROUND(salary) AS n FROM Emp", "SELECT salary AS n FROM Emp", "the function ROUND"),
         ("SELECT CAST(id AS CHAR) AS n FROM Emp", "SELECT name AS n FROM Emp", "CAST"),
@@ -443,17 +439,24 @@ fn what_mysql_means_otherwise_is_refused() {
             whole,
             "OFFSET in the subquery of EXISTS",
         ),
+        // `LIMIT a, b` skips `a` rows.
+        (
+            "SELECT id FROM Emp WHERE EXISTS (SELECT DISTINCT dept FROM Emp LIMIT 1, 1)",
+            whole,
+            "OFFSET in the subquery of EXISTS",
+        ),
+        ("SELECT id FROM Emp ORDER BY id LIMIT 18446744073709551616, 1", whole, "below 2^64"),
         // A count of 2^64 or more is a syntax error to MySQL.
         ("SELECT id FROM Emp ORDER BY id LIMIT 18446744073709551616", whole, "below 2^64"),
         ("SELECT id FROM Emp ORDER BY id LIMIT 1 OFFSET 99999999999999999999", whole, "below 2^64"),
         // Joins MySQL reads otherwise, or that the dialect does not read.
-        ("SELECT e.id FROM Emp e JOIN Dept d", "SELECT e.id FROM Emp e CROSS JOIN Dept d", "JOIN without ON"),
+        ("SELECT e.id FROM Emp e LEFT JOIN Dept d JOIN Dept f ON f.id = e.dept", whole, ""),
         ("SELECT e.id FROM Emp e FULL JOIN Dept d ON e.dept = d.id", whole, "FULL"),
         ("SELECT id FROM Emp NATURAL JOIN Dept", whole, "NATURAL"),
         ("SELECT e.id FROM Emp e JOIN Dept d USING (id)", whole, "USING"),
         ("SELECT e.id FROM Emp e STRAIGHT_JOIN Dept d ON e.dept = d.id", whole, "STRAIGHT_JOIN"),
         // Clauses.
-        ("SELECT id FROM Emp LIMIT 1, 2", "SELECT id FROM Emp LIMIT 2 OFFSET 1", "LIMIT with two numbers"),
+        ("SELECT id FROM Emp LIMIT 1, dept", whole, "LIMIT or OFFSET of anything but a whole number"),
         ("SELECT id FROM Emp FOR UPDATE", whole, "locking"),
         ("SELECT SQL_NO_CACHE id FROM Emp", whole, "SELECT"),
         ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept WITH ROLLUP", "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept", "ROLLUP"),
@@ -485,6 +488,7 @@ fn what_mysql_means_otherwise_is_refused() {
         ("SELECT id FROM Emp WHERE dept = (SELECT id FROM Dept ORDER BY id LIMIT 1)", whole),
         ("SELECT id FROM Emp WHERE EXISTS (SELECT DISTINCT dept FROM Emp ORDER BY dept LIMIT 1)", whole),
         ("SELECT id FROM Emp WHERE EXISTS (SELECT DISTINCT dept FROM Emp ORDER BY dept LIMIT 1 OFFSET 0)", whole),
+        ("SELECT id FROM Emp WHERE EXISTS (SELECT DISTINCT dept FROM Emp ORDER BY dept LIMIT 0, 1)", whole),
         (
             "SELECT id FROM Emp WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT dept FROM Emp ORDER BY dept LIMIT 1 OFFSET 1) z)",
             whole,
@@ -495,6 +499,145 @@ fn what_mysql_means_otherwise_is_refused() {
     ] {
         mysql(a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
     }
+}
+
+/// What only MySQL spells, and both dialects mean: as (MySQL's spelling, PostgreSQL's spelling) of
+/// each side, like [`SHARED`].
+const SPELLED: &[[(&str, &str); 2]] = &[
+    [
+        ("SELECT IFNULL(name, 'none') AS n FROM Emp", r#"SELECT COALESCE("name", 'none') AS "n" FROM "Emp""#),
+        (
+            "SELECT IF(dept = 1, 'a', 'b') AS n FROM Emp",
+            r#"SELECT CASE WHEN "dept" = 1 THEN 'a' ELSE 'b' END AS "n" FROM "Emp""#,
+        ),
+    ],
+    [
+        ("SELECT id FROM Emp WHERE ISNULL(name)", r#"SELECT "id" FROM "Emp" WHERE "name" IS NULL"#),
+        (
+            "SELECT id FROM Emp WHERE NOT ISNULL(name) AND ISNULL (dept)",
+            r#"SELECT "id" FROM "Emp" WHERE NOT ("name" IS NULL) AND ("dept" IS NULL)"#,
+        ),
+    ],
+    [
+        (
+            "SELECT e.id FROM Emp e JOIN Dept d ON e.dept <=> d.id",
+            r#"SELECT "e"."id" FROM "Emp" "e" JOIN "Dept" "d" ON "e"."dept" IS NOT DISTINCT FROM "d"."id""#,
+        ),
+        (
+            "SELECT id FROM Emp WHERE NOT dept <=> 1 OR name <=> 'bob'",
+            r#"SELECT "id" FROM "Emp" WHERE NOT ("dept" IS NOT DISTINCT FROM 1) OR ("name" IS NOT DISTINCT FROM 'bob')"#,
+        ),
+    ],
+    [
+        (
+            "SELECT id FROM Emp ORDER BY id LIMIT 2, 5",
+            r#"SELECT "id" FROM "Emp" ORDER BY "id" NULLS FIRST LIMIT 5 OFFSET 2"#,
+        ),
+        (
+            "SELECT id FROM Emp ORDER BY id LIMIT 5 OFFSET 2",
+            r#"SELECT "id" FROM "Emp" ORDER BY "id" NULLS FIRST LIMIT 5 OFFSET 2"#,
+        ),
+    ],
+    [
+        ("SELECT e.id FROM Emp e JOIN Dept d", r#"SELECT "e"."id" FROM "Emp" "e" CROSS JOIN "Dept" "d""#),
+        (
+            "SELECT e.id FROM Emp e JOIN Dept f ON f.id = e.dept INNER JOIN Dept d",
+            r#"SELECT "e"."id" FROM "Emp" "e" JOIN "Dept" "f" ON "f"."id" = "e"."dept" CROSS JOIN "Dept" "d""#,
+        ),
+    ],
+    [
+        (
+            "SELECT e.id FROM Emp e CROSS JOIN Dept d ON e.dept = d.id",
+            r#"SELECT "e"."id" FROM "Emp" "e" INNER JOIN "Dept" "d" ON "e"."dept" = "d"."id""#,
+        ),
+        (
+            "SELECT e.id FROM Emp e JOIN Dept d WHERE e.dept = d.id",
+            r#"SELECT "e"."id" FROM "Emp" "e" CROSS JOIN "Dept" "d" WHERE "e"."dept" = "d"."id""#,
+        ),
+    ],
+    [
+        (
+            "SELECT CONCAT(name, '-', name) AS n FROM Emp",
+            r#"SELECT ("name" || '-' || "name") AS "n" FROM "Emp""#,
+        ),
+        (
+            "SELECT id FROM Emp WHERE CONCAT (name, 'x') = CONCAT('y', name)",
+            r#"SELECT "id" FROM "Emp" WHERE ("name" || 'x') = ('y' || "name")"#,
+        ),
+    ],
+];
+
+/// `IFNULL`, `IF`, `ISNULL`, `<=>`, `LIMIT a, b`, `JOIN` without `ON` and `CONCAT` over strings
+/// are spellings of what both dialects have: each lowers to the plan PostgreSQL makes of its own
+/// spelling. What MySQL does with one of them that the other spelling does not say is refused.
+#[test]
+fn a_spelling_only_mysql_has_lowers_to_the_plan_of_the_one_both_have() {
+    for [(my_a, pg_a), (my_b, pg_b)] in SPELLED {
+        let my = mysql(my_a, my_b).unwrap_or_else(|e| panic!("{my_a}\n{my_b}\n  refused: {e}"));
+        let pg = postgres(pg_a, pg_b).unwrap_or_else(|e| panic!("{pg_a}\n{pg_b}\n  refused: {e}"));
+        assert_eq!(queries(&my), queries(&pg), "{my_a}\n{my_b}");
+    }
+    let whole = "SELECT id FROM Emp";
+    for (a, b, fragment) in [
+        // `CONCAT` writes a number or a date out by MySQL's rules, and of one value it is the value
+        // as a string, under the call's name.
+        ("SELECT CONCAT(name, id) AS n FROM Emp", "SELECT name AS n FROM Emp", "a conversion from INTEGER to VARCHAR"),
+        ("SELECT CONCAT(name, hired) AS n FROM Emp", "SELECT name AS n FROM Emp", "a conversion from DATE to VARCHAR"),
+        ("SELECT CONCAT(name) AS n FROM Emp", "SELECT name AS n FROM Emp", "CONCAT over 1 argument"),
+        ("SELECT CONCAT(DISTINCT name, 'x') AS n FROM Emp", "SELECT name AS n FROM Emp", "CONCAT over 2 argument(s) with DISTINCT"),
+        // The arguments of `IFNULL` and the results of `IF` are of one kind, as a `COALESCE`'s and a
+        // `CASE`'s are, and the first argument of `IF` is a condition.
+        ("SELECT IFNULL(name, 0) AS n FROM Emp", "SELECT name AS n FROM Emp", "which MySQL"),
+        ("SELECT IFNULL(name) AS n FROM Emp", "SELECT name AS n FROM Emp", "IFNULL over 1 argument"),
+        ("SELECT IF(dept = 1, name, dept) AS n FROM Emp", "SELECT name AS n FROM Emp", "which MySQL"),
+        ("SELECT IF(dept, 'a', 'b') AS n FROM Emp", "SELECT name AS n FROM Emp", "a value read as a condition"),
+        ("SELECT IF(dept = 1, 'a') AS n FROM Emp", "SELECT name AS n FROM Emp", "IF over 2 argument"),
+        ("SELECT `IF`(dept = 1, 'a', 'b') AS n FROM Emp", "SELECT name AS n FROM Emp", "the function"),
+        // `ISNULL` is the integer 1 or 0, like the test it spells.
+        ("SELECT ISNULL(name) AS n FROM Emp", "SELECT 1 AS n FROM Emp", "a condition read as a value"),
+        ("SELECT ISNULL(name, 'x') AS n FROM Emp", "SELECT 1 AS n FROM Emp", "ISNULL over 2 argument"),
+        // `<=>` is compared as `=` is: within one kind, and where no key rounds a side.
+        ("SELECT id FROM Emp WHERE name <=> 1", whole, "a conversion"),
+        ("SELECT id FROM Emp WHERE id <=> 1.5", whole, "holds as written"),
+        ("SELECT e.id FROM Emp e JOIN Emp f ON e.dept <=> f.salary", whole, "of one scale"),
+        ("SELECT id FROM Emp WHERE dept <=> (SELECT 1 LIMIT 1)", whole, "a subquery that reads no table"),
+        // A join without ON right before another join: MySQL reads the chain from the left, and the
+        // parser makes one join of the last two.
+        ("SELECT e.id FROM Emp e JOIN Dept d JOIN Dept f ON f.id = e.dept", whole, "a join with no ON right before another join"),
+    ] {
+        refused(a, b, fragment);
+    }
+    // In a DATE column declared NOT NULL, `ISNULL` finds the zero date, as `IS NULL` does. `<=> NULL`
+    // does not, over a column or an aggregate, and is read. Over an `IF` that returns an
+    // aggregate's date it does, and such an `IF` is refused, as a `CASE` is.
+    let dated = "CREATE TABLE z (id INT PRIMARY KEY, d DATE NOT NULL);
+                 CREATE TABLE k (id INT PRIMARY KEY, a INT);";
+    let got = mysql_over(dated, "SELECT id FROM z WHERE ISNULL(d)", "SELECT id FROM z WHERE 1 = 0");
+    let (_, why) = refusal_of(got, "ISNULL(d)");
+    assert!(why.contains("0000-00-00"), "{why}");
+    mysql_over(dated, "SELECT id FROM z WHERE d <=> NULL", "SELECT id FROM z WHERE 1 = 0")
+        .unwrap_or_else(|e| panic!("d <=> NULL refused: {e}"));
+    let derived = "SELECT k.id FROM k JOIN (SELECT MIN(d) AS m FROM z) q";
+    mysql_over(dated, &format!("{derived} WHERE q.m <=> NULL"), "SELECT id FROM k WHERE 1 = 0")
+        .unwrap_or_else(|e| panic!("q.m <=> NULL refused: {e}"));
+    for a in [format!("{derived} WHERE IF(TRUE, q.m, NULL) <=> NULL"), format!("{derived} WHERE IFNULL(q.m, DATE '2030-01-01') <=> NULL")] {
+        let (_, why) = refusal_of(mysql_over(dated, &a, "SELECT id FROM k"), &a);
+        assert!(why.contains("that may be the value of MIN or MAX over a column"), "{a}\n  refused for: {why}");
+    }
+    // MySQL's CONCAT is NULL past `max_allowed_packet`. The dialect bounds a string by the
+    // characters it may have, and a TEXT may have 65,535 of one byte each, so six doublings stay
+    // under the bound it keeps, and the seventh does not.
+    let long = "CREATE TABLE note (id INT PRIMARY KEY, body TEXT);";
+    let doubled = |times: usize| {
+        let mut q = "SELECT body AS c0 FROM note".to_string();
+        for i in 1..=times {
+            q = format!("SELECT CONCAT(c{}, c{}) AS c{i} FROM ({q}) t{i}", i - 1, i - 1);
+        }
+        q
+    };
+    mysql_over(long, &doubled(6), &doubled(6)).unwrap_or_else(|e| panic!("six doublings refused: {e}"));
+    let (_, why) = refusal_of(mysql_over(long, &doubled(7), &doubled(7)), "seven doublings");
+    assert!(why.contains("longer than MySQL makes a string"), "{why}");
 }
 
 /// A `DECIMAL` holds 65 digits, 30 of them after the point. MySQL computes exactly while the result
@@ -804,6 +947,11 @@ fn a_string_computed_once_is_compared_with_a_column_no_shorter() {
         "WITH d AS (SELECT g, s, 'abcdefgh' AS c FROM k) SELECT g FROM d WHERE s LIKE c",
         "SELECT d.c FROM (SELECT 'abcdefgh' AS c FROM e) d WHERE EXISTS (SELECT 1 FROM k WHERE k.s = d.c)",
         "SELECT g FROM k WHERE s = CASE WHEN id = 1 THEN 'abcdefgh' ELSE s END",
+        // `CONCAT` of a string MySQL computes once is one, of the characters of both.
+        "SELECT g FROM k WHERE s = CONCAT((SELECT e.w FROM e WHERE e.id = 3), 'x')",
+        "SELECT d.g FROM (SELECT g, s, CONCAT('ab', 'cd') AS c FROM k) d WHERE d.s = d.c",
+        "SELECT g FROM k WHERE s = IFNULL((SELECT MIN('ab') FROM e), 'abcd')",
+        "SELECT g FROM k WHERE s <=> IF(EXISTS (SELECT 1 FROM e), 'abcdefgh', 'x')",
     ];
     for a in off_a_column.iter().chain(&spelled) {
         let (kind, why) = refusal_of(mysql_over(two, a, whole), a);

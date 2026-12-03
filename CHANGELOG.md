@@ -18,8 +18,11 @@ the command line, the IR or the library's API.
   a string may be in double quotes, a column is named in any case, a name may be in backticks.
   It refuses, by name, everything MySQL computes otherwise than the plan's operator of that name:
   `/`, `%` and `DIV`, `||`, a string compared with a number or a date, a number used as a
-  condition and a condition used as a number, `AVG`, a product of decimals, every function but a
-  short list, and the spellings only MySQL has (`IFNULL`, `IF`, `<=>`, `LIMIT a, b`). It also
+  condition and a condition used as a number, `AVG`, a product of decimals, and every function
+  but a short list. Seven spellings only MySQL has are read as the ones both dialects have:
+  `IFNULL(a, b)` as `COALESCE`, `IF(c, a, b)` as a `CASE`, `ISNULL(a)` as `a IS NULL`, `a <=> b`
+  as `IS NOT DISTINCT FROM`, `CONCAT` over strings as `||`, `JOIN` without `ON` as `CROSS JOIN`,
+  and `LIMIT a, b` as `LIMIT b OFFSET a`. It also
   refuses what MySQL does to a value the plan has no word for: a sum of decimals past the 65
   digits a `DECIMAL` holds, a comparison of two numbers of two scales where neither is a constant
   (joined on, an `INT` and a `DECIMAL(10,2)` are cut to one type), a comparison of a column with
