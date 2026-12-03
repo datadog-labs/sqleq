@@ -2142,6 +2142,10 @@ pub fn unsupported_ddl(d: &Ddl) -> Option<String> {
 /// statement of these that names no relation the reader has is caught where it is read. A DDL
 /// with a statement that drops or renames is not read at all ([`unsupported_ddl`]).
 ///
+/// The first three are followed whole only when what they run is known ([`calls_only_known`]):
+/// a `CHECK`, a `DEFAULT`, a generated column and an index expression run when a row is written,
+/// and a call there can do what a statement does (#375).
+///
 /// ```sql
 /// CREATE TABLE customers (id INTEGER PRIMARY KEY);
 /// CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id));
@@ -2149,6 +2153,67 @@ pub fn unsupported_ddl(d: &Ddl) -> Option<String> {
 /// CREATE RULE keep AS ON DELETE TO orders WHERE old.id > 0 DO INSTEAD NOTHING;
 /// ```
 pub fn modelled(st: &Statement) -> bool {
+    let shape = modelled_shape(st);
+    shape && (!matches!(st, Statement::CreateTable(_) | Statement::CreateIndex(_) | Statement::AlterTable(_)) || calls_only_known(st))
+}
+
+/// The functions a `CHECK` may call and still be one a prover is given (`lib::immutable_check`):
+/// ones Postgres marks `IMMUTABLE`, whose value is the same on every call.
+pub(crate) const IMMUTABLE_FUNCTIONS: [&str; 24] = [
+    "abs", "length", "char_length", "character_length", "octet_length", "lower", "upper", "btrim", "ltrim", "rtrim",
+    "coalesce", "nullif", "greatest", "least", "round", "floor", "ceil", "ceiling", "mod", "sign", "position", "strpos",
+    "substr", "replace",
+];
+
+/// The other functions a statement the reader follows whole may call ([`calls_only_known`]): the
+/// built-ins a `DEFAULT` commonly calls, each of which changes no setting and writes no row. They
+/// read the clock, the session's user and schema, a sequence or a random source, which is why they
+/// are not [`IMMUTABLE_FUNCTIONS`], but whatever they return the constraints still hold of the row.
+const SETTING_FREE_FUNCTIONS: [&str; 38] = [
+    "now", "clock_timestamp", "statement_timestamp", "transaction_timestamp", "timeofday", "current_timestamp",
+    "current_date", "current_time", "localtime", "localtimestamp", "current_user", "session_user", "user",
+    "current_role", "current_schema", "current_catalog", "timezone", "date_part", "date_trunc", "age", "to_char",
+    "to_timestamp", "to_date", "make_date", "make_timestamp", "make_interval", "nextval", "currval", "random",
+    "gen_random_uuid", "uuid_generate_v1", "uuid_generate_v1mc", "uuid_generate_v4", "md5", "concat", "concat_ws",
+    "json_build_object", "jsonb_build_object",
+];
+
+/// Whether every expression of `st` runs only what the reader knows (#375): no call but of a
+/// function of [`IMMUTABLE_FUNCTIONS`] or [`SETTING_FREE_FUNCTIONS`], unqualified or in
+/// `pg_catalog`, its name compared as Postgres folds it (so a quoted `"LOWER"` is a function of
+/// the user's); no subquery; no operator of the user's. A call of `set_config` in a `CHECK` or a
+/// `DEFAULT` turns off the triggers that check a reference for the rest of the session, so the
+/// row it writes need not meet it.
+fn calls_only_known(st: &Statement) -> bool {
+    use sqlparser::ast::{BinaryOperator, InTarget};
+    use std::ops::ControlFlow;
+    visit_expressions(st, |e| match e {
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::In { target: InTarget::Subquery(_) | InTarget::Table { .. }, .. }
+        | Expr::BinaryOp { op: BinaryOperator::Custom(_) | BinaryOperator::PGCustomBinaryOperator(_), .. } => {
+            ControlFlow::Break(())
+        }
+        Expr::Function(f) if !known_function(&f.name) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_continue()
+}
+
+/// Whether `name` is a function of [`IMMUTABLE_FUNCTIONS`] or [`SETTING_FREE_FUNCTIONS`],
+/// unqualified or in `pg_catalog`, its parts folded as Postgres folds them.
+fn known_function(name: &ObjectName) -> bool {
+    let parts: Option<Vec<String>> = name.0.iter().map(|p| p.as_ident().map(crate::dml::fold_ident)).collect();
+    let known = |n: &str| IMMUTABLE_FUNCTIONS.contains(&n) || SETTING_FREE_FUNCTIONS.contains(&n);
+    match parts.as_deref() {
+        Some([n]) => known(n),
+        Some([s, n]) => s == "pg_catalog" && known(n),
+        _ => false,
+    }
+}
+
+/// [`modelled`], by the statement's kind and form alone.
+fn modelled_shape(st: &Statement) -> bool {
     use AlterTableOperation as Op;
     match st {
         Statement::CreateTable(ct) => {

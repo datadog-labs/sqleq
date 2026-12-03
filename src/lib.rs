@@ -470,11 +470,7 @@ fn iso_text(v: &str, ty: &str) -> bool {
 fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
     use sqlparser::ast::{visit_expressions, BinaryOperator, Expr, InTarget};
     use std::ops::ControlFlow;
-    const IMMUTABLE: [&str; 24] = [
-        "abs", "length", "char_length", "character_length", "octet_length", "lower", "upper", "btrim", "ltrim",
-        "rtrim", "coalesce", "nullif", "greatest", "least", "round", "floor", "ceil", "ceiling", "mod", "sign",
-        "position", "strpos", "substr", "replace",
-    ];
+    const IMMUTABLE: [&str; 24] = catalog::IMMUTABLE_FUNCTIONS;
     // The type's name, without its modifiers: `INT` and not `INTERVAL` or `INT4RANGE`.
     let numeric_cast = |t: &sqlparser::ast::DataType| {
         let t = t.to_string().to_ascii_uppercase();
@@ -514,8 +510,8 @@ fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
         | Expr::In { target: InTarget::Subquery(_) | InTarget::Table { .. }, .. }
         | Expr::BinaryOp { op: BinaryOperator::StringConcat, .. } => ControlFlow::Break(()),
         Expr::Function(f) => {
-            let parts: Vec<String> =
-                f.name.0.iter().filter_map(|p| p.as_ident()).map(|i| i.value.to_ascii_lowercase()).collect();
+            // Folded as Postgres folds a name: a quoted `"LOWER"` is a function of the user's.
+            let parts: Vec<String> = f.name.0.iter().filter_map(|p| p.as_ident()).map(dml::fold_ident).collect();
             let known = match parts.as_slice() {
                 [n] => IMMUTABLE.contains(&n.as_str()),
                 [s, n] => s == "pg_catalog" && IMMUTABLE.contains(&n.as_str()),
