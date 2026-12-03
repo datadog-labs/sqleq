@@ -5,12 +5,11 @@
 
 -- dialect: mysql
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: to MySQL a JOIN without ON is a cross join; PostgreSQL does not read it at all. Not read yet:
---   the dialect refuses it and names the spelling it reads
--- argument: MySQL reads `JOIN` without a condition as `CROSS JOIN`
+-- expect sqleq-solver: proved-literal
+-- origin: MySQL's IFNULL, read as COALESCE over its two arguments
+-- argument: IFNULL(a, b) is COALESCE(a, b)
 
 CREATE TABLE team (id INT PRIMARY KEY, title VARCHAR(40) NOT NULL);
 CREATE TABLE staff (
@@ -20,5 +19,5 @@ CREATE TABLE staff (
   pay DECIMAL(10,2),
   joined DATE
 );
-SELECT s.id, t.id AS team FROM staff s JOIN team t;
-SELECT s.id, t.id AS team FROM staff s CROSS JOIN team t;
+SELECT id, IFNULL(team, 0) AS t FROM staff;
+SELECT id, COALESCE(team, 0) AS t FROM staff;

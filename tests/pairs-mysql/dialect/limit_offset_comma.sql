@@ -5,12 +5,11 @@
 
 -- dialect: mysql
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: MySQL's null-safe `<=>`. Not read yet: the dialect refuses the token
--- argument: `team <=> 1` is false where team is NULL and `team = 1` is NULL there; a filter drops the
---   row either way, and elsewhere the two agree
+-- expect sqleq-solver: proved-literal
+-- origin: MySQL's `LIMIT offset, count`, read as LIMIT count OFFSET offset
+-- argument: `LIMIT 1, 2` is `LIMIT 2 OFFSET 1`, and id, the primary key, orders the rows totally
 
 CREATE TABLE team (id INT PRIMARY KEY, title VARCHAR(40) NOT NULL);
 CREATE TABLE staff (
@@ -20,5 +19,5 @@ CREATE TABLE staff (
   pay DECIMAL(10,2),
   joined DATE
 );
-SELECT id FROM staff WHERE team <=> 1;
-SELECT id FROM staff WHERE team = 1;
+SELECT id FROM staff ORDER BY id LIMIT 1, 2;
+SELECT id FROM staff ORDER BY id LIMIT 2 OFFSET 1;
