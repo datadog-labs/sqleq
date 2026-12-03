@@ -17,15 +17,33 @@ the command line, the IR or the library's API.
   operations, typed date literals) and what MySQL reads otherwise and a plan can state: a `NULL` sorts first,
   a string may be in double quotes, a column is named in any case, a name may be in backticks.
   It refuses, by name, everything MySQL computes otherwise than the plan's operator of that name:
-  `/`, `%` and `DIV`, `||`, a string compared with a number or a date, a string used as a
-  condition, `AVG`, a product of decimals, and every function but a short list. Seven spellings
+  `/`, `%` and `DIV`, `||`, a string compared with a number, or with a date unless it is a date
+  written out, a string used as a condition, `AVG`, a product of decimals, and every function but
+  a short list. Seven spellings
   only MySQL has are read as the ones both dialects have: `IFNULL(a, b)` as `COALESCE`,
   `IF(c, a, b)` as a `CASE`, `ISNULL(a)` as `a IS NULL`, `a <=> b` as `IS NOT DISTINCT FROM`,
   `CONCAT` over strings as `||`, `JOIN` without `ON` as `CROSS JOIN`, and `LIMIT a, b` as
   `LIMIT b OFFSET a`. A condition used as a number is the integer MySQL makes of it (`SUM(a = 1)`),
   and a number used as a condition is true where it is not 0 (`WHERE x`); the plan says both in
   so many words. A condition as the operand of another operator is read in parentheses only, and
-  `TRUE` or `FALSE` as a key of `GROUP BY` or `ORDER BY` is refused. It also
+  `TRUE` or `FALSE` as a key of `GROUP BY` or `ORDER BY` is refused. MySQL's dates are read:
+  `DATEDIFF`, `DATE`, and a date moved by a whole number of days (`DATE_ADD` and `DATE_SUB` of
+  `INTERVAL n DAY`, `ADDDATE`, `SUBDATE`, `d + INTERVAL n DAY`, `d - INTERVAL n DAY`), each a
+  function of its own that the provers read as nothing more (MySQL's `DATE_ADD` is NULL past
+  `9999-12-31`), and a date written out in a string (`'2019-01-05'`) compared with a date is that
+  date; moved by days, it is the string MySQL computes (`'2019-01-06'`). Another unit than `DAY`,
+  a day count MySQL rounds or reads from text, an `INTERVAL` before the date, any of these over
+  other strings, a string beside a date in `IN` or `BETWEEN` with a value that is no date (MySQL
+  then compares all of them as dates), a simple `CASE` over a string with a date in a `WHEN`,
+  `DATEDIFF` and `DATE_ADD` of a date that may have been moved by days (MySQL's computed zero
+  date, which a date of the year 0 moved forward is too), and `DATE` of the value of `MIN` or
+  `MAX` are refused, as are two spellings the reader makes one (`IFNULL` and `COALESCE`, `IF` and
+  `CASE`, a date moved forward and one moved back, a date written out moved by days and the date
+  it gives or another move that gives it, `CONCAT` over `CONCAT` and `CONCAT` of three values)
+  where MySQL would match one with the other as a `GROUP BY` key, or under `DISTINCT` as an
+  `ORDER BY` key. MySQL matches those as
+  written, and so does the lowering in this dialect: two expressions that lower to one value but
+  are written apart (`d = '2019-01-05'` and `d = DATE '2019-01-05'`) are not one key. It also
   refuses what MySQL does to a value the plan has no word for: a sum of decimals past the 65
   digits a `DECIMAL` holds, a comparison of two numbers of two scales where neither is a constant
   (joined on, an `INT` and a `DECIMAL(10,2)` are cut to one type), a comparison of a column with

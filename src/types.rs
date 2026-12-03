@@ -1467,6 +1467,13 @@ pub fn coerce_cmp(l: Value, r: Value) -> (Value, Value) {
     if a == b || (is_num(&a) && is_num(&b)) {
         return (l, r);
     }
+    // To MySQL a date written out in a string, compared with a date, is that date.
+    if let Some(r) = crate::mysql::compared_date(&r, &a) {
+        return (l, r);
+    }
+    if let Some(l) = crate::mysql::compared_date(&l, &b) {
+        return (l, r);
+    }
     let ct = common_type_of(&l, &r);
     let lc = cast_into(l.clone(), &ct, &r);
     (lc, cast_into(r, &ct, &l))

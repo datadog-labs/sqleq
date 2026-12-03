@@ -1113,6 +1113,9 @@ fn sort_sandwich(
             return Err(unsupported("ORDER BY ... WITH FILL"));
         }
         let v = order_key_value(cat, scope, fns, &key.expr, &targets, out_cols, "ORDER BY")?;
+        if outputs.is_some() && crate::dialect::current().is_mysql() {
+            mysql_distinct_order_key(q, &key.expr, out_cols, &targets, &v)?;
+        }
         if outputs.is_some() && !targets.contains(&v) {
             // Under a plain `DISTINCT` Postgres rejects a key outside the select list; under
             // `DISTINCT ON` it accepts one.
@@ -1148,6 +1151,32 @@ fn sort_sandwich(
         .map(|(i, (_, t))| json!({ "column": base + i, "type": t }))
         .collect();
     Ok(json!({ "project": { "target": trim, "source": sorted } }))
+}
+
+/// In the MySQL dialect: refuse an `ORDER BY` key of a `SELECT DISTINCT` (`q`) that is an expression
+/// whose value `v` an output column holds, where no select item of that value is written as it.
+///
+/// MySQL matches such a key with the select items as each is written ([`mysql_spelling`]) and
+/// rejects the query where none is (ERROR 3065): `SELECT DISTINCT d = DATE '2019-01-05' AS x … ORDER
+/// BY d = '2019-01-05'`. A select list with a wildcard is not followed, and refused; a key that is
+/// an output name or position is the output column to both. `targets` begins with the values of
+/// the output columns, of which there are as many as `out_cols`.
+fn mysql_distinct_order_key(q: &Query, key: &Expr, out_cols: &OutCols, targets: &[Value], v: &Value) -> Result<()> {
+    let OrderKey::Input(e) = resolve_order_key(key, out_cols, "ORDER BY")? else { return Ok(()) };
+    let SetExpr::Select(s) = q.body.as_ref() else { return Ok(()) };
+    let items: Option<Vec<&Expr>> = s.projection.iter().map(item_expr).collect();
+    let spelled = mysql_spelling(e);
+    let found = items.is_some_and(|items| {
+        items.len() == out_cols.len()
+            && items.iter().zip(targets).any(|(x, t)| t == v && mysql_spelling(x) == spelled)
+    });
+    if found || !targets[..out_cols.len().min(targets.len())].contains(v) {
+        return Ok(());
+    }
+    Err(unsupported(format!(
+        "in the MySQL dialect, the ORDER BY key {e} of a SELECT DISTINCT, which no select item is written as: MySQL \
+         matches the key with the select list as each is written, and rejects the query where none is"
+    )))
 }
 
 /// The `(limit, offset)` counts a query slices by, or `None` if it takes no slice.
@@ -1483,7 +1512,13 @@ fn grouped_position(
     out_cols: &OutCols,
     e: &Expr,
 ) -> Result<Option<usize>> {
-    if let Some(i) = projected_as(q, e) {
+    // In the MySQL dialect only an item written as the key is the key ([`mysql_spelling`]).
+    let spelled = |i: usize| {
+        !crate::dialect::current().is_mysql()
+            || matches!(q.body.as_ref(), SetExpr::Select(s)
+                if s.projection.get(i).and_then(item_expr).is_some_and(|x| mysql_spelling(x) == mysql_spelling(e)))
+    };
+    if let Some(i) = projected_as(q, e).filter(|&i| spelled(i)) {
         return Ok(Some(i));
     }
     // One item per output column, which [`lower_aggregate`] sees to by refusing a wildcard; checked
@@ -1492,7 +1527,7 @@ fn grouped_position(
         return Ok(None);
     }
     let v = lower_expr(cat, scope, fns, e)?;
-    Ok(items.iter().position(|it| it.as_ref() == Some(&v)))
+    Ok(items.iter().enumerate().position(|(i, it)| it.as_ref() == Some(&v) && spelled(i)))
 }
 
 /// The direction tag for one collation entry.
@@ -3040,7 +3075,7 @@ fn expand_grouping_sets(cat: &Catalog, fns: &Fns, s: &Select, outer: &[Binding])
     for set in &sets {
         let mut ix = Vec::new();
         for e in set {
-            let v = lower_group_key(cat, &scope, fns, s, e)?;
+            let (v, _) = lower_group_key(cat, &scope, fns, s, e)?;
             if !reads_own_column(&scope, &v) {
                 return Err(unsupported(
                     "a grouping expression that reads no column of the query's own tables",
@@ -3143,6 +3178,67 @@ fn unparenthesized(e: &Expr) -> &Expr {
 /// are qualified.
 fn same_grouping_expression(a: &Expr, b: &Expr) -> bool {
     (is_column_ref(a) && is_column_ref(b)) || unparenthesized(a).to_string() == unparenthesized(b).to_string()
+}
+
+/// In the MySQL dialect, `e` as MySQL tells it from another expression where it matches one with
+/// the other: a select item or `HAVING` with a `GROUP BY` key, an `ORDER BY` key with a key or a
+/// select item of a grouped select, and with a select item of a `SELECT DISTINCT` (MySQL's
+/// `Item::eq`). MySQL matches them as written, and rejects the query where they are written apart
+/// (ERROR 1055, 3065), where the lowering matched two that lower to one value: `d = '2019-01-05'`
+/// and `d = DATE '2019-01-05'`, `n BETWEEN 1 AND 2` and `n >= 1 AND n <= 2`, `DATEDIFF(dt, x)` and
+/// `DATEDIFF(DATE(dt), x)`. So a match is taken in this dialect only where the two spellings are
+/// one as well.
+///
+/// The spelling is the text, without parentheses, of a column by its name alone and with every name
+/// in lower case, as MySQL matches them: on the reference server `DATEDIFF(t.d, x)` is `datediff(d,
+/// x)` there, and `(a AND b) AND c` is `a AND (b AND c)`. And beside it, for each literal, `CASE` and
+/// call, whether [`crate::mysql::read`] wrote it in another's place: what it wrote has no place in
+/// the text it read (an empty span, a `CASE` without its token), so `IF(c, a, b)` is not `CASE WHEN c
+/// THEN a ELSE b END` here, `IFNULL` not `COALESCE`, `TRUE` not `1`, nor the integer MySQL makes of
+/// a condition the `CASE` that says it. What the reader writes alike, and from words of its own,
+/// it refuses where MySQL tells them apart (`mysql::Spelled`).
+pub(crate) fn mysql_spelling(e: &Expr) -> (String, Vec<bool>) {
+    use sqlparser::ast::{visit_expressions_mut, ObjectNamePart};
+    use sqlparser::tokenizer::{Span, Token};
+
+    let mut written = Vec::new();
+    let _ = visit_expressions(e, |x| {
+        let mark = match x {
+            Expr::Value(v) => Some(v.span != Span::empty()),
+            Expr::TypedString(t) => Some(t.value.span != Span::empty()),
+            Expr::Case { case_token, .. } => Some(case_token.0.token != Token::EOF),
+            Expr::Function(f) => Some(f.name.0.iter().all(|p| p.as_ident().is_none_or(|id| id.span != Span::empty()))),
+            _ => None,
+        };
+        written.extend(mark);
+        ControlFlow::<()>::Continue(())
+    });
+    let mut e = e.clone();
+    let _ = visit_expressions_mut(&mut e, |x| {
+        while let Expr::Nested(inner) = x {
+            *x = std::mem::replace(&mut **inner, Expr::Value(SqlValue::Null.into()));
+        }
+        if let Expr::CompoundIdentifier(parts) = x {
+            if let Some(last) = parts.pop() {
+                *x = Expr::Identifier(last);
+            }
+        }
+        let lower = |id: &mut sqlparser::ast::Ident| {
+            id.value.make_ascii_lowercase();
+            id.quote_style = None;
+        };
+        match x {
+            Expr::Identifier(id) => lower(id),
+            Expr::Function(f) => f.name.0.iter_mut().for_each(|p| {
+                if let ObjectNamePart::Identifier(id) = p {
+                    lower(id);
+                }
+            }),
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    (e.to_string(), written)
 }
 
 fn require_same_spelling(a: &Expr, b: &Expr) -> Result<()> {
@@ -3648,6 +3744,9 @@ struct AggCtx<'a> {
     scope: &'a Scope, // the FROM (pre-aggregation) scope
     fns: &'a Fns,
     key_vals: Vec<Value>,
+    /// In the MySQL dialect, each key of `key_vals` as written ([`mysql_spelling`]); `None` for
+    /// one the keys determine ([`extend_with_determined`]), and in the other dialect.
+    key_spelled: Vec<Option<(String, Vec<bool>)>>,
     m: usize,
     preproj: Vec<Value>, // initialised to key_vals; aggregate args appended
     funcs: Vec<Value>,   // AggCall JSONs; output position = m + index
@@ -3661,7 +3760,17 @@ impl AggCtx<'_> {
             return Ok(None);
         }
         let v = lower_expr(self.cat, self.scope, self.fns, e)?;
-        Ok(self.key_vals.iter().position(|k| *k == v))
+        if !crate::dialect::current().is_mysql() {
+            return Ok(self.key_vals.iter().position(|k| *k == v));
+        }
+        // MySQL matches an expression with a key as each is written. What the keys determine (a
+        // column, a subquery over such columns) it reads off the columns, as the lowering does.
+        let spelled = mysql_spelling(e);
+        Ok(self
+            .key_vals
+            .iter()
+            .zip(&self.key_spelled)
+            .position(|(k, s)| *k == v && s.as_ref().is_none_or(|s| *s == spelled)))
     }
 
     fn add_agg(&mut self, a: Agg) -> Result<Value> {
@@ -3850,6 +3959,10 @@ impl AggCtx<'_> {
                 reject_call_by_name(&name, &bare)?;
                 let operand =
                     scalar_args(f, &name)?.into_iter().map(|e| self.lower_post(e)).collect::<Result<Vec<_>>>()?;
+                // MySQL's dates, as `lower_expr` reads them.
+                if let Some(v) = crate::mysql::date_call(&name, &operand) {
+                    return v;
+                }
                 let ret = crate::equality::call_type(&name, &operand, fn_ret(self.fns, &name, &bare));
                 let operand = if crate::equality::returns_an_argument(&name) {
                     coerce_select_args(&name, operand, &ret)?
@@ -4099,8 +4212,18 @@ fn post_columns(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr, out: &mut Vec
 ///
 /// Dependence is tested against the *declared* keys only, computed before any column is appended, so
 /// the result does not depend on the order candidates are visited.
-fn extend_with_determined(cat: &Catalog, scope: &Scope, fns: &Fns, s: &Select, key_vals: &mut Vec<Value>) {
-    let grouped: Vec<usize> = key_vals.iter().filter_map(plain_col).collect();
+///
+/// `columns` says, of each key, whether it may count as grouping by the column it lowers to: in the
+/// MySQL dialect only where it is written as that column.
+fn extend_with_determined(
+    cat: &Catalog,
+    scope: &Scope,
+    fns: &Fns,
+    s: &Select,
+    key_vals: &mut Vec<Value>,
+    columns: &[bool],
+) {
+    let grouped: Vec<usize> = key_vals.iter().zip(columns).filter(|(_, c)| **c).filter_map(|(v, _)| plain_col(v)).collect();
     if grouped.is_empty() {
         return;
     }
@@ -4154,13 +4277,15 @@ fn extend_with_determined(cat: &Catalog, scope: &Scope, fns: &Fns, s: &Select, k
 ///   lowering a query that does not run;
 /// * when the alias path also fails, the **original** error is what is reported — the fallback
 ///   should not move a row's blocker onto a construct that was never the cause.
-fn lower_group_key(
+///
+/// Beside the value, the expression it is the value of: `e`, or the select item the alias names.
+fn lower_group_key<'a>(
     cat: &Catalog,
     scope: &Scope,
     fns: &Fns,
-    s: &Select,
-    e: &Expr,
-) -> Result<Value> {
+    s: &'a Select,
+    e: &'a Expr,
+) -> Result<(Value, &'a Expr)> {
     // `GROUP BY 1` is a 1-based position in the select list, not the integer 1, and nothing here
     // resolves it — `group_by_exprs` has no positional arm, so it would lower as the literal and
     // group every row together. There are no such rows in any corpus measured, so this is a guard
@@ -4188,7 +4313,7 @@ fn lower_group_key(
         }
     }
     let err = match lower_expr(cat, scope, fns, e) {
-        Ok(v) => return Ok(v),
+        Ok(v) => return Ok((v, e)),
         Err(err) => err,
     };
     let Expr::Identifier(id) = e else { return Err(err) };
@@ -4199,7 +4324,7 @@ fn lower_group_key(
         return Err(err);
     }
     match alias_target(fns, s, id)? {
-        Some(target) => lower_expr(cat, scope, fns, target),
+        Some(target) => Ok((lower_expr(cat, scope, fns, target)?, target)),
         None => Err(err),
     }
 }
@@ -4342,15 +4467,31 @@ fn lower_aggregate(cat: &Catalog, scope: &Scope, fns: &Fns, rel: Value, s: &Sele
         mysql_having_names(scope, fns, s, h)?;
     }
     let keys = group_by_exprs(s)?;
-    let mut key_vals: Vec<Value> = keys
+    let lowered = keys
         .iter()
         .map(|e| lower_group_key(cat, scope, fns, s, e))
         .collect::<Result<Vec<_>>>()?;
+    let mut key_vals: Vec<Value> = lowered.iter().map(|(v, _)| v.clone()).collect();
+    // In the MySQL dialect a key is matched as written, and a column is grouped by where the key
+    // is the column as written: MySQL reads a dependence off nothing else.
+    let mysql = crate::dialect::current().is_mysql();
+    let mut key_spelled: Vec<_> = lowered.iter().map(|(_, e)| mysql.then(|| mysql_spelling(e))).collect();
+    let columns: Vec<bool> = lowered.iter().map(|(_, e)| !mysql || is_column_ref(e)).collect();
     // Must happen before `m` is read: the aggregate-result levels are numbered from the end of the
     // key list, so a key appended later would shift every one of them.
-    extend_with_determined(cat, scope, fns, s, &mut key_vals);
+    extend_with_determined(cat, scope, fns, s, &mut key_vals, &columns);
+    key_spelled.resize(key_vals.len(), None);
     let m = key_vals.len();
-    let mut ag = AggCtx { cat, scope, fns, key_vals: key_vals.clone(), m, preproj: key_vals.clone(), funcs: Vec::new() };
+    let mut ag = AggCtx {
+        cat,
+        scope,
+        fns,
+        key_vals: key_vals.clone(),
+        key_spelled,
+        m,
+        preproj: key_vals.clone(),
+        funcs: Vec::new(),
+    };
 
     // Lower SELECT items and HAVING over the post-aggregation scope (both may introduce aggregates).
     let mut out_cols: OutCols = Vec::new();
@@ -4492,6 +4633,10 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
                 .into_iter()
                 .map(|e| lower_expr(cat, scope, fns, e))
                 .collect::<Result<Vec<_>>>()?;
+            // MySQL's dates, which have names and types of their own in the plan.
+            if let Some(v) = crate::mysql::date_call(&name, &operand) {
+                return v;
+            }
             let ret = crate::equality::call_type(&name, &operand, fn_ret(fns, &name, &bare));
             let operand = if crate::equality::returns_an_argument(&name) {
                 coerce_select_args(&name, operand, &ret)?
@@ -4629,8 +4774,10 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
                 }
             } else {
                 let lhs = lower_expr(cat, scope, fns, expr)?;
-                for item in list {
-                    terms.push(make_cmp(cmp, lhs.clone(), lower_expr(cat, scope, fns, item)?));
+                let items = list.iter().map(|item| lower_expr(cat, scope, fns, item)).collect::<Result<Vec<_>>>()?;
+                crate::mysql::compared_together(&lhs, &items.iter().collect::<Vec<_>>(), false)?;
+                for item in items {
+                    terms.push(make_cmp(cmp, lhs.clone(), item));
                 }
             }
             Ok(if terms.len() == 1 {
@@ -4643,11 +4790,12 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
             let mut ops: Vec<Value> = Vec::new();
             for w in conditions {
                 let cond = match operand {
-                    Some(scrut) => make_cmp(
-                        "=",
-                        lower_expr(cat, scope, fns, scrut)?,
-                        lower_expr(cat, scope, fns, &w.condition)?,
-                    ),
+                    Some(scrut) => {
+                        let (scrut, when) =
+                            (lower_expr(cat, scope, fns, scrut)?, lower_expr(cat, scope, fns, &w.condition)?);
+                        crate::mysql::compared_together(&scrut, &[&when], true)?;
+                        make_cmp("=", scrut, when)
+                    }
                     None => lower_expr(cat, scope, fns, &w.condition)?,
                 };
                 ops.push(cond);
@@ -4686,6 +4834,7 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
             let e = lower_expr(cat, scope, fns, expr)?;
             let lo = lower_expr(cat, scope, fns, low)?;
             let hi = lower_expr(cat, scope, fns, high)?;
+            crate::mysql::compared_together(&e, &[&lo, &hi], false)?;
             let ge = crate::collation::compare(">=", e.clone(), lo, |a, b| {
                 crate::collation::comparison(cat, scope, ec || lc, &[(expr, a), (low, b)])
             })?;

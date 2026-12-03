@@ -24,8 +24,9 @@
 //!   rewrites into the spelling that means the same to PostgreSQL: a name in backticks, a string in
 //!   double quotes, a column name in any case, `NULL`s first in an ascending order, and the
 //!   spellings only MySQL has for what both have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT` over
-//!   strings, `JOIN` without `ON`, `LIMIT a, b`. And where MySQL reads a condition as a value, or
-//!   a value as a condition, it writes that reading out (below).
+//!   strings, `JOIN` without `ON`, `LIMIT a, b`. Where MySQL reads a condition as a value, or a
+//!   value as a condition, it writes that reading out, and it writes MySQL's ways of moving a date
+//!   by days as one (below).
 //! * `check_plan`, after it, reads the plan the provers are about to get and admits it only if
 //!   every operation in it is one MySQL computes as the plan says. The lowering converts between
 //!   types where PostgreSQL does, and MySQL converts elsewhere and otherwise: a string compared
@@ -48,7 +49,8 @@
 //! PostgreSQL reads `'1'` at the type of whatever it meets, and the lowering follows it
 //! (`types::is_string_literal`). To MySQL a string literal is a string, so in this dialect
 //! the lowering reads it as a string too, and the conversion PostgreSQL never needed shows in the
-//! plan, where `check_plan` refuses it.
+//! plan, where `check_plan` refuses it. Except for a date written out, compared with a date
+//! (below).
 //!
 //! ## A condition and a number
 //!
@@ -63,6 +65,57 @@
 //! chains that were probed alike, and neither states a table of precedences to lean on
 //! (`grouped`). And `TRUE` or `FALSE` as a whole key of `GROUP BY` or `ORDER BY`, which MySQL
 //! reads as a constant, where the 1 it is elsewhere would be a position (`truth_as_key`).
+//!
+//! ## Dates
+//!
+//! MySQL moves a date by days and counts the days between two dates, and the plan has no
+//! operation for either. Each is a function of its own name (`date_call`), which every prover
+//! reads as a function and nothing more, whether or not its arguments are NULL:
+//! `q_my_adddays_date` and `q_my_adddays_timestamp` of a date and a day count, `q_my_datediff` of
+//! two days, and `q_my_date_timestamp`, the day of a date and a time. MySQL's are NULL where its
+//! own rules say: a date moved past `9999-12-31`, `DATEDIFF` of the zero date. `read` writes each
+//! of MySQL's ways of moving a date by days as `ADDDATE(d, n)`: `DATE_ADD(d, INTERVAL n DAY)`,
+//! `DATE_SUB` as `-n`, `d + INTERVAL n DAY`, `d - INTERVAL n DAY`, and `ADDDATE` and `SUBDATE` of a
+//! count or an interval (`interval_days`). `n` is a whole number written out. Of a date written
+//! out in a string MySQL returns a string, which it computes before it reads a row, and `read`
+//! writes that string in the call's place (`folded`): `DATE_SUB('2019-07-27', INTERVAL 30 DAY)`
+//! is `'2019-06-27'`. Refused: another unit than `DAY`; a count MySQL rounds or reads from text;
+//! an `INTERVAL` before the date, where MySQL takes the rest of the expression for the date; a
+//! date moved by days of other text, of a string column or of a number; and a blank between
+//! `DATE_ADD`, `DATE_SUB`, `ADDDATE` or `SUBDATE` and its `(`, which MySQL does not read as a
+//! call. `DATE` of a date is the date.
+//!
+//! A date written out in a string, `YYYY-MM-DD`, is read as that date where it is compared with a
+//! `DATE` and as its midnight against a `DATETIME` (`compared_date`), and as that day where
+//! `DATEDIFF` or `DATE` takes it: MySQL reads it so in each place. Other text it reads by rules of
+//! its own (`'2019-1-5'` is a date to it, and `'2019-01-05 10:00:00'` against a `DATE` makes the
+//! comparison one of dates and times), and a `COALESCE`, `IF` or `CASE` of a date and a string is
+//! a string; those are refused. So is a string beside a date where MySQL compares otherwise than
+//! one pair at a time (`compared_together`): in `IN` and `BETWEEN` with an operand that is no date
+//! it compares all of them as dates and times, and a simple `CASE` over a string compares a date
+//! in a `WHEN` as its text.
+//!
+//! What the functions return may be the zero date, and `check_plan` holds it to the rules of a
+//! date that may be one (below), save one: what a function returns may be NULL whatever its
+//! arguments, so `IS NULL` of it contradicts nothing the plan says. The zero date MySQL computes,
+//! of a date moved to a day before `0001-01-01` (moved back, or moved forward from a date of the
+//! year 0, which a column holds where a plain `INSERT` put `'0000-01-01'` there), is not the one a
+//! column holds to `DATEDIFF` and `DATE_ADD`, and becomes it where MySQL writes it into a table of
+//! its own: those two are refused of a date that may have been moved by days, either way. `DATE`
+//! of the value of `MIN` or `MAX` is refused too: of the zero date it is NULL on some of MySQL's
+//! paths.
+//!
+//! MySQL matches the select list, `HAVING` and `ORDER BY` with the keys of `GROUP BY`, and
+//! `ORDER BY` with the select list of a `SELECT DISTINCT`, as each is spelled, but for parentheses,
+//! a column's table and the case of a name, and rejects a query whose two are spelled apart. In
+//! this dialect the lowering matches them so too (`lower::mysql_spelling`), as well as by value,
+//! where it reads `d = '2019-01-05'` and `d = DATE '2019-01-05'` as one value. What `read` writes
+//! as another spelling it marks as its own, so `IF` is not the `CASE` written out there; what it
+//! writes alike of two spellings, a pair of them one of which stands in the keys and the other in
+//! what is matched with them is refused (`Spelled`): `IFNULL` and `COALESCE`, `IF` and `CASE`, a
+//! date moved forward and one moved back, a date written out moved by days and the date it gives,
+//! a `CONCAT` over a `CONCAT` and one of three values. A key that names a select alias is its
+//! item there.
 //!
 //! ## Names
 //!
@@ -99,7 +152,8 @@
 //! signed one by its bits in places. A `DECIMAL` holds 65 digits, and a sum, a difference, a `SUM`
 //! or a column of two `DECIMAL`s that needs more loses the rest (`check_plan` follows the digits a
 //! number may have). And the zero date `0000-00-00`, which `INSERT IGNORE` can put in any `DATE`
-//! or `DATETIME` column, is NULL to MySQL in three places and a date in the rest: `IS NULL` finds
+//! or `DATETIME` column and a date moved a little before `0001-01-01` is, is NULL to MySQL in
+//! three places and a date in the rest: `IS NULL` finds
 //! it in a column declared `NOT NULL`, an expression that a scalar subquery returns it into reads
 //! NULL, and so does a comparison of what a `CASE` or `COALESCE` (an `IF`, an `IFNULL`) returns
 //! of it where it is the value of `MIN` or `MAX`.
@@ -122,9 +176,9 @@ use serde_json::{json, Value};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     visit_expressions, BinaryOperator, CaseWhen, CharacterLength, ColumnDef, ColumnOption, ColumnOptionDef,
-    CreateTable, Cte, DataType, Distinct, DuplicateTreatment, ExactNumberInfo, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn,
-    IndexConstraint, Join, JoinConstraint, JoinOperator, KeyOrIndexDisplay, LimitClause, NullsDistinctOption,
+    CreateTable, Cte, DataType, DateTimeField, Distinct, DuplicateTreatment, ExactNumberInfo, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn,
+    IndexConstraint, Interval, Join, JoinConstraint, JoinOperator, KeyOrIndexDisplay, LimitClause, NullsDistinctOption,
     ObjectName, ObjectNamePart,
     Offset, OffsetRows, OrderBy, OrderByExpr, OrderByKind, OrderByOptions, OrderBySort, PrimaryKeyConstraint, Query,
     Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
@@ -303,16 +357,20 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
                          does not begin with a digit"
                     )));
                 }
-                // MySQL reads `COUNT (` as a name and not a call (`IGNORE_SPACE` is off).
-                let aggregate = word.quote_style.is_none()
-                    && ["COUNT", "SUM", "MIN", "MAX"].iter().any(|a| word.value.eq_ignore_ascii_case(a));
+                // MySQL reads `COUNT (` as a name and not a call (`IGNORE_SPACE` is off), and the
+                // same of other functions its grammar names: `DATE_ADD (` is a syntax error, and
+                // `ADDDATE (` a call of a function of that name, which there is none of.
+                let glued = word.quote_style.is_none()
+                    && ["COUNT", "SUM", "MIN", "MAX", "DATE_ADD", "DATE_SUB", "ADDDATE", "SUBDATE"]
+                        .iter()
+                        .any(|a| word.value.eq_ignore_ascii_case(a));
                 let blank = matches!(tokens.get(i + 1).map(|t| &t.token), Some(Token::Whitespace(_)));
                 let call = tokens[i + 1..]
                     .iter()
                     .map(|t| &t.token)
                     .find(|t| !matches!(t, Token::Whitespace(_)))
                     .is_some_and(|t| *t == Token::LParen);
-                if aggregate && blank && call {
+                if glued && blank && call {
                     return Err(unsupported(format!(
                         "{} followed by a blank and `(`: MySQL reads a call only where `(` follows the name \
                          directly",
@@ -812,6 +870,318 @@ fn is_datetime(text: &str) -> bool {
         && fraction.is_none_or(|f| (1..=6).contains(&f.len()) && f.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// The day count of `INTERVAL n DAY`, where `n` is a whole number written out ([`day_count`]). Of
+/// any other unit the result is another type to MySQL (a date and a time, for `HOUR`), and the
+/// units of a month or a year move a date by other rules.
+fn interval_days(interval: &Interval) -> Result<Expr> {
+    match interval {
+        Interval {
+            value,
+            leading_field: Some(DateTimeField::Day),
+            leading_precision: None,
+            last_field: None,
+            fractional_seconds_precision: None,
+        } => day_count(value),
+        _ => Err(unsupported(format!(
+            "the interval {interval}: the MySQL dialect reads INTERVAL n DAY, of a whole number of days written out"
+        ))),
+    }
+}
+
+/// `e` where it is a whole number of days written out, of nine digits at most, or such a number
+/// with a minus before it. MySQL rounds a day count with a fraction, and reads the text of one in
+/// quotes by its own rules.
+fn day_count(e: &Expr) -> Result<Expr> {
+    let whole = |x: &Expr| {
+        matches!(x, Expr::Value(v) if matches!(&v.value,
+            SqlValue::Number(n, false) if (1..=9).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit())))
+    };
+    match e {
+        x if whole(x) => Ok(x.clone()),
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr } if whole(expr) => Ok(e.clone()),
+        _ => Err(unsupported(format!(
+            "the day count {e}: the MySQL dialect reads a whole number of days written out (`INTERVAL 3 DAY`, \
+             `INTERVAL -3 DAY`)"
+        ))),
+    }
+}
+
+/// The day count [`day_count`] admitted, of the opposite sign.
+fn negated(days: Expr) -> Expr {
+    match days {
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr } => *expr,
+        x => Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(x) },
+    }
+}
+
+/// `ADDDATE(date, days)`, the one spelling of a date moved by days that [`date_call`] reads.
+fn adddate(date: Expr, days: Expr) -> Expr {
+    let arg = |x| FunctionArg::Unnamed(FunctionArgExpr::Expr(x));
+    Expr::Function(Function {
+        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("ADDDATE"))]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![arg(date), arg(days)],
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
+}
+
+/// The text of the date `days` days after `text`, a date written out ([`is_date`]), as MySQL writes
+/// it: `DATE_ADD('2019-07-27', INTERVAL -30 DAY)` is the string `'2019-06-27'`. `None` where the
+/// day is before `1000-01-01`, which [`is_date`] does not read, or after `9999-12-31`, where
+/// MySQL's is NULL. The days of MySQL's calendar are the Gregorian calendar's, before 1582 too.
+fn days_after(text: &str, days: i64) -> Option<String> {
+    let part = |r: std::ops::Range<usize>| text.get(r).and_then(|s| s.parse::<i64>().ok());
+    let (y, m, d) = (part(0..4)?, part(5..7)?, part(8..10)?);
+    // Days since 0000-03-01, of years that begin on March 1, so that February ends one.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let z = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy + days;
+    // And back.
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (1000..=9999).contains(&y).then(|| format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// The whole number of days [`day_count`] admitted.
+fn days_of(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Value(v) => match &v.value {
+            SqlValue::Number(n, false) => n.parse().ok(),
+            _ => None,
+        },
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr } => days_of(expr).map(|n| -n),
+        _ => None,
+    }
+}
+
+/// Of `date` moved by `days`, where `date` is a date written out in a string, the string MySQL
+/// returns, which it computes before it reads a row: `DATE_ADD` of a string is a string, and a
+/// date moved by days an expression of what it was. `None` of any other `date`.
+fn folded(date: &Expr, days: &Expr) -> Result<Option<Expr>> {
+    let Expr::Value(v) = date else { return Ok(None) };
+    let SqlValue::SingleQuotedString(text) = &v.value else { return Ok(None) };
+    if !is_date(text) {
+        return Ok(None);
+    }
+    let n = days_of(days).ok_or_else(|| unsupported("internal: a day count the reader did not admit"))?;
+    match days_after(text, n) {
+        Some(moved) => Ok(Some(Expr::Value(SqlValue::SingleQuotedString(moved).into()))),
+        None => Err(unsupported(format!(
+            "DATE_ADD or DATE_SUB of '{text}' by {n} days: the dialect reads a date from 1000-01-01 on, and one past \
+             9999-12-31 is NULL to MySQL"
+        ))),
+    }
+}
+
+/// Of a date moved by days as written, `d ± INTERVAL n DAY` or `DATE_ADD(d, …)`, `DATE_SUB`,
+/// `ADDDATE` and `SUBDATE`, the date `d`; `None` of anything else.
+fn moved_operand(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::BinaryOp { left, op: BinaryOperator::Plus | BinaryOperator::Minus, right }
+            if matches!(**right, Expr::Interval(_)) =>
+        {
+            Some(left)
+        }
+        Expr::Function(Function { name, args: FunctionArguments::List(list), .. }) => match name.0.as_slice() {
+            [ObjectNamePart::Identifier(id)]
+                if ["DATE_ADD", "DATE_SUB", "ADDDATE", "SUBDATE"].iter().any(|f| id.value.eq_ignore_ascii_case(f)) =>
+            {
+                match list.args.first() {
+                    Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(d))) => Some(d),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `e`, as written, is what [`folded`] reads as a date written out, once the reader has
+/// rewritten what is inside it: a date in a string, or a move of such a date or of such a move,
+/// with nothing in between (`DATE_ADD(('2019-01-05'), …)` is not folded, and is refused). `Some` of
+/// the date it is, as [`folded`] writes it, or `None` where the reader refuses the move; `None` of
+/// anything else.
+fn fold_base(e: &Expr) -> Option<Option<String>> {
+    if let Expr::Value(v) = e {
+        if let SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text) = &v.value {
+            return is_date(text).then(|| Some(text.clone()));
+        }
+        return None;
+    }
+    let date = fold_base(moved_operand(e)?)?;
+    let days = match e {
+        Expr::BinaryOp { op, right, .. } => match &**right {
+            Expr::Interval(interval) => {
+                let n = interval_days(interval).ok().as_ref().and_then(days_of);
+                n.map(|n| if matches!(op, BinaryOperator::Minus) { -n } else { n })
+            }
+            _ => None,
+        },
+        Expr::Function(Function { name, args: FunctionArguments::List(list), .. }) => {
+            let back = matches!(name.0.as_slice(), [ObjectNamePart::Identifier(id)]
+                if id.value.eq_ignore_ascii_case("DATE_SUB") || id.value.eq_ignore_ascii_case("SUBDATE"));
+            let n = match list.args.get(1) {
+                Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Interval(interval)))) => {
+                    interval_days(interval).ok().as_ref().and_then(days_of)
+                }
+                Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(count))) => day_count(count).ok().as_ref().and_then(days_of),
+                _ => None,
+            };
+            n.map(|n| if back { -n } else { n })
+        }
+        _ => None,
+    };
+    Some(date.zip(days).and_then(|(date, n)| days_after(&date, n)))
+}
+
+/// A call of MySQL's dates, as [`Admit::call`] spelled it, in the plan's terms; `None` of any other
+/// call, and in the PostgreSQL dialect. `operand` is the call's arguments, lowered.
+///
+/// Each is a function of its own name, which every prover reads as a function and nothing more:
+/// it may be NULL where its arguments are not. MySQL's are: `DATEDIFF` is NULL of the zero date
+/// `0000-00-00` and of a date with a zero month or day, which a `DATE` column holds where
+/// `INSERT IGNORE` put one there; a date moved past `9999-12-31` is NULL, and one moved a little
+/// before `0001-01-01` the zero date, further back NULL.
+///
+/// * `DATEDIFF(a, b)` is `q_my_datediff` of the days of `a` and `b`, an INTEGER: of a date and a
+///   time, MySQL counts from its day.
+/// * `DATE(x)` of a date is the date, and of a date and a time `q_my_date_timestamp`, its day. The
+///   date is `q_my_date_date` of it until [`check_plan`] has read it: the day MySQL takes of the
+///   zero date as the value of `MIN` or `MAX` is NULL on some of its paths, and the lowering
+///   matches a select item with a `GROUP BY` key as MySQL does, `d` not with `DATE(d)`.
+/// * `ADDDATE(d, n)` is `q_my_adddays_date` of a date, and `q_my_adddays_timestamp` of a date and
+///   a time, of the type of `d`. Of a string MySQL returns a string.
+///
+/// The day of a date written out in a string, `'2019-01-05'`, is the date, as MySQL reads it
+/// there; other text MySQL reads by rules of its own.
+pub(crate) fn date_call(name: &str, operand: &[Value]) -> Option<Result<Value>> {
+    if !crate::dialect::current().is_mysql() {
+        return None;
+    }
+    let call = |op: &str, operand: Vec<Value>, ty: &str| json!({ "operator": op, "operand": operand, "type": ty });
+    let day = |function: &str, v: &Value| -> Result<Value> {
+        match crate::types::ty_of(v).as_str() {
+            _ if crate::types::is_null_lit(v) => Ok(crate::types::typed_null("DATE")),
+            "DATE" => Ok(v.clone()),
+            "TIMESTAMP" => Ok(call("q_my_date_timestamp", vec![v.clone()], "DATE")),
+            _ => match written(v) {
+                Some(text) if is_date(text) => Ok(call("q_conv_varchar_date", vec![v.clone()], "DATE")),
+                _ => Err(unsupported(format!(
+                    "{function} over a value of type {}, which MySQL reads as a date by rules of its own",
+                    crate::types::ty_of(v)
+                ))),
+            },
+        }
+    };
+    Some(match (name, operand) {
+        ("DATEDIFF", [a, b]) => {
+            day("DATEDIFF", a).and_then(|a| Ok(call("q_my_datediff", vec![a, day("DATEDIFF", b)?], "INTEGER")))
+        }
+        // Of a date, the date, under a mark [`check_plan`] reads and takes off.
+        ("DATE", [x]) if crate::types::ty_of(x) == "DATE" && !crate::types::is_null_lit(x) => {
+            Ok(call(DATE_OF_DATE, vec![x.clone()], "DATE"))
+        }
+        ("DATE", [x]) => day("DATE", x),
+        ("ADDDATE", [d, n]) if crate::types::ty_of(n) == "INTEGER" => match crate::types::ty_of(d).as_str() {
+            "DATE" => Ok(call("q_my_adddays_date", vec![d.clone(), n.clone()], "DATE")),
+            "TIMESTAMP" => Ok(call("q_my_adddays_timestamp", vec![d.clone(), n.clone()], "TIMESTAMP")),
+            other => Err(unsupported(format!(
+                "DATE_ADD or DATE_SUB of a value of type {other}: MySQL returns a string of a string, and converts any other \
+                 value by its own rules"
+            ))),
+        },
+        ("ADDDATE", _) => Err(unsupported("internal: ADDDATE over another day count than the reader admits")),
+        _ => return None,
+    })
+}
+
+/// The text of `v` where it is a string literal as the lowering writes one: a nullary VARCHAR
+/// constant other than `NULL`.
+fn written(v: &Value) -> Option<&str> {
+    let nullary = v.get("operand").and_then(Value::as_array).is_some_and(|a| a.is_empty());
+    (nullary && crate::types::ty_of(v) == "VARCHAR" && !crate::types::is_null_lit(v))
+        .then(|| v.get("operator").and_then(Value::as_str))
+        .flatten()
+}
+
+/// `v`, a string literal compared with a value of type `other`, as MySQL reads it there: the date
+/// of a date written out against a `DATE`, and against a `DATETIME` the date and time written out
+/// or the midnight of a date, each as the typed literal of it lowers (`DATE '2019-01-05'`,
+/// `TIMESTAMP '2019-01-05 00:00:00'`). `None` in the PostgreSQL dialect and of any other text,
+/// which MySQL reads by rules of its own (`'2019-1-5'` and `'20190105'` are a date too, and
+/// `'2019-01-05 00:00:01'` against a `DATE` makes it a date and a time). A string with a fraction
+/// of a second is refused too: against a key of fewer digits MySQL rounds a `TIMESTAMP` literal's,
+/// and a string's is left unread rather than taken to be rounded alike.
+///
+/// A comparison only ([`crate::types::coerce_cmp`]): `COALESCE`, `IF` and `CASE` over a date and a
+/// string are strings to MySQL.
+pub(crate) fn compared_date(v: &Value, other: &str) -> Option<Value> {
+    if !crate::dialect::current().is_mysql() {
+        return None;
+    }
+    let text = written(v)?;
+    let (to, text) = match other {
+        "DATE" if is_date(text) => ("date", text.to_string()),
+        "TIMESTAMP" if is_datetime(text) && !text.contains('.') => ("timestamp", text.to_string()),
+        "TIMESTAMP" if is_date(text) => ("timestamp", format!("{text} 00:00:00")),
+        _ => return None,
+    };
+    let mut v = v.clone();
+    v["operator"] = json!(text);
+    Some(json!({ "operator": format!("q_conv_varchar_{to}"), "operand": [v], "type": other }))
+}
+
+/// Refuse `key`, compared with each of `others` (lowered) by `IN`, `BETWEEN` or, where `case`, a
+/// simple `CASE`, where MySQL does not compare them one pair at a time as the plan does: where
+/// `key` is a string and one of `others` a date or a date and a time.
+///
+/// `IN` and `BETWEEN` then compare all of them as dates and times, the strings with one another
+/// too (`'2019-01-05' IN (d, '2019-1-5')` holds of every row), where one of the others is no date.
+/// Against dates only, each pair is compared as `=` compares it, and so in the plan. A simple
+/// `CASE` compares each `WHEN` as its operand says: a string as a string, and a date in a `WHEN` as
+/// its text (`CASE '2019-1-5' WHEN d` matches no row). Over a date it compares them as dates, as
+/// `=` does.
+pub(crate) fn compared_together(key: &Value, others: &[&Value], case: bool) -> Result<()> {
+    use crate::types::{is_null_lit, ty_of};
+    if !crate::dialect::current().is_mysql() || ty_of(key) != "VARCHAR" {
+        return Ok(());
+    }
+    let dated = |v: &Value| matches!(ty_of(v).as_str(), "DATE" | "TIMESTAMP");
+    if !others.iter().any(|v| dated(v)) {
+        return Ok(());
+    }
+    if case {
+        return Err(unsupported(
+            "a simple CASE over a string with a date in a WHEN: MySQL compares each WHEN with the string as a string, \
+             a date as its text",
+        ));
+    }
+    if others.iter().any(|v| !dated(v) && !is_null_lit(v)) {
+        return Err(unsupported(
+            "a string compared by IN or BETWEEN with a date and with a value that is none: MySQL then compares all of \
+             them as dates and times, the strings with one another too",
+        ));
+    }
+    Ok(())
+}
+
 /// The walk that admits a query and rewrites it. `tables` are the tables created so far.
 struct Admit<'a> {
     tables: &'a BTreeSet<String>,
@@ -842,6 +1212,19 @@ impl Admit<'_> {
         }
         if let Some(with) = with {
             self.with(with)?;
+        }
+        // An ORDER BY key MySQL matches with the keys of a grouped select, and under DISTINCT with
+        // the select list, as each is spelled ([`Spelled`]). Before [`Admit::body`] rewrites them.
+        if let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) =
+            (body.as_ref(), order_by.as_ref())
+        {
+            let order = Spelled::of(keys.iter().map(|k| &k.expr));
+            if let GroupByExpr::Expressions(grouped, _) = &s.group_by {
+                Spelled::of(keyed(grouped, &s.projection)).clash(&order, "a GROUP BY key", "ORDER BY")?;
+            }
+            if matches!(s.distinct, Some(Distinct::Distinct)) {
+                Spelled::of(selected(&s.projection)).clash(&order, "the select list of a SELECT DISTINCT", "ORDER BY")?;
+            }
         }
         self.body(body)?;
         // The aliases MySQL may read a name of this query's clauses as; see the module docs.
@@ -1017,6 +1400,12 @@ impl Admit<'_> {
             || !matches!(flavor, SelectFlavor::Standard)
         {
             return Err(unsupported("a clause of another dialect in SELECT (TOP, QUALIFY, a FROM-first query, ...)"));
+        }
+        // What the select list and HAVING hold MySQL matches with the keys as each is spelled
+        // ([`Spelled`]); before the walk below rewrites them.
+        if let GroupByExpr::Expressions(keys, _) = &*group_by {
+            let rest = Spelled::of(selected(projection)).or(Spelled::of(having.iter()));
+            Spelled::of(keyed(keys, projection)).clash(&rest, "a GROUP BY key", "the select list or HAVING")?;
         }
         for TableWithJoins { relation, joins } in from.iter_mut() {
             self.factor(relation)?;
@@ -1346,6 +1735,32 @@ impl Admit<'_> {
                     *e = Expr::Nested(Box::new(Expr::IsNotDistinctFrom(Box::new(a), Box::new(b))));
                     return Ok(());
                 }
+                // `d + INTERVAL n DAY` and `d - INTERVAL n DAY` are `DATE_ADD` and `DATE_SUB`, which
+                // [`Admit::call`] spells as `ADDDATE` of the day count. An INTERVAL written first takes
+                // all that follows it for the other operand: `INTERVAL 1 DAY + d <=> x` is
+                // `INTERVAL 1 DAY + (d <=> x)` to MySQL, where the parser binds the `+` first.
+                if matches!(op, Plus | Minus) {
+                    if matches!(**left, Expr::Interval(_)) {
+                        return Err(unsupported(
+                            "an INTERVAL before the date it is added to: MySQL reads the rest of the expression as \
+                             the other operand (`INTERVAL 1 DAY + d <=> x` is `INTERVAL 1 DAY + (d <=> x)`); write the \
+                             date first",
+                        ));
+                    }
+                    if let Expr::Interval(interval) = &**right {
+                        let days = interval_days(interval)?;
+                        let days = if matches!(op, Minus) { negated(days) } else { days };
+                        self.expr(left)?;
+                        *e = match folded(left, &days)? {
+                            Some(moved) => moved,
+                            None => {
+                                let date = std::mem::replace(&mut **left, Expr::Value(SqlValue::Null.into()));
+                                Expr::Nested(Box::new(adddate(date, days)))
+                            }
+                        };
+                        return Ok(());
+                    }
+                }
                 if !matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply) {
                     return Err(unsupported(match op {
                         Divide | MyIntegerDivide | Modulo => format!(
@@ -1456,12 +1871,18 @@ impl Admit<'_> {
         }
     }
 
-    /// A call: one of the four aggregates, over one argument or `*`, `COALESCE`, or one of four
-    /// functions of MySQL that another spelling says whole. `IFNULL(a, b)` is `COALESCE(a, b)`,
-    /// `IF(c, a, b)` is `CASE WHEN c THEN a ELSE b END`, `ISNULL(a)` is `a IS NULL`, and `CONCAT`
-    /// of two values or more is `||` over them, NULL where one of them is. `Some` is that
-    /// spelling, to stand where the call stood. MySQL has its own function for most other names,
-    /// and reads none of them here.
+    /// A call: one of the four aggregates, over one argument or `*`, `COALESCE`, one of four
+    /// functions of MySQL that another spelling says whole, or one of MySQL's dates. `IFNULL(a, b)`
+    /// is `COALESCE(a, b)`, `IF(c, a, b)` is `CASE WHEN c THEN a ELSE b END`, `ISNULL(a)` is
+    /// `a IS NULL`, and `CONCAT` of two values or more is `||` over them, NULL where one of them is.
+    /// `Some` is that spelling, to stand where the call stood.
+    ///
+    /// The dates are `DATEDIFF(a, b)`, `DATE(x)`, and a date moved by a whole number of days
+    /// written out: `DATE_ADD(d, INTERVAL n DAY)`, `DATE_SUB`, `ADDDATE` and `SUBDATE` of the same
+    /// or of `n` alone. Each of the four is `ADDDATE(d, n)` here, of `-n` where it subtracts, as it
+    /// is to MySQL ([`date_call`] says them in the plan), and of a date written out in a string the
+    /// string MySQL computes ([`folded`]). MySQL has its own function for most other names, and
+    /// reads none of them here.
     fn call(&self, f: &mut Function) -> Result<Option<Expr>> {
         let Function { name, uses_odbc_syntax, parameters, args, within_group, filter, null_treatment, over } = f;
         let function = match name.0.as_slice() {
@@ -1497,10 +1918,13 @@ impl Admit<'_> {
             "ISNULL" => plain && args.len() == 1,
             // Of one value MySQL's is the value as a string, named after the call.
             "CONCAT" => plain && args.len() >= 2,
+            "DATEDIFF" => plain && args.len() == 2,
+            "DATE" => plain && args.len() == 1,
+            "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" => plain && args.len() == 2,
             _ => {
                 return Err(unsupported(format!(
                     "the function {function}: the MySQL dialect reads COUNT, SUM, MIN, MAX, COALESCE, IFNULL, IF, \
-                     ISNULL and CONCAT"
+                     ISNULL, CONCAT, DATEDIFF, DATE, DATE_ADD, DATE_SUB, ADDDATE and SUBDATE"
                 )))
             }
         };
@@ -1510,6 +1934,20 @@ impl Admit<'_> {
                 args.len(),
                 if distinct { " with DISTINCT" } else { "" }
             )));
+        }
+        // The day count in the place of the INTERVAL that says it, of the opposite sign where the
+        // call subtracts.
+        if matches!(function.as_str(), "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE") {
+            let FunctionArg::Unnamed(FunctionArgExpr::Expr(count)) = &mut args[1] else {
+                return Err(unsupported(format!("{function} over a named argument")));
+            };
+            let days = match count {
+                Expr::Interval(interval) => interval_days(interval)?,
+                _ if matches!(function.as_str(), "ADDDATE" | "SUBDATE") => day_count(count)?,
+                _ => return Err(unsupported(format!("{function} without an INTERVAL, which MySQL rejects"))),
+            };
+            *count = if matches!(function.as_str(), "DATE_SUB" | "SUBDATE") { negated(days) } else { days };
+            *name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("ADDDATE"))]);
         }
         for (i, arg) in args.iter_mut().enumerate() {
             match arg {
@@ -1522,6 +1960,15 @@ impl Admit<'_> {
         }
         if function == "IFNULL" {
             *name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("COALESCE"))]);
+        }
+        if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(date)), FunctionArg::Unnamed(FunctionArgExpr::Expr(days))] =
+            args.as_slice()
+        {
+            if matches!(function.as_str(), "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE") {
+                if let Some(moved) = folded(date, days)? {
+                    return Ok(Some(moved));
+                }
+            }
         }
         if !matches!(function.as_str(), "IF" | "ISNULL" | "CONCAT") {
             return Ok(None);
@@ -1834,6 +2281,242 @@ fn aliases_of(projection: &[SelectItem]) -> BTreeSet<String> {
     found
 }
 
+/// The items of a select list that are values, as written.
+fn selected(projection: &[SelectItem]) -> impl Iterator<Item = &Expr> {
+    projection.iter().filter_map(|item| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+        _ => None,
+    })
+}
+
+/// The keys of a `GROUP BY`, as written, and beside each that is a bare name of a select alias the
+/// item of that alias: MySQL groups by the item there. Taken whether or not a column has the name
+/// too, which can only find more.
+fn keyed<'a>(keys: &'a [Expr], projection: &'a [SelectItem]) -> impl Iterator<Item = &'a Expr> {
+    keys.iter().flat_map(move |key| {
+        let mut inner = key;
+        while let Expr::Nested(x) = inner {
+            inner = x;
+        }
+        let name = match inner {
+            Expr::Identifier(id) => Some(id.value.as_str()),
+            _ => None,
+        };
+        let items = projection.iter().filter_map(move |item| match (item, name) {
+            (SelectItem::ExprWithAlias { expr, alias }, Some(name)) if alias.value.eq_ignore_ascii_case(name) => {
+                Some(expr)
+            }
+            _ => None,
+        });
+        std::iter::once(key).chain(items)
+    })
+}
+
+/// Which of the spellings that [`Admit`] writes as one another a part of a query holds, before it
+/// does.
+///
+/// MySQL matches the select list, `HAVING` and `ORDER BY` of a grouped select with the keys of its
+/// `GROUP BY`, and the `ORDER BY` of a `SELECT DISTINCT` with its select list, as each is spelled:
+/// `IFNULL(a, 0)` is not `COALESCE(a, 0)` there, nor `ADDDATE(d, -1)` `SUBDATE(d, 1)`, and a query
+/// that selects one and groups by the other is rejected. The lowering matches the two as written
+/// too, in the MySQL dialect (`lower::mysql_spelling`), but only once the rewrite has made them
+/// one. So each such pair is refused where one of them stands in the keys and the other in what is
+/// matched with them:
+///
+/// * `IFNULL` and `COALESCE`, `IF` and `CASE`;
+/// * a date moved forward (`DATE_ADD`, `ADDDATE`, `+ INTERVAL`) and one moved back (`DATE_SUB`,
+///   `SUBDATE`, `- INTERVAL`): MySQL matches the spellings of one direction with each other;
+/// * a date written out moved by days, which [`folded`] writes as the date it gives, and a date
+///   written out, or another such move: `DATE_ADD('2019-01-05', INTERVAL 1 DAY)` is not
+///   `'2019-01-06'` to MySQL there, nor `DATE_ADD('2019-01-04', INTERVAL 2 DAY)`. A move of such a
+///   move is folded too, and is one fold, spelled whole. And two folds of one date spelled apart,
+///   anywhere among the keys and what is matched with them, are refused, as the dates they are
+///   written as would let the lowering match the one in the place of the other;
+/// * a `CONCAT` over a `CONCAT` and a `CONCAT` of three values or more, or another `CONCAT` over a
+///   `CONCAT`, which the rewrite writes as one chain of `||`: `CONCAT(CONCAT(a, b), c)` is not
+///   `CONCAT(a, b, c)` there, nor `CONCAT(a, CONCAT(b, c))`.
+///
+/// Two moves, and two `CONCAT`s over a `CONCAT`, are one where MySQL matches them as written: as
+/// `lower::mysql_spelling` spells them.
+///
+/// A subquery inside either is looked into too, and a key that names a select alias is read as its
+/// item as well ([`keyed`]).
+#[derive(Clone, Default)]
+struct Spelled {
+    ifnull: bool,
+    coalesce: bool,
+    if_: bool,
+    case: bool,
+    forward: bool,
+    back: bool,
+    /// Each date written out moved by days, as MySQL matches it (`lower::mysql_spelling`), and the
+    /// date it gives, as [`folded`] writes it (`None` where the reader refuses the move).
+    folds: Vec<(String, Option<String>)>,
+    /// How many dates written out there are, those that a move in `folds` moves among them.
+    dates: usize,
+    /// A `CONCAT` of three values or more.
+    flat: bool,
+    /// Each `CONCAT` with a `CONCAT` among its values, as MySQL matches it.
+    nested: Vec<String>,
+}
+
+impl Spelled {
+    fn of<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> Spelled {
+        let dated = |e: &Expr| {
+            matches!(e, Expr::Value(v) if matches!(&v.value,
+                SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text) if is_date(text)))
+        };
+        let concat = |e: &Expr| {
+            let mut inner = e;
+            while let Expr::Nested(x) = inner {
+                inner = x;
+            }
+            matches!(inner, Expr::Function(Function { name, .. })
+                if matches!(name.0.as_slice(), [ObjectNamePart::Identifier(id)] if id.value.eq_ignore_ascii_case("CONCAT")))
+        };
+        let mut s = Spelled::default();
+        // The moves inside a fold already taken whole, which are not folds of their own.
+        let mut inner: Vec<*const Expr> = Vec::new();
+        for e in exprs {
+            let _ = visit_expressions(e, |x| {
+                if dated(x) {
+                    s.dates += 1;
+                }
+                if fold_base(x).is_some() && !dated(x) && !inner.contains(&(x as *const Expr)) {
+                    let mut down = moved_operand(x);
+                    while let Some(m) = down.filter(|m| !dated(m)) {
+                        inner.push(m as *const Expr);
+                        down = moved_operand(m);
+                    }
+                    s.folds.push((crate::lower::mysql_spelling(x).0, fold_base(x).flatten()));
+                }
+                match x {
+                    Expr::Case { .. } => s.case = true,
+                    Expr::BinaryOp { op: op @ (BinaryOperator::Plus | BinaryOperator::Minus), right, .. }
+                        if matches!(**right, Expr::Interval(_)) =>
+                    {
+                        if matches!(op, BinaryOperator::Plus) {
+                            s.forward = true;
+                        } else {
+                            s.back = true;
+                        }
+                    }
+                    Expr::Function(Function { name, args, .. }) => {
+                        if let [ObjectNamePart::Identifier(id)] = name.0.as_slice() {
+                            let values = match args {
+                                FunctionArguments::List(list) => list.args.as_slice(),
+                                _ => &[],
+                            };
+                            fn value(arg: &FunctionArg) -> Option<&Expr> {
+                                match arg {
+                                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                                    _ => None,
+                                }
+                            }
+                            let function = id.value.to_ascii_uppercase();
+                            match function.as_str() {
+                                "IFNULL" => s.ifnull = true,
+                                "COALESCE" => s.coalesce = true,
+                                "IF" => s.if_ = true,
+                                "DATE_ADD" | "ADDDATE" => s.forward = true,
+                                "DATE_SUB" | "SUBDATE" => s.back = true,
+                                "CONCAT" => {
+                                    s.flat |= values.len() > 2;
+                                    if values.iter().filter_map(value).any(concat) {
+                                        s.nested.push(crate::lower::mysql_spelling(x).0);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        s
+    }
+
+    fn or(mut self, other: Spelled) -> Spelled {
+        self.ifnull |= other.ifnull;
+        self.coalesce |= other.coalesce;
+        self.if_ |= other.if_;
+        self.case |= other.case;
+        self.forward |= other.forward;
+        self.back |= other.back;
+        self.folds.extend(other.folds);
+        self.dates += other.dates;
+        self.flat |= other.flat;
+        self.nested.extend(other.nested);
+        self
+    }
+
+    /// Whether `self` has a `CONCAT` over a `CONCAT` that `other` would be matched with otherwise
+    /// than as spelled: a `CONCAT` of three values or more, or one over a `CONCAT` that `self` does
+    /// not spell.
+    fn nested_apart(&self, other: &Spelled) -> bool {
+        !self.nested.is_empty() && (other.flat || other.nested.iter().any(|c| !self.nested.contains(c)))
+    }
+
+    /// Of the dates written out, how many no move of [`Spelled::folds`] moves.
+    fn unmoved(&self) -> usize {
+        self.dates.saturating_sub(self.folds.len())
+    }
+
+    /// Whether `self` has a fold that `other` would be matched with otherwise than as spelled: a
+    /// date written out in `other`, or a fold `self` does not spell.
+    fn folds_apart(&self, other: &Spelled) -> bool {
+        let spelled = |f: &String| self.folds.iter().any(|(g, _)| g == f);
+        !self.folds.is_empty() && (other.unmoved() > 0 || other.folds.iter().any(|(f, _)| !spelled(f)))
+    }
+
+    /// Whether `self` and `other` together hold two folds spelled apart that are written as one
+    /// date, or as a date not known, which the lowering would then match in each other's place.
+    fn folds_crossed(&self, other: &Spelled) -> bool {
+        let all: Vec<_> = self.folds.iter().chain(&other.folds).collect();
+        all.iter().any(|(f, d)| all.iter().any(|(g, e)| f != g && (d.is_none() || e.is_none() || d == e)))
+    }
+
+    /// Refuse a pair of spellings one of which `self`, the spellings of `keys`, holds, and the other
+    /// `rest`, those of what MySQL matches with them (`matched`).
+    fn clash(&self, rest: &Spelled, keys: &str, matched: &str) -> Result<()> {
+        if self.folds_crossed(rest) {
+            return Err(unsupported(format!(
+                "two dates written out moved by days, spelled apart, that give one date (DATE_ADD('2019-01-05', \
+                 INTERVAL 2 DAY) and DATE_ADD('2019-01-06', INTERVAL 1 DAY)), among {keys} and {matched}: the reader \
+                 writes each as the date it gives, and MySQL matches the one with the other as each is spelled"
+            )));
+        }
+        const FORWARD: &str = "a date moved forward (DATE_ADD, ADDDATE, + INTERVAL)";
+        const BACK: &str = "a date moved back (DATE_SUB, SUBDATE, - INTERVAL)";
+        const FOLD: &str = "a date written out moved by days (DATE_ADD('2019-01-05', INTERVAL 1 DAY)), which is read \
+                            as the date it gives,";
+        const DATE: &str = "a date written out, or another such move,";
+        const FLAT: &str = "a CONCAT of three values or more, or another CONCAT over a CONCAT,";
+        const NESTED: &str = "a CONCAT over a CONCAT";
+        let pairs = [
+            (self.ifnull && rest.coalesce, "IFNULL", "COALESCE"),
+            (self.coalesce && rest.ifnull, "COALESCE", "IFNULL"),
+            (self.if_ && rest.case, "IF", "CASE"),
+            (self.case && rest.if_, "CASE", "IF"),
+            (self.forward && rest.back, FORWARD, BACK),
+            (self.back && rest.forward, BACK, FORWARD),
+            (self.folds_apart(rest), FOLD, DATE),
+            (rest.folds_apart(self), DATE, FOLD),
+            (self.nested_apart(rest), NESTED, FLAT),
+            (rest.nested_apart(self), FLAT, NESTED),
+        ];
+        match pairs.into_iter().find(|(both, ..)| *both) {
+            Some((_, here, there)) => Err(unsupported(format!(
+                "{here} in {keys} and {there} in {matched}: MySQL matches the one with the other as each is spelled, \
+                 and rejects the query where they are spelled apart"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Refuse `e`, a key or a condition of `clause`, where it names one of `aliases` without a
 /// qualifier.
 ///
@@ -2062,6 +2745,8 @@ struct Sight {
     /// Whether a date among them may be the zero date as the value of `MIN` or `MAX`
     /// ([`Read::summed`]).
     summed: bool,
+    /// Whether a date among them may be one moved by days ([`Read::moved`]).
+    moved: bool,
     /// Whether one of them may be a column of a `UNION` that removes duplicates
     /// ([`Read::deduped`]).
     deduped: bool,
@@ -2078,6 +2763,7 @@ impl Sight {
         seconds: Digits::NONE,
         zero: Zero::No,
         summed: false,
+        moved: false,
         deduped: false,
         chars: 0,
         once: 0,
@@ -2089,6 +2775,7 @@ impl Sight {
             seconds: self.seconds.either(other.seconds),
             zero: self.zero.max(other.zero),
             summed: self.summed || other.summed,
+            moved: self.moved || other.moved,
             deduped: self.deduped || other.deduped,
             chars: self.chars.max(other.chars),
             once: self.once.max(other.once),
@@ -2118,6 +2805,14 @@ struct Read {
     /// query it stands in or of one under it ([`Zero`]): a `CASE` or `COALESCE` that returns such
     /// a date is refused.
     summed: bool,
+    /// Of a date, whether it may be one moved by days. Moved back, or moved forward from a date of
+    /// the year 0 that a column may hold (`'0000-01-01'`, which a plain `INSERT` stores), it may
+    /// land before `0001-01-01`, and that day is the zero date as MySQL computes it. It equals the
+    /// zero date a column holds, and is less than every other date, but it is not that value to
+    /// MySQL's dates (`DATEDIFF` of it is a number, and of the other NULL), and where MySQL writes
+    /// it into a table of its own (a derived table it does not merge, a `UNION`) it becomes the
+    /// other. So a date moved by days, or `DATEDIFF`, of one moved is refused.
+    moved: bool,
     /// Whether the value may be a column of a `UNION` that removes duplicates, or of a query over
     /// one: a null test of such a column is read only as a condition of its own
     /// ([`Plan::clause`]).
@@ -2143,13 +2838,23 @@ impl Read {
         digits: Digits::WHOLE,
         zero: Zero::No,
         summed: false,
+        moved: false,
         deduped: false,
         chars: 0,
         once: 0,
     };
 
     fn of(kind: Kind) -> Read {
-        Read { kind, digits: Digits::default(), zero: Zero::No, summed: false, deduped: false, chars: 0, once: 0 }
+        Read {
+            kind,
+            digits: Digits::default(),
+            zero: Zero::No,
+            summed: false,
+            moved: false,
+            deduped: false,
+            chars: 0,
+            once: 0,
+        }
     }
 
     /// A string of `chars` characters at most, and of `once` where MySQL may compute it once.
@@ -2167,7 +2872,16 @@ impl Read {
         };
         // A string column counts as one character at least, so that 0 says there is none.
         let (chars, once) = if ty == Type::Varchar { (self.chars.max(1), self.once) } else { (0, 0) };
-        Sight { digits, seconds, zero: self.zero, summed: self.summed, deduped: self.deduped, chars, once }
+        Sight {
+            digits,
+            seconds,
+            zero: self.zero,
+            summed: self.summed,
+            moved: self.moved,
+            deduped: self.deduped,
+            chars,
+            once,
+        }
     }
 
     /// The value one of `self` and `other`, of one kind, may be: a branch of a `CASE`, an
@@ -2178,6 +2892,7 @@ impl Read {
             digits: self.digits.of_both(other.digits),
             zero: self.zero.max(other.zero),
             summed: self.summed || other.summed,
+            moved: self.moved || other.moved,
             deduped: self.deduped || other.deduped,
             chars: self.chars.max(other.chars),
             once: self.once.max(other.once),
@@ -2230,8 +2945,30 @@ pub(crate) fn check_plan(input: &mut Value) -> Result<()> {
         check.relation(q, Sight::NONE)?;
         check.kinds(q)?;
     }
+    unmark(input);
     input["dialect"] = json!(crate::Dialect::MySql.name());
     Ok(())
+}
+
+/// The mark [`date_call`] puts on `DATE` of a date, which the provers read as the date.
+const DATE_OF_DATE: &str = "q_my_date_date";
+
+/// `v` with each value under [`DATE_OF_DATE`] in the mark's place.
+fn unmark(v: &mut Value) {
+    let marked = v.get("operator").and_then(Value::as_str) == Some(DATE_OF_DATE);
+    let inner = match v.get_mut("operand").and_then(Value::as_array_mut) {
+        Some(operand) if marked && operand.len() == 1 => operand.pop(),
+        _ => None,
+    };
+    if let Some(inner) = inner {
+        *v = inner;
+        return unmark(v);
+    }
+    match v {
+        Value::Object(map) => map.values_mut().for_each(unmark),
+        Value::Array(items) => items.iter_mut().for_each(unmark),
+        _ => {}
+    }
 }
 
 struct Plan<'a> {
@@ -2269,6 +3006,14 @@ const ZERO_SUMMED: &str = "whose result is a DATE or a DATETIME that may be the 
                            column may hold the zero date 0000-00-00, and where MySQL compares what a CASE, IF, \
                            COALESCE or IFNULL returns of an aggregate's zero date it reads NULL on some paths and the \
                            date on others";
+const MOVED: &str = "over a date moved by days, which may land before 0001-01-01 (moved back, or moved forward from a date \
+                     of the year 0 a column may hold): MySQL makes such a day the zero date 0000-00-00, which equals the \
+                     zero date a column holds but is not that value to DATEDIFF and DATE_ADD (of one they return a \
+                     number and a date, of the other NULL), and turns into the other where it writes the date into a \
+                     table of its own";
+const DAY_SUMMED: &str = "over a DATE or a DATETIME that may be the value of MIN or MAX over a column: such a column may \
+                          hold the zero date 0000-00-00, and the day MySQL takes of an aggregate's zero date is NULL on \
+                          some paths and the date on others";
 const NULLED: &str = "a derived table or WITH query on the side of an outer join that may be NULL, with a column that \
                       is neither a column of the query under it nor NULL (a constant, `n + 1`, a CASE): MySQL merges \
                       such a query into the one around it, folds what it can of the column to a constant (`1 + 1`, \
@@ -2445,6 +3190,13 @@ fn width(e: &ir::Expr) -> Option<Width> {
             ("q_conv_varchar_timestamp", [ir::Expr::Literal { value, ty: Type::Varchar }]) => {
                 Some(Width { frac: fraction(value), ..Width::default() })
             }
+            // MySQL's dates ([`date_call`]) over constants: a date, a date and a time of the digits
+            // of a second of the one moved, and a count of days, of seven digits at most between
+            // the years 1 and 9999.
+            ("q_my_date_timestamp", [x]) => width(x).map(|_| Width::default()),
+            (DATE_OF_DATE, [x]) => width(x),
+            ("q_my_adddays_date" | "q_my_adddays_timestamp", [d, n]) => width(n).and(width(d)),
+            ("q_my_datediff", [a, b]) => width(a).and(width(b)).map(|_| Width { int: 7, ..Width::default() }),
             // `CONCAT` of two constants, and the string `null`, which the lowering spells in two
             // halves.
             ("||", [a, b]) => Some(Width { chars: width(a)?.chars + width(b)?.chars, ..Width::default() }),
@@ -2519,6 +3271,7 @@ impl Plan<'_> {
                     seconds: has(Type::Timestamp, self.declared.seconds),
                     zero,
                     summed: false,
+                    moved: false,
                     deduped: false,
                     chars,
                     // A column of a table is read with its row.
@@ -2679,11 +3432,11 @@ impl Plan<'_> {
                     let any = Digits { int: DECIMAL_DIGITS as u32, frac: DECIMAL_SCALE as u32, least: 0 };
                     Read { digits: known(sight.digits, any), ..Read::of(Kind::Number) }
                 }
-                Kind::Date => Read { zero: sight.zero, summed: sight.summed, ..Read::of(Kind::Date) },
+                Kind::Date => Read { zero: sight.zero, summed: sight.summed, moved: sight.moved, ..Read::of(Kind::Date) },
                 Kind::DateTime => {
                     let any = Digits { int: 0, frac: 6, least: 0 };
                     let digits = known(sight.seconds, any);
-                    Read { digits, zero: sight.zero, summed: sight.summed, ..Read::of(Kind::DateTime) }
+                    Read { digits, zero: sight.zero, summed: sight.summed, moved: sight.moved, ..Read::of(Kind::DateTime) }
                 }
                 // Of a string with none in sight, which is not expected, any length.
                 Kind::Text => Read::text(if sight.chars == 0 { u32::MAX } else { sight.chars }, sight.once),
@@ -2782,13 +3535,70 @@ impl Plan<'_> {
                 ("q_numeric", [ir::Expr::Literal { value, ty: Type::Varchar }]) => {
                     typed(Read { digits: Digits::of(value), ..Read::of(Kind::Number) })
                 }
-                // `DATE '...'` and `TIMESTAMP '...'`, over the text [`read`] admitted.
+                // `DATE '...'` and `TIMESTAMP '...'`, over the text [`read`] admitted, and a string
+                // compared with a date as [`compared_date`] wrote it out.
                 ("q_conv_varchar_date", [ir::Expr::Literal { value, ty: Type::Varchar }]) if is_date(value) => {
                     typed(Read::of(Kind::Date))
                 }
                 ("q_conv_varchar_timestamp", [ir::Expr::Literal { value, ty: Type::Varchar }]) if is_datetime(value) => {
                     let kept = fraction(value);
                     typed(Read { digits: Digits { int: 0, frac: kept, least: kept }, ..Read::of(Kind::DateTime) })
+                }
+                // MySQL's dates ([`date_call`]): functions the provers read as functions and no
+                // more. What they return may be the zero date (of a day before `0001-01-01`, and
+                // the day of the zero date and time), so a subquery that returns one and an aggregate
+                // over one are read as over a column that holds it. Not as over a `NOT NULL`
+                // column: the plan says nothing of where they are NULL, so MySQL's `IS NULL`
+                // contradicts nothing it says. Where what they take is an aggregate's, so is
+                // what they return. None of them takes a date moved by days ([`Read::moved`]),
+                // and the day of an aggregate's date is taken only by `DATEDIFF`,
+                // which is NULL of the zero date whichever way MySQL reads the aggregate.
+                ("q_my_datediff", [a, b]) => {
+                    for x in [a, b] {
+                        let (x, kind) = match x {
+                            ir::Expr::Call { operator, operand, .. } if operator == "q_my_date_timestamp" => {
+                                (operand.first().unwrap_or(x), Kind::DateTime)
+                            }
+                            ir::Expr::Call { operator, operand, .. } if operator == DATE_OF_DATE => {
+                                (operand.first().unwrap_or(x), Kind::Date)
+                            }
+                            _ => (x, Kind::Date),
+                        };
+                        let read = self.value(x, sight)?;
+                        if read.kind != kind {
+                            return refuse("internal: DATEDIFF over a value that is not a date");
+                        }
+                        if read.moved {
+                            return refuse(format!("DATEDIFF {MOVED}"));
+                        }
+                    }
+                    typed(Read::WHOLE)
+                }
+                ("q_my_date_timestamp", [x]) => match self.value(x, sight)? {
+                    Read { summed: true, .. } => refuse(format!("DATE {DAY_SUMMED}")),
+                    read @ Read { kind: Kind::DateTime, .. } => {
+                        typed(Read { zero: Zero::Nullable, moved: read.moved, ..Read::of(Kind::Date) })
+                    }
+                    _ => refuse("internal: DATE over a value that is not a date and a time"),
+                },
+                (DATE_OF_DATE, [x]) => match self.value(x, sight)? {
+                    Read { summed: true, .. } => refuse(format!("DATE {DAY_SUMMED}")),
+                    read @ Read { kind: Kind::Date, .. } => typed(read),
+                    _ => refuse("internal: DATE over a value that is not a date"),
+                },
+                ("q_my_adddays_date" | "q_my_adddays_timestamp", [d, n]) => {
+                    if n.ty() != Type::Integer || self.value(n, sight)?.kind != Kind::Number {
+                        return refuse("internal: a date moved by a count that is not an integer");
+                    }
+                    // Forward too: a column may hold a date of the year 0 (`'0000-01-01'`, which a
+                    // plain INSERT stores), and one day on from it is the zero date to MySQL.
+                    match self.value(d, sight)? {
+                        Read { moved: true, .. } => refuse(format!("DATE_ADD or DATE_SUB {MOVED}")),
+                        read @ Read { kind: Kind::Date | Kind::DateTime, .. } => {
+                            typed(Read { zero: Zero::Nullable, deduped: false, moved: true, ..read })
+                        }
+                        _ => refuse("internal: a date moved by days that is not a date"),
+                    }
                 }
                 // `CONCAT` over two strings, as [`read`] spelled it: NULL where one of them is, to
                 // MySQL and in the plan, and of the characters of both. The lowering spells the
