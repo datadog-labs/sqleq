@@ -89,11 +89,16 @@ impl Case {
                 // Without what a `ROLLBACK` undid, as the frontend's catalog is read.
                 let ddl: Vec<crate::catalog::Ddl> = st.iter().map(crate::catalog::Ddl::Parsed).collect();
                 let (kept, unfollowed) = crate::catalog::in_effect(&ddl);
+                // A DDL that drops, renames or moves what it declared is not read, here as in the
+                // frontend's catalog.
+                let refused = ddl.iter().find_map(crate::catalog::unsupported_ddl);
                 let mut schema = Schema::from_statements(kept.into_iter().map(|i| (&st[i], false)));
                 if unfollowed {
                     schema.unread_all();
                 }
-                let pair = if st.len() < 2 {
+                let pair = if let Some(why) = refused {
+                    Err(Refusal::Unsupported(why))
+                } else if st.len() < 2 {
                     Err(Refusal::Unsupported("expected two statements".into()))
                 } else {
                     let b = st.pop().unwrap();
@@ -115,7 +120,12 @@ impl Case {
             }
             Ok(v.remove(0))
         };
-        let pair = one(a).and_then(|x| one(b).map(|y| (x, y)));
+        // A DDL that drops, renames or moves what it declared is not read, here as in the
+        // frontend's catalog.
+        let pair = match ddl.and_then(crate::pgddl::unsupported) {
+            Some(why) => Err(Refusal::Unsupported(why)),
+            None => one(a).and_then(|x| one(b).map(|y| (x, y))),
+        };
         Case {
             name,
             pair,

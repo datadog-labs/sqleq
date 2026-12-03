@@ -4,11 +4,11 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: equivalent
--- expect frontend: emit
+-- expect frontend: refuse:unsupported
 -- expect fuzz: no-counterexample
--- expect qed: proved
--- expect sqleq-solver: proved
--- expect cvc5: proved
+-- expect qed: no-plan
+-- expect sqleq-solver: no-plan
+-- expect cvc5: no-plan
 -- expect lean: unsupported
 -- origin: #345, the control. Postgres folds the key declarations of one `CREATE TABLE`, not a key
 --   that a later `ALTER TABLE` adds over the same columns: that is an index of its own

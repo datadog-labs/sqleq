@@ -126,15 +126,11 @@ completeness, not soundness. A key is read only over plain columns, every one of
 with no operator class or `COLLATE`: a constraint naming a column the reader cannot find, or a
 unique index on `(a, lower(b))`, gives no key, not one over the columns it found. A `CREATE UNIQUE
 INDEX` gives a key unless it is partial (`WHERE`), which makes it unique only over the rows it
-covers, or says `IF NOT EXISTS`, under which Postgres creates nothing if the name is taken. A key is
-followed by its constraint's or index's name as Postgres compares names, an unquoted one folded to
-lower case and a quoted one as written, since reading `"Ix"` and `ix` as one name makes a rename of
-one rename both and a drop of the other miss. An index's rename is followed whichever statement
-makes it, `ALTER INDEX` or an `ALTER TABLE` of the index's name, which Postgres also takes. A rename
-that names indexes in two schemas drops both keys. Two key declarations of one `CREATE TABLE` over
-the same columns in the same order are one key, as they are one constraint and one index in Postgres
-(`CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)` is a primary key named `u`): read as two, a drop of the
-one name would leave the other.
+covers, or says `IF NOT EXISTS`, under which Postgres creates nothing if the name is taken. Where a
+constraint takes an index (`ADD CONSTRAINT … USING INDEX "Ix"`), the index is found by its name as
+Postgres compares names, an unquoted one folded to lower case and a quoted one as written. Two key
+declarations of one `CREATE TABLE` over the same columns in the same order are one key, as they are
+one constraint and one index in Postgres.
 `SERIAL` and an identity column are `NOT NULL`. And a key reaches a prover
 only when every one of its columns is `NOT NULL`: a prover reads a key as "two rows agreeing on these
 columns are one row", and Postgres admits any number of rows whose `UNIQUE` column is NULL, so
@@ -144,28 +140,44 @@ it when the transaction commits, or once a transaction defers it, so a query ins
 transaction can see two rows that agree on it. The `NOT NULL` a deferrable `PRIMARY KEY` implies is
 checked at once, and is kept.
 
-A constraint stands until a later statement drops it. The catalog reads the DDL in order
-(`catalog::build`), so what follows a `CREATE TABLE` can take back what it said: a `DROP
-CONSTRAINT`, a `DROP NOT NULL`, an `ALTER COLUMN … SET DEFAULT nextval(…)`. Missing one of those
-is the unsound direction, so what the reader cannot follow loses facts rather than keeping them:
+**A DDL that drops, renames or moves what it declared is not read.** The catalog reads the DDL in
+order (`catalog::build`), and what follows a `CREATE TABLE` can add to what it said: a key, a `NOT
+NULL`, a default. A statement that takes an object back, or moves it, is another matter. Following
+those is where the reader was wrong, each time in the unsound direction: a constraint name that a
+cascade had dropped and a later statement reused, an index renamed along with a constraint of its
+name, a schema dropped with its tables, an `ALTER TABLE IF EXISTS` applied to a table Postgres had
+not found. The reader does not follow them. A pair over a DDL that has one is refused,
+`unsupported`, whichever tables the pair reads (`catalog::unsupported_ddl`):
 
-- An `ALTER TABLE` operation it does not read, one that adds, drops, renames or retypes a column
-  among them, leaves the table *unread*: a query over it is refused.
-- A dropped constraint whose name it does not know, which may be the name Postgres generated for an
-  unnamed key, `CHECK` or `FOREIGN KEY` or, from Postgres 18, a `NOT NULL`'s, takes every key,
-  `NOT NULL`, `CHECK` and `FOREIGN KEY` of the table.
+- every `DROP`, of any kind of object, with or without `IF EXISTS` or `CASCADE`: a `DROP TABLE IF
+  EXISTS t` in front of `CREATE TABLE t` included;
+- an `ALTER TABLE` that drops a constraint or a column, renames the table, a column or a
+  constraint, or moves the table to another schema;
+- an `ALTER` of any other kind of object that renames it, moves it or drops a part of it;
+- an `ALTER TABLE IF EXISTS`, which Postgres runs or skips by whether the name finds a table, and
+  the reader finds a table by a name whose qualifier the DDL does not declare;
+- `DO` and `CALL`, which run code that may do any of these.
+
+The refusal is of the statement, wherever it stands: a `DROP` in a transaction that is then rolled
+back is refused too. A schema dump has none of these, unless it was asked to clean first (`pg_dump
+--clean`).
+
+What is still followed can take a fact back, and no object: `ALTER COLUMN … DROP NOT NULL`, `DROP
+DEFAULT`, `SET DEFAULT nextval(…)`. Missing one of those is the unsound direction, so what the
+reader cannot follow loses facts rather than keeping them:
+
+- An `ALTER TABLE` operation it does not read, one that adds or retypes a column among them, leaves
+  the table *unread*: a query over it is refused.
 - A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other
   table's rows, which neither binds. The inheriting table, whose columns are partly its parent's,
   is unread, and a key added to a partitioned table alone (`ALTER TABLE ONLY`), which its partitions
   need not have, is not read. `ALTER TABLE … INHERIT` is read wherever it is written: beside the
-  statement's other operations, on a foreign table, and on a table that is already unread. Such a
-  table is also still renamed by a `RENAME TO`, so that its new name is not read as another
-  schema's table.
+  statement's other operations, on a foreign table, and on a table that is already unread.
 - In raw DDL, which is parsed a statement at a time, a statement the parser rejects is read off its
-  first words, as a loss of what it names (`rejected_ddl`). An `ALTER TABLE` that may change
-  columns leaves the table unread, pg_dump's `ALTER COLUMN … ADD GENERATED … (SEQUENCE NAME …)`
-  makes the column an identity column, a `DROP INDEX` drops the index's key, and an `ALTER DOMAIN`
-  makes the domain's default count as a sequence's.
+  first words (`rejected_ddl`): refused, if they are those of a statement in the list above, and
+  otherwise as a loss of what it names. An `ALTER TABLE` that may change columns leaves the table
+  unread, pg_dump's `ALTER COLUMN … ADD GENERATED … (SEQUENCE NAME …)` makes the column an identity
+  column, and an `ALTER DOMAIN` makes the domain's default count as a sequence's.
 
 The DDL is taken as what the database ran, every statement in it having succeeded. A statement that
 ran in a transaction that was then rolled back did not happen, and is not read: `BEGIN; ALTER TABLE
@@ -194,10 +206,13 @@ them it follows (`catalog::modelled`), and none at all, for any table, otherwise
 | followed | anything else, for instance |
 |---|---|
 | `CREATE TABLE` of a permanent table that lists its columns, with its column and table constraints | `CREATE RULE`, `CREATE TRIGGER`, `CREATE FUNCTION` |
-| `CREATE INDEX` | `DROP INDEX`, `ALTER INDEX` |
-| `ALTER TABLE … ADD`, `VALIDATE`, `DROP` or `RENAME` `CONSTRAINT`, `RENAME TO`, `RENAME COLUMN` | any other `ALTER TABLE` operation, `ALTER TABLE ONLY` |
-| `DROP TABLE` | `SET`, `BEGIN`, `CREATE DOMAIN`, `CREATE VIEW`, `PARTITION`, `INHERITS`, a temporary table |
-| the pair's queries and DML | a statement the parser rejects |
+| `CREATE INDEX` | `ALTER INDEX` |
+| `ALTER TABLE … ADD CONSTRAINT`, `VALIDATE CONSTRAINT` | any other `ALTER TABLE` operation, `ALTER TABLE ONLY` |
+| the pair's queries and DML | `SET`, `BEGIN`, `CREATE DOMAIN`, `CREATE VIEW`, `PARTITION`, `INHERITS`, a temporary table, a statement the parser rejects |
+
+A statement that drops or renames is on neither side: a DDL with one is not read at all (above).
+`pg_dump` writes every constraint as `ALTER TABLE ONLY … ADD CONSTRAINT`, after `SET` lines of its
+own, so from a dumped schema the keys are read and no `CHECK` or reference is carried.
 
 ```sql
 CREATE TABLE customers (id INTEGER PRIMARY KEY);
@@ -231,11 +246,7 @@ The VeriEQL benchmarks' DDL is `CREATE TABLE` only, so the list costs nothing th
   non-NULL has a parent row holding those values. `MATCH FULL` holds a row to more, so this holds of
   it too. Its referenced columns, and the key on them that Postgres requires, are read at the
   statement that makes it, as Postgres reads them; with no column list, they are the parent's
-  primary key then. Postgres ties the reference to one unique index of the parent, the first made
-  on its columns, and drops the reference with that index (`DROP ... CASCADE`); which index that is,
-  within one statement, follows rules of Postgres's own, so the reader ties it to every key on its
-  columns there when it was made, and drops it with any of them. That only loses references
-  Postgres kept. An index made again later does not bring it back. Left out: a `DEFERRABLE` one,
+  primary key then. Left out: a `DEFERRABLE` one,
   checked at commit, so a query inside the transaction can read a row with no parent; one added
   `NOT VALID`; one whose parent the reader does not read; and one between columns not of one
   declared type whose `=` is identity under the default collation (integers, booleans, dates,
@@ -804,8 +815,7 @@ what it is or refused:
   compared part by part, its schema included, by every lookup and by every statement of the DDL
   that names it (#203). So with `s.t` declared, `"S".t` is no declared table, and nor is `"T"` with
   `t` declared, or `t` with `"T"` declared. A key added by `ALTER TABLE "T"`, or a unique index on
-  `"T"`, is not `t`'s, and `ALTER TABLE t RENAME TO "U"` leaves the table named `"U"`, which `u`
-  does not read. A quoted part keeps any `.` it holds, so the one-part `"s.t"` is not the table `t`
+  `"T"`, is not `t`'s. A quoted part keeps any `.` it holds, so the one-part `"s.t"` is not the table `t`
   of schema `s`. Type inference folds names the same way, so without a DDL `"createdAt"` and
   `createdat` are two columns, and `"Orders"` and `orders` two tables. It refuses a quoted part that
   holds a `.`. Each table is still named in the IR by its lower-cased name, so a DDL that declares
@@ -874,11 +884,8 @@ what it is or refused:
   where it is made under `pg_temp`, and, for a view, where it reads a temporary relation. Alone, it
   is read by its bare name. Beside another relation declared under that bare name, neither is
   read, and a pair that reads the name is refused: which session a query runs in is not the
-  input's to say, and nor is which of the two a later `DROP TABLE` or `RENAME TO` is about. So
-  the refusal stands whatever follows. After `CREATE TABLE p (id INTEGER NOT NULL); CREATE TEMP
-  TABLE p (id INTEGER PRIMARY KEY); DROP TABLE p;` Postgres has the first table, and the catalog
-  read what it had left as that table, with the second one's key (#350). Beside a table declared
-  under its schema (`public.p`) the two have two names, and each is read.
+  input's to say (#350). Beside a table declared under its schema (`public.p`) the two have two
+  names, and each is read.
 - **`ONLY` is a keyword.** In `FROM ONLY t`, `UPDATE ONLY t` or `DELETE FROM ONLY t` it leaves `t`'s
   inheritance children out. The parser reads it only in `TRUNCATE`, `ALTER TABLE` and `LOCK`, and
   elsewhere takes it as a table named `ONLY` with the alias `t`, which would resolve to a table or CTE

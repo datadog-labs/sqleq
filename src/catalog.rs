@@ -189,6 +189,11 @@ pub struct Catalog {
     pub unread: Vec<Vec<String>>,
     /// The row types the DDL declares (`RowTypes`): what a cast's target is asked against.
     pub row_types: RowTypes,
+    /// Why the DDL is not read at all, if it is not: its first statement that drops, renames or
+    /// moves something, or runs code (`unsupported_ddl`). The tables are still what `build` made
+    /// of the DDL, for a caller that only reports on it; a pair over such a catalog is refused
+    /// ([`Catalog::check_supported`]).
+    pub unsupported: Option<String>,
 }
 
 /// A function declared by the `declare ... function` DSL: its return type, and whether it is an
@@ -274,6 +279,15 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+
+    /// Refuse a pair over a DDL that is not read ([`Catalog::unsupported`]), whichever tables the
+    /// pair reads: what such a statement did to the others is not followed either.
+    pub fn check_supported(&self) -> Result<()> {
+        match &self.unsupported {
+            Some(why) => Err(unsupported(why.clone())),
+            None => Ok(()),
+        }
     }
 }
 
@@ -814,6 +828,12 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 ///   converts to (`dml::Store`).
 /// * Two spellings of one key (a column's `UNIQUE` also named in a table constraint) are one key.
 ///
+/// **A DDL that drops, renames or moves what it declared is not read** ([`unsupported_ddl`]): the
+/// catalog says so ([`Catalog::unsupported`]) and a pair over it is refused. So is one with a
+/// statement that runs code, or an `ALTER TABLE IF EXISTS`. The arms below that follow a drop or a
+/// rename are what read such a DDL before, and are reached only by a caller that reads the
+/// catalog of a refused DDL.
+///
 /// **What follows a `CREATE TABLE` is read in order**, each statement finding its table as a query's
 /// reference does ([`Catalog::resolve`]), so that a later statement undoes an earlier one:
 ///
@@ -843,6 +863,9 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 /// Postgres would refuse, such as a second `PRIMARY KEY`, is read as if it had taken effect. A
 /// statement a `ROLLBACK` undid is not read at all (`in_effect`).
 pub fn build(ddl: &[Ddl]) -> Catalog {
+    // Asked of every statement, one a `ROLLBACK` undid included: the reader does not say which
+    // of them Postgres ran before it refuses the DDL for one.
+    let unsupported = ddl.iter().find_map(unsupported_ddl);
     // A transaction statement, or one the parser rejected, is not one the reader follows whole.
     let modelled = ddl.iter().all(|d| matches!(d, Ddl::Parsed(st) if modelled(st)) && transaction(d).is_none());
     // Before anything is read, the order-free readers of domains, collations and row types
@@ -897,7 +920,7 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     if unfollowed {
         b.unread_all();
     }
-    b.finish()
+    Catalog { unsupported, ..b.finish() }
 }
 
 /// Whether `schema`, a path's part, is the session's temporary schema: `pg_temp`, or the
@@ -1792,7 +1815,7 @@ impl Builder {
                 None => unread.push(r.path),
             }
         }
-        Catalog { tables, unread, row_types: self.rows }
+        Catalog { tables, unread, row_types: self.rows, unsupported: None }
     }
 }
 
@@ -1990,12 +2013,85 @@ fn last_name(n: &ObjectName) -> Option<String> {
     n.0.last().and_then(|p| p.as_ident()).map(key_name)
 }
 
+/// Why a DDL that holds the statement `d` is not read, if it is not ([`Catalog::unsupported`]).
+///
+/// The reader follows a DDL that declares and adds: `CREATE`, `ALTER TABLE … ADD CONSTRAINT`, the
+/// operations that set a fact or change nothing it reads. It does not follow one that takes back
+/// or moves what an earlier statement declared, and such a DDL is refused whole, whichever tables
+/// a pair reads:
+///
+/// * every `DROP`, of any kind of object, with or without `IF EXISTS` or `CASCADE`;
+/// * an `ALTER TABLE` that drops a constraint or a column, renames the table, a column or a
+///   constraint, or moves the table to another schema;
+/// * an `ALTER` of any other kind of object that renames it, moves it or drops a part of it;
+/// * an `ALTER TABLE IF EXISTS`, which Postgres runs or skips by a lookup the reader does not make
+///   (#368);
+/// * `DO` and `CALL`, which run code that may do any of these.
+///
+/// Following them is where the reader was wrong: a constraint name a cascade had dropped and a
+/// later statement reused (#374), an index's key renamed by a constraint's rename (#371), a
+/// schema dropped with its tables. Refusing costs the pairs over such a DDL and no other: a
+/// schema dump has none of these, unless it was asked to clean first (`pg_dump --clean`).
+///
+/// `ALTER TABLE … ALTER COLUMN … DROP NOT NULL` and `DROP DEFAULT` drop a fact and no object, and
+/// are read. A parsed `ALTER TABLE` is asked by its operations. Any other statement is asked by
+/// its words (`rejected_ddl::unsupported`), as one the parser rejected is, so that a statement
+/// the parser learns to read is not one this stops asking.
+pub fn unsupported_ddl(d: &Ddl) -> Option<String> {
+    use AlterTableOperation as Op;
+    match d {
+        Ddl::Rejected(sql) => crate::rejected_ddl::unsupported(sql),
+        // What a DDL is made of, and a pair file's own two statements.
+        Ddl::Parsed(
+            Statement::CreateTable(_)
+            | Statement::CreateIndex(_)
+            | Statement::CreateView(_)
+            | Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_),
+        ) => None,
+        Ddl::Parsed(Statement::AlterTable(at)) => {
+            let changes = at.operations.iter().find_map(|op| match op {
+                Op::DropConstraint { .. } => Some("DROP CONSTRAINT".to_string()),
+                Op::DropColumn { .. } => Some("DROP COLUMN".to_string()),
+                Op::DropPrimaryKey { .. } => Some("DROP PRIMARY KEY".to_string()),
+                Op::DropForeignKey { .. } => Some("DROP FOREIGN KEY".to_string()),
+                Op::DropIndex { .. } => Some("DROP INDEX".to_string()),
+                Op::RenameTable { .. } => Some("RENAME TO".to_string()),
+                Op::RenameColumn { .. } => Some("RENAME COLUMN".to_string()),
+                Op::RenameConstraint { .. } => Some("RENAME CONSTRAINT".to_string()),
+                // Any other operation by its first words, so that one the parser learns to read
+                // (`SET SCHEMA`, which it rejects today) is asked as the rejected statement was.
+                // `ALTER COLUMN … DROP NOT NULL` starts with `ALTER`.
+                other => {
+                    let text = other.to_string().to_ascii_uppercase();
+                    let mut words = text.split_whitespace();
+                    match (words.next(), words.next()) {
+                        (Some(w @ ("DROP" | "RENAME" | "SWAP" | "CHANGE")), _) => Some(w.to_string()),
+                        (Some("SET"), Some("SCHEMA")) => Some("SET SCHEMA".to_string()),
+                        _ => None,
+                    }
+                }
+            });
+            match changes {
+                Some(op) => Some(crate::rejected_ddl::changes_what_was_declared(&format!("ALTER TABLE ... {op}"))),
+                None if at.if_exists => {
+                    Some(crate::rejected_ddl::runs_only_where_its_table_exists("ALTER TABLE IF EXISTS"))
+                }
+                None => None,
+            }
+        }
+        Ddl::Parsed(other) => crate::rejected_ddl::unsupported(&other.to_string()),
+    }
+}
+
 /// Whether `st` is a statement whose whole effect on a table's `CHECK`s and `FOREIGN KEY`s
 /// [`build`] follows ([`Builder::modelled`]): a `CREATE TABLE` of a permanent table that lists its
-/// columns, with its column and table constraints; `CREATE INDEX`; an `ALTER TABLE` that adds,
-/// validates, drops or renames constraints, or renames the table or a column; `DROP TABLE`; and a
-/// query or a DML statement, which a pair file's two are. A statement of these that names no
-/// relation the reader has is caught where it is read.
+/// columns, with its column and table constraints; `CREATE INDEX`; an `ALTER TABLE` that adds or
+/// validates constraints; and a query or a DML statement, which a pair file's two are. A
+/// statement of these that names no relation the reader has is caught where it is read. A DDL
+/// with a statement that drops or renames is not read at all ([`unsupported_ddl`]).
 ///
 /// ```sql
 /// CREATE TABLE customers (id INTEGER PRIMARY KEY);
@@ -2022,19 +2118,8 @@ pub fn modelled(st: &Statement) -> bool {
         Statement::CreateIndex(_) => true,
         Statement::AlterTable(at) => {
             !at.only
-                && at.operations.iter().all(|op| {
-                    matches!(
-                        op,
-                        Op::AddConstraint { .. }
-                            | Op::ValidateConstraint { .. }
-                            | Op::DropConstraint { .. }
-                            | Op::RenameConstraint { .. }
-                            | Op::RenameTable { .. }
-                            | Op::RenameColumn { .. }
-                    )
-                })
+                && at.operations.iter().all(|op| matches!(op, Op::AddConstraint { .. } | Op::ValidateConstraint { .. }))
         }
-        Statement::Drop { object_type: ObjectType::Table, .. } => true,
         // A pair file's two queries come with its DDL, and a row they write meets every constraint.
         Statement::Query(_) | Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => true,
         _ => false,
@@ -2262,6 +2347,27 @@ mod tests {
 
     fn path(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// An `ALTER TABLE` operation [`unsupported_ddl`] has no arm for is asked by its first words.
+    /// Postgres has no `SWAP WITH`, so no DDL reaches this today: it stands for an operation the
+    /// parser learns to read, as `SET SCHEMA` would be.
+    #[test]
+    fn an_alter_table_operation_with_no_arm_is_asked_by_its_first_words() {
+        let ask = |dialect: &dyn sqlparser::dialect::Dialect, sql: &str| {
+            let st = Parser::parse_sql(dialect, sql).unwrap().remove(0);
+            unsupported_ddl(&Ddl::Parsed(&st))
+        };
+        let why = ask(&sqlparser::dialect::SnowflakeDialect {}, "ALTER TABLE t SWAP WITH u").expect("a swap is a rename");
+        assert!(why.starts_with("ALTER TABLE ... SWAP in the DDL"), "{why}");
+        // What starts with another word is not a drop, whatever it names.
+        for kept in [
+            "ALTER TABLE t ALTER COLUMN a DROP NOT NULL",
+            "ALTER TABLE t ADD COLUMN rename integer",
+            "ALTER TABLE t OWNER TO drop_owner",
+        ] {
+            assert_eq!(ask(&crate::DIALECT, kept), None, "{kept}");
+        }
     }
 
     /// Each part folds as Postgres folds an identifier, and stays a part: the one-part `"s.t"` is not

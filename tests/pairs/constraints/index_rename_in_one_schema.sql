@@ -4,11 +4,11 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: emit
+-- expect frontend: refuse:unsupported
 -- expect fuzz: counterexample
--- expect qed: no-proof
--- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect qed: no-plan
+-- expect sqleq-solver: no-plan
+-- expect cvc5: no-plan
 -- expect lean: unsupported
 -- origin: ALTER INDEX ... RENAME renamed every index of the bare name, so after renaming s1.i, the
 --   DROP INDEX of s2.i matched nothing and the key on s2.u outlived its index

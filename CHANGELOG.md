@@ -71,6 +71,22 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A DDL that drops, renames or moves what it declared is not read** (#368, #371, #374, #377).
+  The schema reader followed such statements in order, and was wrong about them in ways that gave
+  a table a key or a reference Postgres did not have: an `ALTER TABLE IF EXISTS nosuch.p` applied
+  to `p`, a constraint's rename that renamed an index of its name, a constraint name that `DROP
+  TABLE … CASCADE` had dropped and a later statement reused, a schema dropped with its tables and
+  made again. It no longer follows them. A pair over a DDL with one is refused as `unsupported`,
+  whichever tables it reads: every `DROP`; an `ALTER TABLE` that drops a constraint or a column,
+  renames the table, a column or a constraint, or sets its schema; an `ALTER` of any other object
+  that renames or moves it; `ALTER TABLE IF EXISTS`; and `DO` and `CALL`, which run code. That
+  includes a `DROP TABLE IF EXISTS t` written in front of `CREATE TABLE t`. `CREATE` statements,
+  `ALTER TABLE … ADD CONSTRAINT`, `SET NOT NULL` and `DROP NOT NULL`, defaults and what a schema
+  dump writes are read as before. `RENAME COLUMN`, `RENAME TO`, `RENAME CONSTRAINT`, `DROP
+  CONSTRAINT` and `DROP TABLE` are off the list of statements after which `CHECK`s and references
+  are carried, where `RENAME COLUMN` never belonged, and `docs/SOUNDNESS.md` says that a dumped
+  schema, whose constraints are `ALTER TABLE ONLY … ADD CONSTRAINT`, carries keys only. The Lean
+  axis refuses the same DDL.
 - **The cvc5 axes' test of temporal values agrees with what the encoder computes** (#379). A
   function the frontend names after a temporal or an opaque operand (`q_arith_sub_varbinary_date`)
   and types `VARBINARY` was taken for arithmetic the encoder interprets, and a pair with one over
