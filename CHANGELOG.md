@@ -71,6 +71,16 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A `CREATE TABLE`, `CREATE INDEX` or `ALTER TABLE` that calls what the reader does not know
+  carries no `CHECK` or reference** (#375). Such a statement was followed whole whatever its
+  expressions call, so a `CHECK` or a `DEFAULT` calling `set_config('session_replication_role',
+  'replica', false)`, which turns off the triggers that check a reference before they fire, left
+  the reference carried and a pair proved on it. The statement is now followed only when every call
+  in it is of a short list of built-ins that change no setting and write no row: the `IMMUTABLE`
+  ones a `CHECK` may call, and those a `DEFAULT` commonly calls (`now`, `CURRENT_TIMESTAMP`,
+  `nextval`, `random`, `gen_random_uuid`, the `uuid_generate_*` family, …). Otherwise the DDL
+  carries its keys and no `CHECK` or reference. A quoted `"LOWER"` is a function of the user's,
+  here and in a `CHECK`.
 - **A schema file holds DDL, and is read as written** (#376). On the `--ddl` route and a
   corpus row's DDL, a query or a DML statement counted as a statement the reader follows, as a
   pair file's two do, so a schema file that turned off the reference triggers with `set_config`,

@@ -982,6 +982,55 @@ fn a_rejected_index_statement_only_loses_keys() {
 }
 
 #[test]
+fn a_statement_that_calls_what_the_reader_does_not_know_carries_no_check_or_reference() {
+    // #375. A `CHECK` or a `DEFAULT` runs when a row is written, and a `set_config` there turns
+    // off the triggers that check the reference before they fire: Postgres keeps an order with no
+    // customer. The statement is not one the reader follows whole, so the DDL carries its keys and
+    // no `CHECK` or reference.
+    let customers = "CREATE TABLE customers (id INTEGER PRIMARY KEY)";
+    let orders = |extra: &str| {
+        format!("CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id){extra})")
+    };
+    let q = [
+        "SELECT id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.cid)",
+        "SELECT id FROM orders WHERE false",
+    ];
+    let carried = |ddl: &str| {
+        lowered(ddl, q[0], q[1]).map(|v| {
+            assert_eq!(schema(&v, "orders")["key"], json!([[0]]), "the key is read whatever is called\n{ddl}");
+            schema(&v, "orders")["references"].as_array().map_or(0, Vec::len)
+        })
+    };
+    const SET: &str = "set_config('session_replication_role', 'replica', false)";
+    for ddl in [
+        format!("{customers}; {};", orders(&format!(", CHECK ({SET} IS NOT NULL)"))),
+        format!("{customers}; {};", orders(&format!(", tag TEXT DEFAULT {SET}"))),
+        format!("{customers}; {}; ALTER TABLE orders ADD CONSTRAINT c CHECK ({SET} IS NOT NULL);", orders("")),
+        // A function of the user's may do the same.
+        format!("{customers}; {};", orders(", tag TEXT DEFAULT f()")),
+        format!("{customers}; {};", orders(", tag TEXT DEFAULT public.lower('x')")),
+        format!(r#"{customers}; {};"#, orders(r#", tag TEXT CHECK ("LOWER"(tag) = 'x')"#)),
+        format!("{customers}; {};", orders(", n INTEGER GENERATED ALWAYS AS (f(id)) STORED")),
+        format!("{customers}; {}; CREATE INDEX ON orders (f(cid));", orders("")),
+    ] {
+        assert_eq!(carried(&ddl), [0, 0], "{ddl}");
+    }
+    // What changes no setting and writes no row is still followed.
+    for extra in [
+        "",
+        ", at TIMESTAMP DEFAULT now()",
+        ", at TIMESTAMP DEFAULT pg_catalog.now()",
+        ", at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+        ", u UUID DEFAULT gen_random_uuid()",
+        ", u UUID DEFAULT uuid_generate_v4()",
+        ", s TEXT CHECK (lower(s) <> 'x')",
+    ] {
+        let ddl = format!("{customers}; {};", orders(extra));
+        assert_eq!(carried(&ddl), [1, 1], "{ddl}");
+    }
+}
+
+#[test]
 fn a_query_or_a_dml_statement_in_a_schema_file_is_not_read() {
     // #376. In a schema file such a statement ran before the pair's. The first one here writes an
     // order with no customer, past the reference, since `session_replication_role = replica` turns

@@ -210,6 +210,18 @@ them it follows (`catalog::modelled`), and none at all, for any table, otherwise
 | `ALTER TABLE … ADD CONSTRAINT`, `VALIDATE CONSTRAINT` | any other `ALTER TABLE` operation, `ALTER TABLE ONLY` |
 | the pair's queries and DML | `SET`, `BEGIN`, `CREATE DOMAIN`, `CREATE VIEW`, `PARTITION`, `INHERITS`, a temporary table, a statement the parser rejects |
 
+The first three are followed only when what they run is known (#375). A `CHECK`, a `DEFAULT`, a
+generated column and an index expression run when a row is written, and a call there can do what a
+statement does: `CHECK (set_config('session_replication_role', 'replica', false) IS NOT NULL)` turns
+off the triggers that check a reference before they fire, and the order with no customer is kept.
+So such a statement is followed only when every call in it is of a short list of built-ins that
+change no setting and write no row, unqualified or in `pg_catalog`: the `IMMUTABLE` ones a `CHECK`
+given to a prover may call (below), and those a `DEFAULT` commonly calls, the clock functions,
+`nextval`, `random`, `gen_random_uuid` and the `uuid_generate_*` family among them. Its names are
+compared as Postgres folds them, so a quoted `"LOWER"` is a function of the user's, here and in a
+`CHECK`. A subquery or an operator of the user's takes the statement off the list too. Off it, the
+statement's keys are read and the DDL carries no `CHECK` or reference.
+
 A statement that drops or renames is on neither side: a DDL with one is not read at all (above).
 `pg_dump` writes every constraint as `ALTER TABLE ONLY … ADD CONSTRAINT`, after `SET` lines of its
 own, so from a dumped schema the keys are read and no `CHECK` or reference is carried.
