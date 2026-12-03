@@ -851,7 +851,14 @@ what it is or refused:
   query that reads it is refused, and a later DDL statement about it leaves each of them unread
   (#351). With `p` and `s.p` declared, `SET search_path = s, public` makes a bare `p` the second,
   and an `ALTER TABLE p ADD PRIMARY KEY (id)` after it gives the key to the second. A name only
-  one relation has is that relation whatever the path, and each is still read by its schema. One
+  one relation has is that relation whatever the path, and each is still read by its schema.
+  `CREATE TABLE IF NOT EXISTS` meets the same question inside the DDL: Postgres makes nothing
+  where a relation stands at the place the table would go, and for a bare name that place is the
+  path's. The reader skips the statement where a relation of the same persistence has exactly its
+  name and no search path was set between the two, and reads a second table where both names are
+  written with a schema. Any other relation of the same last name (`public.p` and `p`, `s.p` and
+  `p`, a bare `p` declared before a `SET search_path`) leaves the DDL `unsupported` (#369): read
+  either way, the statement could give the table a key Postgres does not have. One
   path is not the input's to state: the default one starts with the schema named after the
   session's user, so a schema of that name is searched before `public`.
   An `INSERT`'s target is replaced by its source, so it is put through the same check beside the

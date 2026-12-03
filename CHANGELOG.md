@@ -71,6 +71,15 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A `CREATE TABLE IF NOT EXISTS` whose outcome the reader cannot tell is not read** (#369).
+  The reader compared names as written, so `CREATE TABLE IF NOT EXISTS p` after `CREATE TABLE
+  public.p` made a second table, with the key the statement declares, where Postgres finds `p` and
+  makes nothing; a pair over `p` was proved on that key. Postgres decides by the place the name
+  finds, and for a bare name that place is the search path's. Where a relation of the same
+  persistence has the table's last name, the statement is still skipped when the name is the same
+  and no search path was set between the two, and still makes a second table when both names are
+  written with a schema. Any other case (`public.p` and `p` in either order, `s.p` and `p`, a bare
+  name across a `SET search_path`) is `unsupported`.
 - **A DDL that drops, renames or moves what it declared is not read** (#368, #371, #374, #377).
   The schema reader followed such statements in order, and was wrong about them in ways that gave
   a table a key or a reference Postgres did not have: an `ALTER TABLE IF EXISTS nosuch.p` applied

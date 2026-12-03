@@ -906,6 +906,8 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
         rows,
         clashed: Vec::new(),
         search_path: false,
+        search_path_at: 0,
+        unsupported: None,
         next_id: 0,
         next_key: 0,
         modelled,
@@ -920,6 +922,8 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     if unfollowed {
         b.unread_all();
     }
+    // A statement the DDL is refused for by what it is, before one refused for what it met.
+    let unsupported = unsupported.or(b.unsupported.take());
     Catalog { unsupported, ..b.finish() }
 }
 
@@ -1114,6 +1118,12 @@ struct Builder {
     /// more than one relation answers to is no relation's ([`Builder::resolve`],
     /// [`Builder::finish`]). A name only one relation has is that relation, whatever the path.
     search_path: bool,
+    /// [`Builder::next_id`] when the DDL last set a search path, so that a relation with a later
+    /// [`Rel::id`] was created under the path that stands now.
+    search_path_at: usize,
+    /// Why the DDL is not read, where reading it showed so (`Catalog::unsupported`): a `CREATE
+    /// TABLE IF NOT EXISTS` whose outcome the reader cannot tell ([`Builder::if_not_exists`]).
+    unsupported: Option<String>,
     /// The next [`Rel::id`].
     next_id: usize,
     /// The last [`Key::seq`] given.
@@ -1265,12 +1275,48 @@ impl Builder {
         }
     }
 
+    /// #369. A `CREATE TABLE IF NOT EXISTS` of a table at `path` makes nothing where a relation
+    /// stands at the place the table would go, and for a bare name that place is the search path's
+    /// to say. The reader compares names as they are written: `public.p` and `p` are two names to
+    /// it and one place to Postgres, and a bare `p` before and after `SET search_path` is one name
+    /// and may be two places. So where a relation of the same persistence has the table's last
+    /// name, the reader knows what Postgres did in two cases only: the same name with no search
+    /// path set since, which is the same place, and two names each written with a schema, which
+    /// are two. In any other the DDL is not read ([`Builder::unsupported`]): taking the statement
+    /// for skipped, or for run, would keep a key of the table Postgres does not have.
+    fn if_not_exists(&mut self, path: &[String], temp: bool) {
+        let unknown = self.rels.iter().find(|r| {
+            r.temp == temp
+                && r.path.last() == path.last()
+                && if r.path == path {
+                    path.len() == 1 && self.search_path && r.id <= self.search_path_at
+                } else {
+                    !(r.path.len() == path.len() && path.len() > 1)
+                }
+        });
+        if let Some(r) = unknown {
+            let (new, old) = (display_path(path), display_path(&r.path));
+            let which = if r.path == path {
+                format!("the {old} declared before the search path was set")
+            } else {
+                format!("the declared {old}")
+            };
+            self.unsupported.get_or_insert(format!(
+                "CREATE TABLE IF NOT EXISTS {new} in the DDL: whether Postgres finds {which} by that name, \
+                 and so makes no table, is not read"
+            ));
+        }
+    }
+
     fn create_table(&mut self, ct: &CreateTable) {
         let Some((path, temp)) = created_at(&ct.name, ct.temporary) else { return self.unread_all() };
         // `IF NOT EXISTS` makes nothing where a relation of the name is, and Postgres looks for one
         // where the new table would go: among the temporary relations, for a temporary table.
-        if ct.if_not_exists && self.rels.iter().any(|r| r.path == path && r.temp == temp) {
-            return;
+        if ct.if_not_exists {
+            self.if_not_exists(&path, temp);
+            if self.rels.iter().any(|r| r.path == path && r.temp == temp) {
+                return;
+            }
         }
         for parent in ct.inherits.iter().flatten() {
             self.inherited_from(parent);
@@ -1747,7 +1793,10 @@ impl Builder {
             // A constraint's index is dropped only with the constraint.
             Rejection::AnyIndex => self.tables().for_each(|t| t.drop_keys(|k| k.index)),
             Rejection::Domain(_) | Rejection::AnyDomain => {}
-            Rejection::SearchPath => self.search_path = true,
+            Rejection::SearchPath => {
+                self.search_path = true;
+                self.search_path_at = self.next_id;
+            }
         }
     }
 
