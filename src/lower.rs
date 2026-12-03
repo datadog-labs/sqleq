@@ -1955,6 +1955,7 @@ fn lower_fromless_select(cat: &Catalog, fns: &Fns, s: &Select, outer: &[Binding]
         base: Scope::outer_width(outer),
         merged: Vec::new(),
         merged_outer: false,
+        retyped: Vec::new(),
         coalesced: Vec::new(),
     };
     let targets = items.iter().map(|(e, _)| lower_expr(cat, &scope, fns, e)).collect::<Result<Vec<_>>>()?;
@@ -2371,6 +2372,8 @@ struct Factor {
     rel: Value,
     merged: Vec<String>,
     merged_outer: bool,
+    /// The merged names whose two sides may not be one value of one type ([`Scope::retyped`]).
+    retyped: Vec<String>,
     coalesced: Vec<String>,
 }
 
@@ -2402,6 +2405,7 @@ fn build_from_clause(
     let mut offset = base;
     let mut merged: Vec<String> = Vec::new();
     let mut merged_outer = false;
+    let mut retyped: Vec<String> = Vec::new();
     let mut coalesced: Vec<String> = Vec::new();
     let mut rel: Option<Value> = None;
 
@@ -2410,6 +2414,7 @@ fn build_from_clause(
         offset += f.width();
         merged.extend(f.merged);
         merged_outer |= f.merged_outer;
+        retyped.extend(f.retyped);
         coalesced.extend(f.coalesced);
         binds.extend(f.binds);
         rel = Some(match rel {
@@ -2422,7 +2427,7 @@ fn build_from_clause(
     }
     let inner_count = binds.len();
     binds.extend(outer.iter().cloned()); // outer appended for correlated resolution only
-    let scope = Scope { binds, inner_count, base, merged, merged_outer, coalesced };
+    let scope = Scope { binds, inner_count, base, merged, merged_outer, retyped, coalesced };
     Ok((scope, rel.expect("non-empty FROM")))
 }
 
@@ -2443,7 +2448,14 @@ fn join_tree_factor(
     let (inner, rel) = build_join_tree(cat, fns, item, outer)?;
     let shift = offset - Scope::outer_width(outer);
     let binds = inner.inner().iter().map(|b| Binding { offset: b.offset + shift, ..b.clone() }).collect();
-    Ok(Factor { binds, rel, merged: inner.merged, merged_outer: inner.merged_outer, coalesced: inner.coalesced })
+    Ok(Factor {
+        binds,
+        rel,
+        merged: inner.merged,
+        merged_outer: inner.merged_outer,
+        retyped: inner.retyped,
+        coalesced: inner.coalesced,
+    })
 }
 
 /// The scope and relation of one FROM item's join tree, numbered from the enclosing width: its
@@ -2462,12 +2474,14 @@ fn build_join_tree<'a>(
     let mut offset = base;
     let mut merged: Vec<String> = Vec::new();
     let mut merged_outer = false;
+    let mut retyped: Vec<String> = Vec::new();
     let mut coalesced: Vec<String> = Vec::new();
 
     let f = from_factor(cat, fns, &item.relation, offset, outer)?;
     offset += f.width();
     merged.extend(f.merged);
     merged_outer |= f.merged_outer;
+    retyped.extend(f.retyped);
     coalesced.extend(f.coalesced);
     binds.extend(f.binds);
     leaves.push(f.rel);
@@ -2487,7 +2501,8 @@ fn build_join_tree<'a>(
                 if cols.iter().any(|c| coalesced.contains(c) || f.coalesced.contains(c)) {
                     return Err(unsupported("JOIN ... USING a column a RIGHT or FULL join already merged"));
                 }
-                let c = using_condition((&binds, &merged), (&f.binds, &f.merged), &cols)?;
+                let (c, two_types) = using_condition(cat, (&binds, &merged), (&f.binds, &f.merged), &cols)?;
+                retyped.extend(two_types);
                 if kind != "INNER" {
                     merged_outer = true;
                 }
@@ -2500,6 +2515,7 @@ fn build_join_tree<'a>(
         };
         merged.extend(f.merged);
         merged_outer |= f.merged_outer;
+        retyped.extend(f.retyped);
         coalesced.extend(f.coalesced);
         binds.extend(f.binds);
         leaves.push(f.rel);
@@ -2507,7 +2523,7 @@ fn build_join_tree<'a>(
     }
     let inner_count = binds.len();
     binds.extend(outer.iter().cloned()); // outer appended for correlated resolution only
-    let scope = Scope { binds, inner_count, base, merged, merged_outer, coalesced };
+    let scope = Scope { binds, inner_count, base, merged, merged_outer, retyped, coalesced };
 
     let mut rel: Option<Value> = None;
     for (i, step) in steps.iter().enumerate() {
@@ -2536,8 +2552,8 @@ fn build_join_tree<'a>(
 fn from_factor(cat: &Catalog, fns: &Fns, tf: &TableFactor, offset: usize, outer: &[Binding]) -> Result<Factor> {
     let TableFactor::NestedJoin { table_with_joins, alias } = tf else {
         let (b, rel) = factor_instance(cat, fns, tf, offset, outer)?;
-        let (merged, coalesced) = (Vec::new(), Vec::new());
-        return Ok(Factor { binds: vec![b], rel, merged, merged_outer: false, coalesced });
+        let (merged, retyped, coalesced) = (Vec::new(), Vec::new(), Vec::new());
+        return Ok(Factor { binds: vec![b], rel, merged, merged_outer: false, retyped, coalesced });
     };
     // `(b JOIN c) AS x` hides `b` and `c` behind one name, over a row that may carry system
     // columns and repeat a name; that is not modelled.
@@ -2745,32 +2761,61 @@ fn join_op(op: &JoinOperator) -> Result<(&'static str, JoinCond<'_>)> {
 /// `a JOIN b USING (x) JOIN c USING (x)` has one `x` on the left. When there is one, the first
 /// binding that has the name holds its value: the merge of an inner join equals both sides, and
 /// a `LEFT` join's is its left side's (a `RIGHT` or `FULL` join's coalesce is refused by the caller).
+///
+/// Also the names whose two sides may not be one value of one type ([`same_merged_type`]), which
+/// the caller records in [`Scope::retyped`] (#385).
 fn using_condition(
+    cat: &Catalog,
     (left, left_merged): (&[Binding], &[String]),
     (right, right_merged): (&[Binding], &[String]),
     cols: &[String],
-) -> Result<Value> {
+) -> Result<(Value, Vec<String>)> {
     let mut terms: Vec<Value> = Vec::new();
+    let mut two_types: Vec<String> = Vec::new();
     for c in cols {
-        let find = |bs: &[Binding], merged: &[String], side: &str| -> Result<(usize, String)> {
+        let find = |bs: &[Binding], merged: &[String], side: &str| -> Result<(usize, String, Option<String>)> {
             let present: usize = bs.iter().map(|b| b.cols.iter().filter(|(n, _)| n == c).count()).sum();
             let copies = present.saturating_sub(merged.iter().filter(|m| *m == c).count());
             if copies > 1 {
                 return Err(schema(format!("common USING column {c} appears more than once on the {side}")));
             }
             bs.iter()
-                .find_map(|b| b.cols.iter().position(|(n, _)| n == c).map(|i| (b.offset + i, b.cols[i].1.clone())))
+                .find_map(|b| {
+                    b.cols.iter().position(|(n, _)| n == c).map(|i| {
+                        // The declared type of a base table's column; none for a derived one's.
+                        let declared = b.table.and_then(|t| cat.tables.get(t)).and_then(|t| t.declared_types.get(i)).cloned();
+                        (b.offset + i, b.cols[i].1.clone(), declared)
+                    })
+                })
                 .ok_or_else(|| schema(format!("USING column {c} not on the {side}")))
         };
-        let (li, lt) = find(left, left_merged, "left")?;
-        let (ri, rt) = find(right, right_merged, "right")?;
+        let (li, lt, ld) = find(left, left_merged, "left")?;
+        let (ri, rt, rd) = find(right, right_merged, "right")?;
+        if !same_merged_type((&lt, ld.as_deref()), (&rt, rd.as_deref())) {
+            two_types.push(c.clone());
+        }
         terms.push(make_cmp("=", json!({ "column": li, "type": lt }), json!({ "column": ri, "type": rt })));
     }
-    Ok(match terms.len() {
+    let cond = match terms.len() {
         0 => json!({ "operator": "TRUE", "operand": [], "type": "BOOLEAN" }),
         1 => terms.pop().unwrap(),
         _ => json!({ "operator": "AND", "operand": terms, "type": "BOOLEAN" }),
-    })
+    };
+    Ok((cond, two_types))
+}
+
+/// Whether the two sides of a `USING` column, each its frontend type and its declared type text
+/// (none for a derived table's column), are one value of one type, so that the merged column,
+/// read as the left side's, is what Postgres gives (#385). Postgres gives the merged column the
+/// two sides' common type: over an `integer` and a `numeric` it is a `numeric`, and `k / 2` is a
+/// numeric division. So the two must have one frontend type, and either one declared type, as
+/// the DDL spells it, or a type whose `=` holds only between identical values (`INTEGER`,
+/// `BOOLEAN`, `DATE`). Not `REAL`, where `numeric(10,2)` and `numeric` are equal and print
+/// differently, nor `VARCHAR`, where a padded `char(n)` equals its trimmed text.
+fn same_merged_type((lt, ld): (&str, Option<&str>), (rt, rd): (&str, Option<&str>)) -> bool {
+    let spelled = |d: &str| d.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let one_declared = matches!((ld, rd), (Some(a), Some(b)) if spelled(a) == spelled(b));
+    lt == rt && (one_declared || matches!(lt, "INTEGER" | "BOOLEAN" | "DATE"))
 }
 
 fn is_pure_wildcard(s: &Select) -> bool {
@@ -5177,6 +5222,10 @@ fn col_ref(scope: &Scope, qual: Option<&str>, name: &str) -> Result<Value> {
     // (`COALESCE` of both, for FULL) -- not whichever binding resolution happens to reach first.
     if scope.merged_conflict(qual, name) {
         return Err(unsupported(format!("unqualified {name} merged by an outer JOIN ... USING")));
+    }
+    // Under any join, a merged name over two types is the two sides' common type (#385).
+    if scope.retyped_conflict(qual, name) {
+        return Err(unsupported(format!("unqualified {name} merged by JOIN ... USING over two types")));
     }
     match scope.try_resolve(qual, name)? {
         Some((idx, ty)) => Ok(json!({ "column": idx, "type": ty })),
