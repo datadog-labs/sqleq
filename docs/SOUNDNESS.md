@@ -864,6 +864,14 @@ what it is or refused:
   reaches. A name that misses a relation holding such a column is refused rather than looked for
   further out, since Postgres may have given the column exactly that name; a `GROUP BY` name is
   refused then too, rather than read as a select-list alias.
+- **An unquoted `current_role`, `current_schema` or `system_user` is refused** (#372). Postgres
+  reads each as the session's value (the role's name, the schema a name is created in, the
+  authenticated user), whatever columns the tables have; the frontend's parser reads it as a
+  name, and name resolution found the column of that name, so `owner = current_role` and `owner
+  = "current_role"` were one query. In the pair's own two statements such a word refuses the
+  pair; after a `.` it is a column (`t.current_role`), and before a `(` a call
+  (`current_schema()`), and both are read. A `CHECK` that names one is not carried; a `DEFAULT`
+  that is one is read.
 - **A name of more than 63 bytes is refused** (#370). Postgres cuts an identifier to its first 63
   bytes (bytes, not characters), so two names that differ only after them are one name to it and
   two to the reader, which compares whole names: a `DROP TABLE` by another long name dropped
