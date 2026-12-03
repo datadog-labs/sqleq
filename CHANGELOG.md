@@ -71,6 +71,14 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **The merged column of a `JOIN … USING` over two types is not read as the left side's** (#385).
+  Postgres gives the merged column of `USING (k)` the two sides' common type, and the frontend read
+  an unqualified `k` as the left side's column, so over an `integer` and a `numeric` `k`, `SELECT k
+  / 2` and `SELECT c.k / 2` were one plan while Postgres returns `0.5` against `0`; so too for a
+  `date` and a `timestamp`, a `timestamp` and a `timestamptz`, a `real` and a `double precision`.
+  An unqualified reference to such a column is now `unsupported`, unless the two sides have one
+  frontend type and one declared type, or a type whose `=` holds only between identical values; a
+  qualified one names its side, as before.
 - **An unquoted `current_role`, `current_schema` or `system_user` is refused** (#372). The
   parser reads the three as names, and name resolution found a column of that name, so `owner =
   current_role` and `owner = "current_role"` lowered to one plan and were reported equivalent,

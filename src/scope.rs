@@ -100,8 +100,15 @@ pub struct Scope {
     pub merged: Vec<String>,
     /// Whether any merged name is unsafe to reach unqualified — true once a non-`INNER` join uses
     /// `USING`. Under an inner join the merged column equals both sides (the equality holds and
-    /// excludes NULLs), so resolving to either is faithful.
+    /// excludes NULLs), so resolving to either is faithful, when the two are of one type
+    /// ([`Scope::retyped`]).
     pub merged_outer: bool,
+    /// The merged names whose two sides may not be one value of one type (#385): an `integer`
+    /// beside a `numeric`, a `date` beside a `timestamp`, a `numeric(10,2)` beside a `numeric`.
+    /// Postgres gives the merged column the two sides' common type, so `k / 2` over an `integer` `k`
+    /// merged with a `numeric` one is a numeric division, not the left side's integer one. An
+    /// unqualified reference to one is refused, under any join; a qualified one names its side.
+    pub retyped: Vec<String>,
     /// The merged names a `RIGHT` or `FULL` join merged. Each is a coalesce of its two sides, which
     /// no one binding holds; after a `LEFT` join the merged column is the left side's, which is the
     /// first binding with that name. A further `USING` over one of these is refused.
@@ -117,6 +124,7 @@ impl Scope {
             base: 0,
             merged: Vec::new(),
             merged_outer: false,
+            retyped: Vec::new(),
             coalesced: Vec::new(),
         }
     }
@@ -136,6 +144,12 @@ impl Scope {
     /// Whether this reference reaches a `USING`-merged column whose value we do not model.
     pub fn merged_conflict(&self, qual: Option<&str>, col: &str) -> bool {
         self.merged_outer && qual.is_none() && self.merged.iter().any(|m| m == col)
+    }
+
+    /// Whether this reference reaches, unqualified, a `USING`-merged column whose two sides may
+    /// not be one value of one type ([`Scope::retyped`]).
+    pub fn retyped_conflict(&self, qual: Option<&str>, col: &str) -> bool {
+        qual.is_none() && self.retyped.iter().any(|m| m == col)
     }
 
     /// This query's own bindings (excluding enclosing/correlation bindings).
@@ -166,6 +180,7 @@ impl Scope {
             base: self.base,
             merged: self.merged.clone(),
             merged_outer: self.merged_outer,
+            retyped: self.retyped.clone(),
             coalesced: self.coalesced.clone(),
         }
     }

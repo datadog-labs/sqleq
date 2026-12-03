@@ -973,7 +973,13 @@ what it is or refused:
   two, so it is refused. After a `RIGHT` or `FULL` join has merged `k`, the merged column is a
   coalesce of both sides, so a further `USING (k)` is refused rather than compared with one of them.
   A `USING (k)` whose left or right side has two `k` columns that no earlier `USING` merged is
-  refused, as Postgres rejects it, rather than compared with the first.
+  refused, as Postgres rejects it, rather than compared with the first. Under an inner join an
+  unqualified `k` is read as the left side's column, which is the merged value only when the two
+  sides are of one type: Postgres gives the merged column their common type, so over an `integer`
+  and a `numeric` `k`, `k / 2` is a numeric division (#385). So an unqualified `k` is refused unless
+  the two sides have one frontend type and either one declared type, as the DDL spells it, or a
+  type whose `=` holds only between identical values (`INTEGER`, `BOOLEAN`, `DATE`). `c.k` names
+  its side, and is read.
 - **An alias's column list renames by position.** In `t AS x(b, a)`, `x.b` is `t`'s first column,
   whatever that column is called. A list shorter than the columns, on a table or a derived table,
   renames the first ones and leaves the rest their names. A list that leaves two columns with one name
