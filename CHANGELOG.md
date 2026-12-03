@@ -71,6 +71,13 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **Beside `--ddl`, a pair file holds the pair** (#373). The pair file's statements before its
+  two were dropped without a word when the schema came from `--ddl`, so an `ALTER TABLE p DROP
+  CONSTRAINT p_pkey` there left `p` its key, and a pair was proved on it. Such a statement now
+  refuses the pair as `unsupported`: a `SET search_path`, a `DROP`, a temporary table, a new table,
+  an index. A `CREATE TABLE` of a permanent table that lists its columns, at a name the schema
+  file declares, is still passed over, the schema file's declaration standing for it; a query or a
+  DML statement is a third statement of the pair, refused as before.
 - **A `CREATE TABLE`, `CREATE INDEX` or `ALTER TABLE` that calls what the reader does not know
   carries no `CHECK` or reference** (#375). Such a statement was followed whole whatever its
   expressions call, so a `CHECK` or a `DEFAULT` calling `set_config('session_replication_role',

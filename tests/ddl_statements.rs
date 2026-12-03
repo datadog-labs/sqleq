@@ -1031,6 +1031,43 @@ fn a_statement_that_calls_what_the_reader_does_not_know_carries_no_check_or_refe
 }
 
 #[test]
+fn beside_a_schema_file_a_pair_file_holds_the_pair() {
+    // #373. Beside `--ddl` the schema is the schema file's, and a statement of the pair file
+    // before its two was dropped without a word: the `ALTER TABLE` here left `p` its key, and
+    // `SELECT DISTINCT id` over it was `SELECT id`.
+    const BESIDE: &str = "in the pair file beside --ddl";
+    let schema_file = "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER);";
+    let pair = "SELECT DISTINCT id FROM p;\nSELECT id FROM p;";
+    let beside = |src: &str| lower_with_ddl(src, schema_file, CatalogSource::Declared);
+    for before in [
+        "ALTER TABLE p DROP CONSTRAINT p_pkey;",
+        "SET search_path = s, public;",
+        "DROP TABLE p; CREATE TABLE p (id integer, a integer);",
+        "CREATE TEMP TABLE p (id integer, a integer);",
+        "CREATE TABLE pg_temp.p (id integer, a integer);",
+        "CREATE SCHEMA s; CREATE TABLE s.p (id integer, a integer);",
+        "CREATE TABLE q (id integer);",
+        "CREATE TABLE c (b integer) INHERITS (p);",
+        "CREATE TABLE p AS SELECT 1 AS id, 2 AS a;",
+        "CREATE INDEX i ON p (a);",
+    ] {
+        let src = format!("{before}\n{pair}");
+        expect_refusal(beside(&src), BESIDE, &src);
+    }
+    // A query or a DML statement before the two is a third, which the count of the pair's
+    // statements refuses.
+    let src = format!("INSERT INTO p VALUES (7, 1), (8, 1);\n{pair}");
+    expect_refusal(beside(&src), "expected 2 queries", &src);
+    // A `CREATE TABLE` of a table the schema file declares is passed over: the schema file's
+    // declaration, with its key, stands for it.
+    let v = beside(&format!("CREATE TABLE p (id integer);\n{pair}")).unwrap();
+    assert_eq!(schema(&v, "p")["key"], json!([[0]]));
+    // The pair's own two statements, queries or DML, are the pair.
+    beside(pair).unwrap();
+    beside("INSERT INTO p (id) VALUES (1);\nINSERT INTO p (id) VALUES (1);").unwrap();
+}
+
+#[test]
 fn a_query_or_a_dml_statement_in_a_schema_file_is_not_read() {
     // #376. In a schema file such a statement ran before the pair's. The first one here writes an
     // order with no customer, past the reference, since `session_replication_role = replica` turns

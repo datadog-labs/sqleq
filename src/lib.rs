@@ -1454,6 +1454,11 @@ fn parse_input(
     params::check_shape(&statements)?;
     // The catalog next, because the DML reduction needs the target table's columns; and the reduction
     // before every rewrite below it, so that nothing downstream of here has to know DML exists.
+    // Beside `--ddl` the pair file holds the pair, and a statement before its two is refused
+    // rather than dropped (#373).
+    if let Some(schema) = &ddl_catalog {
+        catalog::check_pair_file_beside_ddl(&statements, schema)?;
+    }
     let mut catalog = ddl_catalog.unwrap_or_else(|| catalog::scan_ddl(&statements));
     // First of the catalog's own refusals: a DDL that drops, renames or moves what it declared is
     // not read, so nothing else the catalog says of it is asked.
