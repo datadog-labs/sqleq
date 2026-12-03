@@ -17,12 +17,15 @@ the command line, the IR or the library's API.
   operations, typed date literals) and what MySQL reads otherwise and a plan can state: a `NULL` sorts first,
   a string may be in double quotes, a column is named in any case, a name may be in backticks.
   It refuses, by name, everything MySQL computes otherwise than the plan's operator of that name:
-  `/`, `%` and `DIV`, `||`, a string compared with a number or a date, a number used as a
-  condition and a condition used as a number, `AVG`, a product of decimals, and every function
-  but a short list. Seven spellings only MySQL has are read as the ones both dialects have:
-  `IFNULL(a, b)` as `COALESCE`, `IF(c, a, b)` as a `CASE`, `ISNULL(a)` as `a IS NULL`, `a <=> b`
-  as `IS NOT DISTINCT FROM`, `CONCAT` over strings as `||`, `JOIN` without `ON` as `CROSS JOIN`,
-  and `LIMIT a, b` as `LIMIT b OFFSET a`. It also
+  `/`, `%` and `DIV`, `||`, a string compared with a number or a date, a string used as a
+  condition, `AVG`, a product of decimals, and every function but a short list. Seven spellings
+  only MySQL has are read as the ones both dialects have: `IFNULL(a, b)` as `COALESCE`,
+  `IF(c, a, b)` as a `CASE`, `ISNULL(a)` as `a IS NULL`, `a <=> b` as `IS NOT DISTINCT FROM`,
+  `CONCAT` over strings as `||`, `JOIN` without `ON` as `CROSS JOIN`, and `LIMIT a, b` as
+  `LIMIT b OFFSET a`. A condition used as a number is the integer MySQL makes of it (`SUM(a = 1)`),
+  and a number used as a condition is true where it is not 0 (`WHERE x`); the plan says both in
+  so many words. A condition as the operand of another operator is read in parentheses only, and
+  `TRUE` or `FALSE` as a key of `GROUP BY` or `ORDER BY` is refused. It also
   refuses what MySQL does to a value the plan has no word for: a sum of decimals past the 65
   digits a `DECIMAL` holds, a comparison of two numbers of two scales where neither is a constant
   (joined on, an `INT` and a `DECIMAL(10,2)` are cut to one type), a comparison of a column with

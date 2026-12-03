@@ -1101,7 +1101,8 @@ where the two dialects give the text one meaning. That is decided by two lists o
    `CASE`, `COALESCE`, `+`, `-`, `*`, the typed literals `DATE '…'` and `TIMESTAMP '…'`, and the
    aggregates `COUNT`, `SUM`, `MIN` and `MAX`. Seven spellings only MySQL has are read as the ones
    both dialects have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT`, `JOIN` without `ON` and
-   `LIMIT a, b` (the first table below).
+   `LIMIT a, b`; and a condition where a value is read, or a value where a condition is, is
+   written out as the plan states it (the first table below).
 2. **After the lowering, the plan.** The plan the provers are about to read is walked with a type
    for every expression: a value of one of four kinds (a number, a string, a date, a date and
    time), or a condition. It is admitted only if every operation in it is one MySQL computes as the
@@ -1238,11 +1239,14 @@ its own, and the walk refuses it.
 | any other select item with no alias that is not a string, `NULL`, `TRUE` or `FALSE` (`a + 1`, `MAX(a)`, `1`, a `CASE`) | named after its text, which is no name the dialect reads | given a name no reference can spell, so that a reference by the name PostgreSQL would give it (`max`) does not resolve |
 | `IFNULL(a, b)` | the first of the two that is not NULL | `COALESCE(a, b)` |
 | `IF(c, a, b)` | `a` where `c` is true, `b` where it is false or NULL | `CASE WHEN c THEN a ELSE b END` |
-| `ISNULL(a)` | 1 where `a` is NULL, 0 elsewhere | `a IS NULL`: a condition, refused where a value is read, as any other is |
+| `ISNULL(a)` | 1 where `a` is NULL, 0 elsewhere | `a IS NULL`, and where a value is read the integer of it, as of any other condition |
 | `a <=> b` | 1 where the two are one value or both NULL, 0 elsewhere, never NULL | `a IS NOT DISTINCT FROM b`, under every rule of a comparison below |
 | `CONCAT(a, b, …)` over two strings or more | the strings in a row, NULL where one of them is | `a \|\| b \|\| …`, which is NULL where one of them is |
 | `JOIN` or `INNER JOIN` without `ON`; `CROSS JOIN` with `ON` | one join, with a condition or without, a chain of them read from the left | `CROSS JOIN`; `JOIN … ON` |
 | `LIMIT a, b` | `b` rows after the first `a` | `LIMIT b OFFSET a` |
+| a condition where a value is read (`SUM(a = 1)`, `(a = 1) + 1`, `x > 10 AS rich`, `NOT x` as a select item) | the integer `1` where it holds, `0` where it fails, `NULL` where it is unknown | `CASE WHEN c THEN 1 WHEN NOT (c) THEN 0 ELSE NULL END` |
+| a value where a condition is read (`WHERE x`, `x AND y - 1`, `NOT x`, `ON d.id`, `IF(x, a, b)`) | true where it is not `0` | `x <> 0`, under every rule of a comparison below: of a string or a date, a conversion, and refused |
+| `TRUE`, `FALSE` as values | the integers `1` and `0` | `1`, `0` |
 
 ### What is refused, by name
 
@@ -1254,8 +1258,9 @@ its own, and the walk refuses it.
 | a string against a number | compared as numbers; a string that is not one is `0` | an error, or the literal read as a number |
 | a string against a date | compared as dates where MySQL can read one, by its own rules for the text | the literal read as a date |
 | `COALESCE`, `CASE` or a set operation across two kinds | converted to one, usually a string | converted the other way, or an error |
-| a number where a condition stands (`WHERE x`) | true where it is not `0` | an error |
-| a condition where a value stands (`SUM(a = b)`, `(a > b) = 1`) | the integer `1` or `0` | a boolean |
+| a string or a date where a condition is read (`WHERE s`) | converted to a number by MySQL's rules, then compared with `0` | an error |
+| a condition as the operand of a comparison, `IS`, `BETWEEN`, `IN`, `LIKE`, `+`, `-` or `*` without parentheses (`a = b = c`, `a = 1 IS NULL`) | grouped by MySQL's grammar, which states no table of precedences this reader leans on, though the chains probed group as the parser groups them | an error, or grouped by PostgreSQL's rules |
+| `TRUE` or `FALSE` as a whole key of `GROUP BY` or `ORDER BY` | a constant, where the `1` it is elsewhere is a position | a constant |
 | `*` over a `DECIMAL` | rounded past thirty digits after the point | exact |
 | `+`, `-`, `CASE`, `COALESCE`, `SUM` or a set operation over `DECIMAL`s whose result may need more than 65 digits, or more than 30 after the point | what fits of it: `a + b` over a `DECIMAL(65,0)` and a `DECIMAL(65,30)` drops digits of `b` | exact |
 | `=`, `<>`, `<`, `<=`, `>`, `>=` or `IN (SELECT …)` between two numbers that are not known to be of one scale, neither of them a constant (an `INT` against a `DECIMAL(10,2)`) | where it joins on the comparison or looks a value up in a subquery, compared at one `DECIMAL` type that may hold neither: the `INT` 123456789 joins with the `DECIMAL(10,2)` 99999999.99 | exact |
