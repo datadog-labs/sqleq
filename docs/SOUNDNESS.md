@@ -214,6 +214,17 @@ A statement that drops or renames is on neither side: a DDL with one is not read
 `pg_dump` writes every constraint as `ALTER TABLE ONLY … ADD CONSTRAINT`, after `SET` lines of its
 own, so from a dumped schema the keys are read and no `CHECK` or reference is carried.
 
+**A schema file holds DDL, read as written** (#376). The pair's queries and DML are followed
+because a pair file's two statements are the pair. In a schema file given with `--ddl`, or a
+corpus row's DDL, a query or a DML statement is one a database ran before the pair's, which may
+write a row past a constraint (`SELECT set_config('session_replication_role', 'replica', false)`,
+then an `INSERT`) or call a function that changes what the DDL declared. Such a DDL is
+`unsupported`, `SELECT … INTO` included. The two lines `pg_dump` writes are read: a lone `SELECT
+pg_catalog.set_config('search_path', …)` and a lone `SELECT pg_catalog.setval(…)`. A backslash
+in a schema file is a backslash: `\n`, `\t` and `\"` are undone only in a field wrapped in double
+quotes, which is how an escaped corpus field arrives, so a `CHECK (s <> 'a\tb')` is about the four
+characters Postgres reads.
+
 ```sql
 CREATE TABLE customers (id INTEGER PRIMARY KEY);
 CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id));
