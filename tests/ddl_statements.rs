@@ -521,6 +521,54 @@ fn a_temporary_relation_beside_another_of_its_name_leaves_the_name_unread() {
 }
 
 #[test]
+fn a_create_table_if_not_exists_whose_outcome_the_reader_cannot_tell_is_not_read() {
+    // #369. `public.p` and a bare `p` are one place to Postgres, which makes no second table, and
+    // were two names to the reader, which read the second table with its key: `SELECT DISTINCT
+    // id` over it was `SELECT id`.
+    const UNKNOWN: &str = "and so makes no table, is not read";
+    let q = ["SELECT id FROM p", "SELECT DISTINCT id FROM p"];
+    for ddl in [
+        "CREATE TABLE public.p (id integer NOT NULL); CREATE TABLE IF NOT EXISTS p (id integer PRIMARY KEY);",
+        "CREATE TABLE p (id integer NOT NULL); CREATE TABLE IF NOT EXISTS public.p (id integer PRIMARY KEY);",
+        // Under any schema: where a bare name goes is the search path's to say.
+        "CREATE SCHEMA s; CREATE TABLE s.p (id integer NOT NULL); CREATE TABLE IF NOT EXISTS p (id integer PRIMARY KEY);",
+        // A view has the name as a table has.
+        "CREATE VIEW public.p AS SELECT 1 AS id; CREATE TABLE IF NOT EXISTS p (id integer PRIMARY KEY);",
+    ] {
+        refused(ddl, q[0], q[1], UNKNOWN);
+    }
+    // One name, looked up along two search paths: Postgres makes `s.p`, with no key, and the
+    // reader took the statement for skipped.
+    let ddl = "CREATE TABLE p (id integer PRIMARY KEY); CREATE SCHEMA s; SET search_path = s, public; \
+               CREATE TABLE IF NOT EXISTS p (id integer NOT NULL);";
+    refused(ddl, q[0], q[1], "the p declared before the search path was set");
+
+    // What the reader can tell is read as before. The same name twice is one table, and under a
+    // search path too when both statements come after it.
+    for ddl in [
+        "CREATE TABLE t (id integer PRIMARY KEY, a integer); CREATE TABLE IF NOT EXISTS t (id integer, a integer);",
+        "CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY, a integer); CREATE TABLE IF NOT EXISTS s.t (id integer, a integer);",
+        "CREATE SCHEMA s; SET search_path = s; CREATE TABLE t (id integer PRIMARY KEY, a integer); \
+         CREATE TABLE IF NOT EXISTS t (id integer, a integer);",
+    ] {
+        let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
+        assert_eq!(v["schemas"][0]["key"], json!([[0]]), "{ddl}");
+        assert_eq!(w["schemas"][0]["key"], json!([[0]]), "{ddl}");
+    }
+    // Two names each written with its schema are two tables.
+    let ddl = "CREATE SCHEMA a; CREATE SCHEMA b; CREATE TABLE a.t (id integer PRIMARY KEY, a integer); \
+               CREATE TABLE IF NOT EXISTS b.t (id integer, a integer);";
+    for v in lowered(ddl, "SELECT id FROM a.t", "SELECT id FROM b.t") {
+        assert_eq!(schema(&v, "a.t")["key"], json!([[0]]));
+        assert_eq!(schema(&v, "b.t")["key"], json!([]));
+    }
+    // A temporary table and a permanent one are two places, whatever their names: Postgres looks
+    // for the name where the new table would go.
+    let ddl = "CREATE TABLE public.t (id integer PRIMARY KEY, a integer); CREATE TEMP TABLE IF NOT EXISTS t (id integer, a integer);";
+    assert_eq!(keys_and_nullable(ddl).0, json!([]));
+}
+
+#[test]
 fn after_a_search_path_is_set_a_name_several_relations_answer_to_is_no_ones() {
     // #351. Postgres looks a bare name up along the search path. Once the DDL has set one, the
     // reader's own order (the table declared bare, then `public`'s) says nothing: a bare `t` is
