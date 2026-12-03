@@ -2422,6 +2422,63 @@ pub fn add_system_columns(cat: &mut Catalog, queries: &[Query]) {
     }
 }
 
+/// #373. Beside `--ddl` the schema is the schema file's, and the pair file holds the pair: its
+/// last two statements. A statement before them is one a database ran between the schema file and
+/// the pair, and the reader does not read it, so such a pair file is refused, where it used to be
+/// dropped without a word: `ALTER TABLE p DROP CONSTRAINT p_pkey` there left `p` its key. One kind
+/// is still passed over: a `CREATE TABLE` of a permanent table that lists its own columns, at a
+/// name the schema file declares (`schema`), which the schema file's declaration stands for. A
+/// query or a DML statement is left to the count of the pair's statements, which refuses a third
+/// ([`collect_queries`]).
+pub fn check_pair_file_beside_ddl(statements: &[Statement], schema: &Catalog) -> Result<()> {
+    let before = statements.len().saturating_sub(2);
+    for st in &statements[..before] {
+        let stood_for = match st {
+            Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+            | Statement::Merge(_) => true,
+            Statement::CreateTable(ct) => {
+                let like = ct.columns.iter().any(|c| c.name.quote_style.is_none() && c.name.value.eq_ignore_ascii_case("like"));
+                let permanent = created_at(&ct.name, ct.temporary).is_some_and(|(_, temp)| !temp);
+                let declared = rel_path(&ct.name).is_some_and(|p| schema.find(&p).is_some() || schema.unread.contains(&p));
+                permanent
+                    && declared
+                    && !like
+                    && !ct.columns.is_empty()
+                    && ct.query.is_none()
+                    && ct.like.is_none()
+                    && ct.clone.is_none()
+                    && ct.inherits.is_none()
+                    && ct.partition_of.is_none()
+            }
+            _ => false,
+        };
+        if !stood_for {
+            // The statement's kind: its first word, its modifiers, and the word after them
+            // (`CREATE TEMPORARY TABLE`, `ALTER TABLE`, `INSERT INTO`).
+            const MODIFIERS: [&str; 10] =
+                ["TEMP", "TEMPORARY", "UNIQUE", "UNLOGGED", "MATERIALIZED", "OR", "REPLACE", "GLOBAL", "LOCAL", "FOREIGN"];
+            let text = st.to_string().to_ascii_uppercase();
+            let mut words = text.split_whitespace();
+            let mut head: Vec<&str> = words.next().into_iter().collect();
+            for w in words {
+                head.push(w);
+                if !MODIFIERS.contains(&w) {
+                    break;
+                }
+            }
+            return Err(unsupported(format!(
+                "{} in the pair file beside --ddl: the schema is the schema file's, and a statement before \
+                 the pair's two is not read",
+                head.join(" ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Collect the (exactly two) queries the input is a pair of.
 ///
 /// Anything that is not a query is dropped here rather than refused by name: by the time this runs the

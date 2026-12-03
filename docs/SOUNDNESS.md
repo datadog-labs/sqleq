@@ -226,6 +226,14 @@ A statement that drops or renames is on neither side: a DDL with one is not read
 `pg_dump` writes every constraint as `ALTER TABLE ONLY … ADD CONSTRAINT`, after `SET` lines of its
 own, so from a dumped schema the keys are read and no `CHECK` or reference is carried.
 
+**Beside a schema file, a pair file holds the pair** (#373). With `--ddl` the schema is the schema
+file's, and the pair file's last two statements are the pair. A statement before them is one a
+database ran between the two files, and the reader does not read it, so the pair is `unsupported`:
+an `ALTER TABLE p DROP CONSTRAINT p_pkey` there used to be dropped without a word and leave `p` its
+key. A `CREATE TABLE` of a permanent table that lists its columns, at a name the schema file
+declares, is passed over: the schema file's declaration stands for it. A query or a DML statement
+before the two is a third statement of the pair, which is refused as before.
+
 **A schema file holds DDL, read as written** (#376). The pair's queries and DML are followed
 because a pair file's two statements are the pair. In a schema file given with `--ddl`, or a
 corpus row's DDL, a query or a DML statement is one a database ran before the pair's, which may
