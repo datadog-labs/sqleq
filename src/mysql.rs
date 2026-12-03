@@ -86,6 +86,16 @@
 //! it in a column declared `NOT NULL`, an expression that a scalar subquery returns it into reads
 //! NULL, and so does a comparison of what a `CASE` or `COALESCE` returns of it where it is the
 //! value of `MIN` or `MAX`.
+//!
+//! ## Where MySQL's optimizer returns other rows
+//!
+//! Two of MySQL's optimizations change what a query returns, and `check_plan` refuses the forms
+//! they apply to. MySQL merges a derived table or a `WITH` query into the query around it and
+//! folds what it can of a column of it to a constant, and on a row an outer join fills with NULL
+//! it then reads the constant, not NULL. So on the side of an outer join that may be NULL, a
+//! query MySQL merges selects columns only. And it removes the duplicates of a `UNION` by a
+//! unique key on its columns, off which it reads `x IS NULL OR x = 0` as one row at most. So a
+//! null test of such a column stands only as a condition of its own.
 
 use core::ops::ControlFlow;
 use std::cell::Cell;
@@ -1782,6 +1792,9 @@ struct Sight {
     /// Whether a date among them may be the zero date as the value of `MIN` or `MAX`
     /// ([`Read::summed`]).
     summed: bool,
+    /// Whether one of them may be a column of a `UNION` that removes duplicates
+    /// ([`Read::deduped`]).
+    deduped: bool,
     /// 0 where none of them is a string.
     chars: u32,
     /// 0 where none of them is a string MySQL may compute once.
@@ -1790,8 +1803,15 @@ struct Sight {
 
 impl Sight {
     /// No column at all.
-    const NONE: Sight =
-        Sight { digits: Digits::NONE, seconds: Digits::NONE, zero: Zero::No, summed: false, chars: 0, once: 0 };
+    const NONE: Sight = Sight {
+        digits: Digits::NONE,
+        seconds: Digits::NONE,
+        zero: Zero::No,
+        summed: false,
+        deduped: false,
+        chars: 0,
+        once: 0,
+    };
 
     fn with(self, other: Sight) -> Sight {
         Sight {
@@ -1799,6 +1819,7 @@ impl Sight {
             seconds: self.seconds.either(other.seconds),
             zero: self.zero.max(other.zero),
             summed: self.summed || other.summed,
+            deduped: self.deduped || other.deduped,
             chars: self.chars.max(other.chars),
             once: self.once.max(other.once),
         }
@@ -1817,6 +1838,10 @@ struct Read {
     /// query it stands in or of one under it ([`Zero`]): a `CASE` or `COALESCE` that returns such
     /// a date is refused.
     summed: bool,
+    /// Whether the value may be a column of a `UNION` that removes duplicates, or of a query over
+    /// one: a null test of such a column is read only as a condition of its own
+    /// ([`Plan::clause`]).
+    deduped: bool,
     chars: u32,
     /// Of a string, the characters it may have where MySQL may compute it once, before it reads
     /// a row of the query the value stands in, and 0 where it never does: the length of a string
@@ -1829,11 +1854,18 @@ struct Read {
 }
 
 impl Read {
-    const WHOLE: Read =
-        Read { kind: Kind::Number, digits: Digits::WHOLE, zero: Zero::No, summed: false, chars: 0, once: 0 };
+    const WHOLE: Read = Read {
+        kind: Kind::Number,
+        digits: Digits::WHOLE,
+        zero: Zero::No,
+        summed: false,
+        deduped: false,
+        chars: 0,
+        once: 0,
+    };
 
     fn of(kind: Kind) -> Read {
-        Read { kind, digits: Digits::default(), zero: Zero::No, summed: false, chars: 0, once: 0 }
+        Read { kind, digits: Digits::default(), zero: Zero::No, summed: false, deduped: false, chars: 0, once: 0 }
     }
 
     /// A string of `chars` characters at most, and of `once` where MySQL may compute it once.
@@ -1851,7 +1883,7 @@ impl Read {
         };
         // A string column counts as one character at least, so that 0 says there is none.
         let (chars, once) = if ty == Type::Varchar { (self.chars.max(1), self.once) } else { (0, 0) };
-        Sight { digits, seconds, zero: self.zero, summed: self.summed, chars, once }
+        Sight { digits, seconds, zero: self.zero, summed: self.summed, deduped: self.deduped, chars, once }
     }
 
     /// The value one of `self` and `other`, of one kind, may be: a branch of a `CASE`, an
@@ -1862,6 +1894,7 @@ impl Read {
             digits: self.digits.of_both(other.digits),
             zero: self.zero.max(other.zero),
             summed: self.summed || other.summed,
+            deduped: self.deduped || other.deduped,
             chars: self.chars.max(other.chars),
             once: self.once.max(other.once),
         }
@@ -1950,6 +1983,15 @@ const ZERO_SUBQUERY: &str = "a scalar subquery that returns a DATE or a DATETIME
 const ZERO_SUMMED: &str = "whose result is a DATE or a DATETIME that may be the value of MIN or MAX over a column: such a \
                            column may hold the zero date 0000-00-00, and where MySQL compares what a CASE or COALESCE \
                            returns of an aggregate's zero date it reads NULL on some paths and the date on others";
+const NULLED: &str = "a derived table or WITH query on the side of an outer join that may be NULL, with a column that \
+                      is neither a column of the query under it nor NULL (a constant, `n + 1`, a CASE): MySQL merges \
+                      such a query into the one around it, folds what it can of the column to a constant (`1 + 1`, \
+                      `n IS NULL` of a NOT NULL `n`, a literal it joins on), and on a row the join fills with NULL \
+                      reads that constant, not NULL";
+const DEDUPED: &str = "over a column of a UNION that removes duplicates, or of a query over one, other than as a \
+                       condition of its own in a WHERE, an ON or a HAVING (`x IS NULL OR x = 0`): MySQL removes the \
+                       duplicates by a key on the union's columns, and reads `IS NULL OR =` off that key as one row at \
+                       most, though the NULL and the value may be two";
 
 /// Whether MySQL holds two numbers of these digits at one type without cutting either: both are
 /// of one scale, and that scale is known. Of two dates and times: both keep one known number of
@@ -2034,6 +2076,45 @@ fn stored(e: &ir::Expr) -> bool {
         ir::Expr::Column { .. } => true,
         ir::Expr::Cast { operand, .. } => stored(operand),
         ir::Expr::Literal { .. } | ir::Expr::Call { .. } | ir::Expr::Subquery { .. } => false,
+    }
+}
+
+/// Admit `r`, the side of an outer join that may be NULL. MySQL merges a derived table or a `WITH`
+/// query into the query around it where it can, and folds what it can of a column of it to a
+/// constant: `1 + 1`, `-1`, `CONCAT('a', 'b')`, `n IS NULL` of a `NOT NULL` `n`, and a literal
+/// where it joins on the column or looks it up. On a row the join fills with NULL it then reads
+/// the constant, not NULL: in `WHERE`, in `HAVING`, in the `ON` of a later join, in `IN` and
+/// `EXISTS`. `t LEFT JOIN (SELECT k, 1 + 1 AS x FROM u) d ON d.k = t.k WHERE d.x IS NULL` loses
+/// every row of `t` no `u` matches. Which columns it folds is its optimizer's business, so a query
+/// it merges here selects columns and NULL only. It does not merge a query that groups or removes
+/// duplicates, has a `LIMIT`, is a set operation or reads no table. The plan writes a grouping's select list as a
+/// projection over it where the list is more than its keys and aggregates, and the select list of
+/// a query over a grouped derived table alike, so such a projection is held to the rule too.
+fn nulled(r: &Relation) -> Result<()> {
+    let column = |e: &ir::Expr| match e {
+        ir::Expr::Column { .. } => true,
+        ir::Expr::Literal { value, .. } => value == "NULL",
+        ir::Expr::Cast { operand, .. } => matches!(&**operand, ir::Expr::Literal { value, .. } if value == "NULL"),
+        ir::Expr::Call { .. } | ir::Expr::Subquery { .. } => false,
+    };
+    match r {
+        Relation::Project { source, .. } if no_table(source) => Ok(()),
+        Relation::Project { source, target } => match target.iter().all(column) {
+            true => nulled(source),
+            false => refuse(NULLED),
+        },
+        Relation::Filter { source, .. } | Relation::Sort { source, offset: None, limit: None, .. } => nulled(source),
+        Relation::Join { left, right, .. } => nulled(left).and_then(|()| nulled(right)),
+        Relation::Scan(_)
+        | Relation::Values { .. }
+        | Relation::Group { .. }
+        | Relation::Sort { .. }
+        | Relation::Distinct(_)
+        | Relation::Union(_)
+        | Relation::Except(_)
+        | Relation::Intersect(_)
+        | Relation::IntersectAll(_)
+        | Relation::ExceptAll(_) => Ok(()),
     }
 }
 
@@ -2153,15 +2234,18 @@ impl Plan<'_> {
                     seconds: has(Type::Timestamp, self.declared.seconds),
                     zero,
                     summed: false,
+                    deduped: false,
                     chars,
                     // A column of a table is read with its row.
                     once: 0,
                 })
             }
-            Relation::Distinct(source) => self.relation(source, outer),
+            // How the lowering spells a `UNION` that removes duplicates (`SELECT DISTINCT` is a
+            // grouping). MySQL removes them by a key on the union's columns.
+            Relation::Distinct(source) => Ok(Sight { deduped: true, ..self.relation(source, outer)? }),
             Relation::Filter { source, condition } => {
                 let own = self.relation(source, outer)?;
-                self.condition(condition, own.with(outer))?;
+                self.clause(condition, own.with(outer))?;
                 Ok(own)
             }
             Relation::Project { source, target } => {
@@ -2173,11 +2257,14 @@ impl Plan<'_> {
                 Ok(own)
             }
             Relation::Join { left, right, kind, condition } => {
-                if *kind == JoinKind::Full {
-                    return refuse("a full join");
+                match kind {
+                    JoinKind::Full => return refuse("a full join"),
+                    JoinKind::Left => nulled(right)?,
+                    JoinKind::Right => nulled(left)?,
+                    JoinKind::Inner => {}
                 }
                 let own = self.relation(left, outer)?.with(self.relation(right, outer)?);
-                self.condition(condition, own.with(outer))?;
+                self.clause(condition, own.with(outer))?;
                 Ok(own)
             }
             Relation::Group { source, keys, function } => {
@@ -2301,7 +2388,7 @@ impl Plan<'_> {
         let unspelled = |ty: Type, sight: Sight| -> Result<Read> {
             // Of a column with none of its kind in sight, which is not expected, any digits.
             let known = |digits: Digits, any: Digits| if digits == Digits::NONE { any } else { digits };
-            Ok(match kind_of(ty)? {
+            let read = match kind_of(ty)? {
                 Kind::Number if ty == Type::Integer => Read::WHOLE,
                 Kind::Number => {
                     let any = Digits { int: DECIMAL_DIGITS as u32, frac: DECIMAL_SCALE as u32, least: 0 };
@@ -2315,7 +2402,8 @@ impl Plan<'_> {
                 }
                 // Of a string with none in sight, which is not expected, any length.
                 Kind::Text => Read::text(if sight.chars == 0 { u32::MAX } else { sight.chars }, sight.once),
-            })
+            };
+            Ok(Read { deduped: sight.deduped, ..read })
         };
         match e {
             ir::Expr::Column { ty, .. } => unspelled(*ty, sight),
@@ -2436,13 +2524,53 @@ impl Plan<'_> {
                     [Kind::Date | Kind::DateTime] if own.zero != Zero::No => refuse(ZERO_SUBQUERY),
                     [_] => {
                         let read = unspelled(e.ty(), own)?;
-                        typed(Read { once: read.chars, ..read })
+                        // What a subquery returns is in no key.
+                        typed(Read { once: read.chars, deduped: false, ..read })
                     }
                     _ => refuse("internal: a scalar subquery of several columns"),
                 }
             }
             ir::Expr::Subquery { .. } => refuse(AS_VALUE),
         }
+    }
+
+    /// Admit `e`, the condition of a filter or a join over the columns in `sight`: `WHERE`, `ON`,
+    /// `HAVING`. Of its conjuncts, a null test may stand alone over a column of a `UNION` that
+    /// removes duplicates, and nowhere else: MySQL removes the duplicates by a key on the union's
+    /// columns, and where it reads `x IS NULL OR x = 0` off that key (a `WITH` query named twice,
+    /// a `LIMIT`, the `ON` of an outer join, a join on `x = y OR x IS NULL`) it reads one row at
+    /// most, though the NULL and the 0 are two. It finds that form in `0 = x OR x IS NULL` and in
+    /// `NOT (x IS NOT NULL AND x <> 0)` as well, so a null test of such a column in any other
+    /// place is refused.
+    fn clause(&self, e: &ir::Expr, sight: Sight) -> Result<()> {
+        match e {
+            ir::Expr::Call { operator, operand, ty: Type::Boolean } => match (operator.as_str(), operand.as_slice()) {
+                ("AND", [_, ..]) => operand.iter().try_for_each(|x| self.clause(x, sight)),
+                ("IS NULL" | "IS NOT NULL", [x]) => self.null_test(operator, x, sight, true),
+                _ => self.condition(e, sight),
+            },
+            _ => self.condition(e, sight),
+        }
+    }
+
+    /// Admit `operator`, `IS NULL` or `IS NOT NULL`, over `x`; `alone` where it is a conjunct of
+    /// a filter or a join ([`Plan::clause`]).
+    fn null_test(&self, operator: &str, x: &ir::Expr, sight: Sight, alone: bool) -> Result<()> {
+        let read = self.value(x, sight)?;
+        // In a DATE or DATETIME column declared NOT NULL, `IS NULL` finds the zero date, which
+        // `INSERT IGNORE` stores there under the default `sql_mode`. The plan's column is NOT
+        // NULL and has no such row. Where MySQL applies this is its optimizer's business
+        // (`NOT (d IS NOT NULL)` is one place), so both tests are refused wherever they stand.
+        if read.zero == Zero::NotNull {
+            return refuse(format!(
+                "{operator} over a date where a DATE or DATETIME column is declared NOT NULL: in such a column \
+                 MySQL finds the zero date 0000-00-00 with IS NULL"
+            ));
+        }
+        if read.deduped && !alone && stored(x) {
+            return refuse(format!("{operator} {DEDUPED}"));
+        }
+        Ok(())
     }
 
     /// Admit `e`, an expression read as a condition over the columns in `sight`.
@@ -2460,20 +2588,8 @@ impl Plan<'_> {
             ir::Expr::Call { operator, operand, .. } => match (operator.as_str(), operand.as_slice()) {
                 ("AND" | "OR", [_, ..]) => operand.iter().try_for_each(|x| self.condition(x, sight)),
                 ("NOT" | "IS TRUE" | "IS NOT TRUE", [x]) => self.condition(x, sight),
-                // In a DATE or DATETIME column declared NOT NULL, `IS NULL` finds the zero date,
-                // which `INSERT IGNORE` stores there under the default `sql_mode`. The plan's
-                // column is NOT NULL and has no such row. Where MySQL applies this is its
-                // optimizer's business (`NOT (d IS NOT NULL)` is one place), so both tests are
-                // refused wherever they stand.
-                ("IS NULL" | "IS NOT NULL", [x]) => {
-                    if self.value(x, sight)?.zero == Zero::NotNull {
-                        return refuse(format!(
-                            "{operator} over a date where a DATE or DATETIME column is declared NOT NULL: in such \
-                             a column MySQL finds the zero date 0000-00-00 with IS NULL"
-                        ));
-                    }
-                    Ok(())
-                }
+                // Not a conjunct of its own ([`Plan::clause`]).
+                ("IS NULL" | "IS NOT NULL", [x]) => self.null_test(operator, x, sight, false),
                 ("=" | "<>" | "<" | "<=" | ">" | ">=", [a, b]) => {
                     let (x, y) = (self.value(a, sight)?, self.value(b, sight)?);
                     if x.kind != y.kind {

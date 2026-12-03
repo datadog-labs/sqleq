@@ -970,6 +970,106 @@ fn a_case_returns_no_date_an_aggregate_takes_off_a_column() {
     }
 }
 
+/// MySQL merges a derived table or a `WITH` query into the query around it and folds what it can of
+/// a column to a constant; on a row an outer join fills with NULL it reads the constant, not NULL.
+/// So a query it merges on the side that may be NULL selects columns only.
+#[test]
+fn a_merged_query_under_an_outer_join_selects_columns() {
+    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, k INT);
+               CREATE TABLE u (id INT PRIMARY KEY, k INT, n INT NOT NULL);
+               CREATE TABLE w (id INT PRIMARY KEY, k INT);";
+    let whole = "SELECT id FROM t";
+    for a in [
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, 1 + 1 AS x FROM u) d ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, -1 AS x FROM u) d ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, COALESCE(1, 2) AS x FROM u) d ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, CASE WHEN u.n IS NULL THEN 1 ELSE 0 END AS x FROM u) d ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, DATE '2020-01-01' AS x FROM u) d ON d.k = t.k",
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, (SELECT COUNT(*) FROM w) AS x FROM u) d ON d.k = t.k",
+        // A literal, which MySQL reads as its value where a later join compares the column.
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, 1 AS x FROM u) d ON d.k = t.k JOIN w ON w.k = d.x",
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, 'a' AS x FROM u) d ON d.k = t.k",
+        // A value over a column, which MySQL may fold too.
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, u.n + 1 AS x FROM u) d ON d.k = t.k",
+        // A WITH query, RIGHT JOIN, a query nested in another, and in a join under the outer one.
+        "WITH d AS (SELECT u.k, 1 + 1 AS x FROM u) SELECT t.id FROM t LEFT JOIN d ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM (SELECT u.k, 1 + 1 AS x FROM u) d RIGHT JOIN t ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM t LEFT JOIN (SELECT e.k, e.x FROM (SELECT u.k, 1 + 1 AS x FROM u) e) d ON d.k = t.k",
+        "SELECT t.id FROM t LEFT JOIN (SELECT w.k, d.x FROM w JOIN (SELECT u.k, 1 + 1 AS x FROM u) d ON d.k = w.k) e ON e.k = t.k",
+        // A query over a grouped one is merged; the plan cannot tell a grouping's own select list
+        // from it.
+        "SELECT t.id FROM t LEFT JOIN (SELECT g.k, 1 + 1 AS x FROM (SELECT u.k FROM u GROUP BY u.k) g) d ON d.k = t.k",
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, COUNT(*) + 1 AS c FROM u GROUP BY u.k) d ON d.k = t.k",
+        // The outer join inside a derived table, and inside a subquery.
+        "SELECT e.id FROM (SELECT t.id, d.x FROM t LEFT JOIN (SELECT u.k, 1 + 1 AS x FROM u) d ON d.k = t.k) e WHERE e.x IS NULL",
+        "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM w LEFT JOIN (SELECT u.k, 1 + 1 AS x FROM u) d ON d.k = w.k WHERE d.x IS NULL)",
+    ] {
+        let (kind, why) = refusal_of(mysql_over(ddl, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains("on the side of an outer join that may be NULL"), "{a}\n  refused for: {why}");
+    }
+    for a in [
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, u.n AS x FROM u) d ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM t LEFT JOIN u ON u.k = t.k WHERE u.n IS NULL",
+        // What MySQL does not merge: a grouping, a LIMIT, a set operation, a query of no table.
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, COUNT(*) AS c FROM u GROUP BY u.k) d ON d.k = t.k WHERE d.c IS NULL",
+        "SELECT t.id FROM t LEFT JOIN (SELECT DISTINCT u.k, 1 + 1 AS x FROM u) d ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, 1 + 1 AS x FROM u LIMIT 5) d ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM t LEFT JOIN (SELECT u.k, 1 + 1 AS x FROM u UNION ALL SELECT w.k, 2 FROM w) d ON d.k = t.k WHERE d.x IS NULL",
+        "SELECT t.id FROM t LEFT JOIN (SELECT 1 AS k, 2 AS x) d ON d.k = t.k WHERE d.x IS NULL",
+        // The side no outer join fills with NULL.
+        "SELECT t.id FROM t JOIN (SELECT u.k, 1 + 1 AS x FROM u) d ON d.k = t.k WHERE d.x = 2",
+        "SELECT d.k FROM (SELECT u.k, 1 + 1 AS x FROM u) d LEFT JOIN t ON t.k = d.k WHERE d.x = 2",
+    ] {
+        mysql_over(ddl, a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+}
+
+/// MySQL removes the duplicates of a `UNION` by a unique key on its columns, and where it reads
+/// `x IS NULL OR x = 0` off that key it finds one row at most, though the NULL and the 0 are two. So
+/// over such a column a null test stands only as a condition of its own.
+#[test]
+fn a_null_test_of_a_union_column_stands_alone() {
+    let ddl = "CREATE TABLE u (id INT PRIMARY KEY, k INT, j INT, n INT NOT NULL);
+               CREATE TABLE v (id INT PRIMARY KEY, j INT);";
+    let whole = "SELECT id FROM v";
+    let union = "(SELECT j AS x FROM u UNION SELECT n FROM u)";
+    for a in [
+        format!("WITH c AS {union} SELECT c1.x FROM c c1 WHERE (c1.x IS NULL OR c1.x = 0) AND EXISTS (SELECT 1 FROM c c2)"),
+        format!("SELECT d.x FROM {union} d WHERE d.x IS NULL OR d.x = 0"),
+        format!("SELECT d.x FROM {union} d WHERE 0 = d.x OR d.x IS NULL"),
+        format!("SELECT d.x FROM {union} d WHERE NOT (d.x IS NOT NULL AND d.x <> 0)"),
+        format!("SELECT d.x FROM {union} d WHERE CASE WHEN d.x IS NULL THEN 1 ELSE 0 END = 1"),
+        format!("SELECT d.x FROM {union} d GROUP BY d.x HAVING d.x IS NULL OR d.x = 0"),
+        format!("SELECT v.id FROM v JOIN {union} d ON d.x = v.j OR d.x IS NULL"),
+        format!("SELECT v.id FROM v LEFT JOIN {union} d ON d.x IS NULL OR d.x = 0"),
+        // A column beside one of the union, which MySQL may put in its place.
+        format!("SELECT v.id FROM v, {union} d WHERE v.j IS NULL OR v.j = d.x"),
+        // Through a query over the union, and from a subquery on either side.
+        format!("SELECT e.x FROM (SELECT d.x FROM {union} d) e WHERE e.x IS NULL OR e.x = 0"),
+        format!("SELECT v.id FROM v WHERE (SELECT COUNT(*) FROM {union} d WHERE d.x = v.j OR d.x IS NULL) > 1"),
+        format!("SELECT d.x FROM {union} d WHERE EXISTS (SELECT 1 FROM v WHERE v.j = d.x OR d.x IS NULL)"),
+    ] {
+        let (kind, why) = refusal_of(mysql_over(ddl, &a, whole), &a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains("over a column of a UNION that removes duplicates"), "{a}\n  refused for: {why}");
+    }
+    for a in [
+        format!("SELECT d.x FROM {union} d WHERE d.x IS NULL"),
+        format!("SELECT d.x FROM {union} d WHERE d.x IS NOT NULL AND d.x = 0"),
+        format!("SELECT v.id FROM v LEFT JOIN {union} d ON d.x = v.j WHERE d.x IS NULL"),
+        // A union that keeps duplicates, and the other set operations and DISTINCT.
+        "SELECT d.x FROM (SELECT j AS x FROM u UNION ALL SELECT n FROM u) d WHERE d.x IS NULL OR d.x = 0".to_string(),
+        "SELECT d.x FROM (SELECT j AS x FROM u INTERSECT SELECT j FROM v) d WHERE d.x IS NULL OR d.x = 0".to_string(),
+        "SELECT d.x FROM (SELECT DISTINCT j AS x FROM u) d WHERE d.x IS NULL OR d.x = 0".to_string(),
+        // The union's own queries, and a union under IN.
+        "SELECT u.j FROM u WHERE u.j IS NULL OR u.j = 0 UNION SELECT u.n FROM u".to_string(),
+        format!("SELECT v.id FROM v WHERE v.j IN {union} OR v.j IS NULL"),
+    ] {
+        mysql_over(ddl, &a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+}
+
 /// Where MySQL joins on a comparison of two numbers, or looks one up among the rows of a subquery, it
 /// compares them at one type, of the larger scale of the two, and cuts a value that type does not
 /// hold: an `INT` 123456789 joins with a `DECIMAL(10,2)` 99999999.99. Two numbers of one scale are held

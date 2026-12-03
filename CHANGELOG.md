@@ -32,7 +32,12 @@ the command line, the IR or the library's API.
   `DISTINCT`), a column declared `NOT NULL NULL`, a whole number from 2^63 up
   to 2^64 (unsigned), a null test on a date where a `DATE` column is `NOT NULL`, a scalar
   subquery that returns a date off a column, and a `CASE` or `COALESCE` that returns a date `MIN`
-  or `MAX` may take off a column (MySQL reads the zero date as NULL in all three). And it
+  or `MAX` may take off a column (MySQL reads the zero date as NULL in all three). It refuses
+  two forms MySQL's optimizer returns other rows for: a derived table or `WITH` query it merges,
+  on the side of an outer join that may be NULL, that selects more than columns (MySQL reads
+  `1 + 1 AS x` there as 2 on a row the join fills with NULL), and a null test that is not a
+  condition of its own where a column of a `UNION` is in reach (MySQL reads `x IS NULL OR x = 0`
+  off the union's key as one row). And it
   refuses a name MySQL looks up elsewhere than the lowering does: a column two tables of the query
   have, named without its table, and a column of the query's own tables in `HAVING` that is not
   among the select items and the `GROUP BY` keys. A line that names a

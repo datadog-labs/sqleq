@@ -1192,6 +1192,31 @@ where the two dialects give the text one meaning. That is decided by two lists o
    follows whether a date may be such an aggregate's value, through derived tables and set
    operations, and refuses a `CASE` or `COALESCE` that returns one. A `CASE` over a column is read.
 
+   Two of MySQL's optimizations return other rows than the query says, and what they apply to is
+   refused. MySQL merges a derived table or a `WITH` query into the query around it where the
+   query neither groups nor removes duplicates, has no `LIMIT`, is no set operation and reads a
+   table, and folds what it
+   can of a column of it to a constant: `1 + 1`, `-1`, `COALESCE(1, 2)`, `n IS NULL` of a
+   `NOT NULL` `n`. On a row an outer join fills with NULL it then reads that constant, not NULL,
+   in `WHERE`, in `HAVING`, in the `ON` of a later join, in `IN` and in `EXISTS`:
+   `t LEFT JOIN (SELECT k, 1 + 1 AS x FROM u) d ON d.k = t.k WHERE d.x IS NULL` loses every row of
+   `t` no row of `u` matches, and keeps them under `derived_merge=off`. A bare literal is read as
+   its value too, where a later join compares the column or a subquery reads it. So on the side
+   of an outer join that may be NULL, a query MySQL merges selects columns and NULL only. The
+   plan writes the select list of a grouped query as a projection over the grouping, as it writes
+   that of a query over a grouped derived table, so a grouped query there selects its keys and
+   aggregates and nothing computed from them.
+
+   And MySQL removes the duplicates of a `UNION` by a unique key on its columns. Where it reads
+   the union off that key with `x IS NULL OR x = 0` (a `WITH` query named twice, which it
+   materializes once; a `LIMIT` over the union; the `ON` of an outer join; a join on
+   `x = y OR x IS NULL`; a union of no table) it takes the key to give one row at most, and returns
+   one of the NULL and the 0. It finds that form in `0 = x OR x IS NULL` and in
+   `NOT (x IS NOT NULL AND x <> 0)` as well. So where a column of such a union, or of a query over
+   one, is in reach, a null test is read only as a condition of its own in a `WHERE`, an `ON` or a
+   `HAVING`; the walk does not follow positions here either, and takes every column in reach to
+   be the union's. `UNION ALL`, `INTERSECT`, `EXCEPT` and `DISTINCT` were not seen to do this.
+
 The second list is what catches MySQL's implicit conversions. PostgreSQL reads the literal `'1'`
 at the type of whatever it meets, and the lowering follows it; to MySQL a string literal is a
 string, and a string compared with a number is a number. So in this dialect the lowering reads a
@@ -1234,6 +1259,8 @@ its own, and the walk refuses it.
 | a comparison over a subquery that reads no table and is more than `(SELECT x)` (`(SELECT 2 LIMIT 1)`, `(SELECT a UNION SELECT a)`) | replaced by a constant or a column before the query is run, and then compared as one | a subquery |
 | a scalar subquery that returns a `DATE` or a `DATETIME` off a column | NULL where the value is the zero date and the subquery stands in an expression; the date where it is a select item, or the same rows are joined | the date |
 | a `CASE` or `COALESCE` that returns a `DATE` or a `DATETIME` that may be the value of `MIN` or `MAX` over a column, in its query or in one under it | NULL in a comparison where the value is the zero date, on some paths and not others, and through a derived table whose comparison MySQL moves in; the date as a select item and under `IS NULL` | the date |
+| a derived table or `WITH` query that MySQL merges, on the side of an outer join that may be NULL, with a column that is neither a column of the query under it nor `NULL` (`1 + 1 AS x`, `1 AS x`, `n + 1 AS x`, a grouped query's `COUNT(*) + 1`) | on a row the join fills with NULL, the constant MySQL folds the column to: `WHERE d.x IS NULL` holds of none of them | NULL |
+| a null test, other than as a condition of its own, where a column of a `UNION` that removes duplicates, or of a query over one, is in reach (`x IS NULL OR x = 0`) | where MySQL reads the union off its key, one row at most: one of the NULL and the 0 | every row the test holds of |
 | a whole number from 2^63 up to 2^64 | an unsigned integer, which `IN` over a list that is not all constants, and the `CASE` that names its operand once, compare with a signed value by its bits: `-1` is `IN (18446744073709551615, x)` | a numeric no integer column equals |
 | `IS NULL` or `IS NOT NULL` on a date, where a `DATE` or `DATETIME` column declared `NOT NULL` is in reach | `IS NULL` finds the zero date `0000-00-00` there, which `INSERT IGNORE` stores under the default `sql_mode` | false on every row of a `NOT NULL` column |
 | `AVG`, and every function but `COUNT`, `SUM`, `MIN`, `MAX` and `COALESCE` | MySQL's own function of that name | PostgreSQL's, or none |
