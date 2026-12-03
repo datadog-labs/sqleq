@@ -1179,11 +1179,18 @@ where the two dialects give the text one meaning. That is decided by two lists o
 
    The zero date `0000-00-00` is a value of this dialect's databases: `INSERT IGNORE` stores it
    in any `DATE` or `DATETIME` column under the default `sql_mode`, and the plan's dates have
-   room for it as the least of them. MySQL reads it as a date except in two places, and both are
-   refused. `IS NULL` finds it in a column declared `NOT NULL`. And where a scalar subquery
+   room for it as the least of them. MySQL reads it as a date except in three places, and all
+   three are refused. `IS NULL` finds it in a column declared `NOT NULL`. Where a scalar subquery
    returns it into an expression the expression reads NULL: `d = (SELECT MIN(d) FROM t)` finds no
    row where the least `d` is the zero date, though the same subquery joined, or under `IN`,
-   finds it.
+   finds it. And where `MIN` or `MAX` takes it, a comparison of what a `CASE` or `COALESCE`
+   returns of that value reads NULL on some of MySQL's paths: `HAVING CASE WHEN TRUE THEN MIN(d)
+   END < DATE '2000-01-01'` holds of no group whose least `d` is the zero date, though the
+   aggregate compared as it is, and the `CASE` as a select item, read the date. MySQL moves a
+   comparison on a derived table into the query under it, so the same holds through derived
+   tables and `WITH` queries, and grouped, the answer differs with the table's keys. The check
+   follows whether a date may be such an aggregate's value, through derived tables and set
+   operations, and refuses a `CASE` or `COALESCE` that returns one. A `CASE` over a column is read.
 
 The second list is what catches MySQL's implicit conversions. PostgreSQL reads the literal `'1'`
 at the type of whatever it meets, and the lowering follows it; to MySQL a string literal is a
@@ -1226,6 +1233,7 @@ its own, and the walk refuses it.
 | `LIMIT` or `OFFSET` of 2^64 or more | a syntax error | a count |
 | a comparison over a subquery that reads no table and is more than `(SELECT x)` (`(SELECT 2 LIMIT 1)`, `(SELECT a UNION SELECT a)`) | replaced by a constant or a column before the query is run, and then compared as one | a subquery |
 | a scalar subquery that returns a `DATE` or a `DATETIME` off a column | NULL where the value is the zero date and the subquery stands in an expression; the date where it is a select item, or the same rows are joined | the date |
+| a `CASE` or `COALESCE` that returns a `DATE` or a `DATETIME` that may be the value of `MIN` or `MAX` over a column, in its query or in one under it | NULL in a comparison where the value is the zero date, on some paths and not others, and through a derived table whose comparison MySQL moves in; the date as a select item and under `IS NULL` | the date |
 | a whole number from 2^63 up to 2^64 | an unsigned integer, which `IN` over a list that is not all constants, and the `CASE` that names its operand once, compare with a signed value by its bits: `-1` is `IN (18446744073709551615, x)` | a numeric no integer column equals |
 | `IS NULL` or `IS NOT NULL` on a date, where a `DATE` or `DATETIME` column declared `NOT NULL` is in reach | `IS NULL` finds the zero date `0000-00-00` there, which `INSERT IGNORE` stores under the default `sql_mode` | false on every row of a `NOT NULL` column |
 | `AVG`, and every function but `COUNT`, `SUM`, `MIN`, `MAX` and `COALESCE` | MySQL's own function of that name | PostgreSQL's, or none |

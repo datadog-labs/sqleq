@@ -921,6 +921,55 @@ fn a_scalar_subquery_returns_no_date_off_a_column() {
     }
 }
 
+/// Where `MIN` or `MAX` takes the zero date, a comparison of what a `CASE` or `COALESCE` returns of
+/// it reads NULL on some of MySQL's paths: `HAVING CASE WHEN TRUE THEN MIN(d) END < DATE
+/// '2000-01-01'` holds of no group whose least `d` is the zero date, through a derived table too,
+/// and grouped, the answer differs with the table's keys. The aggregate compared as it is, and a
+/// `CASE` over a column, read the date.
+#[test]
+fn a_case_returns_no_date_an_aggregate_takes_off_a_column() {
+    let ddl = "CREATE TABLE s (id INT PRIMARY KEY, g INT, d DATE NOT NULL, n DATE, t DATETIME NOT NULL);
+               CREATE TABLE k (id INT PRIMARY KEY, a INT);
+               CREATE TABLE f (id INT PRIMARY KEY, g INT, v VARCHAR(9));";
+    let whole = "SELECT id FROM s";
+    for a in [
+        "SELECT COUNT(*) AS c FROM s HAVING CASE WHEN TRUE THEN MIN(d) END < DATE '2000-01-01'",
+        "SELECT g FROM s GROUP BY g HAVING CASE WHEN g > 0 THEN MAX(n) END = DATE '2020-01-01'",
+        "SELECT COUNT(*) AS c FROM s HAVING CASE WHEN TRUE THEN CASE WHEN TRUE THEN MIN(d) END END < DATE '2000-01-01'",
+        "SELECT COUNT(*) AS c FROM s HAVING COALESCE(MIN(d), DATE '2030-01-01') < DATE '2000-01-01'",
+        // A select item too, which a query further out may compare: MySQL moves the comparison in.
+        "SELECT g, CASE WHEN g > 0 THEN MIN(t) ELSE NULL END AS m FROM s GROUP BY g",
+        "SELECT q.g FROM (SELECT g, CASE WHEN TRUE THEN MIN(d) END AS c FROM s GROUP BY g) q WHERE q.c < DATE '2000-01-01'",
+        "SELECT id FROM s WHERE d IN (SELECT CASE WHEN TRUE THEN MIN(d) END FROM s)",
+        "SELECT k.id FROM k WHERE EXISTS (SELECT 1 FROM s HAVING CASE WHEN TRUE THEN MAX(t) END > TIMESTAMP '2000-01-01 00:00:00')",
+        // An aggregate of a derived table, of a WITH query, of one side of a set operation.
+        "SELECT k.id FROM k, (SELECT MIN(d) AS m FROM s) q WHERE CASE WHEN k.a = 1 THEN q.m END < DATE '2000-01-01'",
+        "SELECT q.g FROM (SELECT g, MIN(d) AS m FROM s GROUP BY g) q WHERE COALESCE(q.m, DATE '2030-01-01') < DATE '2000-01-01'",
+        "WITH q AS (SELECT MIN(n) AS m FROM s) SELECT k.id FROM k, q WHERE CASE WHEN TRUE THEN q.m END < DATE '2000-01-01'",
+        "SELECT q.m FROM (SELECT MIN(d) AS m FROM s UNION ALL SELECT d FROM s) q WHERE CASE WHEN TRUE THEN q.m END < DATE '2000-01-01'",
+    ] {
+        let (kind, why) = refusal_of(mysql_over(ddl, a, whole), a);
+        assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains("that may be the value of MIN or MAX over a column"), "{a}\n  refused for: {why}");
+    }
+    for a in [
+        // A CASE over a column, and an aggregate of one.
+        "SELECT id FROM s WHERE CASE WHEN g > 0 THEN d END < DATE '2000-01-01'",
+        "SELECT COUNT(*) AS c FROM s HAVING MIN(CASE WHEN g > 0 THEN d END) < DATE '2000-01-01'",
+        "SELECT q.id FROM (SELECT id, CASE WHEN g > 0 THEN d END AS c FROM s) q WHERE q.c < DATE '2000-01-01'",
+        // The aggregate compared as it is, in a WHEN too, and with a CASE over a date the query spells.
+        "SELECT k.id FROM k, (SELECT MIN(d) AS m FROM s) q WHERE q.m < DATE '2000-01-01'",
+        "SELECT g FROM s GROUP BY g HAVING CASE WHEN MIN(d) < DATE '2000-01-01' THEN 1 ELSE 0 END = 1",
+        "SELECT g FROM s GROUP BY g HAVING MIN(d) < CASE WHEN g > 0 THEN DATE '2000-01-01' END",
+        "SELECT k.id FROM k, (SELECT MIN(d) AS m FROM s) q WHERE CASE WHEN k.a = 1 THEN DATE '2000-01-01' END > q.m",
+        // A CASE over an aggregate that is no date.
+        "SELECT g FROM s GROUP BY g HAVING CASE WHEN COUNT(*) > 1 THEN MIN(id) END > 1",
+        "SELECT g FROM f GROUP BY g HAVING CASE WHEN TRUE THEN MIN(v) END = 'a'",
+    ] {
+        mysql_over(ddl, a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+}
+
 /// Where MySQL joins on a comparison of two numbers, or looks one up among the rows of a subquery, it
 /// compares them at one type, of the larger scale of the two, and cuts a value that type does not
 /// hold: an `INT` 123456789 joins with a `DECIMAL(10,2)` 99999999.99. Two numbers of one scale are held

@@ -30,8 +30,9 @@ the command line, the IR or the library's API.
   compared with the string cut to the key's length), a table with a key over an expression, an
   `OFFSET` in the subquery of `EXISTS` (MySQL 8.4 skips rows of the subquery without its
   `DISTINCT`), a column declared `NOT NULL NULL`, a whole number from 2^63 up
-  to 2^64 (unsigned), a null test on a date where a `DATE` column is `NOT NULL`, and a scalar
-  subquery that returns a date off a column (MySQL reads the zero date as NULL in both). And it
+  to 2^64 (unsigned), a null test on a date where a `DATE` column is `NOT NULL`, a scalar
+  subquery that returns a date off a column, and a `CASE` or `COALESCE` that returns a date `MIN`
+  or `MAX` may take off a column (MySQL reads the zero date as NULL in all three). And it
   refuses a name MySQL looks up elsewhere than the lowering does: a column two tables of the query
   have, named without its table, and a column of the query's own tables in `HAVING` that is not
   among the select items and the `GROUP BY` keys. A line that names a

@@ -82,9 +82,10 @@
 //! signed one by its bits in places. A `DECIMAL` holds 65 digits, and a sum, a difference, a `SUM`
 //! or a column of two `DECIMAL`s that needs more loses the rest (`check_plan` follows the digits a
 //! number may have). And the zero date `0000-00-00`, which `INSERT IGNORE` can put in any `DATE`
-//! or `DATETIME` column, is NULL to MySQL in two places and a date in the rest: `IS NULL` finds
-//! it in a column declared `NOT NULL`, and an expression that a scalar subquery returns it into
-//! reads NULL.
+//! or `DATETIME` column, is NULL to MySQL in three places and a date in the rest: `IS NULL` finds
+//! it in a column declared `NOT NULL`, an expression that a scalar subquery returns it into reads
+//! NULL, and so does a comparison of what a `CASE` or `COALESCE` returns of it where it is the
+//! value of `MIN` or `MAX`.
 
 use core::ops::ControlFlow;
 use std::cell::Cell;
@@ -1743,10 +1744,17 @@ thread_local! {
 /// Whether a date may be the zero date, `0000-00-00`, and of what column: one a `DATE` or a
 /// `DATETIME` column holds where `INSERT IGNORE` put it there, under the default `sql_mode` too.
 ///
-/// MySQL reads it as a date in most places and as NULL in two. `IS NULL` finds it in a column
-/// declared `NOT NULL`. And where a scalar subquery returns it into an expression (a comparison,
+/// MySQL reads it as a date in most places and as NULL in three. `IS NULL` finds it in a column
+/// declared `NOT NULL`. Where a scalar subquery returns it into an expression (a comparison,
 /// `COALESCE`, `MIN`, an `ORDER BY` key), the expression reads NULL, though the same subquery as a
-/// select item gives the date, and so does a join on the same rows.
+/// select item gives the date, and so does a join on the same rows. And where `MIN` or `MAX`
+/// takes it, a comparison of what a `CASE` or `COALESCE` returns of that value reads NULL on some
+/// of MySQL's paths and the date on others: `HAVING CASE WHEN TRUE THEN MIN(d) END < DATE
+/// '2000-01-01'` holds of no group whose least `d` is the zero date, and the same `CASE` as a
+/// select item, or under `IS NULL`, is the date. It does so through a derived table, whose
+/// condition MySQL moves into the query under it, and the result of a grouped query differs with
+/// the keys of its table. The aggregate compared without a `CASE`, and a `CASE` over a column,
+/// read the date ([`Read::summed`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Zero {
     No,
@@ -1763,13 +1771,17 @@ enum Zero {
 /// The plan names a column by its position, in its source or in a query further out, and this
 /// check does not follow positions. It takes every decimal in sight to be the widest one, of a
 /// scale that is known only where all of them have one, every date in sight to be of a
-/// `NOT NULL` column if one is, and every string in sight to be as long as the longest, and one
-/// MySQL computes once if any is. That refuses more than it must, and never less.
+/// `NOT NULL` column if one is, and the value of `MIN` or `MAX` if one is, and every string in
+/// sight to be as long as the longest, and one MySQL computes once if any is. That refuses more
+/// than it must, and never less.
 #[derive(Clone, Copy, Debug)]
 struct Sight {
     digits: Digits,
     seconds: Digits,
     zero: Zero,
+    /// Whether a date among them may be the zero date as the value of `MIN` or `MAX`
+    /// ([`Read::summed`]).
+    summed: bool,
     /// 0 where none of them is a string.
     chars: u32,
     /// 0 where none of them is a string MySQL may compute once.
@@ -1778,13 +1790,15 @@ struct Sight {
 
 impl Sight {
     /// No column at all.
-    const NONE: Sight = Sight { digits: Digits::NONE, seconds: Digits::NONE, zero: Zero::No, chars: 0, once: 0 };
+    const NONE: Sight =
+        Sight { digits: Digits::NONE, seconds: Digits::NONE, zero: Zero::No, summed: false, chars: 0, once: 0 };
 
     fn with(self, other: Sight) -> Sight {
         Sight {
             digits: self.digits.either(other.digits),
             seconds: self.seconds.either(other.seconds),
             zero: self.zero.max(other.zero),
+            summed: self.summed || other.summed,
             chars: self.chars.max(other.chars),
             once: self.once.max(other.once),
         }
@@ -1799,6 +1813,10 @@ struct Read {
     kind: Kind,
     digits: Digits,
     zero: Zero,
+    /// Of a date that may be the zero date, whether it may be the value of `MIN` or `MAX`, of the
+    /// query it stands in or of one under it ([`Zero`]): a `CASE` or `COALESCE` that returns such
+    /// a date is refused.
+    summed: bool,
     chars: u32,
     /// Of a string, the characters it may have where MySQL may compute it once, before it reads
     /// a row of the query the value stands in, and 0 where it never does: the length of a string
@@ -1811,10 +1829,11 @@ struct Read {
 }
 
 impl Read {
-    const WHOLE: Read = Read { kind: Kind::Number, digits: Digits::WHOLE, zero: Zero::No, chars: 0, once: 0 };
+    const WHOLE: Read =
+        Read { kind: Kind::Number, digits: Digits::WHOLE, zero: Zero::No, summed: false, chars: 0, once: 0 };
 
     fn of(kind: Kind) -> Read {
-        Read { kind, digits: Digits::default(), zero: Zero::No, chars: 0, once: 0 }
+        Read { kind, digits: Digits::default(), zero: Zero::No, summed: false, chars: 0, once: 0 }
     }
 
     /// A string of `chars` characters at most, and of `once` where MySQL may compute it once.
@@ -1832,7 +1851,7 @@ impl Read {
         };
         // A string column counts as one character at least, so that 0 says there is none.
         let (chars, once) = if ty == Type::Varchar { (self.chars.max(1), self.once) } else { (0, 0) };
-        Sight { digits, seconds, zero: self.zero, chars, once }
+        Sight { digits, seconds, zero: self.zero, summed: self.summed, chars, once }
     }
 
     /// The value one of `self` and `other`, of one kind, may be: a branch of a `CASE`, an
@@ -1842,6 +1861,7 @@ impl Read {
             kind: self.kind,
             digits: self.digits.of_both(other.digits),
             zero: self.zero.max(other.zero),
+            summed: self.summed || other.summed,
             chars: self.chars.max(other.chars),
             once: self.once.max(other.once),
         }
@@ -1927,6 +1947,9 @@ const NO_TABLE: &str = "a subquery that reads no table: MySQL puts what it selec
 const ZERO_SUBQUERY: &str = "a scalar subquery that returns a DATE or a DATETIME off a column: such a column may hold \
                              the zero date 0000-00-00, which MySQL reads as NULL where the subquery stands in an \
                              expression, and as the date in a select item or a join";
+const ZERO_SUMMED: &str = "whose result is a DATE or a DATETIME that may be the value of MIN or MAX over a column: such a \
+                           column may hold the zero date 0000-00-00, and where MySQL compares what a CASE or COALESCE \
+                           returns of an aggregate's zero date it reads NULL on some paths and the date on others";
 
 /// Whether MySQL holds two numbers of these digits at one type without cutting either: both are
 /// of one scale, and that scale is known. Of two dates and times: both keep one known number of
@@ -2129,6 +2152,7 @@ impl Plan<'_> {
                     digits: has(Type::Real, self.declared.decimal),
                     seconds: has(Type::Timestamp, self.declared.seconds),
                     zero,
+                    summed: false,
                     chars,
                     // A column of a table is read with its row.
                     once: 0,
@@ -2249,7 +2273,10 @@ impl Plan<'_> {
                 }
                 of(Read { digits, ..read })
             }
-            ("MIN" | "MAX", [x]) => of(self.value(x, sight)?),
+            ("MIN" | "MAX", [x]) => {
+                let read = self.value(x, sight)?;
+                of(Read { summed: read.zero != Zero::No, ..read })
+            }
             (name, operand) => refuse(format!("the aggregate {name} over {} argument(s)", operand.len())),
         }
     }
@@ -2280,10 +2307,11 @@ impl Plan<'_> {
                     let any = Digits { int: DECIMAL_DIGITS as u32, frac: DECIMAL_SCALE as u32, least: 0 };
                     Read { digits: known(sight.digits, any), ..Read::of(Kind::Number) }
                 }
-                Kind::Date => Read { zero: sight.zero, ..Read::of(Kind::Date) },
+                Kind::Date => Read { zero: sight.zero, summed: sight.summed, ..Read::of(Kind::Date) },
                 Kind::DateTime => {
                     let any = Digits { int: 0, frac: 6, least: 0 };
-                    Read { digits: known(sight.seconds, any), zero: sight.zero, ..Read::of(Kind::DateTime) }
+                    let digits = known(sight.seconds, any);
+                    Read { digits, zero: sight.zero, summed: sight.summed, ..Read::of(Kind::DateTime) }
                 }
                 // Of a string with none in sight, which is not expected, any length.
                 Kind::Text => Read::text(if sight.chars == 0 { u32::MAX } else { sight.chars }, sight.once),
@@ -2355,6 +2383,9 @@ impl Plan<'_> {
                     if !all.digits.fits() {
                         return refuse(format!("a CASE whose results are DECIMALs {TOO_WIDE}"));
                     }
+                    if all.summed {
+                        return refuse(format!("a CASE {ZERO_SUMMED}"));
+                    }
                     typed(all)
                 }
                 ("COALESCE", [first, rest @ ..]) => {
@@ -2368,6 +2399,9 @@ impl Plan<'_> {
                     }
                     if !all.digits.fits() {
                         return refuse(format!("COALESCE over DECIMALs {TOO_WIDE}"));
+                    }
+                    if all.summed {
+                        return refuse(format!("a COALESCE {ZERO_SUMMED}"));
                     }
                     typed(all)
                 }
