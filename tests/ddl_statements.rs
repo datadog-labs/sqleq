@@ -1031,6 +1031,52 @@ fn a_statement_that_calls_what_the_reader_does_not_know_carries_no_check_or_refe
 }
 
 #[test]
+fn an_unquoted_session_keyword_is_not_read_as_a_column() {
+    // #372. Unquoted, `current_role` is the session's role, whatever columns the table has; the
+    // parser gave a name for it, and name resolution found the column, so the two queries of the
+    // first pair below were one plan.
+    const KEYWORD: &str = "which Postgres reads as the session's value";
+    for kw in ["current_role", "current_schema", "system_user", "CURRENT_ROLE"] {
+        let col = kw.to_ascii_lowercase();
+        let ddl = format!(r#"CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, "{col}" TEXT NOT NULL);"#);
+        for (a, b) in [
+            (format!("SELECT id FROM t WHERE owner = {kw}"), format!(r#"SELECT id FROM t WHERE owner = "{col}""#)),
+            (format!("SELECT {kw} FROM t"), "SELECT owner FROM t".to_string()),
+            (format!("SELECT owner, count(*) FROM t GROUP BY owner, {kw}"), "SELECT owner, count(*) FROM t GROUP BY owner".into()),
+            (format!("UPDATE t SET owner = {kw}"), "UPDATE t SET owner = 'x'".into()),
+        ] {
+            refused(&ddl, &a, &b, KEYWORD);
+        }
+    }
+    // Quoted, it is the column, and after a `.` too; called, it is the function.
+    let ddl = r#"CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, "current_role" TEXT NOT NULL);"#;
+    lowered(ddl, r#"SELECT id FROM t WHERE owner = "current_role""#, "SELECT id FROM t");
+    lowered(ddl, "SELECT id FROM t WHERE owner = t.current_role", "SELECT id FROM t");
+    for r in both(ddl, "SELECT id FROM t WHERE owner = current_schema()", "SELECT id FROM t") {
+        if let Err(e) = r {
+            assert!(!e.to_string().contains(KEYWORD), "{e}");
+        }
+    }
+    // The DDL is not asked: a `DEFAULT current_role` is the session's value, and a `CHECK` that
+    // names one is not carried.
+    lowered(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT NOT NULL DEFAULT current_role);",
+        "SELECT id FROM t",
+        "SELECT id FROM t WHERE true",
+    );
+    let ddl = r#"CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, "current_role" TEXT NOT NULL,
+                 CHECK (owner = current_role));"#;
+    for v in lowered(ddl, r#"SELECT id FROM t WHERE owner = "current_role""#, "SELECT id FROM t") {
+        assert_eq!(schema(&v, "t")["violations"], Value::Null, "{v}");
+    }
+    // A `CHECK` on the quoted column is carried, as before.
+    let ddl = ddl.replace("owner = current_role", r#"owner = "current_role""#);
+    for v in lowered(&ddl, r#"SELECT id FROM t WHERE owner = "current_role""#, "SELECT id FROM t") {
+        assert_eq!(schema(&v, "t")["violations"].as_array().map(Vec::len), Some(1), "{v}");
+    }
+}
+
+#[test]
 fn a_name_of_more_than_63_bytes_is_not_read() {
     // #370. Postgres cuts a name to its first 63 bytes, so the three tables below are one to it,
     // which the `DROP TABLE` drops, and three to the reader, which kept the first one's key.

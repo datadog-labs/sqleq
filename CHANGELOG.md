@@ -71,6 +71,13 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **An unquoted `current_role`, `current_schema` or `system_user` is refused** (#372). The
+  parser reads the three as names, and name resolution found a column of that name, so `owner =
+  current_role` and `owner = "current_role"` lowered to one plan and were reported equivalent,
+  while Postgres compares the first with the session's role. In the pair's own two statements an
+  unquoted one now refuses the pair as `unsupported`; qualified (`t.current_role`) it is the
+  column and called (`current_schema()`) the function, as before. A `CHECK` that names one is not
+  carried.
 - **A name of more than 63 bytes is refused** (#370). Postgres cuts an identifier to its first
   63 bytes, and the reader compared whole names, so three tables whose names differ only after
   the 63rd byte were three to the reader and one to Postgres, and the key of the first stood

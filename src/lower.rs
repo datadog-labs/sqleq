@@ -640,6 +640,44 @@ pub(crate) fn refuse_reserved_identifiers(statements: &[sqlparser::ast::Statemen
     Ok(())
 }
 
+/// The SQL value keywords the parser reads as plain names (#372): unquoted, each is Postgres's
+/// value of the session (the role's name, the schema a name is created in, the authenticated
+/// user), whatever columns the tables have; quoted, it is a column.
+pub(crate) const SESSION_VALUE_KEYWORDS: [&str; 3] = ["current_role", "current_schema", "system_user"];
+
+/// SOUNDNESS GUARD (#372): refuse an unquoted [`SESSION_VALUE_KEYWORDS`] word in the pair's own
+/// two statements, the last two of `statements`. The parser gives an identifier for it, and name
+/// resolution found the column of that name, so `owner = current_role` and `owner =
+/// "current_role"` were one query. A word after a `.` is a column (`t.current_role`), and one
+/// before a `(` is a call (`current_schema()`), and both are read. The DDL is not asked: a
+/// `DEFAULT current_role` is a value of the session, and a `CHECK` naming one is not carried
+/// (`lib::immutable_check`).
+pub(crate) fn refuse_session_value_keywords(statements: &[sqlparser::ast::Statement]) -> Result<()> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    for st in &statements[statements.len().saturating_sub(2)..] {
+        let tokens: Vec<Token> = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, &st.to_string())
+            .tokenize()
+            .map_err(|e| unsupported(format!("a statement whose text does not tokenize: {e}")))?
+            .into_iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .collect();
+        for (i, t) in tokens.iter().enumerate() {
+            let Token::Word(w) = t else { continue };
+            let keyword = w.quote_style.is_none()
+                && SESSION_VALUE_KEYWORDS.iter().any(|k| w.value.eq_ignore_ascii_case(k));
+            let qualified = i > 0 && tokens[i - 1] == Token::Period;
+            let called = tokens.get(i + 1) == Some(&Token::LParen);
+            if keyword && !qualified && !called {
+                return Err(unsupported(format!(
+                    "an unquoted {}, which Postgres reads as the session's value and the frontend's parser as a name",
+                    w.value.to_ascii_lowercase()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The longest identifier Postgres keeps, in bytes (`NAMEDATALEN - 1`).
 pub(crate) const MAX_IDENTIFIER_BYTES: usize = 63;
 

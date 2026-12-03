@@ -467,6 +467,8 @@ fn iso_text(v: &str, ty: &str) -> bool {
 /// `CHECK` that reads the clock, casts a date to text under the `DateStyle` of the day, or compares
 /// a `timetz` with a `time` under the `TimeZone` of the day can hold of a row then and not at the
 /// query: `CHECK (tz > TIME '10:00')` is stored as `tz > ('10:00'::time)::timetz`, a `STABLE` cast.
+/// Nor an unquoted `current_role`, `current_schema` or `system_user`, which the parser reads as a
+/// column and Postgres as the session's value ([`lower::SESSION_VALUE_KEYWORDS`]).
 fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
     use sqlparser::ast::{visit_expressions, BinaryOperator, Expr, InTarget};
     use std::ops::ControlFlow;
@@ -528,6 +530,13 @@ fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
         }
         Expr::TypedString(ts) if !(numeric_cast(&ts.data_type) || unzoned(&ts.data_type)) => ControlFlow::Break(()),
         Expr::Identifier(i) if zoned(&i.value) => ControlFlow::Break(()),
+        // An unquoted session keyword is the session's value, not a column of that name (#372).
+        Expr::Identifier(i)
+            if i.quote_style.is_none()
+                && lower::SESSION_VALUE_KEYWORDS.iter().any(|k| i.value.eq_ignore_ascii_case(k)) =>
+        {
+            ControlFlow::Break(())
+        }
         Expr::CompoundIdentifier(is) if is.last().is_some_and(|i| zoned(&i.value)) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
@@ -1444,6 +1453,8 @@ fn parse_input(
     // Also before any rewrite: the aliases the rewrites write begin with `__sqleq_`, and an
     // identifier of the input spelled so would be read as one of them.
     lower::refuse_reserved_identifiers(&statements)?;
+    // Before name resolution can take a session keyword the parser reads as a name for a column.
+    lower::refuse_session_value_keywords(&statements)?;
     // Before the shape check and the placeholder passes, which see a `$N` only in an expression
     // position, and a typed literal's `DATE $1` is not one.
     normalize::desugar_special_forms(&mut statements);
