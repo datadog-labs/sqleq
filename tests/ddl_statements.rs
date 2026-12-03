@@ -1031,6 +1031,39 @@ fn a_statement_that_calls_what_the_reader_does_not_know_carries_no_check_or_refe
 }
 
 #[test]
+fn a_name_of_more_than_63_bytes_is_not_read() {
+    // #370. Postgres cuts a name to its first 63 bytes, so the three tables below are one to it,
+    // which the `DROP TABLE` drops, and three to the reader, which kept the first one's key.
+    const LONG: &str = "which Postgres cuts to its first 63";
+    let t = "t".repeat(63);
+    let p = "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER);";
+    let q = ["SELECT id FROM p", "SELECT DISTINCT id FROM p"];
+    for ddl in [
+        format!("CREATE TABLE {t}_a (id INTEGER PRIMARY KEY); DROP TABLE {t}_b; CREATE TABLE {t}_c (id INTEGER NOT NULL);"),
+        format!("CREATE TABLE {t}_a (id INTEGER PRIMARY KEY); CREATE TABLE {t}_c (id INTEGER NOT NULL);"),
+        format!(r#"CREATE TABLE "{t}_a" (id INTEGER PRIMARY KEY);"#),
+        format!("{p} CREATE UNIQUE INDEX {t}_i ON p (a);"),
+        format!("{p} ALTER TABLE p ADD CONSTRAINT {t}_u UNIQUE (a);"),
+        // Bytes, not characters: 32 two-byte letters are 64 bytes.
+        format!("{p} CREATE UNIQUE INDEX {} ON p (a);", "é".repeat(32)),
+    ] {
+        let long = format!("{t}_a");
+        refused(&ddl, &format!("SELECT DISTINCT id FROM {long}"), &format!("SELECT id FROM {long}"), LONG);
+        refused(&ddl, q[0], q[1], LONG);
+    }
+    // In the pair itself: a CTE whose name is the table's for the reader, and an alias.
+    refused(p, &format!("WITH {t}_x AS (SELECT id FROM p) SELECT id FROM {t}_x"), q[0], LONG);
+    refused(p, &format!("SELECT id AS {t}_x FROM p"), q[0], LONG);
+    // A name of 63 bytes is read, and so is a long word in a string literal or a comment.
+    let ddl = format!("CREATE TABLE {t} (id INTEGER PRIMARY KEY);");
+    for v in lowered(&ddl, &format!("SELECT DISTINCT id FROM {t}"), &format!("SELECT id FROM {t}")) {
+        assert_eq!(v["schemas"][0]["key"], json!([[0]]));
+    }
+    let ddl = format!("-- {t}_comment\nCREATE TABLE p (id INTEGER PRIMARY KEY, s TEXT DEFAULT '{t}_default');");
+    lowered(&ddl, &format!("SELECT id FROM p WHERE s = '{t}_literal'"), q[0]);
+}
+
+#[test]
 fn beside_a_schema_file_a_pair_file_holds_the_pair() {
     // #373. Beside `--ddl` the schema is the schema file's, and a statement of the pair file
     // before its two was dropped without a word: the `ALTER TABLE` here left `p` its key, and

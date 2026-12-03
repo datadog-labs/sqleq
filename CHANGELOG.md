@@ -71,6 +71,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A name of more than 63 bytes is refused** (#370). Postgres cuts an identifier to its first
+  63 bytes, and the reader compared whole names, so three tables whose names differ only after
+  the 63rd byte were three to the reader and one to Postgres, and the key of the first stood
+  after a `DROP TABLE` by the second. An identifier longer than 63 bytes, quoted or not, anywhere
+  in the pair file or a schema file, now refuses the pair as `unsupported`; a long word in a
+  string literal or a comment is not an identifier.
 - **Beside `--ddl`, a pair file holds the pair** (#373). The pair file's statements before its
   two were dropped without a word when the schema came from `--ddl`, so an `ALTER TABLE p DROP
   CONSTRAINT p_pkey` there left `p` its key, and a pair was proved on it. Such a statement now

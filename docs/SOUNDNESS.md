@@ -864,6 +864,13 @@ what it is or refused:
   reaches. A name that misses a relation holding such a column is refused rather than looked for
   further out, since Postgres may have given the column exactly that name; a `GROUP BY` name is
   refused then too, rather than read as a select-list alias.
+- **A name of more than 63 bytes is refused** (#370). Postgres cuts an identifier to its first 63
+  bytes (bytes, not characters), so two names that differ only after them are one name to it and
+  two to the reader, which compares whole names: a `DROP TABLE` by another long name dropped
+  Postgres's table and none of the reader's, and a long CTE name could stand for a long table name.
+  Every identifier of the pair file and of a schema file, quoted or not, is read off the
+  statement's tokens, and one longer than 63 bytes refuses the pair as `unsupported`. A long word
+  in a string literal or a comment is not an identifier.
 - **A schema qualifier is part of a table's name.** A reference the DDL declares as written is that
   table, compared part by part under Postgres's folding: with both `t` and `s.t` declared, `FROM s.t`
   reads `s.t`. Any other qualifier is dropped so that `s.t` meets the DDL's `t`, but only when every
