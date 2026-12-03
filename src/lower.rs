@@ -627,13 +627,42 @@ pub(crate) const RESERVED_PREFIX: &str = "__sqleq_";
 /// mean begins with the prefix.
 pub(crate) fn refuse_reserved_identifiers(statements: &[sqlparser::ast::Statement]) -> Result<()> {
     for st in statements {
-        if let Some(name) = reserved_identifier(&st.to_string())? {
+        let sql = st.to_string();
+        if let Some(name) = reserved_identifier(&sql)? {
             return Err(unsupported(format!(
                 "an identifier named {name}, which the frontend reserves for its own rewrites"
             )));
         }
+        if let Some(why) = long_identifier(&sql) {
+            return Err(unsupported(why));
+        }
     }
     Ok(())
+}
+
+/// The longest identifier Postgres keeps, in bytes (`NAMEDATALEN - 1`).
+pub(crate) const MAX_IDENTIFIER_BYTES: usize = 63;
+
+/// SOUNDNESS GUARD (#370): why `sql` is not read, if it has an identifier of more than
+/// [`MAX_IDENTIFIER_BYTES`] bytes, quoted or not. Postgres cuts such a name to its first 63
+/// bytes, so two names that differ only after them are one name to it, and two to the reader,
+/// which compares whole names: a `DROP TABLE` by another long name dropped Postgres's table and
+/// none of the reader's. Read off the tokens, as [`reserved_identifier`] is, so every position a
+/// name can take is covered and a string literal or a comment is not. `None` for text that does
+/// not tokenize, which is refused, or read as rejected DDL, elsewhere.
+pub(crate) fn long_identifier(sql: &str) -> Option<String> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, sql).tokenize().ok()?;
+    tokens.into_iter().find_map(|t| match t {
+        Token::Word(w) if w.value.len() > MAX_IDENTIFIER_BYTES => {
+            let start: String = w.value.chars().take(20).collect();
+            Some(format!(
+                "an identifier of {} bytes ({start}…), which Postgres cuts to its first {MAX_IDENTIFIER_BYTES}",
+                w.value.len()
+            ))
+        }
+        _ => None,
+    })
 }
 
 /// The first identifier of `sql` that begins with [`RESERVED_PREFIX`], case aside, or `None`.

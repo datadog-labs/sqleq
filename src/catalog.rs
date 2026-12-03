@@ -2088,6 +2088,14 @@ fn last_name(n: &ObjectName) -> Option<String> {
 /// the parser learns to read is not one this stops asking.
 pub fn unsupported_ddl(d: &Ddl) -> Option<String> {
     use AlterTableOperation as Op;
+    // A name Postgres cuts may be another name to it (#370), whatever the statement does.
+    let text = match d {
+        Ddl::Rejected(sql) => sql.to_string(),
+        Ddl::Parsed(st) => st.to_string(),
+    };
+    if let Some(why) = crate::lower::long_identifier(&text) {
+        return Some(why);
+    }
     match d {
         Ddl::Rejected(sql) => crate::rejected_ddl::unsupported(sql),
         // What a DDL is made of, and a pair file's own two statements.
