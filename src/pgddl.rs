@@ -74,15 +74,80 @@ pub fn map_pg_type(rendered: &str) -> Option<&'static str> {
     })
 }
 
-/// Undo the escaping a corpus row's DDL field carries: an optional pair of wrapping quotes, then
-/// `\n`, `\t` and `\"` as two-character sequences.
+/// Undo the escaping a corpus row's DDL field carries, where it carries it: a field wrapped in a
+/// pair of double quotes, inside which `\n`, `\t` and `\"` stand for a newline, a tab and a quote.
+/// Any other text is DDL as written, its backslashes included, so that `'a\tb'` in a schema file's
+/// `CHECK` stays the four characters Postgres reads (#376). No statement starts with a double
+/// quote, so DDL as written is never taken for a wrapped field.
 fn unescape(raw: &str) -> String {
     let s = raw.trim();
-    let s = match (s.strip_prefix('"'), s.strip_suffix('"')) {
-        (Some(_), Some(_)) if s.len() >= 2 => &s[1..s.len() - 1],
-        _ => s,
+    match s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(field) => field.replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\""),
+        None => s.to_string(),
+    }
+}
+
+/// Why a schema file is not read for its statement `sql`, if that is a query or a DML statement
+/// (#376). In a pair file those are the pair. In a schema file they are statements a database ran
+/// before the pair's, which may write a row past a constraint (`SELECT set_config(
+/// 'session_replication_role', 'replica', false)`, then an `INSERT`) or call a function that
+/// changes what the DDL declared. The two lines `pg_dump` writes are read: a lone call of
+/// `set_config('search_path', …)` and of `setval(…)`.
+fn query_or_dml(sql: &str) -> Option<String> {
+    use sqlparser::tokenizer::Tokenizer;
+    let toks: Vec<Token> = Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_) | Token::SemiColon))
+        .collect();
+    let head = match toks.first() {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
+        Some(Token::LParen) => "SELECT".to_string(),
+        Some(_) => return None,
+        // Text the tokenizer rejects: its first word.
+        None => sql.split_whitespace().next()?.to_ascii_uppercase(),
     };
-    s.replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"")
+    if !matches!(head.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE" | "INSERT" | "UPDATE" | "DELETE" | "MERGE")
+        || pg_dump_line(&toks)
+    {
+        return None;
+    }
+    Some(format!("{head} in the schema file: a query or a DML statement beside the DDL is not read"))
+}
+
+/// Whether `toks` are `SELECT [pg_catalog.]set_config('search_path', …)` or `SELECT
+/// [pg_catalog.]setval(…)`, the call the whole statement.
+fn pg_dump_line(toks: &[Token]) -> bool {
+    let word = |i: usize, k: &str| {
+        matches!(toks.get(i), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k))
+    };
+    if !word(0, "SELECT") {
+        return false;
+    }
+    let f = if word(1, "pg_catalog") && toks.get(2) == Some(&Token::Period) { 3 } else { 1 };
+    let set_config = word(f, "set_config");
+    if !(set_config || word(f, "setval")) || toks.get(f + 1) != Some(&Token::LParen) {
+        return false;
+    }
+    if set_config && !matches!(toks.get(f + 2), Some(Token::SingleQuotedString(s)) if s.eq_ignore_ascii_case("search_path"))
+    {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate().skip(f + 1) {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1 == toks.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Raw Postgres DDL as the statements this module reads it as, each as the original text, before
@@ -375,7 +440,15 @@ pub fn parse_reporting(raw: &str) -> (Catalog, Vec<Rejected>) {
             Parsed::Rejected(r) => Ddl::Rejected(&r.statement),
         })
         .collect();
-    let catalog = crate::catalog::build(&ddl);
+    let mut catalog = crate::catalog::build(&ddl);
+    // Raw DDL is a schema file's, or a corpus row's: a query or a DML statement in it is not the
+    // pair's, and the DDL is not read.
+    if catalog.unsupported.is_none() {
+        catalog.unsupported = parsed.iter().find_map(|p| match p {
+            Parsed::Statement(st, _) => query_or_dml(&st.to_string()),
+            Parsed::Rejected(r) => query_or_dml(&r.statement),
+        });
+    }
     let errors = parsed
         .into_iter()
         .filter_map(|p| match p {
@@ -464,6 +537,23 @@ mod tests {
         let cat = parse_provided_schema(r#""CREATE TABLE t (\n    a integer\n);""#);
         assert_eq!(cat.tables.len(), 1);
         assert_eq!(cat.tables[0].cols, vec![("a".into(), "INTEGER".into())]);
+    }
+
+    /// #376. DDL that is not a wrapped field is read as written: Postgres reads `'a\tb'` as four
+    /// characters, and the reader read the `CHECK` as being about a tab.
+    #[test]
+    fn a_schema_file_is_read_as_written() {
+        for (ddl, check) in [
+            (r"CREATE TABLE t (id integer PRIMARY KEY, s text NOT NULL CHECK (s <> 'a\tb'));", r"s <> 'a\tb'"),
+            (r"CREATE TABLE t (id integer PRIMARY KEY, s text NOT NULL CHECK (s <> 'a\nb'));", r"s <> 'a\nb'"),
+            (r#"CREATE TABLE t (id integer PRIMARY KEY, s text NOT NULL CHECK (s <> 'a\"b'));"#, r#"s <> 'a\"b'"#),
+        ] {
+            let cat = parse_provided_schema(ddl);
+            assert_eq!(cat.tables[0].checks.iter().map(|c| c.to_string()).collect::<Vec<_>>(), [check], "{ddl}");
+            // What the Lean axis hands Postgres is as written too.
+            let literal = check.trim_start_matches("s <> ");
+            assert!(matches!(split_ddl(ddl).as_slice(), [st] if st.contains(literal)), "{:?}", split_ddl(ddl));
+        }
     }
 
     #[test]

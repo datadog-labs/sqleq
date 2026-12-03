@@ -61,6 +61,8 @@ const UNREAD: &str = "declared, but its columns are not read";
 /// What a DDL with a statement that drops, renames or moves something is refused for
 /// (`catalog::unsupported_ddl`).
 const CHANGES: &str = "a statement that drops, renames or moves what the DDL declared is not read";
+/// What a schema file with a query or a DML statement is refused for (#376).
+const ROWS: &str = "a query or a DML statement beside the DDL is not read";
 
 /// What a pair file is refused for when it holds a statement the frontend's parser does not read:
 /// it is parsed whole, where raw DDL is parsed a statement at a time.
@@ -917,16 +919,18 @@ fn a_rejected_statement_is_read_as_a_loss_of_what_it_names() {
     // the same name does not replace: the session reads the temporary one.
     let ddl = format!("CREATE TABLE o (id integer); CREATE TEMP TABLE t (LIKE o INCLUDING ALL, a integer); {table};");
     expect_refusal(raw(&ddl, q[0], q[1]), UNREAD, &ddl);
-    // #352. `SELECT … INTO t` makes a table `t` whose columns are not read, as `CREATE TABLE t AS`
-    // does. Not read at all, it left the bare name to another schema's table and its key.
-    let ddl = "CREATE TABLE s.t (id integer PRIMARY KEY, a integer); SELECT 1 AS id, 2 AS a INTO t;";
-    expect_refusal(raw(ddl, q[0], q[1]), UNREAD, ddl);
-    // A temporary one stands beside the table of its name.
-    let ddl = format!("{table}; SELECT 1 AS id, 2 AS a INTO TEMP t;");
-    expect_refusal(raw(&ddl, q[0], q[1]), UNREAD, &ddl);
-    // A query that makes nothing, and a statement that writes rows, change nothing.
-    let ddl = format!("{table}; SELECT 1; WITH x AS (SELECT 1 AS id) INSERT INTO t SELECT id, 2 FROM x;");
-    assert_eq!(schema(&raw(&ddl, q[0], q[1]).unwrap(), "t")["key"], json!([[0]]));
+    // #352. `SELECT … INTO t` makes a table `t`, as `CREATE TABLE t AS` does. Not read at all, it
+    // left the bare name to another schema's table and its key. In a schema file it is a query,
+    // which may call anything, and the DDL is not read (#376); so is one with a query that makes
+    // nothing, or a statement that writes rows.
+    for ddl in [
+        "CREATE TABLE s.t (id integer PRIMARY KEY, a integer); SELECT 1 AS id, 2 AS a INTO t;".to_string(),
+        format!("{table}; SELECT 1 AS id, 2 AS a INTO TEMP t;"),
+        format!("{table}; SELECT 1;"),
+        format!("{table}; WITH x AS (SELECT 1 AS id) INSERT INTO t SELECT id, 2 FROM x;"),
+    ] {
+        expect_refusal(raw(&ddl, q[0], q[1]), ROWS, &ddl);
+    }
     // A rejected `ALTER DOMAIN` may have given the domain a sequence default.
     let ddl = "CREATE DOMAIN d AS integer; CREATE TABLE t (id d, a integer); ALTER DOMAIN d SET DEFAULT nextval('s');";
     let [q0, q1] = INSERT;
@@ -975,6 +979,53 @@ fn a_rejected_index_statement_only_loses_keys() {
     }
     // An index on a partitioned table alone (`ON ONLY`) is rejected, and gives no key.
     assert_eq!(key("CREATE TABLE t (id integer NOT NULL, a integer); CREATE UNIQUE INDEX i ON ONLY t (id);"), json!([]));
+}
+
+#[test]
+fn a_query_or_a_dml_statement_in_a_schema_file_is_not_read() {
+    // #376. In a schema file such a statement ran before the pair's. The first one here writes an
+    // order with no customer, past the reference, since `session_replication_role = replica` turns
+    // off the triggers that check it; the reader carried the reference all the same.
+    let tables ="CREATE TABLE customers (id INTEGER PRIMARY KEY); \
+                  CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id))";
+    let q = [
+        "SELECT id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.cid)",
+        "SELECT id FROM orders WHERE false",
+    ];
+    for after in [
+        "SELECT set_config('session_replication_role', 'replica', false); INSERT INTO orders VALUES (1, 42); \
+         SELECT set_config('session_replication_role', 'origin', false)",
+        "INSERT INTO orders VALUES (1, 42)",
+        "UPDATE orders SET cid = 42",
+        "DELETE FROM customers",
+        "WITH gone AS (DELETE FROM customers RETURNING id) SELECT count(*) FROM gone",
+        "VALUES (1)",
+        "TABLE orders",
+        "SELECT 1",
+        // A function may do what any statement does.
+        "CREATE FUNCTION m() RETURNS void LANGUAGE sql AS $$ DELETE FROM customers $$; SELECT m()",
+        // Rejected by the parser, and read off its first word.
+        "INSERT INTO orders VALUES (1, 42) ON CONFLICT DO SOMETHING NEW",
+        // Not the lone call `pg_dump` writes.
+        "SELECT pg_catalog.setval('public.s', 1, false), 2",
+        "SELECT pg_catalog.set_config('session_replication_role', 'replica', false)",
+    ] {
+        let ddl = format!("{tables}; {after};");
+        expect_refusal(raw(&ddl, q[0], q[1]), ROWS, &ddl);
+    }
+    // What `pg_dump` writes is read: its search path, and a sequence's value.
+    let dump = "CREATE TABLE public.t (id integer NOT NULL, a integer); CREATE SEQUENCE public.s; \
+                ALTER TABLE ONLY public.t ADD CONSTRAINT t_pkey PRIMARY KEY (id)";
+    for line in [
+        "SELECT pg_catalog.set_config('search_path', '', false)",
+        "SELECT set_config('search_path', '', false)",
+        "SELECT pg_catalog.setval('public.s', 1, false)",
+        "SELECT pg_catalog.setval('public.s', 42, true)",
+    ] {
+        let ddl = format!("{line}; {dump}; {line};");
+        let v = raw(&ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1").unwrap_or_else(|e| panic!("{e}\n{ddl}"));
+        assert_eq!(schema(&v, "public.t")["key"], json!([[0]]), "{ddl}");
+    }
 }
 
 #[test]

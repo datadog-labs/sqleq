@@ -71,6 +71,17 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A schema file holds DDL, and is read as written** (#376). On the `--ddl` route and a
+  corpus row's DDL, a query or a DML statement counted as a statement the reader follows, as a
+  pair file's two do, so a schema file that turned off the reference triggers with `set_config`,
+  inserted an order with no customer and turned them back on still carried the reference, and a
+  pair was proved on it. A query or a DML statement in a schema file is now `unsupported`, `SELECT
+  … INTO` and a call of a function included; the two lines `pg_dump` writes (`SELECT
+  pg_catalog.set_config('search_path', …)` and `SELECT pg_catalog.setval(…)`) are read. A schema
+  file's backslashes are no longer unescaped: `\n`, `\t` and `\"` are undone only in a field
+  wrapped in double quotes, as an escaped corpus field arrives, so `CHECK (s <> 'a\tb')` is about
+  the four characters Postgres reads and not about a tab. The Lean axis hands Postgres a pair
+  file's DDL as written too.
 - **A `CREATE TABLE IF NOT EXISTS` whose outcome the reader cannot tell is not read** (#369).
   The reader compared names as written, so `CREATE TABLE IF NOT EXISTS p` after `CREATE TABLE
   public.p` made a second table, with the key the statement declares, where Postgres finds `p` and
