@@ -502,6 +502,10 @@ fn the_dialect_header_reaches_the_frontend_and_picks_the_fuzz_engine() {
         let case = &report["cases"][0];
         assert_eq!(case["dialect"].as_str(), dialect, "{header:?}: {case}");
         assert_eq!(case["f_verdict"], "no-counterexample", "{case}");
+        // And so does the report's fuzz section.
+        let database = if engine == "mysql" { "MySQL" } else { "PostgreSQL" };
+        let section: Vec<&str> = ran.out.lines().filter(|l| l.starts_with("  Fuzz axis")).collect();
+        assert_eq!(section, [format!("  Fuzz axis  — sqleq-fuzz, random instances in {database}")], "{}", ran.out);
         // The run's record of how sqleq-fuzz was asked names the engine too.
         let args: Vec<&str> =
             report["meta"]["fuzz"]["args"].as_array().unwrap().iter().filter_map(|a| a.as_str()).collect();

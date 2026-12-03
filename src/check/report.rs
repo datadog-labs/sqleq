@@ -588,8 +588,15 @@ pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64) {
     for x in &scored {
         *counts.entry(x.f_verdict.as_deref().unwrap_or("")).or_default() += 1;
     }
+    // Each pair is run on the database of its own dialect ([`fuzz::fuzz_args`]).
+    let mysql = scored.iter().filter(|x| x.dialect == crate::Dialect::MySql).count();
+    let databases = match (mysql, scored.len() - mysql) {
+        (0, _) => "PostgreSQL",
+        (_, 0) => "MySQL",
+        _ => "PostgreSQL or MySQL, each pair in its own dialect's",
+    };
     println!();
-    println!("{}{}", c.bold("  Fuzz axis"), c.dim("  — sqleq-fuzz, random instances in PostgreSQL"));
+    println!("{}{}", c.bold("  Fuzz axis"), c.dim(&format!("  — sqleq-fuzz, random instances in {databases}")));
     println!("{}", rule(c));
     for (v, n) in &counts {
         println!("  {v:<22} {n:>5}");
