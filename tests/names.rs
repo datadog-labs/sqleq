@@ -247,6 +247,25 @@ fn one_key_at_one_output_position_still_strips_the_pagination() {
     }
 }
 
+/// An integer in parentheses is a position to Postgres, as it is bare: `ORDER BY (2)` over one output
+/// column is ERROR 42P10, which the strip took for the item `(2)` written as it and dropped with the
+/// page. Over two it is the second column on both sides, and the page goes.
+#[test]
+fn a_parenthesized_position_is_a_position_to_the_strip() {
+    refused(
+        &format!("{TID}\nSELECT (2) AS k FROM t ORDER BY (2) LIMIT 1;\nSELECT (2) AS k FROM t WHERE id > 0 ORDER BY (2) LIMIT 1;"),
+        "ORDER BY position 2 out of range",
+    );
+    let v = lowered(
+        &format!(
+            "{TID}\nSELECT a, b AS k FROM t ORDER BY (2) DESC, a LIMIT 2;\n\
+             SELECT a, b AS k FROM t WHERE id > 0 ORDER BY (2) DESC, a LIMIT 2;"
+        ),
+        CatalogSource::Declared,
+    );
+    assert!(!has_sort(&v["queries"][0]) && !has_sort(&v["queries"][1]), "the pagination was kept");
+}
+
 // --- `inline_ctes` matches a use to its binding under folding -------------------------------------
 
 /// `"T"` is not `t`: the binding is unused, and `t` is still the base table.

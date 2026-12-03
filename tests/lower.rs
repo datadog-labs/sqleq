@@ -2319,14 +2319,72 @@ fn an_unmatched_group_by_name_keeps_its_original_error() {
     }
 }
 
-/// `GROUP BY 1` is a select-list *position* in Postgres, and nothing here resolves it. Lowering it
-/// as the literal 1 would put every row in one group and answer a different query, so it is refused
-/// rather than left to do that quietly.
+/// `GROUP BY 1` is a select-list *position* in Postgres, in parentheses too: it groups by the item
+/// there, and lowers as the item does. Lowered as the literal 1 it would put every row in one group
+/// and answer another query.
 #[test]
-fn group_by_position_is_refused() {
+fn group_by_position_is_the_item_there() {
     let ddl = "create table p2 (x INTEGER, v INTEGER);";
-    let q = "SELECT p2.x, sum(p2.v) FROM p2 GROUP BY 1";
-    refused(&format!("{ddl}\n{q};\n{q};"), "GROUP BY position 1");
+    let named = ok(&format!("{ddl}\nSELECT p2.x, sum(p2.v) FROM p2 GROUP BY p2.x;\nSELECT 1;"));
+    // Postgres folds a `-` into the constant after it, and reads integers in four bases.
+    for key in ["1", "(1)", "01", "-(-1)", "- - 1", "0x1", "0_1", "0o1", "0b1"] {
+        let q = format!("SELECT p2.x, sum(p2.v) FROM p2 GROUP BY {key}");
+        let v = ok(&format!("{ddl}\n{q};\nSELECT 1;"));
+        assert_eq!(v["queries"][0], named["queries"][0], "GROUP BY {key}");
+    }
+    // A position past the end or below 1, of an aggregate, or a constant that is no integer of 32
+    // bits, is an error; one at or after a `*` counts the columns it expands to, which are not
+    // counted.
+    for (key, needle) in [
+        ("3", "GROUP BY position 3 is not in the select list"),
+        ("-(-3)", "GROUP BY position 3 is not in the select list"),
+        ("2", "of an item with an aggregate in it"),
+        ("-1", "GROUP BY position -1"),
+        ("1.5", "GROUP BY position 1.5"),
+        ("-(-1.5)", "a non-integer constant"),
+        ("0x80000000", "a non-integer constant"),
+        ("'a'", "non-integer constant 'a' in GROUP BY"),
+        ("NULL", "non-integer constant NULL in GROUP BY"),
+        ("TRUE", "non-integer constant true in GROUP BY"),
+    ] {
+        let q = format!("SELECT p2.x, sum(p2.v) FROM p2 GROUP BY {key}");
+        rejected(&format!("{ddl}\n{q};\n{q};"), needle);
+    }
+    // `+1` and `1::int` are expressions, constant ones: as positions they would be the aggregate.
+    for key in ["+1", "1::int"] {
+        let v = ok(&format!("{ddl}\nSELECT sum(p2.v) FROM p2 GROUP BY {key};\nSELECT 1;"));
+        assert!(find_with_field(&v["queries"][0], "group").is_some(), "GROUP BY {key}");
+    }
+    let q = "SELECT p2.*, count(*) FROM p2 GROUP BY 1, 2";
+    refused(&format!("{ddl}\n{q};\n{q};"), "at or after a * of the select list");
+}
+
+/// An `ORDER BY` or `DISTINCT ON` key is a position by the rule of a `GROUP BY` key
+/// ([`group_by_position_is_the_item_there`]): Postgres folds `-(-2)` into the position 2, reads
+/// `0x2` as 2, and rejects every other constant.
+#[test]
+fn an_order_by_position_is_read_as_postgres_reads_it() {
+    let ddl = "create table p2 (x INTEGER, v INTEGER);";
+    let by_two = ok(&format!("{ddl}\nSELECT p2.x, p2.v FROM p2 ORDER BY 2 DESC LIMIT 1;\nSELECT 1;"));
+    for key in ["-(-2)", "- - 2", "0x2", "(0_2)"] {
+        let v = ok(&format!("{ddl}\nSELECT p2.x, p2.v FROM p2 ORDER BY {key} DESC LIMIT 1;\nSELECT 1;"));
+        assert_eq!(v["queries"][0], by_two["queries"][0], "ORDER BY {key}");
+    }
+    for (key, needle) in [
+        ("-1", "ORDER BY position -1 out of range"),
+        ("-(-3)", "ORDER BY position 3 out of range"),
+        ("'a'", "non-integer constant 'a' in ORDER BY"),
+        ("TRUE", "non-integer constant true in ORDER BY"),
+        ("-(-1.5)", "a non-integer constant"),
+    ] {
+        let q = format!("SELECT p2.x, p2.v FROM p2 ORDER BY {key} LIMIT 1");
+        rejected(&format!("{ddl}\n{q};\n{q};"), needle);
+    }
+    let on_one = ok(&format!("{ddl}\nSELECT DISTINCT ON (1) p2.x, p2.v FROM p2 ORDER BY 1, 2;\nSELECT 1;"));
+    let v = ok(&format!("{ddl}\nSELECT DISTINCT ON (-(-1)) p2.x, p2.v FROM p2 ORDER BY 1, 2;\nSELECT 1;"));
+    assert_eq!(v["queries"][0], on_one["queries"][0], "DISTINCT ON (-(-1))");
+    let q = "SELECT DISTINCT ON ('a') p2.x, p2.v FROM p2";
+    rejected(&format!("{ddl}\n{q};\n{q};"), "non-integer constant 'a' in DISTINCT ON");
 }
 
 /// The determined-column extension reads the key list, so it has to see the value the alias
