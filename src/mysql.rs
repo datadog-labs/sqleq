@@ -18,11 +18,13 @@
 //!
 //! * `read`, before the lowering, takes the text apart with sqlparser's MySQL grammar and admits
 //!   a statement only if every token and every node of it is on the list: `CREATE TABLE` over a
-//!   few column types, and `SELECT` over joins with `ON`, `WHERE`, `GROUP BY`, `HAVING`, set
+//!   few column types, and `SELECT` over joins, `WHERE`, `GROUP BY`, `HAVING`, set
 //!   operations, `ORDER BY` with `LIMIT`, subqueries, the comparisons, `+`, `-`, `*`, `CASE`,
 //!   `COALESCE`, `LIKE` and the aggregates `COUNT`, `SUM`, `MIN` and `MAX`. What it admits it
 //!   rewrites into the spelling that means the same to PostgreSQL: a name in backticks, a string in
-//!   double quotes, a column name in any case, `NULL`s first in an ascending order.
+//!   double quotes, a column name in any case, `NULL`s first in an ascending order, and the
+//!   spellings only MySQL has for what both have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT` over
+//!   strings, `JOIN` without `ON`, `LIMIT a, b`.
 //! * `check_plan`, after it, reads the plan the provers are about to get and admits it only if
 //!   every operation in it is one MySQL computes as the plan says. The lowering converts between
 //!   types where PostgreSQL does, and MySQL converts elsewhere and otherwise: a string compared
@@ -37,7 +39,7 @@
 //!   constant though the plan has none there (a subquery, a column whose derived table spells
 //!   the string), and is compared with a column only where no string column is shorter.
 //!
-//! Everything else is refused by name: `/`, `DIV`, `%`, `||`, `AVG`, a window, `IFNULL`, a string
+//! Everything else is refused by name: `/`, `DIV`, `%`, `||`, `AVG`, a window, `ROUND`, a string
 //! against a number, a number where a condition stands. A refusal costs a proof and nothing else.
 //!
 //! ## What a string literal is
@@ -84,8 +86,8 @@
 //! number may have). And the zero date `0000-00-00`, which `INSERT IGNORE` can put in any `DATE`
 //! or `DATETIME` column, is NULL to MySQL in three places and a date in the rest: `IS NULL` finds
 //! it in a column declared `NOT NULL`, an expression that a scalar subquery returns it into reads
-//! NULL, and so does a comparison of what a `CASE` or `COALESCE` returns of it where it is the
-//! value of `MIN` or `MAX`.
+//! NULL, and so does a comparison of what a `CASE` or `COALESCE` (an `IF`, an `IFNULL`) returns
+//! of it where it is the value of `MIN` or `MAX`.
 //!
 //! ## Where MySQL's optimizer returns other rows
 //!
@@ -95,13 +97,14 @@
 //! it then reads the constant, not NULL. So on the side of an outer join that may be NULL, a
 //! query MySQL merges selects columns only. And it removes the duplicates of a `UNION` by a
 //! unique key on its columns, off which it reads `x IS NULL OR x = 0` as one row at most. So a
-//! null test of such a column stands only as a condition of its own.
+//! null test of such a column, `<=>` among them, stands only as a condition of its own.
 
 use core::ops::ControlFlow;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     visit_expressions, BinaryOperator, CaseWhen, CharacterLength, ColumnDef, ColumnOption, ColumnOptionDef,
     CreateTable, Cte, DataType, Distinct, DuplicateTreatment, ExactNumberInfo, Expr, Function, FunctionArg,
@@ -207,9 +210,9 @@ pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
 /// The tokens of `src` for the parser, once every one of them is on the list.
 ///
 /// The list is of what MySQL and sqlparser's MySQL grammar are known to cut alike: names and
-/// keywords, plain numbers, strings without a backslash, the comparison signs, `+`, `-`, `*`,
-/// parentheses, `.`, `,` and `;`. A token of any other kind is refused before the parser sees it,
-/// which is where `||`, `&&`, `!`, `<=>`, `/`, `%`, `:=`, a placeholder, a hexadecimal or national
+/// keywords, plain numbers, strings without a backslash, the comparison signs and `<=>`, `+`, `-`,
+/// `*`, parentheses, `.`, `,` and `;`. A token of any other kind is refused before the parser sees
+/// it, which is where `||`, `&&`, `!`, `/`, `%`, `:=`, a placeholder, a hexadecimal or national
 /// string and a number with an exponent stop.
 fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
     // MySQL runs the text of `/*! ... */` as SQL and reads `/*+ ... */` as a hint. Wherever one
@@ -365,6 +368,7 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
                         | Token::Gt
                         | Token::LtEq
                         | Token::GtEq
+                        | Token::Spaceship
                         | Token::Plus
                         | Token::Minus
                         | Token::Mul,
@@ -395,6 +399,7 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
             | Token::Gt
             | Token::LtEq
             | Token::GtEq
+            | Token::Spaceship
             | Token::Plus
             | Token::Minus
             | Token::Mul
@@ -429,7 +434,6 @@ fn not_read(token: &Token) -> &'static str {
         Token::StringConcat | Token::Pipe => "to MySQL `||` is OR, and `|` an operation on bits",
         Token::Overlap | Token::Ampersand => "to MySQL `&&` is AND, and `&` an operation on bits",
         Token::ExclamationMark => "MySQL's `!` binds tighter than NOT",
-        Token::Spaceship => "MySQL's null-safe `<=>` is not read",
         Token::Placeholder(_) | Token::AtSign | Token::Assignment | Token::Colon => {
             "a parameter or a user variable is not read in the MySQL dialect"
         }
@@ -857,6 +861,16 @@ impl Admit<'_> {
                 refuse_alias(expr, &aliases, "ORDER BY", true)?;
             }
         }
+        // `LIMIT a, b` is `LIMIT b OFFSET a`.
+        if let Some(LimitClause::OffsetCommaLimit { offset, limit }) = limit_clause {
+            let null = || Expr::Value(SqlValue::Null.into());
+            let (value, limit) = (std::mem::replace(offset, null()), std::mem::replace(limit, null()));
+            *limit_clause = Some(LimitClause::LimitOffset {
+                limit: Some(limit),
+                offset: Some(Offset { value, rows: OffsetRows::None }),
+                limit_by: Vec::new(),
+            });
+        }
         match limit_clause {
             None => {}
             Some(LimitClause::LimitOffset { limit: Some(limit), offset, limit_by }) if limit_by.is_empty() => {
@@ -869,9 +883,6 @@ impl Admit<'_> {
                 if !count(limit) || !plain {
                     return Err(unsupported(NOT_A_COUNT));
                 }
-            }
-            Some(LimitClause::OffsetCommaLimit { .. }) => {
-                return Err(unsupported("LIMIT with two numbers (`LIMIT offset, count`): write LIMIT count OFFSET offset"))
             }
             Some(_) => return Err(unsupported("OFFSET without LIMIT, or LIMIT ... BY")),
         }
@@ -1006,8 +1017,15 @@ impl Admit<'_> {
                     | JoinOperator::Right(JoinConstraint::On(on))
                     | JoinOperator::RightOuter(JoinConstraint::On(on)) => self.expr(on)?,
                     JoinOperator::CrossJoin(JoinConstraint::None) => {}
+                    // To MySQL `JOIN`, `INNER JOIN` and `CROSS JOIN` are one join, with `ON` or
+                    // without it, and it reads a chain of them from the left, as the parser does.
                     JoinOperator::Join(JoinConstraint::None) | JoinOperator::Inner(JoinConstraint::None) => {
-                        return Err(unsupported("JOIN without ON: write CROSS JOIN"))
+                        *join_operator = JoinOperator::CrossJoin(JoinConstraint::None);
+                    }
+                    JoinOperator::CrossJoin(JoinConstraint::On(on)) => {
+                        self.expr(on)?;
+                        let on = std::mem::replace(on, Expr::Value(SqlValue::Null.into()));
+                        *join_operator = JoinOperator::Inner(JoinConstraint::On(on));
                     }
                     // To MySQL `FULL` there is the alias of the table before it.
                     JoinOperator::FullOuter(_) => {
@@ -1144,7 +1162,12 @@ impl Admit<'_> {
             }
             TableFactor::Derived { lateral: true, .. } => Err(unsupported("LATERAL")),
             TableFactor::Derived { .. } => Err(unsupported("a derived table without an alias")),
-            TableFactor::NestedJoin { .. } => Err(unsupported("a join in parentheses")),
+            // `a JOIN b JOIN c ON x` among them: MySQL reads it from the left, `(a JOIN b) JOIN c
+            // ON x`, and the parser as `a JOIN (b JOIN c ON x)`.
+            TableFactor::NestedJoin { .. } => Err(unsupported(
+                "a join in parentheses, or a join with no ON right before another join, which the parser reads as \
+                 one in parentheses",
+            )),
             _ => Err(unsupported("a FROM item that is not a table or a derived table")),
         }
     }
@@ -1243,6 +1266,18 @@ impl Admit<'_> {
             Expr::UnaryOp { op, .. } => Err(unsupported(format!("the operator {op}"))),
             Expr::BinaryOp { left, op, right } => {
                 use BinaryOperator::*;
+                // `a <=> b` is 1 where the two are one value or both NULL, and 0 elsewhere, never
+                // NULL: `a IS NOT DISTINCT FROM b`.
+                if matches!(op, Spaceship) {
+                    self.expr(left)?;
+                    self.expr(right)?;
+                    let null = || Expr::Value(SqlValue::Null.into());
+                    let (a, b) = (std::mem::replace(&mut **left, null()), std::mem::replace(&mut **right, null()));
+                    // In parentheses, as each spelling [`Admit::call`] puts in a call's place is:
+                    // where it stands it is one value, whatever binds how in PostgreSQL's order.
+                    *e = Expr::Nested(Box::new(Expr::IsNotDistinctFrom(Box::new(a), Box::new(b))));
+                    return Ok(());
+                }
                 if !matches!(op, And | Or | Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply) {
                     return Err(unsupported(match op {
                         Divide | MyIntegerDivide | Modulo => format!(
@@ -1309,7 +1344,12 @@ impl Admit<'_> {
                 self.expr(pattern)
             }
             Expr::Like { .. } => Err(unsupported("LIKE with ESCAPE or ANY")),
-            Expr::Function(f) => self.call(f),
+            Expr::Function(f) => {
+                if let Some(spelled) = self.call(f)? {
+                    *e = spelled;
+                }
+                Ok(())
+            }
             // A date or a date and time written as both dialects write it back. Any other text
             // MySQL may still read, by rules of its own.
             Expr::TypedString(TypedString { data_type, value, uses_odbc_syntax: false }) => {
@@ -1336,9 +1376,13 @@ impl Admit<'_> {
         }
     }
 
-    /// A call: one of the four aggregates, over one argument or `*`, or `COALESCE`. MySQL has its
-    /// own function for most other names, and reads none of them here.
-    fn call(&self, f: &mut Function) -> Result<()> {
+    /// A call: one of the four aggregates, over one argument or `*`, `COALESCE`, or one of four
+    /// functions of MySQL that another spelling says whole. `IFNULL(a, b)` is `COALESCE(a, b)`,
+    /// `IF(c, a, b)` is `CASE WHEN c THEN a ELSE b END`, `ISNULL(a)` is `a IS NULL`, and `CONCAT`
+    /// of two values or more is `||` over them, NULL where one of them is. `Some` is that
+    /// spelling, to stand where the call stood. MySQL has its own function for most other names,
+    /// and reads none of them here.
+    fn call(&self, f: &mut Function) -> Result<Option<Expr>> {
         let Function { name, uses_odbc_syntax, parameters, args, within_group, filter, null_treatment, over } = f;
         let function = match name.0.as_slice() {
             [ObjectNamePart::Identifier(id)] if id.quote_style.is_none() => id.value.to_ascii_uppercase(),
@@ -1363,13 +1407,20 @@ impl Admit<'_> {
         }
         let distinct = matches!(duplicate_treatment, Some(DuplicateTreatment::Distinct));
         let star = matches!(args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]);
+        let plain = !star && duplicate_treatment.is_none();
         let admitted = match function.as_str() {
             "COUNT" => (star && duplicate_treatment.is_none()) || (!star && args.len() == 1),
             "SUM" | "MIN" | "MAX" => !star && args.len() == 1,
-            "COALESCE" => !star && !args.is_empty() && duplicate_treatment.is_none(),
+            "COALESCE" => plain && !args.is_empty(),
+            "IFNULL" => plain && args.len() == 2,
+            "IF" => plain && args.len() == 3,
+            "ISNULL" => plain && args.len() == 1,
+            // Of one value MySQL's is the value as a string, named after the call.
+            "CONCAT" => plain && args.len() >= 2,
             _ => {
                 return Err(unsupported(format!(
-                    "the function {function}: the MySQL dialect reads COUNT, SUM, MIN, MAX and COALESCE"
+                    "the function {function}: the MySQL dialect reads COUNT, SUM, MIN, MAX, COALESCE, IFNULL, IF, \
+                     ISNULL and CONCAT"
                 )))
             }
         };
@@ -1380,14 +1431,50 @@ impl Admit<'_> {
                 if distinct { " with DISTINCT" } else { "" }
             )));
         }
-        for arg in args {
+        for arg in args.iter_mut() {
             match arg {
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => self.expr(x)?,
                 FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if star => {}
                 _ => return Err(unsupported(format!("{function} over a named argument or `t.*`"))),
             }
         }
-        Ok(())
+        if function == "IFNULL" {
+            *name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("COALESCE"))]);
+        }
+        if !matches!(function.as_str(), "IF" | "ISNULL" | "CONCAT") {
+            return Ok(None);
+        }
+        // The call's values, each admitted above, for the spelling that takes its place.
+        let mut values: Vec<Expr> = std::mem::take(args)
+            .into_iter()
+            .filter_map(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Some(x),
+                _ => None,
+            })
+            .collect();
+        let internal = || unsupported(format!("internal: {function} over another number of values than it was read with"));
+        let spelled = match function.as_str() {
+            "IF" => {
+                let [condition, result, otherwise] = <[Expr; 3]>::try_from(values).map_err(|_| internal())?;
+                Expr::Case {
+                    case_token: AttachedToken::empty(),
+                    end_token: AttachedToken::empty(),
+                    operand: None,
+                    conditions: vec![CaseWhen { condition, result }],
+                    else_result: Some(Box::new(otherwise)),
+                }
+            }
+            "ISNULL" => Expr::IsNull(Box::new(values.pop().ok_or_else(internal)?)),
+            _ => values
+                .into_iter()
+                .reduce(|left, right| Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: BinaryOperator::StringConcat,
+                    right: Box::new(right),
+                })
+                .ok_or_else(internal)?,
+        };
+        Ok(Some(Expr::Nested(Box::new(spelled))))
     }
 }
 
@@ -1469,7 +1556,7 @@ fn shallow<'a>(e: &'a Expr, each: &mut dyn FnMut(&'a Expr), subquery: &mut dyn F
         | Expr::IsNotTrue(x)
         | Expr::IsFalse(x)
         | Expr::IsNotFalse(x) => go(x),
-        Expr::BinaryOp { left, right, .. } => {
+        Expr::BinaryOp { left, right, .. } | Expr::IsNotDistinctFrom(left, right) => {
             go(left);
             go(right);
         }
@@ -1758,7 +1845,8 @@ thread_local! {
 /// declared `NOT NULL`. Where a scalar subquery returns it into an expression (a comparison,
 /// `COALESCE`, `MIN`, an `ORDER BY` key), the expression reads NULL, though the same subquery as a
 /// select item gives the date, and so does a join on the same rows. And where `MIN` or `MAX`
-/// takes it, a comparison of what a `CASE` or `COALESCE` returns of that value reads NULL on some
+/// takes it, a comparison of what a `CASE` or `COALESCE` returns of that value (and an `IF` or
+/// `IFNULL`, which [`read`] spells as them) reads NULL on some
 /// of MySQL's paths and the date on others: `HAVING CASE WHEN TRUE THEN MIN(d) END < DATE
 /// '2000-01-01'` holds of no group whose least `d` is the zero date, and the same `CASE` as a
 /// select item, or under `IS NULL`, is the date. It does so through a derived table, whose
@@ -1829,6 +1917,16 @@ impl Sight {
 /// A value as the check follows it: its kind, the digits it may have where it is a number or a
 /// date and time, where it is a date, whether it may be the zero date of a column, and where it is
 /// a string, the characters it may have at most.
+///
+/// # The length of a string
+///
+/// `CONCAT` is NULL to MySQL where its result would be longer than `max_allowed_packet`, 64 MB on
+/// the reference server, and the plan's `||` is the whole string. A column holds 65,535 bytes at
+/// most ([`TEXT_BYTES`]), so it takes a `CONCAT` of a `CONCAT`, ten deep through derived tables, or
+/// one over a thousand values, to get there. The check follows characters, as an upper bound: a
+/// `TEXT` may have 65,535 of them, of one byte each, and a `||` whose result may have more than
+/// [`CONCAT_CHARS`], 16 MB where each is four bytes, is refused. That refuses a `CONCAT` that
+/// doubles a `TEXT` seven times, which is 8 MB at most.
 #[derive(Clone, Copy, Debug)]
 struct Read {
     kind: Kind,
@@ -1852,6 +1950,10 @@ struct Read {
     /// `d.c` is the string that `(SELECT g, s, 'abcdefgh' AS c FROM k) d` spells.
     once: u32,
 }
+
+/// The characters a `||` may make: at four bytes each, a quarter of the 64 MB at which MySQL's
+/// `CONCAT` is NULL.
+const CONCAT_CHARS: u32 = 1 << 22;
 
 impl Read {
     const WHOLE: Read = Read {
@@ -1981,8 +2083,9 @@ const ZERO_SUBQUERY: &str = "a scalar subquery that returns a DATE or a DATETIME
                              the zero date 0000-00-00, which MySQL reads as NULL where the subquery stands in an \
                              expression, and as the date in a select item or a join";
 const ZERO_SUMMED: &str = "whose result is a DATE or a DATETIME that may be the value of MIN or MAX over a column: such a \
-                           column may hold the zero date 0000-00-00, and where MySQL compares what a CASE or COALESCE \
-                           returns of an aggregate's zero date it reads NULL on some paths and the date on others";
+                           column may hold the zero date 0000-00-00, and where MySQL compares what a CASE, IF, \
+                           COALESCE or IFNULL returns of an aggregate's zero date it reads NULL on some paths and the \
+                           date on others";
 const NULLED: &str = "a derived table or WITH query on the side of an outer join that may be NULL, with a column that \
                       is neither a column of the query under it nor NULL (a constant, `n + 1`, a CASE): MySQL merges \
                       such a query into the one around it, folds what it can of the column to a constant (`1 + 1`, \
@@ -2159,10 +2262,9 @@ fn width(e: &ir::Expr) -> Option<Width> {
             ("q_conv_varchar_timestamp", [ir::Expr::Literal { value, ty: Type::Varchar }]) => {
                 Some(Width { frac: fraction(value), ..Width::default() })
             }
-            // The string `null`, in two halves.
-            ("||", [ir::Expr::Literal { value: head, ty: Type::Varchar }, ir::Expr::Literal { value: tail, ty: Type::Varchar }]) => {
-                Some(Width { chars: chars(head).chars + chars(tail).chars, ..Width::default() })
-            }
+            // `CONCAT` of two constants, and the string `null`, which the lowering spells in two
+            // halves.
+            ("||", [a, b]) => Some(Width { chars: width(a)?.chars + width(b)?.chars, ..Width::default() }),
             ("-", [x]) => width(x),
             ("+" | "-", [a, b]) => {
                 let w = width(a)?.or(width(b)?);
@@ -2472,7 +2574,7 @@ impl Plan<'_> {
                         return refuse(format!("a CASE whose results are DECIMALs {TOO_WIDE}"));
                     }
                     if all.summed {
-                        return refuse(format!("a CASE {ZERO_SUMMED}"));
+                        return refuse(format!("a CASE or IF {ZERO_SUMMED}"));
                     }
                     typed(all)
                 }
@@ -2489,7 +2591,7 @@ impl Plan<'_> {
                         return refuse(format!("COALESCE over DECIMALs {TOO_WIDE}"));
                     }
                     if all.summed {
-                        return refuse(format!("a COALESCE {ZERO_SUMMED}"));
+                        return refuse(format!("a COALESCE or IFNULL {ZERO_SUMMED}"));
                     }
                     typed(all)
                 }
@@ -2505,13 +2607,25 @@ impl Plan<'_> {
                     let kept = fraction(value);
                     typed(Read { digits: Digits { int: 0, frac: kept, least: kept }, ..Read::of(Kind::DateTime) })
                 }
-                // The string `null`, in any case, as the lowering spells it
-                // ([`crate::types::string_literal`]): its first character, and the rest.
-                ("||", [ir::Expr::Literal { value: head, ty: Type::Varchar }, ir::Expr::Literal { value: tail, ty: Type::Varchar }])
-                    if format!("{head}{tail}").eq_ignore_ascii_case("null") =>
-                {
-                    typed(Read::text(4, 4))
-                }
+                // `CONCAT` over two strings, as [`read`] spelled it: NULL where one of them is, to
+                // MySQL and in the plan, and of the characters of both. The lowering spells the
+                // string `null` with it too ([`crate::types::string_literal`]). Over a number or a
+                // date MySQL's `CONCAT` writes the value out by its own rules.
+                ("||", [a, b]) => match (self.value(a, sight)?, self.value(b, sight)?) {
+                    (x @ Read { kind: Kind::Text, .. }, y @ Read { kind: Kind::Text, .. }) => {
+                        let chars = x.chars.saturating_add(y.chars);
+                        if chars > CONCAT_CHARS {
+                            return refuse(
+                                "CONCAT whose result may be longer than MySQL makes a string: past \
+                                 max_allowed_packet it is NULL",
+                            );
+                        }
+                        // MySQL computes it once where it does both. A part it reads with a row
+                        // adds nothing here, which takes the rest for the whole: more than it is.
+                        typed(Read::text(chars, x.once.saturating_add(y.once)))
+                    }
+                    _ => refuse("CONCAT over a value that is not a string, which MySQL converts to one"),
+                },
                 (name, _) if CONDITIONS.contains(&name) => refuse(AS_VALUE),
                 (name, [x]) if name.starts_with(IMPLICIT) => refuse(converted(x, e)),
                 (name, operand) => {
@@ -2547,6 +2661,7 @@ impl Plan<'_> {
             ir::Expr::Call { operator, operand, ty: Type::Boolean } => match (operator.as_str(), operand.as_slice()) {
                 ("AND", [_, ..]) => operand.iter().try_for_each(|x| self.clause(x, sight)),
                 ("IS NULL" | "IS NOT NULL", [x]) => self.null_test(operator, x, sight, true),
+                ("IS NOT DISTINCT FROM" | "IS DISTINCT FROM", [a, b]) => self.compare(operator, a, b, sight, true),
                 _ => self.condition(e, sight),
             },
             _ => self.condition(e, sight),
@@ -2573,6 +2688,26 @@ impl Plan<'_> {
         Ok(())
     }
 
+    /// Admit the comparison `operator` of `a` and `b`; `alone` where it is a conjunct of a filter
+    /// or a join ([`Plan::clause`]). `<=>` is a null test where one side is NULL, and MySQL finds
+    /// `x <=> NULL OR x = 0` off a union's key as it finds `x IS NULL OR x = 0`, so it stands alone
+    /// over such a column as a null test does.
+    fn compare(&self, operator: &str, a: &ir::Expr, b: &ir::Expr, sight: Sight, alone: bool) -> Result<()> {
+        let (x, y) = (self.value(a, sight)?, self.value(b, sight)?);
+        if x.kind != y.kind {
+            return refuse(format!(
+                "`{operator}` between a {} and a {}: MySQL converts one of them, by its own rules",
+                a.ty().name(),
+                b.ty().name()
+            ));
+        }
+        let null_safe = matches!(operator, "IS NOT DISTINCT FROM" | "IS DISTINCT FROM");
+        if null_safe && !alone && ((x.deduped && stored(a)) || (y.deduped && stored(b))) {
+            return refuse(format!("`<=>` {DEDUPED}"));
+        }
+        self.met(&format!("`{operator}`"), (a, x), (b, y))
+    }
+
     /// Admit `e`, an expression read as a condition over the columns in `sight`.
     fn condition(&self, e: &ir::Expr, sight: Sight) -> Result<()> {
         if e.ty() != Type::Boolean {
@@ -2590,16 +2725,9 @@ impl Plan<'_> {
                 ("NOT" | "IS TRUE" | "IS NOT TRUE", [x]) => self.condition(x, sight),
                 // Not a conjunct of its own ([`Plan::clause`]).
                 ("IS NULL" | "IS NOT NULL", [x]) => self.null_test(operator, x, sight, false),
-                ("=" | "<>" | "<" | "<=" | ">" | ">=", [a, b]) => {
-                    let (x, y) = (self.value(a, sight)?, self.value(b, sight)?);
-                    if x.kind != y.kind {
-                        return refuse(format!(
-                            "`{operator}` between a {} and a {}: MySQL converts one of them, by its own rules",
-                            a.ty().name(),
-                            b.ty().name()
-                        ));
-                    }
-                    self.met(&format!("`{operator}`"), (a, x), (b, y))
+                // `<=>` and its negation among them: MySQL runs it through a key as it runs `=`.
+                ("=" | "<>" | "<" | "<=" | ">" | ">=" | "IS NOT DISTINCT FROM" | "IS DISTINCT FROM", [a, b]) => {
+                    self.compare(operator, a, b, sight, false)
                 }
                 // The order of two strings under a collation the plan does not name
                 // ([`crate::collation`]); under this dialect's it is the order of the code points.
@@ -2745,7 +2873,7 @@ fn converted(from: &ir::Expr, to: &ir::Expr) -> String {
 }
 
 /// The operators that make a condition, for the message when one stands where a value is read.
-const CONDITIONS: [&str; 17] = [
+const CONDITIONS: [&str; 19] = [
     "=", "<>", "<", "<=", ">", ">=", "AND", "OR", "NOT", "IS NULL", "IS NOT NULL", "IS TRUE", "IS NOT TRUE", "LIKE",
-    "q_str_lt", "q_str_le", "IN",
+    "q_str_lt", "q_str_le", "IN", "IS NOT DISTINCT FROM", "IS DISTINCT FROM",
 ];
