@@ -1,0 +1,34 @@
+#!/bin/sh
+# Unless explicitly stated otherwise all files in this repository are licensed under the
+# Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-Present Datadog, Inc.
+
+# run_sqleq.sh SET AXIS: one sqleq solver on one set, into $RUNS/SET/AXIS.jsonl (resumes).
+#   AXIS = sqleq-solver | qed | cvc5 | cvc5-bounded | fuzz
+#   CASES=DIR overrides the set's cases (a sample's copy).
+#
+#   sh run_sqleq.sh literature cvc5
+set -eu
+BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
+SET=$1 AXIS=$2
+CASES=${CASES:-$CASES_ROOT/$SET/cases}
+R=$RUNS/$SET
+mkdir -p "$R"
+TT=$T
+case $AXIS in
+  # sqleq-check sets cvc5's own limit a margin (a tenth of the budget) short of the budget, twice,
+  # and --cvc5-timeout would cap the budget, margins included. So no cap: at -t 1.25 T, cvc5's own
+  # limit is 1.25 T - 2 x 0.125 T = T, as every other solver has, and the kill comes at 1.25 T.
+  cvc5) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5"; TT=$(echo "$T*1.25" | bc) ;;
+  cvc5-bounded) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5 --cvc5-bound $CVC5_BOUND"; TT=$(echo "$T*1.25" | bc) ;;
+  sqleq-solver) extra="--sqleq-solver-bin $SQLEQ_BIN/sqleq-solver" ;;
+  # the prover qed_original runs too ($QED_PROVER, which sqleq-check reads), with its z3 and cvc5
+  qed) extra="--prover $QED_PROVER"; PATH=$QED_SOLVERS:$PATH; export PATH ;;
+  fuzz) extra=""; TT=$FUZZ_T ;;   # the truth's counterexamples, not a solver in the tables
+  *) echo "unknown axis $AXIS" >&2; exit 2 ;;
+esac
+s=$(date +%s)
+"$SQLEQ_BIN/sqleq-check" --expect report-only --no-retry -q -t "$TT" -j "$J" --axes "frontend,$AXIS" \
+  --bin-dir "$SQLEQ_BIN" $extra --jsonl "$R/$AXIS.jsonl" --resume "$CASES" > "$R/$AXIS.log" 2>&1 || true
+echo "$AXIS $SET done in $(( $(date +%s) - s ))s, $(wc -l < "$R/$AXIS.jsonl") rows"
