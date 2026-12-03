@@ -42,6 +42,13 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **`catalog::build` reads nothing of a DDL it refuses.** A DDL that drops, renames or moves what
+  it declared, runs code, or has an `ALTER TABLE IF EXISTS` is not read (#368, #371, #374, #377),
+  and its catalog now has no table and says why (`Catalog::unsupported`), where it held the
+  tables the reader made of it. The code that followed drops and renames is gone: the builder's
+  `DROP` and `ALTER INDEX … RENAME` arms, the rename and constraint-drop operations of `ALTER
+  TABLE`, and the constraint names only they read. No pair lowers differently: each such DDL was
+  refused already.
 - **The `duckdb` feature links DuckDB 2.0.1,** where it linked 1.5.6 (the `duckdb` crate, now
   1.20001). A verdict from `--engine duckdb` is a claim about the engine's own semantics, and
   names the version. The build puts the library in `target/<profile>/`, beside the binaries, where

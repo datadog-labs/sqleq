@@ -37,12 +37,10 @@ pub enum Rejection {
     /// `CREATE TABLE … INHERITS (p)` or `ALTER TABLE … INHERIT p`: a scan of `p` reads another
     /// table's rows too.
     Inherited(ObjectName),
-    /// `DROP TABLE`.
-    Dropped(ObjectName),
     /// `CREATE TRIGGER … ON t`, or a rule on `t` for an event other than `SELECT`: DML on the table
     /// may store or touch other rows than it writes.
     Trigger(ObjectName),
-    /// `DROP INDEX` or `ALTER INDEX`: the index's key may be gone.
+    /// `ALTER INDEX`: the index's key may be gone.
     Index(ObjectName),
     /// `ALTER DOMAIN`: the domain's default may have changed.
     Domain(ObjectName),
@@ -88,13 +86,6 @@ pub fn read(sql: &str) -> Vec<Rejection> {
     // `ALTER FOREIGN TABLE` takes `ALTER TABLE`'s operations, `INHERIT` among them.
     let read = if r.words(&["ALTER", "TABLE"]) || r.words(&["ALTER", "FOREIGN", "TABLE"]) {
         r.alter_table()
-    } else if r.words(&["DROP", "TABLE"]) {
-        r.skip(&["IF", "EXISTS"]);
-        r.names().map(|n| n.into_iter().map(Rejection::Dropped).collect())
-    } else if r.words(&["DROP", "INDEX"]) {
-        r.skip(&["CONCURRENTLY"]);
-        r.skip(&["IF", "EXISTS"]);
-        r.names().map(|n| n.into_iter().map(Rejection::Index).collect()).or(Some(vec![Rejection::AnyIndex]))
     } else if r.words(&["ALTER", "INDEX"]) {
         r.skip(&["IF", "EXISTS"]);
         Some(vec![r.name().map_or(Rejection::AnyIndex, Rejection::Index)])
@@ -598,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn inheritance_and_drops_are_read_by_name() {
+    fn inheritance_and_indexes_are_read_by_name() {
         assert_eq!(read("ALTER TABLE c INHERIT s.p"), [Rejection::Inherited(name("s.p"))]);
         // Among several operations: the table is altered, and each parent is still read.
         assert_eq!(
@@ -626,10 +617,8 @@ mod tests {
                 Rejection::Inherited(name("s.q"))
             ]
         );
-        assert_eq!(
-            read("DROP INDEX CONCURRENTLY IF EXISTS s.i, j"),
-            [Rejection::Index(name("s.i")), Rejection::Index(name("j"))]
-        );
+        // A drop is not read as a loss: the DDL is refused for it.
+        assert!(unsupported("DROP INDEX CONCURRENTLY IF EXISTS s.i, j").is_some_and(|why| why.starts_with("DROP INDEX")));
         assert_eq!(read("ALTER INDEX public.i ATTACH PARTITION public.j"), [Rejection::Index(name("public.i"))]);
         assert_eq!(read("ALTER DOMAIN d SET DEFAULT nextval('s')"), [Rejection::Domain(name("d"))]);
         assert_eq!(read("CREATE FOREIGN TABLE f (a int) SERVER s"), [Rejection::Created(name("f"))]);
@@ -676,7 +665,7 @@ mod tests {
     #[test]
     fn a_name_that_is_not_readable_loses_its_whole_kind() {
         assert_eq!(read("ALTER TABLE 'oops' ADD COLUMN c int"), [Rejection::AnyTable]);
-        assert_eq!(read("DROP INDEX CONCURRENTLY 42"), [Rejection::AnyIndex]);
+        assert_eq!(read("ALTER INDEX 42 SET (fillfactor = 70)"), [Rejection::AnyIndex]);
         assert_eq!(read("ALTER TABLE t ADD CONSTRAINT c CHECK (a = 'unterminated"), [Rejection::AnyTable]);
         assert_eq!(read("CREATE TEMP TABLE 'oops' (a int"), [Rejection::AnyTable]);
         assert_eq!(read("CREATE FUNCTION f() RETURNS int AS $$ unterminated"), []);
