@@ -1931,15 +1931,15 @@ fn a_null_test_on_a_date_is_read_where_no_date_column_is_not_null() {
         mysql_over(ddl, a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
     }
     // A column need not be declared to be one MySQL takes for NOT NULL: `COALESCE(n, DATE '…')`
-    // in a derived table is such a date, over a column that may be NULL. `COALESCE` over dates is
-    // refused today, for the type MySQL gives it. The day it is read, the rule above has to
-    // follow what it returns.
+    // in a derived table is such a date, over a column that may be NULL. A COALESCE that may
+    // return the zero date is held to the rule above.
     for a in [
         "SELECT x.id FROM (SELECT id, COALESCE(n, DATE '2020-01-01') AS e FROM f) x WHERE x.e IS NULL",
         "SELECT id FROM f WHERE COALESCE(n, n) IS NULL",
     ] {
         let (kind, why) = refusal_of(mysql_over(ddl, a, "SELECT id FROM f WHERE FALSE"), a);
         assert_eq!(kind, "unsupported", "{a}: {why}");
+        assert!(why.contains("MySQL finds the zero date 0000-00-00 with IS NULL"), "{a}\n  refused for: {why}");
     }
 }
 

@@ -54,7 +54,8 @@ the command line, the IR or the library's API.
   compared with the string cut to the key's length), a table with a key over an expression, an
   `OFFSET` in the subquery of `EXISTS` (MySQL 8.4 skips rows of the subquery without its
   `DISTINCT`), a column declared `NOT NULL NULL`, a whole number from 2^63 up
-  to 2^64 (unsigned), a null test on a date where a `DATE` column is `NOT NULL`, a scalar
+  to 2^64 (unsigned), a null test on a date where a `DATE` column is `NOT NULL` or on a
+  `COALESCE` that may return the zero date, a scalar
   subquery that returns a date off a column, and a `CASE` or `COALESCE` that returns a date `MIN`
   or `MAX` may take off a column (MySQL reads the zero date as NULL in all three). It refuses
   two forms MySQL's optimizer returns other rows for: a derived table or `WITH` query it merges,
