@@ -224,6 +224,12 @@ fn reads(op: &str, ty: &str, types: &[String]) -> Read {
         // operands' values, and so is a sum's. Over an interval, `sum` adds months, days and
         // microseconds apart, and `=` compares a linear combination of the three.
         "SUM" | "CASE" | "+" | "-" | "*" | "%" => Read::Through,
+        // MySQL's division (`crate::mysql::arith`). `%` is exact, and `DIV` is the quotient cut to
+        // an integer: `5.5 % 2` and `5.50 % 2` are equal, and `7.0 DIV 2` and `7.00 DIV 2` both 3.
+        // MySQL shows a quotient of a number of scale 0, the only one `crate::mysql` admits, to
+        // four digits whatever the divisor's scale: `1 / 3.0` and `1 / 3.00` are both `0.3333`.
+        "q_my_mod" | "q_my_div" => Read::Through,
+        "q_my_intdiv" => Read::Value,
         _ if PASS_THROUGH.contains(&op) || op.starts_with("q_subscript_") || op.starts_with("q_array_") => {
             Read::Through
         }

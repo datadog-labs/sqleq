@@ -1509,6 +1509,10 @@ pub fn make_cmp(opstr: &str, l: Value, r: Value) -> Value {
 ///
 /// Integer `/` and `%` are never native either ([`integer_arith`]).
 pub fn make_arith(opstr: &str, l: Value, r: Value, num_ty: &str) -> Value {
+    // MySQL's `/`, `DIV` and `%`, over the operands as written.
+    if let Some(call) = crate::mysql::arith(opstr, &l, &r) {
+        return call;
+    }
     let int = |v: &Value| opstr != "||" && ty_of(v) == "INTEGER";
     let (l, r) = match (is_string_literal(&l), is_string_literal(&r)) {
         (true, false) if int(&r) => (cast_to(l, "INTEGER"), r),

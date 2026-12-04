@@ -17,9 +17,17 @@ the command line, the IR or the library's API.
   operations, typed date literals) and what MySQL reads otherwise and a plan can state: a `NULL` sorts first,
   a string may be in double quotes, a column is named in any case, a name may be in backticks.
   It refuses, by name, everything MySQL computes otherwise than the plan's operator of that name:
-  `/`, `%` and `DIV`, `||`, a string compared with a number, or with a date unless it is a date
-  written out, a string used as a condition, `AVG`, a product of decimals, and every function but
-  a short list. Seven spellings
+  `||`, a string compared with a number, or with a date unless it is a date written out, a string
+  used as a condition, a product of decimals, and every function but a short list. MySQL's
+  division is read as functions of its own that the provers read as nothing more, each NULL of a
+  zero divisor: `a DIV b` and `a % b` (and `MOD(a, b)`), which are exact and read wherever a value
+  is, and `a / b` and `AVG(x)` (as `SUM(x) / COUNT(x)`, which MySQL computes alike) of a number of
+  scale 0, only where the quotient is a select item that nothing reads on its way to the result.
+  MySQL keeps more digits of a quotient than it shows (`1 / 3 = 0.3333` is false), and which of
+  them a query reads depends on how MySQL runs it, so a quotient compared, computed with,
+  aggregated, grouped, made distinct, sorted by (an `ORDER BY … LIMIT` written alike on both
+  sides included), or put through a set operation or a subquery is refused, and so is the quotient
+  of a `DECIMAL` of another scale. Seven spellings
   only MySQL has are read as the ones both dialects have: `IFNULL(a, b)` as `COALESCE`,
   `IF(c, a, b)` as a `CASE`, `ISNULL(a)` as `a IS NULL`, `a <=> b` as `IS NOT DISTINCT FROM`,
   `CONCAT` over strings as `||`, `JOIN` without `ON` as `CROSS JOIN`, and `LIMIT a, b` as

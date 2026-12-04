@@ -2064,8 +2064,8 @@ fn order_positions(q: &Query) -> Option<Vec<usize>> {
         });
     }
 
-    keys.iter()
-        .map(|key| {
+    let position = |key: &sqlparser::ast::OrderByExpr| -> Option<usize> {
+        {
             // `ORDER BY 2` is the second output column, and so is a position as the lowering reads
             // one (`lower::key_position`): `ORDER BY (2)`, and in PostgreSQL `ORDER BY -(-2)`. A
             // constant that is no position, and a key the lowering rejects or refuses, leave the
@@ -2117,8 +2117,23 @@ fn order_positions(q: &Query) -> Option<Vec<usize>> {
                 }
             }
             found
-        })
-        .collect()
+        }
+    };
+    // MySQL keeps more digits of a quotient of `/` or `AVG` than it shows (`mysql::holds_quotient`),
+    // and a sort reads it. MySQL 8.4.13 sorted by the shown digits on every path probed, which
+    // nothing here proves it does on all, so a key whose item spells a quotient is no output
+    // column to the strip: left in place, the clause reaches the plan, where `mysql::check_plan`
+    // refuses a sort by one.
+    let quotient = |i: usize| {
+        crate::dialect::current().is_mysql()
+            && match select.projection.get(i) {
+                Some(SelectItem::UnnamedExpr(x) | SelectItem::ExprWithAlias { expr: x, .. }) => {
+                    crate::mysql::holds_quotient(x)
+                }
+                _ => true,
+            }
+    };
+    keys.iter().map(|key| position(key).filter(|&i| !quotient(i))).collect()
 }
 
 #[cfg(test)]

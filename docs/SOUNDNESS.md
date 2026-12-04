@@ -1101,7 +1101,7 @@ where the two dialects give the text one meaning. That is decided by two lists o
 
 1. **Before the lowering, the text.** It is cut into tokens, and a token is read only if MySQL and
    the parser are known to cut it alike: names and keywords, plain numbers, strings without a
-   backslash, the comparison signs and `<=>`, `+`, `-`, `*`, parentheses, `.`, `,` and `;`. A number is one
+   backslash, the comparison signs and `<=>`, `+`, `-`, `*`, `/`, `%`, parentheses, `.`, `,` and `;`. A number is one
    of no more digits than a `DECIMAL` holds (65, and 30 after the point: a longer one is a value no
    column and no result of MySQL holds, kept to 81 digits while MySQL computes on it and cut past
    that), not a whole number from 2^63 up to 2^64, which MySQL reads as unsigned, and with no name
@@ -1111,9 +1111,10 @@ where the two dialects give the text one meaning. That is decided by two lists o
    `PRIMARY KEY`, `UNIQUE` and indexes over columns; and `SELECT` over joins, `WHERE`,
    `GROUP BY`, `HAVING`, `UNION`, `INTERSECT` and `EXCEPT`, `ORDER BY` with `LIMIT`, `WITH`,
    subqueries, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN`, `EXISTS`, `LIKE`,
-   `CASE`, `COALESCE`, `+`, `-`, `*`, the typed literals `DATE '…'` and `TIMESTAMP '…'`, the
-   date functions `DATEDIFF`, `DATE`, `DATE_ADD`, `DATE_SUB`, `ADDDATE` and `SUBDATE` and
-   `± INTERVAL n DAY`, and the aggregates `COUNT`, `SUM`, `MIN` and `MAX`. Seven spellings only
+   `CASE`, `COALESCE`, `+`, `-`, `*`, `/`, `DIV`, `%` and `MOD`, the typed literals `DATE '…'`
+   and `TIMESTAMP '…'`, the date functions `DATEDIFF`, `DATE`, `DATE_ADD`, `DATE_SUB`, `ADDDATE`
+   and `SUBDATE` and `± INTERVAL n DAY`, and the aggregates `COUNT`, `SUM`, `MIN`, `MAX` and
+   `AVG`, which it writes as `SUM` over `COUNT`. Seven spellings only
    MySQL has are read as the ones both dialects have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT`,
    `JOIN` without `ON` and `LIMIT a, b`; a condition where a value is read, or a value where a
    condition is, is written out as the plan states it; and so is a date written out in a string
@@ -1280,15 +1281,19 @@ compared with a date (the first table below).
 | `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` or `± INTERVAL n DAY` of a date written out in a string, to a day from `1000-01-01` to `9999-12-31` | the string of the date it gives, computed before a row is read: `DATE_SUB('2019-07-27', INTERVAL 30 DAY)` is `'2019-06-27'` | that string |
 | a column outside the `GROUP BY` keys that MySQL reads as one value in each group (`ONLY_FULL_GROUP_BY`'s functional dependence), where the keys are columns written as such: a column of a table whose `UNIQUE` key of `NOT NULL` columns (its primary key among them) the keys determine; one equal to a determined column in a conjunct of `WHERE` or of the `ON` of an inner join, the two of one kind; one equal in a conjunct of `WHERE` to a number, a string or a date written out of its kind; and what follows from those | the value of the group, and the query runs (PostgreSQL reads a primary key alone) | the column, as one more key of the group, which changes no group |
 | a name of `HAVING`, outside its aggregates and its subqueries, that one select item has as its alias | the select item, before a column of the query's tables (`SELECT id AS team … GROUP BY id HAVING team > 2` keeps the ids past 2); the column, with a warning (1052), where a `GROUP BY` key is the column of that name written by its name | the select item's value; the column |
+| `a DIV b`, `a % b`, `MOD(a, b)` of two numbers | `DIV`: the quotient cut toward zero to an integer (`-7 DIV 2` is `-3`), an error past a `BIGINT`; `%`: the remainder, of the dividend's sign (`-7 % 2` is `-1`), an integer of two integers and a decimal of the larger scale otherwise (`5.5 % 2` is `1.5`); NULL of a zero divisor | `q_my_intdiv`, `q_my_mod`: functions read as nothing more, wherever a value is read |
+| `a / b` of a number of scale 0 (an integer, a sum of integers, a count, a `DECIMAL(p, 0)`) by any number, and `AVG(x)` of an integer column, shown as a select item and passed on as it is to the result | the quotient rounded to four places past the point, whatever the divisor's scale (`1 / 3` and `1 / 3.00` are `0.3333`); `AVG(x)` is `SUM(x) / COUNT(x)`, to the last digit it keeps; NULL of a zero divisor | `q_my_div(a, b)`, `q_my_div(SUM(x), COUNT(x))`: a function read as nothing more, which nothing in the plan reads |
 | `ORDER BY` without a `LIMIT` | read: a key written as a select item, and holding no query, is that item, where a column the key names alone is the item's column of that name and one it names by a table is of that table (`ORDER BY COUNT(id)` is the item `COUNT(s.id)`, `ORDER BY t.id` not the item `p.id`); of the rest, an error where a key names nothing (1054) or a column two tables have (1052), holds an aggregate in a select that groups nothing (3029), is, in a grouped select, not one value in each group (1055), or reads, in a `SELECT DISTINCT`, a column its select list does not hold (3065); in a derived table, a `WITH` query and a scalar subquery with a `LIMIT` read so as well, and in a subquery of `IN` or `EXISTS`, a scalar subquery without a `LIMIT` or a branch of a set operation dropped once its names are read | nothing, since it changes no row the query returns; a key the frontend cannot read, or that MySQL may reject at the top, is refused, in a subquery too |
 
 ### What is refused, by name
 
 | in the pair | to MySQL | to PostgreSQL |
 |---|---|---|
-| `a / b` over integers | a decimal: `7 / 2` is `3.5000` | an integer, `3` |
+| a quotient of `/` or `AVG` read on its way to the result: compared, computed with, aggregated, a key of `GROUP BY`, `DISTINCT` or `ORDER BY` (also an `ORDER BY … LIMIT` written alike on both sides), a column of a set operation or of a subquery other than that of `EXISTS` (`a / b = 0.3333`, `HAVING AVG(x) > 2`, `ORDER BY AVG(x) DESC LIMIT 1`, `SUM(q)` over a derived table's quotient `q`, `COALESCE(a / b, 0)`) | the quotient with the nine digits or more it keeps where it computes it in the same expression, or with the four it shows where it wrote it to a table first, which depends on how it runs the query: `1 / 3 = 0.3333` is false, and `SUM(q)` over a derived table of `1 / 3` and `4 / 3` is `1.6667`, and `1.6666` where the derived table is a `SELECT DISTINCT`; a set operation converts it to its other branch's scale. (A sort by one went by the shown digits on every path probed on 8.4.13, and is refused for want of a proof that it always does) | one numeric quotient |
+| `a / b` or `AVG(x)` of a `DECIMAL` not known to be of scale 0 (`pay / 2` over a `DECIMAL(10,2)`, a quotient of a quotient, a literal `1.5`) | shown to four places past the dividend's scale: `AVG` of a `DECIMAL(10,2)` to six | a numeric quotient of a scale of its own |
+| `/`, `DIV`, `%` or `AVG` of a string or a date | converted to a number by MySQL's rules first | an error, or another operator |
 | `a \|\| b` | `a OR b` | the two strings joined |
-| `a && b`, `! a`, `a XOR b`, `a DIV b`, `a % b` | MySQL's own operators | other operators, or none |
+| `a && b`, `! a`, `a XOR b`, `a MOD b` (which the parser does not read; `MOD(a, b)` and `a % b` are read) | MySQL's own operators | other operators, or none |
 | a string against a number | compared as numbers; a string that is not one is `0` | an error, or the literal read as a number |
 | a string against a date, other than a date written out (`'2019-1-5'`, `'20190105'`, `'2019-01-05 10:00:00'` against a `DATE`, a fraction of a second against a `DATETIME`) | compared as dates where MySQL can read one, by its own rules for the text: against a `DATE`, a date and a time makes the comparison one of dates and times | the literal read as a date, its time of day dropped |
 | `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` or `± INTERVAL` of another unit than `DAY`, or of a day count other than a whole number written out (`INTERVAL 1 MONTH`, `INTERVAL 1.5 DAY`, `INTERVAL k DAY`) | a date moved by months, a date and a time, or a date moved by the count rounded: `INTERVAL 1.5 DAY` is two days | an interval of that length |
@@ -1324,7 +1329,7 @@ compared with a date (the first table below).
 | a null test (`<=>` among them), other than as a condition of its own, where a column of a `UNION` that removes duplicates, or of a query over one, is in reach (`x IS NULL OR x = 0`, `x <=> NULL OR x = 0`) | where MySQL reads the union off its key, one row at most: one of the NULL and the 0 | every row the test holds of |
 | a whole number from 2^63 up to 2^64 | an unsigned integer, which `IN` over a list that is not all constants, and the `CASE` that names its operand once, compare with a signed value by its bits: `-1` is `IN (18446744073709551615, x)` | a numeric no integer column equals |
 | `IS NULL`, `IS NOT NULL` or `ISNULL()` on a date, where a `DATE` or `DATETIME` column declared `NOT NULL` is in reach | `IS NULL` finds the zero date `0000-00-00` there, which `INSERT IGNORE` stores under the default `sql_mode` (`<=> NULL` does not, over a column or an aggregate, and is read) | false on every row of a `NOT NULL` column |
-| `AVG`, and every function but `COUNT`, `SUM`, `MIN`, `MAX`, `COALESCE`, `IFNULL`, `IF`, `ISNULL`, `CONCAT`, `DATEDIFF`, `DATE`, `DATE_ADD`, `DATE_SUB`, `ADDDATE` and `SUBDATE` (`YEAR`, `MONTH`, `DATE_FORMAT`, `TIMESTAMPDIFF` among them) | MySQL's own function of that name | PostgreSQL's, or none |
+| every function but `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `MOD`, `COALESCE`, `IFNULL`, `IF`, `ISNULL`, `CONCAT`, `DATEDIFF`, `DATE`, `DATE_ADD`, `DATE_SUB`, `ADDDATE` and `SUBDATE` (`ROUND`, `YEAR`, `MONTH`, `DATE_FORMAT`, `TIMESTAMPDIFF` among them) | MySQL's own function of that name | PostgreSQL's, or none |
 | `CONCAT` over a number or a date; `CONCAT` of one value | the value written out by MySQL's rules; the value as a string, under the call's name | PostgreSQL's function, which skips a NULL |
 | `CONCAT` whose result may be longer than four million characters, 16 MB at most (a `TEXT` may have 65,535 of one byte each, so one that doubles it through seven derived tables) | NULL past `max_allowed_packet`, 64 MB on the reference server | the string |
 | a backslash in a string | an escape | a character |

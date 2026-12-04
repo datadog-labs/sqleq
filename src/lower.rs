@@ -6221,6 +6221,8 @@ fn binop(op: &BinaryOperator, l: &Value, r: &Value) -> Result<(String, String)> 
         Multiply => "*",
         Divide => "/",
         Modulo => "%",
+        // MySQL's integer division, which only its grammar has ([`crate::mysql::arith`]).
+        MyIntegerDivide => "DIV",
         And => "AND",
         Or => "OR",
         StringConcat => "||",
@@ -6229,6 +6231,7 @@ fn binop(op: &BinaryOperator, l: &Value, r: &Value) -> Result<(String, String)> 
     let ty = match op {
         Eq | NotEq | Lt | Gt | LtEq | GtEq | And | Or => "BOOLEAN".to_string(),
         StringConcat => "VARCHAR".to_string(),
+        MyIntegerDivide => "INTEGER".to_string(),
         _ if ty_of(l) == "REAL" || ty_of(r) == "REAL" => "REAL".to_string(),
         _ => "INTEGER".to_string(),
     };
