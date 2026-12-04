@@ -132,8 +132,9 @@
 //! string, `NULL`, `TRUE` and `FALSE`, and whatever follows a unary `+`, which MySQL drops. And
 //! MySQL looks for a name of `GROUP BY`, `HAVING` or `ORDER BY` among the select aliases in places
 //! PostgreSQL does not, and for a name inside a subquery of the select list among the aliases of
-//! that list. So an alias named in one of those places, other than as a whole `GROUP BY` or
-//! `ORDER BY` key, is refused.
+//! that list. So an alias named in one of those places is refused, other than as a whole
+//! `GROUP BY` or `ORDER BY` key, and as a name of `HAVING` outside its aggregates and subqueries,
+//! which the lowering reads as MySQL does (`lower::mysql_having_aliases`).
 //!
 //! A column's name is looked up in another order as well. PostgreSQL rejects a name two tables of
 //! a query have, written without its table, so the lowering never had to choose between them and
@@ -144,6 +145,39 @@
 //! resolved: a bare name two tables in reach have (`scope::Scope::try_resolve`), and a
 //! column of the query's own tables in `HAVING` that is not the one column of that name among the
 //! select items and the keys (`lower::mysql_having_names`).
+//!
+//! ## Groups
+//!
+//! Under `ONLY_FULL_GROUP_BY` MySQL takes a column outside the `GROUP BY` keys where it reads it
+//! as one value in each group, off more than the primary key PostgreSQL reads: a `UNIQUE` key of
+//! `NOT NULL` columns, and an equality in `WHERE` or in the `ON` of an inner join. The lowering
+//! reads the part of that which holds of every row the query groups (`lower::mysql_determined`),
+//! and a query resting on the rest is refused. A key that is an expression MySQL matches with a
+//! select item or an `ORDER BY` key that is the whole expression, and with no part of one
+//! (`SELECT (team + 1) * 2 … GROUP BY team + 1` is ERROR 1055), and so does the lowering
+//! (`lower::AggCtx::lower_at`), each as written (`lower::mysql_spelling`). An expression that holds
+//! a query it matches with nothing written alike, and the lowering only with the item it is, by
+//! its position or alias (`lower::holds_query`). A name of `HAVING` is the select item of that alias, before a
+//! column of the query's tables, and the column where a `GROUP BY` key is written as it; one
+//! where a key is the position or another alias of an item that is the column of that name, and
+//! one that two select items answer to (1052), are refused. And MySQL reads an `ORDER BY` with a
+//! `LIMIT` or without one, and rejects a key that names nothing or a column two tables have, that
+//! in a grouped select is not one value in each group (1055), or that in a `SELECT DISTINCT` reads
+//! a column its select list does not hold (3065). Without a `LIMIT` the plan has no order, so the
+//! lowering reads it before it drops it, and refuses a key MySQL may reject, or that it cannot read
+//! (`lower::mysql_grouped_order`, `lower::mysql_unsliced_order`). A number that is no position
+//! (`1.5`, `-1`, one past 64 bits) is a constant to MySQL in `GROUP BY` and `ORDER BY`, and to the
+//! lowering (`lower::key_position`); a position of 2^32 or more, which MySQL reads modulo 2^32, is
+//! refused.
+//!
+//! MySQL compares a `GROUP BY` or `ORDER BY` key with the select items before it reads a name of
+//! it, and groups or sorts by the first it takes the key for: a key written as an item that reads
+//! a column of a query around, or of another table, is refused where the item is of another value
+//! (`lower::mysql_key_items_agree`). And it takes a simple `CASE` and a searched one of one list of
+//! arguments for one another, though they differ (`CASE a WHEN b THEN c END`, `CASE WHEN b THEN c
+//! ELSE a END`), as a key for an item, and as two keys or two items of a `SELECT DISTINCT`, which it
+//! merges; a select whose select list, `GROUP BY`, `HAVING` or `ORDER BY` holds two such is refused
+//! (`case_forms`).
 //!
 //! ## Values the plan has no word for
 //!
@@ -828,7 +862,7 @@ fn column_name(id: &mut Ident) -> Result<()> {
 }
 
 /// A name that stands for nothing a statement can write: [`ordinary`] refuses it everywhere.
-const NO_NAME: &str = "?column?";
+pub(crate) const NO_NAME: &str = "?column?";
 
 /// Whether `text` is a date as MySQL and PostgreSQL both write it back: `YYYY-MM-DD`, of a day
 /// there is, from the year 1000 on.
@@ -1219,6 +1253,11 @@ impl Admit<'_> {
             (body.as_ref(), order_by.as_ref())
         {
             let order = Spelled::of(keys.iter().map(|k| &k.expr));
+            let grouped = match &s.group_by {
+                GroupByExpr::Expressions(grouped, _) => grouped.as_slice(),
+                GroupByExpr::All(_) => &[],
+            };
+            case_forms(selected(&s.projection).chain(grouped).chain(s.having.iter()).chain(keys.iter().map(|k| &k.expr)))?;
             if let GroupByExpr::Expressions(grouped, _) = &s.group_by {
                 Spelled::of(keyed(grouped, &s.projection)).clash(&order, "a GROUP BY key", "ORDER BY")?;
             }
@@ -1403,6 +1442,11 @@ impl Admit<'_> {
         }
         // What the select list and HAVING hold MySQL matches with the keys as each is spelled
         // ([`Spelled`]); before the walk below rewrites them.
+        let keys = match &*group_by {
+            GroupByExpr::Expressions(keys, _) => keys.as_slice(),
+            GroupByExpr::All(_) => &[],
+        };
+        case_forms(selected(projection).chain(keys).chain(having.iter()))?;
         if let GroupByExpr::Expressions(keys, _) = &*group_by {
             let rest = Spelled::of(selected(projection)).or(Spelled::of(having.iter()));
             Spelled::of(keyed(keys, projection)).clash(&rest, "a GROUP BY key", "the select list or HAVING")?;
@@ -1506,16 +1550,6 @@ impl Admit<'_> {
                     truth_as_key(key, "GROUP BY")?;
                     self.expr(key)?;
                     refuse_alias(key, &aliases, "GROUP BY", true)?;
-                    // The lowering reads `(2)` as the constant; a bare `2` it refuses.
-                    let mut inner = &*key;
-                    while let Expr::Nested(e) = inner {
-                        inner = e;
-                    }
-                    if matches!(inner, Expr::Value(v) if matches!(v.value, SqlValue::Number(..))) && inner != &*key {
-                        return Err(unsupported(
-                            "a number in parentheses as a GROUP BY key: MySQL reads it as a position in the select list",
-                        ));
-                    }
                 }
                 !keys.is_empty()
             }
@@ -1523,7 +1557,7 @@ impl Admit<'_> {
         };
         if let Some(e) = having {
             self.condition(e)?;
-            refuse_alias(e, &aliases, "HAVING", false)?;
+            refuse_having_alias(e, &aliases)?;
             // Without `GROUP BY` and without an aggregate of its own, the query is not a grouped
             // one to MySQL: `HAVING` then filters its rows, one by one. To PostgreSQL, and in the
             // plan, `HAVING` alone makes one group of them. An aggregate inside a subquery does
@@ -2290,8 +2324,8 @@ fn selected(projection: &[SelectItem]) -> impl Iterator<Item = &Expr> {
 }
 
 /// The keys of a `GROUP BY`, as written, and beside each that is a bare name of a select alias the
-/// item of that alias: MySQL groups by the item there. Taken whether or not a column has the name
-/// too, which can only find more.
+/// item of that alias, and beside each that is a position the item there: MySQL groups by the item
+/// there. Taken whether or not a column has the name too, which can only find more.
 fn keyed<'a>(keys: &'a [Expr], projection: &'a [SelectItem]) -> impl Iterator<Item = &'a Expr> {
     keys.iter().flat_map(move |key| {
         let mut inner = key;
@@ -2302,14 +2336,67 @@ fn keyed<'a>(keys: &'a [Expr], projection: &'a [SelectItem]) -> impl Iterator<It
             Expr::Identifier(id) => Some(id.value.as_str()),
             _ => None,
         };
-        let items = projection.iter().filter_map(move |item| match (item, name) {
+        let position = match inner {
+            Expr::Value(v) => match &v.value {
+                SqlValue::Number(n, _) if n.bytes().all(|c| c.is_ascii_digit()) => n.parse::<usize>().ok(),
+                _ => None,
+            },
+            _ => None,
+        };
+        let items = projection.iter().enumerate().filter_map(move |(i, item)| match (item, name) {
             (SelectItem::ExprWithAlias { expr, alias }, Some(name)) if alias.value.eq_ignore_ascii_case(name) => {
+                Some(expr)
+            }
+            (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }, _) if position == Some(i + 1) => {
                 Some(expr)
             }
             _ => None,
         });
         std::iter::once(key).chain(items)
     })
+}
+
+/// Refuse a simple `CASE` and a searched one that MySQL takes for one another, among `exprs`: the
+/// select list, `GROUP BY`, `HAVING` and `ORDER BY` of one select, as written.
+///
+/// MySQL's `CASE` is one call over its arguments, the `WHEN` and `THEN` of each branch, then the
+/// operand of a simple `CASE`, then the `ELSE`, and `Item::eq` compares those alone; so on the
+/// reference server `CASE a WHEN b THEN c END` is `CASE WHEN b THEN c ELSE a END`, and `CASE a WHEN
+/// b THEN c ELSE d END` is `CASE WHEN b THEN c WHEN a THEN d END`, though each two differ where `a`
+/// is not `b`. Where it matches the parts of a select with each other it takes the one for the
+/// other: a key for a select item (`GROUP BY x, CASE a WHEN b THEN c END` groups by `x` twice where
+/// `x` is `CASE WHEN b THEN c ELSE a END`), and a part of an item for a key; and it merges two such
+/// keys of `GROUP BY` or of `ORDER BY`, and two such items of a `SELECT DISTINCT`, which then
+/// groups, sorts or tells rows apart by the first alone. The two forms are spelled alike in
+/// `lower::mysql_spelling` as well, but the reader writes a searched one's `WHEN b` as `b <> 0`,
+/// which the other does not have; so the pair is refused here, from the tree as written, wherever
+/// in the select's parts the two stand, a subquery's too, and whether or not MySQL matches them
+/// there. Two of one form spelled alike are one `CASE`.
+fn case_forms<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> Result<()> {
+    // Each `CASE` as MySQL compares it, and as written.
+    let mut simple: Vec<(Expr, String)> = Vec::new();
+    let mut searched: Vec<(Expr, String)> = Vec::new();
+    for e in exprs {
+        let _ = visit_expressions(e, |x| {
+            if let Expr::Case { operand, .. } = x {
+                let spelled = (crate::lower::mysql_spelling(x).0, x.to_string());
+                if operand.is_some() {
+                    simple.push(spelled);
+                } else {
+                    searched.push(spelled);
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    match simple.iter().find_map(|(s, x)| searched.iter().find(|(t, _)| t == s).map(|(_, y)| (x, y))) {
+        Some((x, y)) => Err(unsupported(format!(
+            "the simple {x} and the searched {y} in one select: MySQL compares the arguments of a CASE \
+             alone, takes the one for the other where it matches the parts of a select with each other, and \
+             merges two such keys or items of a SELECT DISTINCT, though their values differ"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Which of the spellings that [`Admit`] writes as one another a part of a query holds, before it
@@ -2351,13 +2438,13 @@ struct Spelled {
     back: bool,
     /// Each date written out moved by days, as MySQL matches it (`lower::mysql_spelling`), and the
     /// date it gives, as [`folded`] writes it (`None` where the reader refuses the move).
-    folds: Vec<(String, Option<String>)>,
+    folds: Vec<(Expr, Option<String>)>,
     /// How many dates written out there are, those that a move in `folds` moves among them.
     dates: usize,
     /// A `CONCAT` of three values or more.
     flat: bool,
     /// Each `CONCAT` with a `CONCAT` among its values, as MySQL matches it.
-    nested: Vec<String>,
+    nested: Vec<Expr>,
 }
 
 impl Spelled {
@@ -2467,7 +2554,7 @@ impl Spelled {
     /// Whether `self` has a fold that `other` would be matched with otherwise than as spelled: a
     /// date written out in `other`, or a fold `self` does not spell.
     fn folds_apart(&self, other: &Spelled) -> bool {
-        let spelled = |f: &String| self.folds.iter().any(|(g, _)| g == f);
+        let spelled = |f: &Expr| self.folds.iter().any(|(g, _)| g == f);
         !self.folds.is_empty() && (other.unmoved() > 0 || other.folds.iter().any(|(f, _)| !spelled(f)))
     }
 
@@ -2542,6 +2629,53 @@ fn refuse_alias(e: &Expr, aliases: &BTreeSet<String>, clause: &str, whole: bool)
         ControlFlow::Break(alias) => Err(unsupported(format!(
             "the select alias {alias} named in {clause}: MySQL may read the alias where PostgreSQL reads a \
              column"
+        ))),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// Refuse `e`, a `HAVING`, where it names one of `aliases` inside an aggregate or a subquery.
+///
+/// A bare name of `HAVING` outside both MySQL looks up among the select items and the `GROUP BY`
+/// keys, and the lowering reads it as MySQL does (`lower::mysql_having_aliases`). Inside an
+/// aggregate MySQL reads a column of the query's tables of that name, and the alias where there is
+/// none (ERROR 1111 of an aggregate's); inside a subquery a column of the subquery's own tables, and
+/// the alias, of an aggregate, not at all (ERROR 1247). Neither is followed here.
+fn refuse_having_alias(e: &Expr, aliases: &BTreeSet<String>) -> Result<()> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let named = |x: &Expr| {
+        visit_expressions(x, |y| match y {
+            Expr::Identifier(id) if aliases.contains(&id.value) => ControlFlow::Break(id.value.clone()),
+            _ => ControlFlow::Continue(()),
+        })
+    };
+    let aggregate = |x: &Expr| {
+        matches!(x, Expr::Function(Function { name: ObjectName(parts), .. })
+            if matches!(parts.as_slice(), [ObjectNamePart::Identifier(id)]
+                if ["COUNT", "SUM", "MIN", "MAX"].iter().any(|a| id.value.eq_ignore_ascii_case(a))))
+    };
+    let (mut calls, mut queries) = (Vec::new(), Vec::new());
+    shallow(
+        e,
+        &mut |x| {
+            if aggregate(x) {
+                calls.push(x);
+            }
+        },
+        &mut |q| queries.push(q),
+    );
+    let found = calls
+        .into_iter()
+        .map(named)
+        .chain(queries.into_iter().map(|q| named_in(q, aliases)))
+        .find(ControlFlow::is_break)
+        .unwrap_or(ControlFlow::Continue(()));
+    match found {
+        ControlFlow::Break(alias) => Err(unsupported(format!(
+            "the select alias {alias} named in HAVING inside an aggregate or a subquery: MySQL reads a column \
+             there, or the alias, by rules of its own"
         ))),
         ControlFlow::Continue(()) => Ok(()),
     }

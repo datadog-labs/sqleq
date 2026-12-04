@@ -1581,7 +1581,12 @@ fn parse_input(
     if !collation::varies(&catalog) {
         normalize::strip_identical_pagination(&mut queries);
     }
-    normalize::strip_dead_order_by(&mut queries);
+    // Not in MySQL, which rejects a query over an `ORDER BY` key it does not take whether or not
+    // anything takes a slice of the rows (ERROR 1055, 3065): there the lowering reads every key
+    // before it drops an `ORDER BY` that orders nothing (`lower::apply_pagination`).
+    if !mysql {
+        normalize::strip_dead_order_by(&mut queries);
+    }
     // Against the declared catalog, where lowering reads one; the inferring catalog is built from the
     // queries' names, so there the qualifiers are only stripped.
     if resolve {

@@ -994,8 +994,9 @@ what it is or refused:
   `b RIGHT JOIN c ON p`, not `(a CROSS JOIN b) RIGHT JOIN c ON p`, which keeps `c`'s rows when `a`
   is empty. Each comma item is lowered as its own join tree, and its `ON` and `USING` see only that
   tree's tables.
-- **An `ORDER BY` or `DISTINCT ON` key is read as Postgres reads it.** An integer is a position in
-  the select list, a bare name is the output column of that name, and anything else, a qualified
+- **An `ORDER BY` or `DISTINCT ON` key is read as Postgres reads it.** An integer constant is a
+  position in the select list, as a `GROUP BY` key is (below), and another constant an error; a
+  bare name is the output column of that name, and anything else, a qualified
   name like `t.a` included, is an expression over the `FROM` clause. Output columns are named as
   Postgres names them: a quoted alias keeps its case, and an unaliased column, call, or cast of one
   is named after the column or function. A bare key that two output columns carry is refused, and
@@ -1006,6 +1007,18 @@ what it is or refused:
   not the name: under `GROUP BY a`, `ORDER BY t.a` is the item `a`, while under `t AS x JOIN t AS y`
   the key `x.a` is not the item `y.a`. A key with an aggregate in it has to be written as the item
   is, and a grouped key that no item selects is refused.
+- **A `GROUP BY` key that is an integer constant is a position in the select list**, and the key
+  is the item there: its expression, with which a select item, `HAVING` or `ORDER BY` written as
+  that expression is matched, as under `GROUP BY` of the expression itself. An integer constant is
+  a literal of 32 bits, in decimal or written `0x`, `0o` or `0b`, with `_` between digits, through
+  parentheses and under as many `-` as there are, which Postgres's grammar folds into it:
+  `GROUP BY (1)`, `GROUP BY -(-1)` and `GROUP BY 0x1` are the first item. Postgres rejects a
+  position past the end of the list, 0 or below (`-1`), one of an item with an aggregate in it, and
+  every other constant written alone (`1.5`, `2147483648`, `'a'`, `NULL`, `TRUE`: a non-integer
+  constant), and so does the frontend; an `ORDER BY` or `DISTINCT ON` key is read by the same rule.
+  A position at or after a `*` of the select list is refused, since it counts the columns the `*`
+  expands to. `GROUP BY 2 - 1`, `GROUP BY +1` and `GROUP BY 1::int` are expressions, constant
+  ones.
 
 ## A query that raises an error
 
@@ -1416,6 +1429,9 @@ compared with a date (the first table below).
 | `DATEDIFF(a, b)` of two dates, dates and times, or dates written out | the days from the day of `b` to the day of `a`; NULL of the zero date | `q_my_datediff` of the two days, an integer function read as nothing more |
 | `DATE(x)` of a date, or of a date and a time | the date; the day of the date and time | `x`; `q_my_date_timestamp(x)`, a function read as nothing more |
 | `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` or `± INTERVAL n DAY` of a date written out in a string, to a day from `1000-01-01` to `9999-12-31` | the string of the date it gives, computed before a row is read: `DATE_SUB('2019-07-27', INTERVAL 30 DAY)` is `'2019-06-27'` | that string |
+| a column outside the `GROUP BY` keys that MySQL reads as one value in each group (`ONLY_FULL_GROUP_BY`'s functional dependence), where the keys are columns written as such: a column of a table whose `UNIQUE` key of `NOT NULL` columns (its primary key among them) the keys determine; one equal to a determined column in a conjunct of `WHERE` or of the `ON` of an inner join, the two of one kind; one equal in a conjunct of `WHERE` to a number, a string or a date written out of its kind; and what follows from those | the value of the group, and the query runs (PostgreSQL reads a primary key alone) | the column, as one more key of the group, which changes no group |
+| a name of `HAVING`, outside its aggregates and its subqueries, that one select item has as its alias | the select item, before a column of the query's tables (`SELECT id AS team … GROUP BY id HAVING team > 2` keeps the ids past 2); the column, with a warning (1052), where a `GROUP BY` key is the column of that name written by its name | the select item's value; the column |
+| `ORDER BY` without a `LIMIT` | read: a key written as a select item, and holding no query, is that item, where a column the key names alone is the item's column of that name and one it names by a table is of that table (`ORDER BY COUNT(id)` is the item `COUNT(s.id)`, `ORDER BY t.id` not the item `p.id`); of the rest, an error where a key names nothing (1054) or a column two tables have (1052), holds an aggregate in a select that groups nothing (3029), is, in a grouped select, not one value in each group (1055), or reads, in a `SELECT DISTINCT`, a column its select list does not hold (3065); in a derived table, a `WITH` query and a scalar subquery with a `LIMIT` read so as well, and in a subquery of `IN` or `EXISTS`, a scalar subquery without a `LIMIT` or a branch of a set operation dropped once its names are read | nothing, since it changes no row the query returns; a key the frontend cannot read, or that MySQL may reject at the top, is refused, in a subquery too |
 
 ### What is refused, by name
 
@@ -1433,7 +1449,11 @@ compared with a date (the first table below).
 | `DATEDIFF`, `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` or `± INTERVAL` of a date that may have been moved by days, either way, in its query or in one under it (`DATEDIFF(d - INTERVAL 1 DAY, e)`, `DATEDIFF(d + INTERVAL 1 DAY, e)`) | of a day before `0001-01-01`, moved back to or moved forward from the year 0 (`'0000-01-01'`, which a plain `INSERT` stores), the zero date MySQL computes: `DATEDIFF` of it is a number, of the one a column holds NULL, and through a `UNION` it becomes the other | one function of one date |
 | `DATE` of a `DATE` or a `DATETIME` that may be the value of `MIN` or `MAX` over a column | where the value is the zero date, NULL on some paths (a query without `GROUP BY`) and the date on others | the date |
 | `IFNULL` and `COALESCE`, `IF` and `CASE`, a date moved forward (`DATE_ADD`, `ADDDATE`, `+ INTERVAL`) and one moved back (`DATE_SUB`, `SUBDATE`, `- INTERVAL`), a date written out moved by days (or a move of one) and a date written out or another such move, or a `CONCAT` over a `CONCAT` and a `CONCAT` of three values or more: one of a pair in a `GROUP BY` key, or in the select item a key names by its alias, and the other in the select list, `HAVING` or `ORDER BY`, or one in the select list of a `SELECT DISTINCT` and the other in its `ORDER BY`; and two such moves spelled apart that give one date, anywhere among those | an error where the two would be matched (`SELECT IFNULL(a, 0) … GROUP BY COALESCE(a, 0)`): MySQL matches an expression with a key as each is spelled | one expression, matched by what it means |
-| a select item or `HAVING` matched with a `GROUP BY` key, or an `ORDER BY` key with a select item of a grouped select or a `SELECT DISTINCT`, where the two lower to one value and are written apart (`d = '2019-01-05'` and `d = DATE '2019-01-05'`, `DATEDIFF(dt, x)` and `DATEDIFF(DATE(dt), x)`, `n BETWEEN 1 AND 2` and `n >= 1 AND n <= 2`, `TRUE` and `1`) | an error (1055, 3065): MySQL matches them as written, but for parentheses, a column's table and the case of a name | one expression, matched by its value |
+| a select item or `HAVING` matched with a `GROUP BY` key, or an `ORDER BY` key with a select item of a grouped select or a `SELECT DISTINCT`, where the two lower to one value and are written apart (`d = '2019-01-05'` and `d = DATE '2019-01-05'`, `DATEDIFF(dt, x)` and `DATEDIFF(DATE(dt), x)`, `n BETWEEN 1 AND 2` and `n >= 1 AND n <= 2`, `TRUE` and `1`) | an error (1055, 3065): MySQL matches them as written, but for a column's table, the case of a name, and parentheses that group nothing otherwise: `(a AND b) AND c` is `a AND (b AND c)` to it, and `a - (b - c)` not `a - b - c`, nor `a + (b + c)` `a + b + c` | one expression, matched by its value |
+| an expression that holds a query (a scalar subquery, `EXISTS`, `IN (SELECT …)`), written alike as a `GROUP BY` key and as a select item, as two select items, or as an `ORDER BY` key and a key or an item, with a `LIMIT` or without one (`SELECT (SELECT …) AS m … GROUP BY (SELECT …)`) | matched with nothing it is written as: an error (1055, 3065) where a column the query reads is not one value in each group, or not in the select list of a `SELECT DISTINCT`; the item is its own key only where the `GROUP BY` names it by its position or alias. A page both sides take alike (`ORDER BY … LIMIT n`) is not dropped as the same where such a key is matched with an item only by its text | one expression, matched by its value |
+| a `GROUP BY` or `ORDER BY` position of 2^32 or more and below 2^64 | the position modulo 2^32: `GROUP BY 4294967297` is `GROUP BY 1`, and `GROUP BY 4294967296` an error (1054) | an error (42601) |
+| a simple `CASE` and a searched one of one list of arguments (`CASE a WHEN b THEN c END` and `CASE WHEN b THEN c ELSE a END`, `CASE a WHEN b THEN c ELSE d END` and `CASE WHEN b THEN c WHEN a THEN d END`) in the select list, `GROUP BY`, `HAVING` or `ORDER BY` of one select | the one taken for the other, though they differ where `a` is not `b`: a key read as the item (`GROUP BY x, CASE a WHEN b THEN c END` groups by `x` alone), an `ORDER BY` key sorting by the item, and two such keys of `GROUP BY` or `ORDER BY`, or two items of a `SELECT DISTINCT`, merged into the first | two expressions |
+| a `GROUP BY` key, or an `ORDER BY` key with a `LIMIT`, written as a select item of another value: an item that reads a column of a query around or of another table by a name the key gives alone (`(SELECT o.x + u.y FROM u ORDER BY x + y LIMIT 1)`, where `x` is `u.x`) | grouped or sorted by the item, which MySQL compares with the key before it reads the key's names | the key's own value |
 | `COALESCE`, `CASE` or a set operation across two kinds | converted to one, usually a string | converted the other way, or an error |
 | a string or a date where a condition is read (`WHERE s`) | converted to a number by MySQL's rules, then compared with `0` | an error |
 | a condition as the operand of a comparison, `IS`, `BETWEEN`, `IN`, `LIKE`, `+`, `-` or `*` without parentheses (`a = b = c`, `a = 1 IS NULL`) | grouped by MySQL's grammar, which states no table of precedences this reader leans on, though the chains probed group as the parser groups them | an error, or grouped by PostgreSQL's rules |
@@ -1463,11 +1483,14 @@ compared with a date (the first table below).
 | `--` before a no-break space, or any blank that is not an ASCII one | two signs and a name: the line is SQL | a comment, as to the parser |
 | a string after a name, a number, a string or `)` | an alias, a character set before it, or one string of two | an error |
 | `COUNT (`, `SUM (`, `MIN (`, `MAX (`, `DATE_ADD (`, `DATE_SUB (`, `ADDDATE (` or `SUBDATE (` with a blank | a name, not a call: an error for the four dates | a call |
-| a select alias named in `HAVING`, or inside a `GROUP BY` or `ORDER BY` key | looked up among the aliases and the columns in MySQL's order | in PostgreSQL's |
+| a select alias named inside an aggregate or a subquery of `HAVING`, or inside a `GROUP BY` or `ORDER BY` key | looked up among the aliases and the columns in MySQL's order: inside an aggregate, the column of the query's tables that has the name, where one has it (`SUM(team)` under `SELECT id AS team` sums `staff.team`) | in PostgreSQL's |
+| a name of `HAVING` or a `GROUP BY` key that two select items answer to, as aliases or as columns of that name, that are not one column (`SELECT id AS x, team AS x … HAVING x > 2`) | an error (1052) | the column of the query's tables, or an error |
+| a select alias named in `HAVING` where a `GROUP BY` key is the position, or another alias, of a select item that is the column of that name (`SELECT team AS t, COUNT(*) AS team … GROUP BY t HAVING team > 1`) | the column: the teams past 1 | the select item, `COUNT(*)` |
+| a `GROUP BY` key that is an expression, written as a part of a select item or of an `ORDER BY` key (`SELECT (team + 1) * 2 … GROUP BY team + 1`) | not the key, which MySQL matches only with a whole item or key: an error (1055) where a column of the part is not one value in each group | the key, as PostgreSQL matches it |
+| a column outside the `GROUP BY` keys that MySQL reads as one value in each group by any other rule than the first table above states: off the `ON` of an outer join, the keys of a derived table, an equality of two kinds | the value of the group; for two kinds, one of the values `=` calls equal (`'1'` and `'01'` to the integer 1) | an error unless a primary key determines it |
 | a column named without its table where two tables of the query have one of that name | an error in `WHERE`, in `ON` and in the select list; in `GROUP BY`, `HAVING` and `ORDER BY`, the select item of that name | an error everywhere, so the lowering never chose: it takes the first table's |
 | a column of the query's own tables named in `HAVING`, outside its aggregates, that is not the one column of that name among the select items and the `GROUP BY` keys | looked up among the select items, then the `GROUP BY` keys, then the queries around, and never among the query's own tables: `… WHERE b IN (SELECT v.id FROM v GROUP BY v.id HAVING a > 0)` reads the `a` of the query around | the column of `v`, which its key determines |
 | a `GROUP BY` key that is a select alias, where no table of the query has the name and a query around has | the select item | here, the column of the query around |
-| a number in parentheses as a `GROUP BY` key (`GROUP BY (1)`) | a position in the select list | a constant |
 | two tables of one name in a `FROM`, two `WITH` queries of one name, `*` after another select item, `LIMIT ALL` | an error (a table and a derived table of one name are taken, and a column read off one of them) | read by the parser |
 | a select alias named in a subquery of its own select list | the alias | a column of that name in a query further out: PostgreSQL does not see the alias there |
 | a string, `NULL`, `TRUE` or `FALSE` as a select item, with no alias | named after its text: `'x'` is the column `x`, which `ORDER BY x`, `HAVING x > 1` and the query around then mean | given no name a query can say |
@@ -1499,13 +1522,7 @@ written in MySQL both answer `unsupported`.
 What is said above of errors holds here as well. MySQL fails on an integer past 64 bits where the
 plan's integers are unbounded, as PostgreSQL does past its own bound; a proof says the two sides
 return the same rows wherever both return any. Nor does the frontend check everything MySQL
-checks before it runs a query. An `ORDER BY` that no `LIMIT` reads is not lowered, in either
-dialect, so a key MySQL rejects there (a column outside the `GROUP BY` under `ONLY_FULL_GROUP_BY`,
-or outside the select list of a `DISTINCT`) is not seen. A select item is looked for among the
-`GROUP BY` keys, and an `ORDER BY` key among the items of a `DISTINCT`, as the plan states them,
-where MySQL looks for them as they are written: `IF(c, a, b)` is found under the key
-`CASE WHEN c THEN a ELSE b END`, and `a BETWEEN 1 AND 2` under `a >= 1 AND a <= 2`, and MySQL
-rejects both queries. A derived table with two columns of one
+checks before it runs a query. A derived table with two columns of one
 name is read while nothing names them, and MySQL rejects it outright. Nor is every table MySQL
 rejects refused: a default the column does not hold, a key over one column twice, a `VARCHAR` or a
 key longer than MySQL takes, a foreign key to a table that is not there and a `CHECK` over a
