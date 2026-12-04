@@ -690,6 +690,11 @@ pub(crate) const MAX_IDENTIFIER_BYTES: usize = 63;
 /// not tokenize, which is refused, or read as rejected DDL, elsewhere.
 pub(crate) fn long_identifier(sql: &str) -> Option<String> {
     use sqlparser::tokenizer::{Token, Tokenizer};
+    // MySQL cuts no name: it compares a name whole, as the reader does, and rejects one past 64
+    // characters, which `crate::mysql` refuses (its names are ASCII, a byte a character).
+    if crate::dialect::current().is_mysql() {
+        return None;
+    }
     let tokens = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, sql).tokenize().ok()?;
     tokens.into_iter().find_map(|t| match t {
         Token::Word(w) if w.value.len() > MAX_IDENTIFIER_BYTES => {
