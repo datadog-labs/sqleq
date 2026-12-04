@@ -340,10 +340,16 @@ fn what_mysql_means_otherwise_is_refused() {
         ("SELECT id FROM Emp WHERE name = 1", whole, "a conversion from INTEGER to VARCHAR"),
         ("SELECT id FROM Emp WHERE id = '1'", whole, "a conversion from INTEGER to VARCHAR"),
         ("SELECT id FROM Emp WHERE id IN ('1', '2')", whole, "a conversion"),
-        // A string against a date is compared as dates where MySQL can read one, and a `COALESCE`
-        // of the two is a string. Only the typed literal is read.
-        ("SELECT id FROM Emp WHERE hired = '2020-01-31'", whole, "a conversion from VARCHAR to DATE"),
-        ("SELECT id FROM Emp WHERE seen < '2020-01-31 10:00:00'", whole, "a conversion from VARCHAR to TIMESTAMP"),
+        // A string against a date is compared as dates where MySQL can read one, by rules of its own
+        // past a date written out ([`a_date_is_what_mysql_makes_of_it`]), and a `COALESCE` of the
+        // two is a string.
+        ("SELECT id FROM Emp WHERE hired = '2020-1-31'", whole, "a conversion from VARCHAR to DATE"),
+        ("SELECT id FROM Emp WHERE hired = '20200131'", whole, "a conversion from VARCHAR to DATE"),
+        ("SELECT id FROM Emp WHERE hired = '2020-02-30'", whole, "a conversion from VARCHAR to DATE"),
+        ("SELECT id FROM Emp WHERE hired < '2020-01-31 10:00:00'", whole, "a conversion from VARCHAR to DATE"),
+        ("SELECT id FROM Emp WHERE seen < '2020-01-31 10:00:00.5'", whole, "a conversion from VARCHAR to TIMESTAMP"),
+        ("SELECT id FROM Emp WHERE seen < '2020-01-31 10:00'", whole, "a conversion from VARCHAR to TIMESTAMP"),
+        ("SELECT id FROM Emp WHERE name = hired", whole, "a conversion from VARCHAR to DATE"),
         ("SELECT COALESCE(hired, '2020-01-31') AS h FROM Emp", "SELECT hired AS h FROM Emp", "values of two kinds"),
         ("SELECT id FROM Emp WHERE hired = seen", whole, "MySQL"),
         ("SELECT id FROM Emp WHERE hired = DATE '2020-02-30'", whole, "of a day there is"),
@@ -386,7 +392,8 @@ fn what_mysql_means_otherwise_is_refused() {
         ("SELECT LENGTH(name) AS n FROM Emp", "SELECT 1 AS n FROM Emp", "the function LENGTH"),
         ("SELECT ROUND(salary) AS n FROM Emp", "SELECT salary AS n FROM Emp", "the function ROUND"),
         ("SELECT CAST(id AS CHAR) AS n FROM Emp", "SELECT name AS n FROM Emp", "CAST"),
-        ("SELECT id FROM Emp WHERE hired > DATE '2020-01-01' - INTERVAL 1 DAY", whole, "INTERVAL"),
+        ("SELECT id FROM Emp WHERE hired > DATE '2020-01-01' - INTERVAL 1 MONTH", whole, "INTERVAL n DAY"),
+        ("SELECT YEAR(hired) AS y FROM Emp", "SELECT 1 AS y FROM Emp", "the function YEAR"),
         // Windows stay refused in both dialects.
         ("SELECT ROW_NUMBER() OVER (ORDER BY id) AS r FROM Emp", "SELECT id AS r FROM Emp", "ROW_NUMBER"),
         ("SELECT SUM(id) OVER () AS r FROM Emp", "SELECT id AS r FROM Emp", "window function SUM"),
@@ -744,6 +751,459 @@ fn a_condition_is_the_integer_mysql_makes_of_it() {
     let dated = "CREATE TABLE z (id INT PRIMARY KEY, d DATE NOT NULL);";
     let (_, why) = refusal_of(mysql_over(dated, "SELECT id, d IS NULL AS n FROM z", "SELECT id, 0 AS n FROM z"), "d IS NULL");
     assert!(why.contains("0000-00-00"), "{why}");
+}
+
+/// The node of `plan` whose operator is `op`, the first a walk meets.
+fn node<'a>(plan: &'a Value, op: &str) -> Option<&'a Value> {
+    match plan {
+        Value::Object(m) if m.get("operator").and_then(Value::as_str) == Some(op) => Some(plan),
+        Value::Object(m) => m.values().find_map(|v| node(v, op)),
+        Value::Array(a) => a.iter().find_map(|v| node(v, op)),
+        _ => None,
+    }
+}
+
+/// MySQL's dates in the plan's terms. A date written out in a string is that date where it is
+/// compared with one, and against a date and a time its midnight. `DATE_SUB`, `ADDDATE`, `SUBDATE`
+/// and `+`/`-` `INTERVAL n DAY` are `DATE_ADD` by a day count, of the opposite sign where they
+/// subtract, and `DATE` of a date is the date. Each MySQL form lowers to the plan of the form beside
+/// it, and `DATE_ADD`, `DATEDIFF` and the day of a date and a time are functions of their own,
+/// which every prover reads as functions and nothing more: MySQL's are NULL on dates past
+/// `9999-12-31` and on the zero date.
+#[test]
+fn a_date_is_what_mysql_makes_of_it() {
+    for (my, spelled) in [
+        // A date written out in a string, compared with a date.
+        ("SELECT id FROM Emp WHERE hired = '2020-01-31'", "SELECT id FROM Emp WHERE hired = DATE '2020-01-31'"),
+        ("SELECT id FROM Emp WHERE '2020-01-31' < hired", "SELECT id FROM Emp WHERE DATE '2020-01-31' < hired"),
+        (
+            "SELECT id FROM Emp WHERE hired BETWEEN '2020-01-01' AND '2020-12-31'",
+            "SELECT id FROM Emp WHERE hired BETWEEN DATE '2020-01-01' AND DATE '2020-12-31'",
+        ),
+        (
+            "SELECT id FROM Emp WHERE hired IN ('2020-01-31', '2020-02-29')",
+            "SELECT id FROM Emp WHERE hired IN (DATE '2020-01-31', DATE '2020-02-29')",
+        ),
+        ("SELECT id FROM Emp WHERE hired <=> '2020-01-31'", "SELECT id FROM Emp WHERE hired <=> DATE '2020-01-31'"),
+        (
+            "SELECT CASE hired WHEN '2020-01-31' THEN 1 ELSE 0 END AS c FROM Emp",
+            "SELECT CASE hired WHEN DATE '2020-01-31' THEN 1 ELSE 0 END AS c FROM Emp",
+        ),
+        (
+            "SELECT dept FROM Emp GROUP BY dept HAVING MAX(hired) > '2020-01-31'",
+            "SELECT dept FROM Emp GROUP BY dept HAVING MAX(hired) > DATE '2020-01-31'",
+        ),
+        // Against a date and a time, the time written out, or the midnight of the date.
+        (
+            "SELECT id FROM Emp WHERE seen < '2020-01-31 10:00:00'",
+            "SELECT id FROM Emp WHERE seen < TIMESTAMP '2020-01-31 10:00:00'",
+        ),
+        ("SELECT id FROM Emp WHERE seen >= '2020-01-31'", "SELECT id FROM Emp WHERE seen >= TIMESTAMP '2020-01-31 00:00:00'"),
+        // A date moved by days.
+        ("SELECT DATE_SUB(hired, INTERVAL 3 DAY) AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL -3 DAY) AS d FROM Emp"),
+        ("SELECT DATE_SUB(hired, INTERVAL -3 DAY) AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL 3 DAY) AS d FROM Emp"),
+        ("SELECT hired + INTERVAL 3 DAY AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL 3 DAY) AS d FROM Emp"),
+        ("SELECT hired - INTERVAL 3 DAY AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL -3 DAY) AS d FROM Emp"),
+        ("SELECT hired - INTERVAL -3 DAY AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL 3 DAY) AS d FROM Emp"),
+        ("SELECT ADDDATE(hired, 3) AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL 3 DAY) AS d FROM Emp"),
+        ("SELECT ADDDATE(hired, INTERVAL 3 DAY) AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL 3 DAY) AS d FROM Emp"),
+        ("SELECT SUBDATE(hired, 3) AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL -3 DAY) AS d FROM Emp"),
+        ("SELECT SUBDATE(hired, INTERVAL 3 DAY) AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL -3 DAY) AS d FROM Emp"),
+        ("SELECT date_add(hired, interval 3 day) AS d FROM Emp", "SELECT DATE_ADD(hired, INTERVAL 3 DAY) AS d FROM Emp"),
+        ("SELECT seen + INTERVAL 1 DAY AS d FROM Emp", "SELECT DATE_ADD(seen, INTERVAL 1 DAY) AS d FROM Emp"),
+        (
+            "SELECT id FROM Emp WHERE hired + INTERVAL 1 DAY <= '2020-01-31'",
+            "SELECT id FROM Emp WHERE DATE_ADD(hired, INTERVAL 1 DAY) <= DATE '2020-01-31'",
+        ),
+        (
+            "SELECT id FROM Emp WHERE hired > DATE '2020-01-01' - INTERVAL 1 DAY",
+            "SELECT id FROM Emp WHERE hired > DATE_SUB(DATE '2020-01-01', INTERVAL 1 DAY)",
+        ),
+        // The day of a date, and of a date and a time.
+        ("SELECT DATE(hired) AS d FROM Emp", "SELECT hired AS d FROM Emp"),
+        ("SELECT DATEDIFF(seen, hired) AS n FROM Emp", "SELECT DATEDIFF(DATE(seen), hired) AS n FROM Emp"),
+        ("SELECT DATEDIFF('2020-01-31', hired) AS n FROM Emp", "SELECT DATEDIFF(DATE '2020-01-31', hired) AS n FROM Emp"),
+        // A string against dates and times only, in IN and BETWEEN, is compared with each as `=` and
+        // `<=` compare it; a simple CASE over a date compares a string in a WHEN as a date.
+        (
+            "SELECT id FROM Emp WHERE '2020-01-31' IN (hired, seen)",
+            "SELECT id FROM Emp WHERE DATE '2020-01-31' = hired OR TIMESTAMP '2020-01-31 00:00:00' = seen",
+        ),
+        (
+            "SELECT id FROM Emp WHERE '2020-01-31' BETWEEN hired AND hired",
+            "SELECT id FROM Emp WHERE DATE '2020-01-31' >= hired AND DATE '2020-01-31' <= hired",
+        ),
+        (
+            "SELECT CASE seen WHEN '2020-01-31' THEN 1 ELSE 0 END AS c FROM Emp",
+            "SELECT CASE seen WHEN TIMESTAMP '2020-01-31 00:00:00' THEN 1 ELSE 0 END AS c FROM Emp",
+        ),
+        // A date written out in a string, moved by days, is the string MySQL computes of it.
+        ("SELECT DATE_ADD('2020-01-31', INTERVAL 1 DAY) AS d FROM Emp", "SELECT '2020-02-01' AS d FROM Emp"),
+        ("SELECT DATE_SUB('2019-07-27', INTERVAL 30 DAY) AS d FROM Emp", "SELECT '2019-06-27' AS d FROM Emp"),
+        ("SELECT '2020-02-28' + INTERVAL 1 DAY AS d FROM Emp", "SELECT '2020-02-29' AS d FROM Emp"),
+        ("SELECT '1900-03-01' - INTERVAL 1 DAY AS d FROM Emp", "SELECT '1900-02-28' AS d FROM Emp"),
+        ("SELECT ADDDATE('2019-12-31', 1) AS d FROM Emp", "SELECT '2020-01-01' AS d FROM Emp"),
+        ("SELECT SUBDATE('2000-03-01', 1) AS d FROM Emp", "SELECT '2000-02-29' AS d FROM Emp"),
+        ("SELECT ADDDATE('1582-10-04', 1) AS d FROM Emp", "SELECT '1582-10-05' AS d FROM Emp"),
+        ("SELECT ADDDATE('1000-01-02', -1) AS d FROM Emp", "SELECT '1000-01-01' AS d FROM Emp"),
+        ("SELECT ADDDATE('9999-12-30', 1) AS d FROM Emp", "SELECT '9999-12-31' AS d FROM Emp"),
+        ("SELECT ADDDATE('2020-01-31', 0) AS d FROM Emp", "SELECT '2020-01-31' AS d FROM Emp"),
+        ("SELECT ADDDATE('1000-01-01', 3287181) AS d FROM Emp", "SELECT '9999-12-31' AS d FROM Emp"),
+        (
+            "SELECT DATE_ADD(DATE_ADD('2020-01-30', INTERVAL 1 DAY), INTERVAL 1 DAY) AS d FROM Emp",
+            "SELECT '2020-02-01' AS d FROM Emp",
+        ),
+        (
+            "SELECT id FROM Emp WHERE hired >= DATE_SUB('2019-07-27', INTERVAL 29 DAY)",
+            "SELECT id FROM Emp WHERE hired >= DATE '2019-06-28'",
+        ),
+        (
+            "SELECT DATEDIFF(DATE_ADD('2020-01-31', INTERVAL 1 DAY), hired) AS n FROM Emp",
+            "SELECT DATEDIFF(DATE '2020-02-01', hired) AS n FROM Emp",
+        ),
+    ] {
+        let plan = mysql(my, spelled).unwrap_or_else(|e| panic!("{my}\n{spelled}\n  refused: {e}"));
+        let q = queries(&plan);
+        assert_eq!(q[0], q[1], "{my}\n{spelled}");
+    }
+    // Read as MySQL reads them, each over itself.
+    for q in [
+        // The day of a date moved by days.
+        "SELECT DATE(seen - INTERVAL 1 DAY) AS d FROM Emp",
+        // The day of an aggregate's date is NULL or the zero date, of which DATEDIFF is NULL.
+        "SELECT DATEDIFF(MAX(seen), MIN(hired)) AS n FROM Emp",
+        "SELECT DATEDIFF(DATE(MAX(hired)), DATE '2020-01-01') AS n FROM Emp",
+        // A spelling matched with another of the same direction, or with itself.
+        "SELECT DATE_SUB(hired, INTERVAL 1 DAY) AS d FROM Emp GROUP BY hired - INTERVAL 1 DAY",
+        "SELECT ADDDATE(hired, 1) AS d FROM Emp GROUP BY DATE_ADD(hired, INTERVAL 1 DAY)",
+        "SELECT IFNULL(dept, 0) AS d FROM Emp GROUP BY IFNULL(dept, 0)",
+        "SELECT DISTINCT IF(dept > 1, 1, 0) AS d FROM Emp ORDER BY IF(dept > 1, 1, 0)",
+        "SELECT DATE(hired) AS d, COUNT(*) AS c FROM Emp GROUP BY hired",
+        // Spellings MySQL matches with one another on the reference server: a column with or
+        // without its table, a name in any case or in backticks, parentheses, a string in double
+        // quotes, AND grouped otherwise; a move of a date written out (a move of one, two of two
+        // dates), and a CONCAT over a CONCAT, each spelled alike; a condition read as an integer
+        // with itself; a key that is an alias.
+        "SELECT DATEDIFF(Emp.Hired, '2019-01-05') AS n FROM Emp GROUP BY datediff(hired, '2019-01-05')",
+        "SELECT (DATEDIFF(`hired`, '2019-01-05')) AS n FROM Emp GROUP BY DATEDIFF((hired), '2019-01-05')",
+        "SELECT CONCAT(name, \"x\") AS s FROM Emp GROUP BY CONCAT(name, 'x')",
+        "SELECT (dept > 0 AND id > 0) AND salary > 0 AS b FROM Emp GROUP BY dept > 0 AND (id > 0 AND salary > 0)",
+        "SELECT CONCAT(name, DATE_ADD('2019-01-05', INTERVAL 1 DAY)) AS s FROM Emp GROUP BY CONCAT(name, DATE_ADD('2019-01-05', INTERVAL 1 DAY))",
+        "SELECT CONCAT(name, DATE_ADD(DATE_ADD('2019-01-05', INTERVAL 1 DAY), INTERVAL 0 DAY)) AS s FROM Emp GROUP BY CONCAT(name, DATE_ADD(DATE_ADD('2019-01-05', INTERVAL 1 DAY), INTERVAL 0 DAY))",
+        "SELECT CONCAT(name, DATE_ADD('2019-01-05', INTERVAL 2 DAY), DATE_ADD('2019-01-05', INTERVAL 3 DAY)) AS s FROM Emp GROUP BY CONCAT(name, DATE_ADD('2019-01-05', INTERVAL 2 DAY), DATE_ADD('2019-01-05', INTERVAL 3 DAY))",
+        "SELECT CONCAT((CONCAT(name, '-')), name) AS s FROM Emp GROUP BY concat(CONCAT(name, '-'), name)",
+        "SELECT (dept = id) + 1 AS b FROM Emp GROUP BY (dept = id) + 1",
+        "SELECT ADDDATE(hired, 1) AS d, COUNT(*) AS c FROM Emp GROUP BY d",
+        "SELECT DISTINCT hired = '2019-01-05' AS b FROM Emp ORDER BY hired = '2019-01-05' LIMIT 3",
+        "SELECT dept, COUNT(*) AS c FROM Emp GROUP BY dept ORDER BY Emp.dept LIMIT 2",
+        // MySQL reads a call where a blank stands between `(` and any other of its dates.
+        "SELECT DATEDIFF (hired, hired) AS n, DATE (seen) AS d FROM Emp",
+    ] {
+        mysql(q, q).unwrap_or_else(|e| panic!("{q}\n  refused: {e}"));
+    }
+    for (q, op, ty) in [
+        ("SELECT DATE_ADD(hired, INTERVAL 1 DAY) AS d FROM Emp", "q_my_adddays_date", "DATE"),
+        ("SELECT seen - INTERVAL 1 DAY AS d FROM Emp", "q_my_adddays_timestamp", "TIMESTAMP"),
+        ("SELECT DATEDIFF(hired, hired) AS n FROM Emp", "q_my_datediff", "INTEGER"),
+        ("SELECT DATE(seen) AS d FROM Emp", "q_my_date_timestamp", "DATE"),
+    ] {
+        let plan = mysql(q, q).unwrap_or_else(|e| panic!("{q}\n  refused: {e}"));
+        let found = node(&queries(&plan)[0], op).unwrap_or_else(|| panic!("{q}: no {op} in {plan}"));
+        assert_eq!(found["type"], ty, "{q}");
+    }
+    // Where it is NULL is the function's own, so a test of it is read over a NOT NULL column too:
+    // MySQL's `DATE_ADD` of `9999-12-31` is NULL.
+    let dated = "CREATE TABLE z (id INT PRIMARY KEY, d DATE NOT NULL);";
+    mysql_over(dated, "SELECT id FROM z WHERE DATE_ADD(d, INTERVAL 1 DAY) IS NULL", "SELECT id FROM z WHERE 1 = 0")
+        .unwrap_or_else(|e| panic!("refused: {e}"));
+    let whole = "SELECT id FROM Emp";
+    let one = "SELECT hired AS d FROM Emp";
+    for (a, b, fragment) in [
+        // MySQL reads the rest of the expression as what an INTERVAL written first is added to.
+        ("SELECT INTERVAL 1 DAY + hired AS d FROM Emp", one, "an INTERVAL before the date"),
+        ("SELECT id FROM Emp WHERE INTERVAL 1 DAY + hired <=> seen", whole, "an INTERVAL before the date"),
+        ("SELECT INTERVAL 1 DAY AS d FROM Emp", one, "INTERVAL"),
+        ("SELECT hired + INTERVAL 1 DAY * 2 AS d FROM Emp", one, "INTERVAL"),
+        // Of a unit other than a day the result is another type, or moves by other rules.
+        ("SELECT DATE_ADD(hired, INTERVAL 1 MONTH) AS d FROM Emp", one, "INTERVAL n DAY"),
+        ("SELECT DATE_ADD(hired, INTERVAL 1 HOUR) AS d FROM Emp", one, "INTERVAL n DAY"),
+        ("SELECT hired - INTERVAL 1 YEAR AS d FROM Emp", one, "INTERVAL n DAY"),
+        // A day count other than a whole number written out MySQL rounds or reads by its own rules.
+        ("SELECT DATE_ADD(hired, INTERVAL '1' DAY) AS d FROM Emp", one, "the string '1' after INTERVAL"),
+        ("SELECT DATE_ADD(hired, INTERVAL dept DAY) AS d FROM Emp", one, "the day count"),
+        ("SELECT DATE_ADD(hired, INTERVAL 1.5 DAY) AS d FROM Emp", one, "the day count"),
+        ("SELECT DATE_ADD(hired, INTERVAL 1 + 1 DAY) AS d FROM Emp", one, "the day count"),
+        ("SELECT DATE_ADD(hired, INTERVAL 1234567890 DAY) AS d FROM Emp", one, "the day count"),
+        ("SELECT ADDDATE(hired, dept) AS d FROM Emp", one, "the day count"),
+        ("SELECT SUBDATE(hired, '1') AS d FROM Emp", one, "the day count"),
+        ("SELECT DATE_ADD(hired, 1) AS d FROM Emp", one, "without an INTERVAL"),
+        ("SELECT DATE_ADD(hired) AS d FROM Emp", one, "DATE_ADD over 1 argument"),
+        // Of a string MySQL returns a string, which is followed where it is a date written out, and
+        // other values it converts.
+        ("SELECT DATE_ADD(name, INTERVAL 1 DAY) AS d FROM Emp", one, "of a value of type VARCHAR"),
+        ("SELECT DATE_ADD('2020-1-31', INTERVAL 1 DAY) AS d FROM Emp", one, "of a value of type VARCHAR"),
+        ("SELECT DATE_ADD('2020-01-31 10:00:00', INTERVAL 1 DAY) AS d FROM Emp", one, "of a value of type VARCHAR"),
+        ("SELECT DATE_ADD('1000-01-01', INTERVAL -1 DAY) AS d FROM Emp", one, "from 1000-01-01 on"),
+        ("SELECT '9999-12-31' + INTERVAL 1 DAY AS d FROM Emp", one, "past 9999-12-31"),
+        ("SELECT ADDDATE('2020-01-31', 999999999) AS d FROM Emp", one, "past 9999-12-31"),
+        ("SELECT DATE_ADD(dept, INTERVAL 1 DAY) AS d FROM Emp", one, "of a value of type INTEGER"),
+        // `DATEDIFF` and `DATE` read a string or a number as a date by rules of their own.
+        ("SELECT DATEDIFF(name, hired) AS n FROM Emp", "SELECT 1 AS n FROM Emp", "DATEDIFF over a value of type VARCHAR"),
+        ("SELECT DATEDIFF(hired, dept) AS n FROM Emp", "SELECT 1 AS n FROM Emp", "DATEDIFF over a value of type INTEGER"),
+        (
+            "SELECT DATEDIFF(hired, '2020-01-31 10:00:00') AS n FROM Emp",
+            "SELECT 1 AS n FROM Emp",
+            "DATEDIFF over a value of type VARCHAR",
+        ),
+        ("SELECT DATE(name) AS d FROM Emp", one, "DATE over a value of type VARCHAR"),
+        // What a date moved by days may be, the zero date, is held to the rules a column's is.
+        (
+            "SELECT dept FROM Emp GROUP BY dept HAVING COALESCE(MIN(hired + INTERVAL 1 DAY), DATE '2000-01-01') < DATE '2020-01-01'",
+            "SELECT dept FROM Emp GROUP BY dept",
+            "a COALESCE or IFNULL",
+        ),
+        (
+            "SELECT id FROM Emp WHERE hired < (SELECT MAX(hired - INTERVAL 1 DAY) FROM Emp)",
+            whole,
+            "a scalar subquery that returns a DATE or a DATETIME",
+        ),
+        // A string beside a date in IN or BETWEEN, with another value that is no date: MySQL
+        // compares all of them as dates and times. A simple CASE over a string compares as strings.
+        ("SELECT id FROM Emp WHERE '2020-01-31' IN (hired, '2020-1-31')", whole, "a string compared by IN or BETWEEN"),
+        ("SELECT id FROM Emp WHERE '2020-01-31' NOT IN (hired, name)", whole, "a string compared by IN or BETWEEN"),
+        ("SELECT id FROM Emp WHERE '2020-01-31' BETWEEN '2020-1-01' AND hired", whole, "a string compared by IN or BETWEEN"),
+        ("SELECT id FROM Emp WHERE name BETWEEN hired AND '2020-12-31'", whole, "a string compared by IN or BETWEEN"),
+        (
+            "SELECT CASE '2020-01-31' WHEN seen THEN 1 ELSE 0 END AS c FROM Emp",
+            "SELECT 0 AS c FROM Emp",
+            "a simple CASE over a string with a date in a WHEN",
+        ),
+        (
+            "SELECT CASE '2020-01-31' WHEN TIMESTAMP '2020-01-31 00:00:00' THEN 1 ELSE 0 END AS c FROM Emp",
+            "SELECT 0 AS c FROM Emp",
+            "a simple CASE over a string with a date in a WHEN",
+        ),
+        (
+            "SELECT CASE name WHEN 'x' THEN 1 WHEN hired THEN 2 END AS c FROM Emp",
+            "SELECT 0 AS c FROM Emp",
+            "a simple CASE over a string with a date in a WHEN",
+        ),
+        // A date moved to a day before 0001-01-01 is MySQL's computed zero date, which DATEDIFF and
+        // DATE_ADD read otherwise than the zero date of a column, and which a table MySQL writes
+        // turns into that one. Moved back, or moved forward from a date of the year 0, which a
+        // plain INSERT stores: ADDDATE('0000-01-01', 1) is the zero date.
+        (
+            "SELECT DATEDIFF(hired - INTERVAL 1 DAY, DATE '2000-01-01') AS n FROM Emp",
+            "SELECT 1 AS n FROM Emp",
+            "DATEDIFF over a date moved by days, which may land before 0001-01-01",
+        ),
+        (
+            "SELECT DATEDIFF(ADDDATE(hired, 1), DATE '2000-01-01') AS n FROM Emp",
+            "SELECT 1 AS n FROM Emp",
+            "DATEDIFF over a date moved by days",
+        ),
+        ("SELECT DATEDIFF(hired + INTERVAL 1 DAY, hired) AS n FROM Emp", "SELECT 1 AS n FROM Emp", "DATEDIFF over a date moved"),
+        (
+            "SELECT DATE_ADD(DATE_ADD(hired, INTERVAL 1 DAY), INTERVAL -1 DAY) AS d FROM Emp",
+            one,
+            "DATE_ADD or DATE_SUB over a date moved by days",
+        ),
+        (
+            "SELECT DATEDIFF(seen, SUBDATE(hired, dept - dept + 1)) AS n FROM Emp",
+            "SELECT 1 AS n FROM Emp",
+            "the day count",
+        ),
+        (
+            "SELECT DATEDIFF(DATE(seen - INTERVAL 1 DAY), hired) AS n FROM Emp",
+            "SELECT 1 AS n FROM Emp",
+            "DATEDIFF over a date moved by days",
+        ),
+        (
+            "SELECT DATEDIFF(DATE(hired - INTERVAL 1 DAY), hired) AS n FROM Emp",
+            "SELECT 1 AS n FROM Emp",
+            "DATEDIFF over a date moved by days",
+        ),
+        (
+            "SELECT DATE_ADD(DATE_SUB(hired, INTERVAL 1 DAY), INTERVAL 1 DAY) AS d FROM Emp",
+            one,
+            "DATE_ADD or DATE_SUB over a date moved by days",
+        ),
+        (
+            "SELECT DATEDIFF(z.v, DATE '2000-01-01') AS n FROM (SELECT ADDDATE(hired, -1) AS v FROM Emp) z",
+            "SELECT 1 AS n FROM Emp",
+            "DATEDIFF over a date moved by days",
+        ),
+        (
+            "SELECT DATEDIFF(MIN(hired - INTERVAL 2 DAY), DATE '2000-01-01') AS n FROM Emp",
+            "SELECT 1 AS n FROM Emp",
+            "DATEDIFF over a date moved by days",
+        ),
+        // The day of an aggregate's date: of the zero date it is NULL on some of MySQL's paths.
+        ("SELECT DATE(MIN(hired)) AS d FROM Emp", one, "DATE over a DATE or a DATETIME that may be the value of MIN or MAX"),
+        (
+            "SELECT dept FROM Emp GROUP BY dept HAVING DATE(MAX(seen)) > DATE '2020-01-01'",
+            "SELECT dept FROM Emp GROUP BY dept",
+            "DATE over a DATE or a DATETIME that may be the value of MIN or MAX",
+        ),
+        (
+            "SELECT q.d FROM (SELECT DATE(MIN(seen)) AS d FROM Emp GROUP BY dept) q",
+            "SELECT hired AS d FROM Emp",
+            "DATE over a DATE or a DATETIME that may be the value of MIN or MAX",
+        ),
+        // MySQL matches a select item with a key as each is spelled: `d` is not grouped by
+        // `DATE(d)`, nor `ADDDATE(d, -1)` by `SUBDATE(d, 1)`, nor IFNULL by COALESCE, nor IF by CASE.
+        ("SELECT hired AS d FROM Emp GROUP BY DATE(hired)", one, "functionally dependent"),
+        (
+            "SELECT SUBDATE(hired, 1) AS d FROM Emp GROUP BY ADDDATE(hired, -1)",
+            one,
+            "a date moved forward (DATE_ADD, ADDDATE, + INTERVAL) in a GROUP BY key and a date moved back",
+        ),
+        (
+            "SELECT DATE_ADD(hired, INTERVAL 1 DAY) AS d FROM Emp GROUP BY DATE_SUB(hired, INTERVAL -1 DAY)",
+            one,
+            "a date moved back (DATE_SUB, SUBDATE, - INTERVAL) in a GROUP BY key and a date moved forward",
+        ),
+        (
+            "SELECT COUNT(*) AS c FROM Emp GROUP BY ADDDATE(hired, -1) HAVING SUBDATE(hired, 1) > '2000-01-01'",
+            "SELECT COUNT(*) AS c FROM Emp",
+            "in a GROUP BY key and a date moved back (DATE_SUB, SUBDATE, - INTERVAL) in the select list or HAVING",
+        ),
+        (
+            "SELECT COUNT(*) AS c FROM Emp GROUP BY ADDDATE(hired, -1) ORDER BY SUBDATE(hired, 1)",
+            "SELECT COUNT(*) AS c FROM Emp",
+            "in a GROUP BY key and a date moved back (DATE_SUB, SUBDATE, - INTERVAL) in ORDER BY",
+        ),
+        (
+            "SELECT IFNULL(dept, 0) AS d FROM Emp GROUP BY COALESCE(dept, 0)",
+            "SELECT dept AS d FROM Emp",
+            "COALESCE in a GROUP BY key and IFNULL in the select list or HAVING",
+        ),
+        (
+            "SELECT COALESCE(dept, 0) AS d FROM Emp GROUP BY IFNULL(dept, 0)",
+            "SELECT dept AS d FROM Emp",
+            "IFNULL in a GROUP BY key and COALESCE",
+        ),
+        (
+            "SELECT IF(dept > 1, 1, 0) AS d FROM Emp GROUP BY CASE WHEN dept > 1 THEN 1 ELSE 0 END",
+            "SELECT dept AS d FROM Emp",
+            "CASE in a GROUP BY key and IF",
+        ),
+        (
+            "SELECT DISTINCT IFNULL(dept, 0) AS d FROM Emp ORDER BY COALESCE(dept, 0)",
+            "SELECT dept AS d FROM Emp",
+            "IFNULL in the select list of a SELECT DISTINCT and COALESCE in ORDER BY",
+        ),
+        // A key that is an alias is its item to MySQL.
+        (
+            "SELECT ADDDATE(hired, 1) AS d, DATE_SUB(hired, INTERVAL -1 DAY) AS e FROM Emp GROUP BY d",
+            "SELECT hired AS d, hired AS e FROM Emp",
+            "a date moved forward (DATE_ADD, ADDDATE, + INTERVAL) in a GROUP BY key and a date moved back",
+        ),
+        (
+            "SELECT IFNULL(dept, 0) AS d, COALESCE(dept, 0) AS e FROM Emp GROUP BY d",
+            "SELECT dept AS d, dept AS e FROM Emp",
+            "IFNULL in a GROUP BY key and COALESCE",
+        ),
+        // A date written out moved by days is the date it gives, to the lowering and not to
+        // MySQL's matching; nor is one such move another that gives the same date.
+        (
+            "SELECT CONCAT(name, '2019-01-06') AS s FROM Emp GROUP BY CONCAT(name, DATE_ADD('2019-01-05', INTERVAL 1 DAY))",
+            "SELECT name AS s FROM Emp",
+            "a date written out moved by days",
+        ),
+        (
+            "SELECT CONCAT(name, DATE_ADD('2019-01-04', INTERVAL 2 DAY)) AS s FROM Emp GROUP BY CONCAT(name, DATE_ADD('2019-01-05', INTERVAL 1 DAY))",
+            "SELECT name AS s FROM Emp",
+            "spelled apart, that give one date",
+        ),
+        // Two such moves that give one date, crossed between the key and the item, are written as
+        // one text; and a move of such a move is one too.
+        (
+            "SELECT CONCAT(name, DATE_ADD('2019-01-06', INTERVAL 1 DAY), DATE_ADD('2019-01-05', INTERVAL 2 DAY)) AS s FROM Emp GROUP BY CONCAT(name, DATE_ADD('2019-01-05', INTERVAL 2 DAY), DATE_ADD('2019-01-06', INTERVAL 1 DAY))",
+            "SELECT name AS s FROM Emp",
+            "spelled apart, that give one date",
+        ),
+        (
+            "SELECT CONCAT(name, DATE_ADD('2019-01-05', INTERVAL 1 DAY)) AS s FROM Emp GROUP BY CONCAT(name, DATE_ADD(DATE_ADD('2019-01-05', INTERVAL 1 DAY), INTERVAL 0 DAY))",
+            "SELECT name AS s FROM Emp",
+            "spelled apart, that give one date",
+        ),
+        (
+            "SELECT CONCAT(name, '2019-01-06') AS s FROM Emp GROUP BY CONCAT(name, DATE_ADD(DATE_ADD('2019-01-05', INTERVAL 1 DAY), INTERVAL 0 DAY))",
+            "SELECT name AS s FROM Emp",
+            "a date written out moved by days",
+        ),
+        (
+            "SELECT CONCAT(name, DATE_ADD('2019-01-05', INTERVAL 1 DAY)) AS s, CONCAT(name, '2019-01-06') AS t FROM Emp GROUP BY s",
+            "SELECT name AS s, name AS t FROM Emp",
+            "a date written out moved by days",
+        ),
+        // The reader writes every CONCAT as one chain of `||`.
+        (
+            "SELECT CONCAT(CONCAT(name, name), name) AS s FROM Emp GROUP BY CONCAT(name, name, name)",
+            "SELECT name AS s FROM Emp",
+            "in a GROUP BY key and a CONCAT over a CONCAT in the select list or HAVING",
+        ),
+        (
+            "SELECT CONCAT(name, CONCAT(name, name)) AS s FROM Emp GROUP BY CONCAT(name, name, name)",
+            "SELECT name AS s FROM Emp",
+            "in a GROUP BY key and a CONCAT over a CONCAT in the select list or HAVING",
+        ),
+        // Spellings the lowering makes one value of, which MySQL matches as written: a string and a
+        // DATE literal, DATE() of a string and the string, the day DATEDIFF takes and DATE() of it,
+        // BETWEEN and two comparisons, TRUE and 1, a condition read as an integer and the CASE that
+        // says it; in a select item and in an ORDER BY with LIMIT, grouped or under DISTINCT.
+        (
+            "SELECT DATEDIFF(hired, DATE '2019-01-05') AS n FROM Emp GROUP BY DATEDIFF(hired, '2019-01-05')",
+            "SELECT 1 AS n FROM Emp",
+            "functionally dependent",
+        ),
+        (
+            "SELECT hired = DATE '2019-01-05' AS b FROM Emp GROUP BY hired = '2019-01-05'",
+            "SELECT 1 AS b FROM Emp",
+            "functionally dependent",
+        ),
+        (
+            "SELECT DATEDIFF(hired, DATE('2019-01-05')) AS n FROM Emp GROUP BY DATEDIFF(hired, '2019-01-05')",
+            "SELECT 1 AS n FROM Emp",
+            "functionally dependent",
+        ),
+        (
+            "SELECT DATEDIFF(DATE(seen), '2019-01-05') AS n FROM Emp GROUP BY DATEDIFF(seen, '2019-01-05')",
+            "SELECT 1 AS n FROM Emp",
+            "functionally dependent",
+        ),
+        ("SELECT dept BETWEEN 1 AND 2 AS b FROM Emp GROUP BY dept >= 1 AND dept <= 2", "SELECT 1 AS b FROM Emp", "post-aggregate"),
+        ("SELECT dept + TRUE AS n FROM Emp GROUP BY dept + 1", "SELECT 1 AS n FROM Emp", "functionally dependent"),
+        (
+            "SELECT (dept = id) + 1 AS n FROM Emp GROUP BY CASE WHEN dept = id THEN 1 WHEN NOT (dept = id) THEN 0 ELSE NULL END + 1",
+            "SELECT 1 AS n FROM Emp",
+            "functionally dependent",
+        ),
+        (
+            "SELECT hired = DATE '2019-01-05' AS b, COUNT(*) AS c FROM Emp GROUP BY hired = DATE '2019-01-05' ORDER BY hired = '2019-01-05' LIMIT 3",
+            "SELECT 1 AS b, 1 AS c FROM Emp",
+            "ORDER BY key is not an output column",
+        ),
+        (
+            "SELECT DISTINCT hired = DATE '2019-01-05' AS b FROM Emp ORDER BY hired = '2019-01-05' LIMIT 3",
+            "SELECT 1 AS b FROM Emp",
+            "of a SELECT DISTINCT, which no select item is written as",
+        ),
+        (
+            "SELECT IFNULL(dept, 0) AS d FROM Emp GROUP BY COALESCE(dept, 0) UNION SELECT 1 AS d FROM Emp",
+            "SELECT dept AS d FROM Emp",
+            "COALESCE in a GROUP BY key and IFNULL",
+        ),
+        // A blank before `(`: `DATE_ADD (` is a syntax error to MySQL, `ADDDATE (` a call of a
+        // function there is none of.
+        ("SELECT DATE_ADD (hired, INTERVAL 1 DAY) AS d FROM Emp", one, "DATE_ADD followed by a blank and `(`"),
+        ("SELECT date_sub (hired, INTERVAL 1 DAY) AS d FROM Emp", one, "date_sub followed by a blank and `(`"),
+        ("SELECT ADDDATE (hired, 1) AS d FROM Emp", one, "ADDDATE followed by a blank and `(`"),
+        ("SELECT SUBDATE/**/(hired, 1) AS d FROM Emp", one, "SUBDATE followed by a blank and `(`"),
+    ] {
+        refused(a, b, fragment);
+    }
 }
 
 /// A `DECIMAL` holds 65 digits, 30 of them after the point. MySQL computes exactly while the result
