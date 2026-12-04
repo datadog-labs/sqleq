@@ -58,6 +58,29 @@ fn keys_and_nullable(ddl: &str) -> (Value, Value) {
 const INSERT: [&str; 2] = ["INSERT INTO t (a) VALUES (1), (2)", "INSERT INTO t (a) VALUES (2), (1)"];
 const VOLATILE: &str = "whose default is not a function of the row";
 const UNREAD: &str = "declared, but its columns are not read";
+/// What a DDL with a statement that drops, renames or moves something is refused for
+/// (`catalog::unsupported_ddl`).
+const CHANGES: &str = "a statement that drops, renames or moves what the DDL declared is not read";
+/// What a schema file with a query or a DML statement is refused for (#376).
+const ROWS: &str = "a query or a DML statement beside the DDL is not read";
+
+/// What a pair file is refused for when it holds a statement the frontend's parser does not read:
+/// it is parsed whole, where raw DDL is parsed a statement at a time.
+const UNPARSED: &str = "Postgres syntax the frontend's parser does not read";
+
+/// `ddl` is refused whole, from a pair file and as raw DDL, for a statement that drops, renames or
+/// moves what it declared: whatever the pair over it reads. A pair file may be refused sooner, for
+/// a statement its parser does not read.
+fn not_read(ddl: &str) {
+    let [file, raw] = both(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
+    expect_refusal(raw, CHANGES, ddl);
+    match file {
+        Err(FrontendError::Unsupported(m)) => {
+            assert!(m.contains(CHANGES) || m.contains(UNPARSED), "refused for {m:?}\n{ddl}")
+        }
+        other => panic!("expected the pair file to be refused, got {other:?}\n{ddl}"),
+    }
+}
 
 #[test]
 fn alter_table_adds_a_key_and_a_not_null() {
@@ -70,17 +93,132 @@ fn alter_table_adds_a_key_and_a_not_null() {
 }
 
 #[test]
-fn a_later_statement_undoes_an_earlier_one() {
-    let ddl = "CREATE TABLE t (id integer, a integer NOT NULL, CONSTRAINT t_pk PRIMARY KEY (id)); \
-               ALTER TABLE t DROP CONSTRAINT t_pk; ALTER TABLE t ALTER COLUMN a DROP NOT NULL;";
-    assert_eq!(keys_and_nullable(ddl), (json!([]), json!([true, true])), "the key's NOT NULL goes with it");
-    let ddl = "CREATE TABLE t (id integer NOT NULL CONSTRAINT t_pk PRIMARY KEY, a integer); \
-               ALTER TABLE t DROP CONSTRAINT t_pk;";
-    assert_eq!(keys_and_nullable(ddl), (json!([]), json!([false, true])), "a NOT NULL of its own stays");
-    let ddl = "CREATE TABLE t (id integer NOT NULL, a integer); \
-               ALTER TABLE t ADD CONSTRAINT k UNIQUE (id); ALTER TABLE t RENAME CONSTRAINT k TO j; \
-               ALTER TABLE t DROP CONSTRAINT j;";
-    assert_eq!(keys_and_nullable(ddl), (json!([]), json!([false, true])));
+fn a_later_statement_takes_back_a_fact_and_no_object() {
+    // A `NOT NULL` set and dropped again is a fact about a column, and is followed.
+    let ddl = "CREATE TABLE t (id integer PRIMARY KEY, a integer NOT NULL); \
+               ALTER TABLE t ALTER COLUMN a DROP NOT NULL;";
+    assert_eq!(keys_and_nullable(ddl), (json!([[0]]), json!([false, true])));
+    // A constraint dropped or renamed is an object taken back, and the DDL is not read.
+    not_read(
+        "CREATE TABLE t (id integer, a integer NOT NULL, CONSTRAINT t_pk PRIMARY KEY (id)); \
+         ALTER TABLE t DROP CONSTRAINT t_pk;",
+    );
+    not_read(
+        "CREATE TABLE t (id integer NOT NULL, a integer); \
+         ALTER TABLE t ADD CONSTRAINT k UNIQUE (id); ALTER TABLE t RENAME CONSTRAINT k TO j;",
+    );
+}
+
+#[test]
+fn a_ddl_that_drops_renames_or_moves_what_it_declared_is_not_read() {
+    let table = "CREATE TABLE t (id integer PRIMARY KEY, a integer)";
+    // Every `DROP`, whatever it names and however it is written.
+    for drop in [
+        "DROP TABLE t",
+        "DROP TABLE IF EXISTS nosuch",
+        "DROP TABLE t CASCADE",
+        "DROP VIEW v",
+        "DROP MATERIALIZED VIEW mv",
+        "DROP INDEX i",
+        "DROP INDEX CONCURRENTLY i",
+        "DROP SCHEMA s CASCADE",
+        "DROP SEQUENCE q",
+        "DROP TYPE ty CASCADE",
+        "DROP DOMAIN d CASCADE",
+        "DROP COLLATION c CASCADE",
+        "DROP FUNCTION f()",
+        "DROP TRIGGER tr ON t",
+        "DROP RULE r ON t",
+        "DROP EXTENSION e",
+        "DROP OWNED BY someone",
+    ] {
+        not_read(&format!("{table}; {drop};"));
+        // Before the table as after it: a schema file that clears the way first.
+        not_read(&format!("{drop}; {table};"));
+    }
+    // An `ALTER TABLE` that drops, renames or moves.
+    for op in [
+        "DROP CONSTRAINT t_pkey",
+        "DROP CONSTRAINT IF EXISTS nosuch",
+        "DROP CONSTRAINT t_pkey CASCADE",
+        "DROP COLUMN a",
+        "DROP a",
+        "RENAME TO u",
+        "RENAME COLUMN a TO b",
+        "RENAME a TO b",
+        "RENAME CONSTRAINT t_pkey TO k",
+        "SET SCHEMA s",
+        "ADD COLUMN b integer, DROP COLUMN a",
+    ] {
+        not_read(&format!("{table}; ALTER TABLE t {op};"));
+    }
+    // An `ALTER` of any other object that renames or moves it, or drops a part of it.
+    for alter in [
+        "CREATE UNIQUE INDEX i ON t (a); ALTER INDEX i RENAME TO j",
+        "CREATE VIEW v AS SELECT 1 AS x; ALTER VIEW v RENAME TO w",
+        "ALTER MATERIALIZED VIEW mv RENAME TO mw",
+        "ALTER SEQUENCE q RENAME TO r",
+        "ALTER SEQUENCE q SET SCHEMA s",
+        "ALTER SCHEMA s RENAME TO s2",
+        "ALTER TYPE ty RENAME TO ty2",
+        "ALTER TYPE ty SET SCHEMA s",
+        "ALTER TYPE ty DROP ATTRIBUTE x",
+        "ALTER DOMAIN d RENAME TO d2",
+        "ALTER DOMAIN d DROP CONSTRAINT c",
+        "ALTER TRIGGER tr ON t RENAME TO tr2",
+    ] {
+        not_read(&format!("{table}; {alter};"));
+    }
+    // What drops a fact and no object, or changes nothing the catalog reads, is still read.
+    for kept in [
+        "ALTER TABLE t ALTER COLUMN a SET NOT NULL; ALTER TABLE t ALTER COLUMN a DROP NOT NULL",
+        "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1; ALTER TABLE t ALTER COLUMN a DROP DEFAULT",
+        "ALTER TABLE t OWNER TO someone",
+        "ALTER TABLE ONLY public.t ADD CONSTRAINT u UNIQUE (a)",
+        "COMMENT ON TABLE t IS 'the rename of a drop'",
+    ] {
+        assert_eq!(keys_and_nullable(&format!("{table}; {kept};")).1, json!([false, true]), "{kept}");
+    }
+}
+
+#[test]
+fn an_alter_table_if_exists_is_not_read() {
+    // #368. Postgres skips the statement where the name finds no table, and the reader finds a
+    // table by a name whose qualifier the DDL does not declare. So `p` got a key Postgres never
+    // made, and `SELECT DISTINCT id` over it was `SELECT id`.
+    const SKIPPED: &str = "a statement that runs only where its table exists is not read";
+    let q = ["SELECT id FROM p", "SELECT DISTINCT id FROM p"];
+    for ddl in [
+        "CREATE TABLE p (id integer NOT NULL); ALTER TABLE IF EXISTS nosuch.p ADD PRIMARY KEY (id);",
+        "CREATE TABLE p (id integer NOT NULL); ALTER TABLE IF EXISTS pg_temp.p ADD PRIMARY KEY (id);",
+        "CREATE SCHEMA s; CREATE TABLE s.p (id integer NOT NULL); ALTER TABLE IF EXISTS p ADD PRIMARY KEY (id);",
+        // Where the table is there, too: the reader does not say which case it is in.
+        "CREATE TABLE p (id integer NOT NULL); ALTER TABLE IF EXISTS p ADD PRIMARY KEY (id);",
+        "CREATE TABLE p (id integer NOT NULL); ALTER TABLE IF EXISTS ONLY p ALTER COLUMN id DROP NOT NULL;",
+    ] {
+        refused(ddl, q[0], q[1], SKIPPED);
+    }
+    // The statement without `IF EXISTS` is one Postgres ran, or the DDL is not what a database ran.
+    let ddl = "CREATE TABLE p (id integer NOT NULL); ALTER TABLE p ADD PRIMARY KEY (id);";
+    lowered(ddl, q[0], q[1]);
+}
+
+#[test]
+fn a_statement_that_runs_code_is_not_read() {
+    // Code a `DO` block or a called procedure runs may drop a constraint as any statement may.
+    const CODE: &str = "a statement that runs code is not read";
+    let table = "CREATE TABLE t (id integer PRIMARY KEY, a integer)";
+    let q = ["SELECT id FROM t", "SELECT DISTINCT id FROM t"];
+    refused(&format!("{table}; CALL m();"), q[0], q[1], CODE);
+    // The frontend's parser reads neither a `DO` block nor this procedure, so a pair file with
+    // one is refused for that, and raw DDL, parsed a statement at a time, for the code.
+    for ddl in [
+        format!("{table}; DO $$ BEGIN ALTER TABLE t DROP CONSTRAINT t_pkey; END $$;"),
+        format!("{table}; CREATE PROCEDURE m() LANGUAGE sql AS 'ALTER TABLE t DROP CONSTRAINT t_pkey'; CALL m();"),
+    ] {
+        expect_refusal(raw(&ddl, q[0], q[1]), CODE, &ddl);
+        expect_refusal(lower_with(&format!("{ddl}\n{};\n{};", q[0], q[1]), CatalogSource::Declared), UNPARSED, &ddl);
+    }
 }
 
 #[test]
@@ -106,10 +244,12 @@ fn a_statement_a_rollback_undid_is_not_read() {
     ] {
         assert_eq!(key(format!("{table}; {undone};")), json!([]), "{undone}");
     }
-    // The table made again in a transaction that was rolled back is the one made before it.
-    assert_eq!(
-        key(format!("{table}; BEGIN; DROP TABLE t; CREATE TABLE t (id integer PRIMARY KEY, a integer); ROLLBACK;")),
-        json!([])
+    // A drop is refused wherever it stands, in a transaction that was rolled back too: the DDL
+    // is refused for the statement before the reader says which statements took effect.
+    not_read(&format!("{table}; BEGIN; DROP TABLE t; CREATE TABLE t (id integer PRIMARY KEY, a integer); ROLLBACK;"));
+    not_read(
+        "CREATE TABLE t (id integer, a integer, CONSTRAINT k PRIMARY KEY (id)); \
+         BEGIN; ALTER TABLE t DROP CONSTRAINT k; ROLLBACK;",
     );
     // What a transaction keeps is read.
     for kept in [
@@ -128,10 +268,6 @@ fn a_statement_a_rollback_undid_is_not_read() {
     // Only what follows the savepoint is undone: the key stays, the `NOT NULL` goes.
     let ddl = format!("{table}; BEGIN; {add}; SAVEPOINT s; ALTER TABLE t ALTER COLUMN a SET NOT NULL; ROLLBACK TO s; COMMIT;");
     assert_eq!(keys_and_nullable(&ddl), (json!([[0]]), json!([false, true])));
-    // A drop that was rolled back leaves the key, as it does in Postgres.
-    let ddl = "CREATE TABLE t (id integer, a integer, CONSTRAINT k PRIMARY KEY (id)); \
-               BEGIN; ALTER TABLE t DROP CONSTRAINT k; ROLLBACK;";
-    assert_eq!(keys_and_nullable(ddl).0, json!([[0]]));
 }
 
 #[test]
@@ -157,71 +293,21 @@ fn a_transaction_the_reader_cannot_follow_leaves_every_table_unread() {
 }
 
 #[test]
-fn a_constraint_name_the_reader_does_not_know_takes_every_key_and_not_null() {
-    let ddl = "CREATE TABLE t (id integer PRIMARY KEY, a integer NOT NULL UNIQUE, CONSTRAINT c CHECK (a > 0))";
-    assert_eq!(keys_and_nullable(&format!("{ddl}; ALTER TABLE t DROP CONSTRAINT c;")).0, json!([[0], [1]]));
-    // `t_pkey` is the name Postgres gave the unnamed key; from Postgres 18 a NOT NULL has one too.
-    assert_eq!(
-        keys_and_nullable(&format!("{ddl}; ALTER TABLE t DROP CONSTRAINT t_pkey;")),
-        (json!([]), json!([true, true]))
-    );
-}
-
-#[test]
-fn the_key_declarations_of_one_create_table_that_are_one_index_are_one_key() {
+fn the_key_declarations_of_one_create_table_over_the_same_columns_are_one_key() {
     // #345. Postgres makes one constraint of the declarations of one `CREATE TABLE` that would be
-    // the same index: a primary key if one of them is, named as the primary key is, or else by the
-    // first name among them. Dropping that one name leaves no key. Each row is what Postgres 17
-    // makes of the declarations, and the name it gives the one constraint.
+    // the same index, and the catalog has one key for them. Which name the one constraint has
+    // only mattered to a later `DROP CONSTRAINT`, and a DDL with one is not read.
     let table = |declared: &str| format!("CREATE TABLE t (id integer NOT NULL, a integer, {declared})");
-    let no_key = |ddl: String| assert_eq!(keys_and_nullable(&ddl).0, json!([]), "{ddl}");
-    for (declared, name) in [
-        ("CONSTRAINT u UNIQUE (id), PRIMARY KEY (id)", "u"),
-        ("PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)", "u"),
-        ("CONSTRAINT pk PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)", "pk"),
-        ("CONSTRAINT u1 UNIQUE (id), CONSTRAINT u2 UNIQUE (id)", "u1"),
-        ("UNIQUE (id), CONSTRAINT w UNIQUE (id), CONSTRAINT x UNIQUE (id)", "w"),
+    for declared in [
+        "CONSTRAINT u UNIQUE (id), PRIMARY KEY (id)",
+        "PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)",
+        "CONSTRAINT pk PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)",
+        "CONSTRAINT u1 UNIQUE (id), CONSTRAINT u2 UNIQUE (id)",
+        "UNIQUE (id), CONSTRAINT w UNIQUE (id), CONSTRAINT x UNIQUE (id)",
     ] {
-        no_key(format!("{}; ALTER TABLE t DROP CONSTRAINT {name};", table(declared)));
-        // It is renamed as one, too.
-        no_key(format!(
-            "{}; ALTER TABLE t RENAME CONSTRAINT {name} TO v; ALTER TABLE t DROP CONSTRAINT v;",
-            table(declared)
-        ));
+        assert_eq!(keys_and_nullable(&format!("{};", table(declared))).0, json!([[0]]), "{declared}");
+        not_read(&format!("{}; ALTER TABLE t DROP CONSTRAINT u;", table(declared)));
     }
-    // A column's own constraints fold with each other and with the table's.
-    no_key(
-        "CREATE TABLE t (id integer NOT NULL UNIQUE, a integer, CONSTRAINT u2 UNIQUE (id)); \
-         ALTER TABLE t DROP CONSTRAINT u2;"
-            .into(),
-    );
-    no_key(
-        "CREATE TABLE t (id integer CONSTRAINT x UNIQUE CONSTRAINT y PRIMARY KEY, a integer, CONSTRAINT z UNIQUE (id)); \
-         ALTER TABLE t DROP CONSTRAINT y;"
-            .into(),
-    );
-    // A name Postgres folded away is one the reader does not know, which takes every key and
-    // `NOT NULL`. So does either name where a column's and the table's are both named, and which
-    // was written first is not known.
-    for ddl in [
-        format!("{}; ALTER TABLE t DROP CONSTRAINT u;", table("CONSTRAINT pk PRIMARY KEY (id), CONSTRAINT u UNIQUE (id)")),
-        "CREATE TABLE t (id integer NOT NULL CONSTRAINT x UNIQUE, a integer, CONSTRAINT z UNIQUE (id)); \
-         ALTER TABLE t DROP CONSTRAINT x;"
-            .into(),
-    ] {
-        assert_eq!(keys_and_nullable(&ddl), (json!([]), json!([true, true])), "{ddl}");
-    }
-    // Not folded: declarations that differ in column order or in deferrability, and the keys of
-    // an `ALTER TABLE`, each of which Postgres makes an index for.
-    let key = |ddl: String| assert_eq!(keys_and_nullable(&ddl).0, json!([[0]]), "{ddl}");
-    key(format!("{}; ALTER TABLE t DROP CONSTRAINT d;", table("CONSTRAINT d UNIQUE (id) DEFERRABLE, CONSTRAINT u UNIQUE (id)")));
-    key(format!("{}; ALTER TABLE t ADD CONSTRAINT u UNIQUE (id); ALTER TABLE t DROP CONSTRAINT u;", table("PRIMARY KEY (id)")));
-    key("CREATE TABLE t (id integer NOT NULL, a integer); \
-         ALTER TABLE t ADD CONSTRAINT u UNIQUE (id), ADD PRIMARY KEY (id); ALTER TABLE t DROP CONSTRAINT u;"
-        .into());
-    let ddl = "CREATE TABLE t (id integer NOT NULL, a integer NOT NULL, CONSTRAINT u UNIQUE (id, a), PRIMARY KEY (a, id)); \
-               ALTER TABLE t DROP CONSTRAINT u;";
-    assert_eq!(keys_and_nullable(ddl).0, json!([[1, 0]]));
 }
 
 #[test]
@@ -264,20 +350,12 @@ fn an_operation_that_changes_the_columns_leaves_the_table_unread() {
     let table = "CREATE TABLE t (id integer PRIMARY KEY, a integer)";
     for op in [
         "ADD COLUMN b integer",
-        "DROP COLUMN a",
-        "RENAME COLUMN a TO b",
         "ALTER COLUMN a TYPE bigint",
         "ALTER COLUMN nosuch DROP NOT NULL",
         "ADD COLUMN b integer, OWNER TO u",
     ] {
         refused(&format!("{table}; ALTER TABLE t {op};"), "SELECT id FROM t", "SELECT id FROM t WHERE a > 1", UNREAD);
     }
-    // A rename keys the table on its new name, in its schema.
-    let ddl = "CREATE TABLE s.t (id integer PRIMARY KEY, a integer); ALTER TABLE s.t RENAME TO u;";
-    for v in lowered(ddl, "SELECT id FROM s.u", "SELECT id FROM s.u WHERE a > 1") {
-        assert_eq!(schema(&v, "s.u")["key"], json!([[0]]));
-    }
-    refused(ddl, "SELECT id FROM s.t", "SELECT id FROM s.t WHERE a > 1", "unknown table");
 }
 
 #[test]
@@ -291,20 +369,10 @@ fn an_operation_that_changes_nothing_read_changes_nothing() {
 fn an_alter_table_whose_table_does_not_resolve_leaves_each_of_its_name_unread() {
     let ddl = "CREATE TABLE a.t (id integer PRIMARY KEY, a integer); CREATE TABLE b.t (id integer PRIMARY KEY, a integer)";
     let q = ["SELECT id FROM a.t", "SELECT id FROM a.t WHERE a > 1"];
-    refused(&format!("{ddl}; ALTER TABLE t DROP CONSTRAINT t_pkey;"), q[0], q[1], UNREAD);
+    refused(&format!("{ddl}; ALTER TABLE t ALTER COLUMN id DROP NOT NULL;"), q[0], q[1], UNREAD);
     // Unless it only adds facts, which it does to no table.
     for v in lowered(&format!("{ddl}; ALTER TABLE t ALTER COLUMN a SET NOT NULL;"), q[0], q[1]) {
         assert_eq!(schema(&v, "a.t")["nullable"], json!([false, true]));
-    }
-}
-
-#[test]
-fn drop_table_and_drop_view_drop_the_relation() {
-    let ddl = "CREATE TABLE t (id integer PRIMARY KEY, a integer); DROP TABLE t; CREATE TABLE t (id integer, a integer);";
-    assert_eq!(keys_and_nullable(ddl), (json!([]), json!([true, true])));
-    let ddl = "CREATE TABLE s.t (id integer PRIMARY KEY, a integer); CREATE VIEW t AS SELECT 1 AS id, 2 AS a; DROP VIEW t;";
-    for v in lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1") {
-        assert_eq!(schema(&v, "s.t")["key"], json!([[0]]));
     }
 }
 
@@ -387,19 +455,6 @@ fn inherit_is_read_wherever_an_alter_table_writes_it() {
 }
 
 #[test]
-fn a_rename_is_followed_for_a_table_whose_columns_are_not_read() {
-    // The table keeps its place under its new name. Left under the old one, it would leave the new
-    // name to another schema's table, which a bare reference would then read.
-    let ddl = "CREATE TABLE q (id integer, a integer); ALTER TABLE q ADD COLUMN x integer; \
-               ALTER TABLE q RENAME TO t; CREATE TABLE s.t (id integer PRIMARY KEY, a integer);";
-    refused(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1", UNREAD);
-    // And the old name is free again.
-    let ddl = "CREATE TABLE q (id integer, a integer); ALTER TABLE q ADD COLUMN x integer; \
-               ALTER TABLE q RENAME TO r; CREATE TABLE t (id integer PRIMARY KEY, a integer);";
-    assert_eq!(keys_and_nullable(ddl).0, json!([[0]]));
-}
-
-#[test]
 fn a_temporary_relation_beside_another_of_its_name_leaves_the_name_unread() {
     // #350. Postgres keeps a temporary relation beside a relation of its name that is not, and a
     // bare name reads the temporary one in the session that made it. The reader cannot say which
@@ -438,20 +493,12 @@ fn a_temporary_relation_beside_another_of_its_name_leaves_the_name_unread() {
         format!("CREATE VIEW pg_temp.t {query}; {keyed};"),
         // A view over a temporary table is temporary, whatever its statement says.
         format!("CREATE TEMP TABLE o {cols}; CREATE VIEW t AS SELECT id, a FROM o; {keyed};"),
-        // Whatever a later statement drops or renames: Postgres drops the temporary one, and the
-        // reader does not know which of the two it has left.
-        format!("CREATE TABLE t {cols}; CREATE TEMP TABLE t (id integer PRIMARY KEY, a integer); DROP TABLE t;"),
-        format!("{keyed}; CREATE TEMP TABLE t {cols}; DROP TABLE t;"),
-        format!("{keyed}; CREATE TEMP TABLE t {cols}; ALTER TABLE t RENAME TO u;"),
-        format!("{keyed}; CREATE TEMP TABLE t {cols}; DROP TABLE t; CREATE TEMP TABLE t {cols}; DROP TABLE t;"),
-        // A temporary table renamed onto the table's name.
-        format!("{keyed}; CREATE TEMP TABLE u {query}; ALTER TABLE u RENAME TO t;"),
     ] {
         shadowed(ddl);
     }
-    // The other name of a rename out of such a pair is not read either.
-    let ddl = format!("{keyed}; CREATE TEMP TABLE t {cols}; ALTER TABLE t RENAME TO u;");
-    refused(&ddl, "SELECT id FROM u", "SELECT id FROM u WHERE a > 1", UNREAD);
+    // A later statement that drops or renames one of the two is one the DDL is refused for.
+    not_read(&format!("{keyed}; CREATE TEMP TABLE t {cols}; DROP TABLE t;"));
+    not_read(&format!("{keyed}; CREATE TEMP TABLE u {query}; ALTER TABLE u RENAME TO t;"));
 
     // A temporary table alone is read by its bare name, however it was made temporary, and a
     // statement about `pg_temp.t` is about it.
@@ -470,15 +517,57 @@ fn a_temporary_relation_beside_another_of_its_name_leaves_the_name_unread() {
     for v in lowered(ddl, "SELECT id FROM public.t", "SELECT id FROM public.t WHERE a > 1") {
         assert_eq!(schema(&v, "public.t")["key"], json!([[0]]));
     }
-    // Not two relations: a table made again after its drop, `IF NOT EXISTS` over the table, and a
-    // table made where a relation stood whose drop the reader does not follow.
+    // Not two relations: `IF NOT EXISTS` over the table.
+    let ddl = "CREATE TABLE t (id integer PRIMARY KEY, a integer); CREATE TABLE IF NOT EXISTS t (id integer, a integer);";
+    assert_eq!(keys_and_nullable(ddl).0, json!([[0]]), "{ddl}");
+}
+
+#[test]
+fn a_create_table_if_not_exists_whose_outcome_the_reader_cannot_tell_is_not_read() {
+    // #369. `public.p` and a bare `p` are one place to Postgres, which makes no second table, and
+    // were two names to the reader, which read the second table with its key: `SELECT DISTINCT
+    // id` over it was `SELECT id`.
+    const UNKNOWN: &str = "and so makes no table, is not read";
+    let q = ["SELECT id FROM p", "SELECT DISTINCT id FROM p"];
     for ddl in [
-        "CREATE TABLE t (id integer, a integer); DROP TABLE t; CREATE TABLE t (id integer PRIMARY KEY, a integer);",
-        "CREATE TABLE t (id integer PRIMARY KEY, a integer); CREATE TABLE IF NOT EXISTS t (id integer, a integer);",
-        "CREATE FOREIGN TABLE t (id integer) SERVER s; DROP FOREIGN TABLE t; CREATE TABLE t (id integer PRIMARY KEY, a integer);",
+        "CREATE TABLE public.p (id integer NOT NULL); CREATE TABLE IF NOT EXISTS p (id integer PRIMARY KEY);",
+        "CREATE TABLE p (id integer NOT NULL); CREATE TABLE IF NOT EXISTS public.p (id integer PRIMARY KEY);",
+        // Under any schema: where a bare name goes is the search path's to say.
+        "CREATE SCHEMA s; CREATE TABLE s.p (id integer NOT NULL); CREATE TABLE IF NOT EXISTS p (id integer PRIMARY KEY);",
+        // A view has the name as a table has.
+        "CREATE VIEW public.p AS SELECT 1 AS id; CREATE TABLE IF NOT EXISTS p (id integer PRIMARY KEY);",
     ] {
-        assert_eq!(keys_and_nullable(ddl).0, json!([[0]]), "{ddl}");
+        refused(ddl, q[0], q[1], UNKNOWN);
     }
+    // One name, looked up along two search paths: Postgres makes `s.p`, with no key, and the
+    // reader took the statement for skipped.
+    let ddl = "CREATE TABLE p (id integer PRIMARY KEY); CREATE SCHEMA s; SET search_path = s, public; \
+               CREATE TABLE IF NOT EXISTS p (id integer NOT NULL);";
+    refused(ddl, q[0], q[1], "the p declared before the search path was set");
+
+    // What the reader can tell is read as before. The same name twice is one table, and under a
+    // search path too when both statements come after it.
+    for ddl in [
+        "CREATE TABLE t (id integer PRIMARY KEY, a integer); CREATE TABLE IF NOT EXISTS t (id integer, a integer);",
+        "CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY, a integer); CREATE TABLE IF NOT EXISTS s.t (id integer, a integer);",
+        "CREATE SCHEMA s; SET search_path = s; CREATE TABLE t (id integer PRIMARY KEY, a integer); \
+         CREATE TABLE IF NOT EXISTS t (id integer, a integer);",
+    ] {
+        let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
+        assert_eq!(v["schemas"][0]["key"], json!([[0]]), "{ddl}");
+        assert_eq!(w["schemas"][0]["key"], json!([[0]]), "{ddl}");
+    }
+    // Two names each written with its schema are two tables.
+    let ddl = "CREATE SCHEMA a; CREATE SCHEMA b; CREATE TABLE a.t (id integer PRIMARY KEY, a integer); \
+               CREATE TABLE IF NOT EXISTS b.t (id integer, a integer);";
+    for v in lowered(ddl, "SELECT id FROM a.t", "SELECT id FROM b.t") {
+        assert_eq!(schema(&v, "a.t")["key"], json!([[0]]));
+        assert_eq!(schema(&v, "b.t")["key"], json!([]));
+    }
+    // A temporary table and a permanent one are two places, whatever their names: Postgres looks
+    // for the name where the new table would go.
+    let ddl = "CREATE TABLE public.t (id integer PRIMARY KEY, a integer); CREATE TEMP TABLE IF NOT EXISTS t (id integer, a integer);";
+    assert_eq!(keys_and_nullable(ddl).0, json!([]));
 }
 
 #[test]
@@ -516,7 +605,7 @@ fn after_a_search_path_is_set_a_name_several_relations_answer_to_is_no_ones() {
         }
     }
     // A statement that may lose facts leaves each table of the name unread.
-    let ddl = format!("{two}; SET search_path = s, public; DROP TABLE t;");
+    let ddl = format!("{two}; SET search_path = s, public; ALTER TABLE t ALTER COLUMN id DROP NOT NULL;");
     refused(&ddl, qs[0], qs[1], UNREAD);
     // A name only one relation has is that relation whatever the path, and without a `SET` two
     // schemas are read as they were: the bare name is the table declared bare.
@@ -586,64 +675,116 @@ fn a_unique_index_is_no_functional_dependence_and_a_primary_key_using_it_is() {
 }
 
 #[test]
-fn a_dropped_or_renamed_unique_index_is_followed() {
+fn a_ddl_that_drops_or_renames_an_index_is_not_read() {
+    // Each of these was followed, and #371 and #374 are two of the ways following them went
+    // wrong: a constraint's rename that renamed another table's index, and a name a cascade had
+    // dropped and a later statement reused.
     let table = "CREATE TABLE t (id integer NOT NULL, a integer NOT NULL)";
-    for (rest, key) in [
-        ("CREATE UNIQUE INDEX i ON t (id); DROP INDEX i", json!([])),
-        ("CREATE UNIQUE INDEX i ON t (id); DROP INDEX IF EXISTS public.i CASCADE", json!([])),
-        ("CREATE UNIQUE INDEX i ON t (id); ALTER INDEX i RENAME TO j; DROP INDEX j", json!([])),
-        ("CREATE UNIQUE INDEX i ON t (id); ALTER INDEX i RENAME TO j; DROP INDEX i", json!([[0]])),
-        // An unnamed index's name is Postgres's to generate, so any DROP INDEX may be of it.
-        ("CREATE UNIQUE INDEX ON t (id); DROP INDEX some_other_index", json!([])),
-        ("CREATE UNIQUE INDEX i ON t (id); DROP INDEX some_other_index", json!([[0]])),
+    for rest in [
+        "CREATE UNIQUE INDEX i ON t (id); DROP INDEX i",
+        "CREATE UNIQUE INDEX i ON t (id); DROP INDEX IF EXISTS public.i CASCADE",
+        "CREATE UNIQUE INDEX i ON t (id); ALTER INDEX i RENAME TO j",
+        "CREATE UNIQUE INDEX ON t (id); DROP INDEX some_other_index",
         // #348. `ALTER TABLE` takes an index's name too, and renames the index.
-        ("CREATE UNIQUE INDEX i ON t (id); ALTER TABLE i RENAME TO j; DROP INDEX j", json!([])),
-        ("CREATE UNIQUE INDEX i ON t (id); ALTER TABLE IF EXISTS i RENAME TO j; DROP INDEX j", json!([])),
-        ("CREATE UNIQUE INDEX i ON t (id); ALTER TABLE i RENAME TO j; DROP INDEX i", json!([[0]])),
-        // Renamed twice, by either statement.
-        ("CREATE UNIQUE INDEX i ON t (id); ALTER TABLE i RENAME TO j; ALTER INDEX j RENAME TO k; DROP INDEX k", json!([])),
-        // A constraint's index is renamed with the constraint: the other key stays.
-        (
-            "ALTER TABLE t ADD CONSTRAINT c UNIQUE (id); CREATE UNIQUE INDEX i ON t (a); \
-             ALTER TABLE c RENAME TO d; ALTER TABLE t DROP CONSTRAINT d",
-            json!([[1]]),
-        ),
-        // A table of the index's name in another schema is found by the bare name, though Postgres,
-        // which searches `public` first, renames the index: its key is followed under neither name.
-        ("CREATE TABLE s.i (x integer); CREATE UNIQUE INDEX i ON t (id); ALTER TABLE i RENAME TO j; DROP INDEX j", json!([])),
-        // A rename of a table that is one leaves the keys alone.
-        ("CREATE TABLE o (x integer); CREATE UNIQUE INDEX i ON t (id); ALTER TABLE o RENAME TO j; DROP INDEX j", json!([[0]])),
+        "CREATE UNIQUE INDEX i ON t (id); ALTER TABLE i RENAME TO j",
+        "CREATE UNIQUE INDEX i ON t (id); ALTER TABLE IF EXISTS i RENAME TO j",
+        // A constraint's index is renamed with the constraint.
+        "ALTER TABLE t ADD CONSTRAINT c UNIQUE (id); CREATE UNIQUE INDEX i ON t (a); ALTER TABLE c RENAME TO d",
+        // Names that differ in case are two indexes, and a rename or a drop of either is refused.
+        r#"CREATE UNIQUE INDEX "Ix" ON t (a); CREATE UNIQUE INDEX "ix" ON t (id); ALTER INDEX "Ix" RENAME TO j"#,
+        "CREATE UNIQUE INDEX MyIdx ON t (a); DROP INDEX myidx",
+        r#"ALTER TABLE t ADD CONSTRAINT "Con" UNIQUE (a); ALTER TABLE t DROP CONSTRAINT "Con""#,
     ] {
-        assert_eq!(keys_and_nullable(&format!("{table}; {rest};")).0, key, "{rest}");
+        not_read(&format!("{table}; {rest};"));
     }
 }
 
 #[test]
-fn key_names_are_compared_as_postgres_compares_identifiers() {
-    // `"Ix"` and `ix` are two indexes. Read as one, renaming `"Ix"` renamed both, and dropping `ix`
-    // then dropped neither: the key on `b` outlived its index.
-    let table = "CREATE TABLE t (id integer NOT NULL, a integer NOT NULL, b integer NOT NULL)";
-    let cases = [
-        (r#"CREATE UNIQUE INDEX "Ix" ON t (a); CREATE UNIQUE INDEX "ix" ON t (b); ALTER INDEX "Ix" RENAME TO j; DROP INDEX "ix""#, json!([[1]])),
-        ("CREATE UNIQUE INDEX MyIdx ON t (a); DROP INDEX myidx", json!([])),
-        (r#"ALTER TABLE t ADD CONSTRAINT "Con" UNIQUE (a); ALTER TABLE t ADD CONSTRAINT con UNIQUE (b); ALTER TABLE t DROP CONSTRAINT "Con""#, json!([[2]])),
-    ];
-    for (rest, key) in cases {
-        assert_eq!(keys_and_nullable(&format!("{table}; {rest};")).0, key, "{rest}");
+fn the_histories_the_reader_followed_wrongly_are_not_read() {
+    // #371. `RENAME CONSTRAINT` of a CHECK renamed the unique index of its name with it, and the
+    // later `DROP CONSTRAINT` took the wrong key: `b` kept one Postgres had dropped.
+    refused(
+        "CREATE TABLE customers (id INTEGER NOT NULL, b INTEGER NOT NULL, CONSTRAINT u CHECK (id > 0)); \
+         CREATE UNIQUE INDEX u ON customers (id); ALTER TABLE customers RENAME CONSTRAINT u TO v; \
+         CREATE UNIQUE INDEX v ON customers (b); ALTER TABLE customers ADD CONSTRAINT c UNIQUE USING INDEX v; \
+         ALTER TABLE customers DROP CONSTRAINT c;",
+        "SELECT DISTINCT b FROM customers",
+        "SELECT b FROM customers",
+        CHANGES,
+    );
+    // #374. `DROP TABLE … CASCADE` dropped the reference `fk0` with its parent, and the reader
+    // kept the name: reused by a key, and dropped again, it left `customers` a key and `orders`
+    // a reference Postgres had dropped.
+    refused(
+        "CREATE TABLE p0 (id INTEGER PRIMARY KEY); \
+         CREATE TABLE customers (id INTEGER NOT NULL, x INTEGER CONSTRAINT fk0 REFERENCES p0 (id)); \
+         DROP TABLE p0 CASCADE; CREATE UNIQUE INDEX ON customers (id); \
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id)); \
+         ALTER TABLE customers ADD CONSTRAINT fk0 UNIQUE USING INDEX customers_id_idx; \
+         ALTER TABLE customers DROP CONSTRAINT fk0 CASCADE;",
+        "SELECT id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.cid)",
+        "SELECT id FROM orders WHERE false",
+        CHANGES,
+    );
+    // #377. A renamed column, of a table the pair does not read.
+    refused(
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY); \
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id)); \
+         CREATE TABLE x (a INTEGER); ALTER TABLE x RENAME COLUMN a TO b;",
+        "SELECT id FROM orders",
+        "SELECT id FROM orders WHERE cid > 0",
+        CHANGES,
+    );
+    // A schema dropped with its tables, and made again: the table of the second `CREATE` has no
+    // key, and the reader skipped it for the one it still held.
+    refused(
+        "CREATE SCHEMA s; CREATE TABLE s.p (id integer PRIMARY KEY); DROP SCHEMA s CASCADE; \
+         CREATE SCHEMA s; CREATE TABLE IF NOT EXISTS s.p (id integer);",
+        "SELECT id FROM s.p",
+        "SELECT DISTINCT id FROM s.p",
+        CHANGES,
+    );
+    // A view renamed onto a name, so that the `CREATE TABLE IF NOT EXISTS` after it makes nothing.
+    refused(
+        "CREATE VIEW v AS SELECT 1 AS id; ALTER VIEW v RENAME TO p; CREATE TABLE IF NOT EXISTS p (id integer PRIMARY KEY);",
+        "SELECT id FROM p",
+        "SELECT DISTINCT id FROM p",
+        CHANGES,
+    );
+}
+
+#[test]
+fn a_ddl_that_only_declares_and_adds_is_read_as_before() {
+    // What `pg_dump` writes: the tables, and each constraint in an `ALTER TABLE ONLY` after them.
+    let ddl = "CREATE TABLE customers (id INTEGER NOT NULL); CREATE TABLE orders (id INTEGER NOT NULL, cid INTEGER NOT NULL); \
+               ALTER TABLE ONLY customers ADD CONSTRAINT customers_pkey PRIMARY KEY (id); \
+               ALTER TABLE ONLY orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id); \
+               ALTER TABLE ONLY orders ADD CONSTRAINT orders_cid_fkey FOREIGN KEY (cid) REFERENCES customers(id);";
+    let q = ["SELECT o.id FROM orders o JOIN customers c ON c.id = o.cid", "SELECT id FROM orders"];
+    for v in lowered(ddl, q[0], q[1]) {
+        assert_eq!(schema(&v, "customers")["key"], json!([[0]]));
+        assert_eq!(schema(&v, "orders")["key"], json!([[0]]));
+        // #377: an `ALTER TABLE ONLY` is read for its key, and its reference is not carried.
+        assert_eq!(schema(&v, "orders")["references"], Value::Null);
     }
-    // `USING INDEX "Ix"` takes that index, not `ix`, and makes its column the NOT NULL one.
+    // The same constraints without `ONLY` carry the reference too.
+    for v in lowered(&ddl.replace("ALTER TABLE ONLY", "ALTER TABLE"), q[0], q[1]) {
+        assert_eq!(schema(&v, "orders")["key"], json!([[0]]));
+        assert_eq!(schema(&v, "orders")["references"].as_array().map(Vec::len), Some(1), "{v}");
+    }
+    // An index on a table named with a schema the DDL does not declare keys the bare table.
+    let ddl = "CREATE TABLE t (id integer NOT NULL, a integer); CREATE UNIQUE INDEX i ON shop.t (id);";
+    assert_eq!(keys_and_nullable(ddl).0, json!([[0]]));
+}
+
+#[test]
+fn a_constraint_using_an_index_takes_the_index_of_that_exact_name() {
+    // `"Ix"` and `ix` are two indexes.
     let ddl = r#"CREATE TABLE t (id integer NOT NULL, a integer, b integer); CREATE UNIQUE INDEX "ix" ON t (b);
                  CREATE UNIQUE INDEX "Ix" ON t (a); ALTER TABLE t ADD CONSTRAINT t_pk PRIMARY KEY USING INDEX "Ix";"#;
     let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
     assert_eq!(schema(&v, "t")["nullable"], json!([false, false, true]));
     assert_eq!(schema(&w, "t")["nullable"], json!([false, false, true]));
-    // Two schemas' indexes may share a name, which the keys are matched on bare: a rename then
-    // drops both keys, rather than leave the other under the new name for its own DROP to miss.
-    let ddl = "CREATE TABLE s1.t (id integer NOT NULL, a integer NOT NULL); CREATE TABLE s2.u (id integer NOT NULL, a integer NOT NULL); \
-               CREATE UNIQUE INDEX i ON s1.t (a); CREATE UNIQUE INDEX i ON s2.u (a); ALTER INDEX s1.i RENAME TO j; DROP INDEX s2.i;";
-    for v in lowered(ddl, "SELECT a FROM s2.u", "SELECT a FROM s2.u WHERE id > 1") {
-        assert_eq!(schema(&v, "s2.u")["key"], json!([]));
-    }
 }
 
 #[test]
@@ -651,7 +792,6 @@ fn a_constraint_using_an_index_takes_its_key() {
     let ddl = "CREATE TABLE t (id integer, a integer); CREATE UNIQUE INDEX i ON t (id); \
                ALTER TABLE t ADD CONSTRAINT t_pk PRIMARY KEY USING INDEX i;";
     assert_eq!(keys_and_nullable(ddl), (json!([[0]]), json!([false, true])), "a primary key is NOT NULL");
-    assert_eq!(keys_and_nullable(&format!("{ddl} ALTER TABLE t DROP CONSTRAINT t_pk;")).0, json!([]));
     let ddl = "CREATE TABLE t (id integer NOT NULL, a integer); CREATE UNIQUE INDEX i ON t (id); \
                ALTER TABLE t ADD CONSTRAINT u UNIQUE USING INDEX i DEFERRABLE;";
     assert_eq!(keys_and_nullable(ddl).0, json!([]), "a deferrable constraint is no key");
@@ -710,12 +850,17 @@ fn dml_on_a_table_a_trigger_names_is_refused() {
         lowered(&ddl, &q0, &q1);
     }
     lowered(&ddl, "SELECT a FROM t WHERE a > 1", "SELECT a FROM t WHERE 1 < a");
-    // The trigger's table is found as a reference finds it; and dropping the table drops its
-    // triggers, where `DROP TRIGGER` is not followed.
+    // The trigger's table is found as a reference finds it. A DDL that drops the trigger, or the
+    // table with it, is not read.
     let [(q0, q1), ..] = dml("t");
     refused(&trigger("public.t"), &q0, &q1, TRIGGER);
-    lowered(&format!("{} DROP TABLE t; CREATE TABLE t (id integer PRIMARY KEY, a integer);", trigger("t")), &q0, &q1);
-    refused(&format!("{} DROP TRIGGER tr ON t;", trigger("t")), &q0, &q1, TRIGGER);
+    refused(&format!("{} DROP TRIGGER tr ON t;", trigger("t")), &q0, &q1, CHANGES);
+    refused(
+        &format!("{} DROP TABLE t; CREATE TABLE t (id integer PRIMARY KEY, a integer);", trigger("t")),
+        &q0,
+        &q1,
+        CHANGES,
+    );
     // A bare name two schemas declare marks both.
     let ddl = format!(
         "CREATE TABLE a.t (id integer PRIMARY KEY, a integer); CREATE TABLE b.t (id integer PRIMARY KEY, a integer); \
@@ -748,8 +893,13 @@ fn a_rejected_statement_is_read_as_a_loss_of_what_it_names() {
     let table = "CREATE TABLE t (id integer PRIMARY KEY, a integer)";
     let q = ["SELECT id FROM t", "SELECT id FROM t WHERE a > 1"];
     // One that may change the columns leaves the table unread.
-    let ddl = format!("{table}; ALTER TABLE t SET SCHEMA s;");
+    let ddl = format!("{table}; ALTER TABLE t ADD COLUMN b integer WITH SOMETHING NEW;");
     expect_refusal(raw(&ddl, q[0], q[1]), UNREAD, &ddl);
+    // One whose words are those of a move, a rename or a drop is refused, as a parsed one is.
+    for moved in ["ALTER TABLE t SET SCHEMA s", "ALTER TABLE t RENAME TO u WITH SOMETHING NEW", "ALTER TABLE t DROP a WITH SOMETHING NEW"] {
+        let ddl = format!("{table}; {moved};");
+        expect_refusal(raw(&ddl, q[0], q[1]), CHANGES, &ddl);
+    }
     // One that changes nothing read changes nothing.
     let ddl = format!("{table}; ALTER TABLE t CLUSTER ON t_pkey;");
     assert_eq!(schema(&raw(&ddl, q[0], q[1]).unwrap(), "t")["key"], json!([[0]]));
@@ -769,16 +919,18 @@ fn a_rejected_statement_is_read_as_a_loss_of_what_it_names() {
     // the same name does not replace: the session reads the temporary one.
     let ddl = format!("CREATE TABLE o (id integer); CREATE TEMP TABLE t (LIKE o INCLUDING ALL, a integer); {table};");
     expect_refusal(raw(&ddl, q[0], q[1]), UNREAD, &ddl);
-    // #352. `SELECT … INTO t` makes a table `t` whose columns are not read, as `CREATE TABLE t AS`
-    // does. Not read at all, it left the bare name to another schema's table and its key.
-    let ddl = "CREATE TABLE s.t (id integer PRIMARY KEY, a integer); SELECT 1 AS id, 2 AS a INTO t;";
-    expect_refusal(raw(ddl, q[0], q[1]), UNREAD, ddl);
-    // A temporary one stands beside the table of its name.
-    let ddl = format!("{table}; SELECT 1 AS id, 2 AS a INTO TEMP t;");
-    expect_refusal(raw(&ddl, q[0], q[1]), UNREAD, &ddl);
-    // A query that makes nothing, and a statement that writes rows, change nothing.
-    let ddl = format!("{table}; SELECT 1; WITH x AS (SELECT 1 AS id) INSERT INTO t SELECT id, 2 FROM x;");
-    assert_eq!(schema(&raw(&ddl, q[0], q[1]).unwrap(), "t")["key"], json!([[0]]));
+    // #352. `SELECT … INTO t` makes a table `t`, as `CREATE TABLE t AS` does. Not read at all, it
+    // left the bare name to another schema's table and its key. In a schema file it is a query,
+    // which may call anything, and the DDL is not read (#376); so is one with a query that makes
+    // nothing, or a statement that writes rows.
+    for ddl in [
+        "CREATE TABLE s.t (id integer PRIMARY KEY, a integer); SELECT 1 AS id, 2 AS a INTO t;".to_string(),
+        format!("{table}; SELECT 1 AS id, 2 AS a INTO TEMP t;"),
+        format!("{table}; SELECT 1;"),
+        format!("{table}; WITH x AS (SELECT 1 AS id) INSERT INTO t SELECT id, 2 FROM x;"),
+    ] {
+        expect_refusal(raw(&ddl, q[0], q[1]), ROWS, &ddl);
+    }
     // A rejected `ALTER DOMAIN` may have given the domain a sequence default.
     let ddl = "CREATE DOMAIN d AS integer; CREATE TABLE t (id d, a integer); ALTER DOMAIN d SET DEFAULT nextval('s');";
     let [q0, q1] = INSERT;
@@ -816,13 +968,229 @@ fn a_rejected_index_statement_only_loses_keys() {
     let q = ["SELECT id FROM t", "SELECT id FROM t WHERE a > 1"];
     let key = |ddl: &str| schema(&raw(ddl, q[0], q[1]).unwrap(), "t")["key"].clone();
     assert_eq!(key(&format!("{table};")), json!([[0]]));
-    assert_eq!(key(&format!("{table}; DROP INDEX CONCURRENTLY i;")), json!([]));
     assert_eq!(key(&format!("{table}; ALTER INDEX i SET (fillfactor = 70) AND MORE;")), json!([]));
     // A rejected `ALTER TABLE` of a name no relation has may be about the index of that name.
-    assert_eq!(key(&format!("{table}; ALTER TABLE i RENAME TO j WITH SOMETHING NEW;")), json!([]));
-    assert_eq!(key(&format!("{table}; ALTER TABLE other RENAME TO j WITH SOMETHING NEW;")), json!([[0]]));
+    assert_eq!(key(&format!("{table}; ALTER TABLE i ADD COLUMN b integer WITH SOMETHING NEW;")), json!([]));
+    assert_eq!(key(&format!("{table}; ALTER TABLE other ADD COLUMN b integer WITH SOMETHING NEW;")), json!([[0]]));
+    // A rejected drop or rename of the index is a drop or a rename, and the DDL is not read.
+    for gone in ["DROP INDEX CONCURRENTLY i", "ALTER TABLE i RENAME TO j WITH SOMETHING NEW", "ALTER INDEX i RENAME TO j AND MORE"] {
+        let ddl = format!("{table}; {gone};");
+        expect_refusal(raw(&ddl, q[0], q[1]), CHANGES, &ddl);
+    }
     // An index on a partitioned table alone (`ON ONLY`) is rejected, and gives no key.
     assert_eq!(key("CREATE TABLE t (id integer NOT NULL, a integer); CREATE UNIQUE INDEX i ON ONLY t (id);"), json!([]));
+}
+
+#[test]
+fn a_statement_that_calls_what_the_reader_does_not_know_carries_no_check_or_reference() {
+    // #375. A `CHECK` or a `DEFAULT` runs when a row is written, and a `set_config` there turns
+    // off the triggers that check the reference before they fire: Postgres keeps an order with no
+    // customer. The statement is not one the reader follows whole, so the DDL carries its keys and
+    // no `CHECK` or reference.
+    let customers = "CREATE TABLE customers (id INTEGER PRIMARY KEY)";
+    let orders = |extra: &str| {
+        format!("CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id){extra})")
+    };
+    let q = [
+        "SELECT id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.cid)",
+        "SELECT id FROM orders WHERE false",
+    ];
+    let carried = |ddl: &str| {
+        lowered(ddl, q[0], q[1]).map(|v| {
+            assert_eq!(schema(&v, "orders")["key"], json!([[0]]), "the key is read whatever is called\n{ddl}");
+            schema(&v, "orders")["references"].as_array().map_or(0, Vec::len)
+        })
+    };
+    const SET: &str = "set_config('session_replication_role', 'replica', false)";
+    for ddl in [
+        format!("{customers}; {};", orders(&format!(", CHECK ({SET} IS NOT NULL)"))),
+        format!("{customers}; {};", orders(&format!(", tag TEXT DEFAULT {SET}"))),
+        format!("{customers}; {}; ALTER TABLE orders ADD CONSTRAINT c CHECK ({SET} IS NOT NULL);", orders("")),
+        // A function of the user's may do the same.
+        format!("{customers}; {};", orders(", tag TEXT DEFAULT f()")),
+        format!("{customers}; {};", orders(", tag TEXT DEFAULT public.lower('x')")),
+        format!(r#"{customers}; {};"#, orders(r#", tag TEXT CHECK ("LOWER"(tag) = 'x')"#)),
+        format!("{customers}; {};", orders(", n INTEGER GENERATED ALWAYS AS (f(id)) STORED")),
+        format!("{customers}; {}; CREATE INDEX ON orders (f(cid));", orders("")),
+    ] {
+        assert_eq!(carried(&ddl), [0, 0], "{ddl}");
+    }
+    // What changes no setting and writes no row is still followed.
+    for extra in [
+        "",
+        ", at TIMESTAMP DEFAULT now()",
+        ", at TIMESTAMP DEFAULT pg_catalog.now()",
+        ", at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+        ", u UUID DEFAULT gen_random_uuid()",
+        ", u UUID DEFAULT uuid_generate_v4()",
+        ", s TEXT CHECK (lower(s) <> 'x')",
+    ] {
+        let ddl = format!("{customers}; {};", orders(extra));
+        assert_eq!(carried(&ddl), [1, 1], "{ddl}");
+    }
+}
+
+#[test]
+fn an_unquoted_session_keyword_is_not_read_as_a_column() {
+    // #372. Unquoted, `current_role` is the session's role, whatever columns the table has; the
+    // parser gave a name for it, and name resolution found the column, so the two queries of the
+    // first pair below were one plan.
+    const KEYWORD: &str = "which Postgres reads as the session's value";
+    for kw in ["current_role", "current_schema", "system_user", "CURRENT_ROLE"] {
+        let col = kw.to_ascii_lowercase();
+        let ddl = format!(r#"CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, "{col}" TEXT NOT NULL);"#);
+        for (a, b) in [
+            (format!("SELECT id FROM t WHERE owner = {kw}"), format!(r#"SELECT id FROM t WHERE owner = "{col}""#)),
+            (format!("SELECT {kw} FROM t"), "SELECT owner FROM t".to_string()),
+            (format!("SELECT owner, count(*) FROM t GROUP BY owner, {kw}"), "SELECT owner, count(*) FROM t GROUP BY owner".into()),
+            (format!("UPDATE t SET owner = {kw}"), "UPDATE t SET owner = 'x'".into()),
+        ] {
+            refused(&ddl, &a, &b, KEYWORD);
+        }
+    }
+    // Quoted, it is the column, and after a `.` too; called, it is the function.
+    let ddl = r#"CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, "current_role" TEXT NOT NULL);"#;
+    lowered(ddl, r#"SELECT id FROM t WHERE owner = "current_role""#, "SELECT id FROM t");
+    lowered(ddl, "SELECT id FROM t WHERE owner = t.current_role", "SELECT id FROM t");
+    for r in both(ddl, "SELECT id FROM t WHERE owner = current_schema()", "SELECT id FROM t") {
+        if let Err(e) = r {
+            assert!(!e.to_string().contains(KEYWORD), "{e}");
+        }
+    }
+    // The DDL is not asked: a `DEFAULT current_role` is the session's value, and a `CHECK` that
+    // names one is not carried.
+    lowered(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT NOT NULL DEFAULT current_role);",
+        "SELECT id FROM t",
+        "SELECT id FROM t WHERE true",
+    );
+    let ddl = r#"CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, "current_role" TEXT NOT NULL,
+                 CHECK (owner = current_role));"#;
+    for v in lowered(ddl, r#"SELECT id FROM t WHERE owner = "current_role""#, "SELECT id FROM t") {
+        assert_eq!(schema(&v, "t")["violations"], Value::Null, "{v}");
+    }
+    // A `CHECK` on the quoted column is carried, as before.
+    let ddl = ddl.replace("owner = current_role", r#"owner = "current_role""#);
+    for v in lowered(&ddl, r#"SELECT id FROM t WHERE owner = "current_role""#, "SELECT id FROM t") {
+        assert_eq!(schema(&v, "t")["violations"].as_array().map(Vec::len), Some(1), "{v}");
+    }
+}
+
+#[test]
+fn a_name_of_more_than_63_bytes_is_not_read() {
+    // #370. Postgres cuts a name to its first 63 bytes, so the three tables below are one to it,
+    // which the `DROP TABLE` drops, and three to the reader, which kept the first one's key.
+    const LONG: &str = "which Postgres cuts to its first 63";
+    let t = "t".repeat(63);
+    let p = "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER);";
+    let q = ["SELECT id FROM p", "SELECT DISTINCT id FROM p"];
+    for ddl in [
+        format!("CREATE TABLE {t}_a (id INTEGER PRIMARY KEY); DROP TABLE {t}_b; CREATE TABLE {t}_c (id INTEGER NOT NULL);"),
+        format!("CREATE TABLE {t}_a (id INTEGER PRIMARY KEY); CREATE TABLE {t}_c (id INTEGER NOT NULL);"),
+        format!(r#"CREATE TABLE "{t}_a" (id INTEGER PRIMARY KEY);"#),
+        format!("{p} CREATE UNIQUE INDEX {t}_i ON p (a);"),
+        format!("{p} ALTER TABLE p ADD CONSTRAINT {t}_u UNIQUE (a);"),
+        // Bytes, not characters: 32 two-byte letters are 64 bytes.
+        format!("{p} CREATE UNIQUE INDEX {} ON p (a);", "é".repeat(32)),
+    ] {
+        let long = format!("{t}_a");
+        refused(&ddl, &format!("SELECT DISTINCT id FROM {long}"), &format!("SELECT id FROM {long}"), LONG);
+        refused(&ddl, q[0], q[1], LONG);
+    }
+    // In the pair itself: a CTE whose name is the table's for the reader, and an alias.
+    refused(p, &format!("WITH {t}_x AS (SELECT id FROM p) SELECT id FROM {t}_x"), q[0], LONG);
+    refused(p, &format!("SELECT id AS {t}_x FROM p"), q[0], LONG);
+    // A name of 63 bytes is read, and so is a long word in a string literal or a comment.
+    let ddl = format!("CREATE TABLE {t} (id INTEGER PRIMARY KEY);");
+    for v in lowered(&ddl, &format!("SELECT DISTINCT id FROM {t}"), &format!("SELECT id FROM {t}")) {
+        assert_eq!(v["schemas"][0]["key"], json!([[0]]));
+    }
+    let ddl = format!("-- {t}_comment\nCREATE TABLE p (id INTEGER PRIMARY KEY, s TEXT DEFAULT '{t}_default');");
+    lowered(&ddl, &format!("SELECT id FROM p WHERE s = '{t}_literal'"), q[0]);
+}
+
+#[test]
+fn beside_a_schema_file_a_pair_file_holds_the_pair() {
+    // #373. Beside `--ddl` the schema is the schema file's, and a statement of the pair file
+    // before its two was dropped without a word: the `ALTER TABLE` here left `p` its key, and
+    // `SELECT DISTINCT id` over it was `SELECT id`.
+    const BESIDE: &str = "in the pair file beside --ddl";
+    let schema_file = "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER);";
+    let pair = "SELECT DISTINCT id FROM p;\nSELECT id FROM p;";
+    let beside = |src: &str| lower_with_ddl(src, schema_file, CatalogSource::Declared);
+    for before in [
+        "ALTER TABLE p DROP CONSTRAINT p_pkey;",
+        "SET search_path = s, public;",
+        "DROP TABLE p; CREATE TABLE p (id integer, a integer);",
+        "CREATE TEMP TABLE p (id integer, a integer);",
+        "CREATE TABLE pg_temp.p (id integer, a integer);",
+        "CREATE SCHEMA s; CREATE TABLE s.p (id integer, a integer);",
+        "CREATE TABLE q (id integer);",
+        "CREATE TABLE c (b integer) INHERITS (p);",
+        "CREATE TABLE p AS SELECT 1 AS id, 2 AS a;",
+        "CREATE INDEX i ON p (a);",
+    ] {
+        let src = format!("{before}\n{pair}");
+        expect_refusal(beside(&src), BESIDE, &src);
+    }
+    // A query or a DML statement before the two is a third, which the count of the pair's
+    // statements refuses.
+    let src = format!("INSERT INTO p VALUES (7, 1), (8, 1);\n{pair}");
+    expect_refusal(beside(&src), "expected 2 queries", &src);
+    // A `CREATE TABLE` of a table the schema file declares is passed over: the schema file's
+    // declaration, with its key, stands for it.
+    let v = beside(&format!("CREATE TABLE p (id integer);\n{pair}")).unwrap();
+    assert_eq!(schema(&v, "p")["key"], json!([[0]]));
+    // The pair's own two statements, queries or DML, are the pair.
+    beside(pair).unwrap();
+    beside("INSERT INTO p (id) VALUES (1);\nINSERT INTO p (id) VALUES (1);").unwrap();
+}
+
+#[test]
+fn a_query_or_a_dml_statement_in_a_schema_file_is_not_read() {
+    // #376. In a schema file such a statement ran before the pair's. The first one here writes an
+    // order with no customer, past the reference, since `session_replication_role = replica` turns
+    // off the triggers that check it; the reader carried the reference all the same.
+    let tables ="CREATE TABLE customers (id INTEGER PRIMARY KEY); \
+                  CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id))";
+    let q = [
+        "SELECT id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.cid)",
+        "SELECT id FROM orders WHERE false",
+    ];
+    for after in [
+        "SELECT set_config('session_replication_role', 'replica', false); INSERT INTO orders VALUES (1, 42); \
+         SELECT set_config('session_replication_role', 'origin', false)",
+        "INSERT INTO orders VALUES (1, 42)",
+        "UPDATE orders SET cid = 42",
+        "DELETE FROM customers",
+        "WITH gone AS (DELETE FROM customers RETURNING id) SELECT count(*) FROM gone",
+        "VALUES (1)",
+        "TABLE orders",
+        "SELECT 1",
+        // A function may do what any statement does.
+        "CREATE FUNCTION m() RETURNS void LANGUAGE sql AS $$ DELETE FROM customers $$; SELECT m()",
+        // Rejected by the parser, and read off its first word.
+        "INSERT INTO orders VALUES (1, 42) ON CONFLICT DO SOMETHING NEW",
+        // Not the lone call `pg_dump` writes.
+        "SELECT pg_catalog.setval('public.s', 1, false), 2",
+        "SELECT pg_catalog.set_config('session_replication_role', 'replica', false)",
+    ] {
+        let ddl = format!("{tables}; {after};");
+        expect_refusal(raw(&ddl, q[0], q[1]), ROWS, &ddl);
+    }
+    // What `pg_dump` writes is read: its search path, and a sequence's value.
+    let dump = "CREATE TABLE public.t (id integer NOT NULL, a integer); CREATE SEQUENCE public.s; \
+                ALTER TABLE ONLY public.t ADD CONSTRAINT t_pkey PRIMARY KEY (id)";
+    for line in [
+        "SELECT pg_catalog.set_config('search_path', '', false)",
+        "SELECT set_config('search_path', '', false)",
+        "SELECT pg_catalog.setval('public.s', 1, false)",
+        "SELECT pg_catalog.setval('public.s', 42, true)",
+    ] {
+        let ddl = format!("{line}; {dump}; {line};");
+        let v = raw(&ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1").unwrap_or_else(|e| panic!("{e}\n{ddl}"));
+        assert_eq!(schema(&v, "public.t")["key"], json!([[0]]), "{ddl}");
+    }
 }
 
 #[test]
@@ -835,4 +1203,292 @@ fn a_rule_in_raw_ddl_is_read_off_its_head() {
     // A rule `ON SELECT` makes the table a view.
     let ddl = format!(r#"{table}; CREATE RULE "_RETURN" AS ON SELECT TO t DO INSTEAD SELECT 1 AS id, 2 AS a;"#);
     expect_refusal(raw(&ddl, "SELECT a FROM t WHERE a > 1", "SELECT a FROM t WHERE 1 < a"), UNREAD, &ddl);
+}
+
+/// The `violations` and `references` `ddl` gives table `name`, read both ways off a pair over
+/// `t(id, a)`, `Null` where the schema has none.
+fn constraints(ddl: &str, name: &str) -> (Value, Value) {
+    let [a, b] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
+    let read = |v: &Value| (schema(v, name)["violations"].clone(), schema(v, name)["references"].clone());
+    assert_eq!(read(&a), read(&b), "the two inputs disagree\n{ddl}");
+    read(&a)
+}
+
+/// The condition of `SELECT id FROM t WHERE <cond>` as the frontend lowers it, over `ddl`.
+fn condition(ddl: &str, cond: &str) -> Value {
+    let [v, _] = lowered(ddl, &format!("SELECT id FROM t WHERE {cond}"), "SELECT 1 FROM t");
+    v["queries"][0]["project"]["source"]["filter"]["condition"].clone()
+}
+
+#[test]
+fn a_check_reaches_the_plan_as_the_rows_it_rejects() {
+    // Postgres refuses a row the CHECK is false on: the rows `WHERE NOT (c)` keeps, not those on
+    // which `c` is not true (a NULL `a` passes `CHECK (a > 0)`).
+    let plain = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);";
+    let rejected = json!([condition(plain, "NOT (a > 0)")]);
+    for ddl in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, CHECK (a > 0));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CONSTRAINT positive CHECK (a > 0));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER); ALTER TABLE t ADD CONSTRAINT positive CHECK (a > 0);",
+        // an immutable function, and a cast to a number
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (abs(a) > 0 AND a::numeric > 0));",
+        // a date in the ISO form, which every DateStyle reads alike, as text or typed
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d > '2020-01-01'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d > DATE '2020-01-01'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, ts TIMESTAMP CHECK (ts >= '2020-01-01 10:30:00'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, ts TIMESTAMP WITHOUT TIME ZONE CHECK (ts >= '2020-01-01'));",
+    ] {
+        let (violations, references) = constraints(ddl, "t");
+        assert_eq!(violations.as_array().map(Vec::len), Some(1), "{ddl}");
+        assert_eq!(references, Value::Null, "{ddl}");
+        if ddl.contains("CHECK (a > 0)") {
+            assert_eq!(violations, rejected, "{ddl}");
+        }
+    }
+}
+
+#[test]
+fn a_check_postgres_may_not_hold_at_the_query_is_left_out() {
+    for ddl in [
+        // added NOT VALID: the rows before it may break it
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER); ALTER TABLE t ADD CONSTRAINT p CHECK (a > 0) NOT VALID;",
+        // checked when the row is written: the clock then, a random draw, a date cast to text
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d >= CURRENT_DATE));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > random()));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d::text <> ''));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d || '' <> ''));",
+        // the session's TimeZone then: a timestamptz compared with a literal or a timestamp
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, z TIMESTAMPTZ CHECK (z > '2020-01-01 00:00'));",
+        // a function of the same name in a schema of the user's
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (public.abs(a) > 0));",
+        // a table another inherits from reads its children's rows, which a NO INHERIT one does not hold
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0) NO INHERIT); CREATE TABLE c () INHERITS (t);",
+        // a literal Postgres read when the constraint was made: the day, the clock, the DateStyle,
+        // the TimeZone of then
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d > 'today'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d < 'tomorrow'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, ts TIMESTAMP CHECK (ts < 'now'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, h TIME CHECK (h < 'now'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d > '01/02/2020'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d DATE CHECK (d >= DATE 'today'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, ts TIMESTAMP CHECK (ts >= TIMESTAMPTZ '2020-01-01 00:00:00'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, h TIMETZ CHECK (h <> '10:00'));",
+        // a timetz against a time, which Postgres stores through the STABLE cast to timetz, and a
+        // money cast to a number, STABLE as it reads lc_monetary
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, tz TIMETZ NOT NULL CHECK (tz > TIME '10:00'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, tz TIME WITH TIME ZONE CHECK (tz > TIME '10:00'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, m MONEY CHECK (CAST(m AS NUMERIC) > 0));",
+        // a cast to a type whose name only begins as a number's does
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, s VARCHAR CHECK (s::interval > '1 day'));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, s VARCHAR CHECK (s::int4range <> 'empty'));",
+    ] {
+        assert_eq!(constraints(ddl, "t").0, Value::Null, "{ddl}");
+    }
+    // A CHECK that a later statement drops or renames: the DDL is not read.
+    for ddl in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CONSTRAINT p CHECK (a > 0)); ALTER TABLE t DROP CONSTRAINT p;",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0)); ALTER TABLE t DROP CONSTRAINT t_a_check;",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CONSTRAINT p CHECK (a > 0)); ALTER TABLE t RENAME CONSTRAINT p TO r;",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, CONSTRAINT pos CHECK (a > 0));
+         CREATE UNIQUE INDEX pos ON t (a); ALTER TABLE t DROP CONSTRAINT pos;",
+    ] {
+        not_read(ddl);
+    }
+}
+
+#[test]
+fn a_check_is_carried_only_where_the_plan_has_the_declared_columns_and_scans_the_table() {
+    // Under an inferred catalog, `t` holds only the column the queries read, `id`: the CHECK's
+    // column 0 would be it.
+    let src = "CREATE TABLE t (id INTEGER, a INTEGER CHECK (a > 0));
+               SELECT id FROM t WHERE id <= 0;
+               SELECT id FROM t WHERE false;";
+    let inferred = lower_with(src, CatalogSource::Inferred).unwrap();
+    assert_eq!(schema(&inferred, "t")["types"], json!(["INTEGER"]));
+    assert_eq!(schema(&inferred, "t")["violations"], Value::Null);
+    // Seeded, the schema is the declared one, and the CHECK is carried.
+    let seeded = lower_with(src, CatalogSource::InferredSeeded).unwrap();
+    assert_eq!(schema(&seeded, "t")["violations"].as_array().map(Vec::len), Some(1));
+    // A table the queries do not scan gets none: sqleq-cvc5 would not assert it.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0));
+               CREATE TABLE u (id INTEGER PRIMARY KEY, b INTEGER CHECK (b > 0));";
+    let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
+    for v in [v, w] {
+        assert_eq!(schema(&v, "t")["violations"].as_array().map(Vec::len), Some(1));
+        assert_eq!(schema(&v, "u")["violations"], Value::Null);
+    }
+}
+
+#[test]
+fn a_foreign_key_reaches_the_plan_as_columns_of_the_parent() {
+    // `p` is the schema at index 0: `t(id, a)`'s column 1 references `p`'s column 0
+    let reference = json!([{ "columns": [1], "table": 0, "to": [0] }]);
+    for ddl in [
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p);",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, FOREIGN KEY (a) REFERENCES p (k));",
+        "CREATE TABLE p (k INTEGER UNIQUE NOT NULL); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+         ALTER TABLE t ADD CONSTRAINT r FOREIGN KEY (a) REFERENCES p (k);",
+        // a key added to the parent afterwards changes nothing
+        "CREATE TABLE p (k INTEGER PRIMARY KEY, j INTEGER); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE p ADD CONSTRAINT j_key UNIQUE (j);",
+        // with no column list, the primary key, though an older unique index is on its columns
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX pix ON p (k); ALTER TABLE p ADD CONSTRAINT pk PRIMARY KEY (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p);",
+    ] {
+        let [v, _] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
+        let refs = &schema(&v, "t")["references"];
+        let parent = v["schemas"][refs[0]["table"].as_u64().unwrap() as usize]["name"].clone();
+        assert_eq!(parent, json!("p"), "{ddl}");
+        assert_eq!(constraints(ddl, "t").1, reference, "{ddl}");
+    }
+}
+
+#[test]
+fn a_constraint_is_carried_only_under_a_ddl_the_reader_follows_whole() {
+    // The PR #306/#307 reviews' histories: each statement below can undo a reference or a CHECK
+    // in Postgres, and none is one the reader models, so with any of them in the DDL no table
+    // keeps either. `catalog::modelled` lists the statements it follows.
+    let fk = "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON DELETE CASCADE);";
+    let check = "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0));";
+    for extra in [
+        // a rule that cancels the cascade without an error, conditional or doing another command
+        "CREATE RULE keep AS ON DELETE TO t WHERE old.id > 0 DO INSTEAD NOTHING;",
+        // a trigger, and triggers off on either side
+        "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER a BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep();",
+        "ALTER TABLE t DISABLE TRIGGER USER;",
+        "ALTER TABLE p DISABLE TRIGGER ALL; ALTER TABLE p ENABLE TRIGGER ALL;",
+        // a setting, in any spelling, and row security
+        "SET session_replication_role = \"replica\";",
+        "SET session_replication_role = E'replica';",
+        "SET standard_conforming_strings = off;",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY;",
+        // a partition, inheritance, a domain, a function, a view
+        "CREATE TABLE q (id INTEGER NOT NULL, a INTEGER) PARTITION BY LIST (id);",
+        "CREATE TABLE c () INHERITS (p);",
+        "CREATE DOMAIN dom AS INTEGER;",
+        "CREATE FUNCTION abs(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1';",
+        "CREATE VIEW w AS SELECT 1 AS x;",
+        // a column added, a temporary table, a transaction
+        "ALTER TABLE p ADD COLUMN z INTEGER;",
+        "CREATE TEMPORARY TABLE x (y INTEGER);",
+        "CREATE TABLE pg_temp.x (y INTEGER);",
+        "BEGIN; COMMIT;",
+    ] {
+        let ddl = format!("{fk} {extra}");
+        assert_eq!(constraints(&ddl, "t").1, Value::Null, "{ddl}");
+        let ddl = format!("{check} {extra}");
+        assert_eq!(constraints(&ddl, "t").0, Value::Null, "{ddl}");
+    }
+    // Without them both are carried.
+    assert_ne!(constraints(fk, "t").1, Value::Null);
+    assert_ne!(constraints(check, "t").0, Value::Null);
+}
+
+#[test]
+fn a_ddl_that_drops_a_key_a_reference_stands_on_is_not_read() {
+    // Postgres ties a reference to the first index made on its columns, by an order of its own
+    // within one statement, and drops the reference with that index. The reader followed that by
+    // a rule of its own, and #374 is where it went wrong. Each of these is refused instead.
+    for ddl in [
+        "CREATE TABLE p (k INTEGER NOT NULL); ALTER TABLE p ADD CONSTRAINT u UNIQUE (k), ADD CONSTRAINT pk PRIMARY KEY (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p DROP CONSTRAINT u CASCADE;",
+        "CREATE TABLE p (CONSTRAINT t1 UNIQUE NULLS NOT DISTINCT (k), k INTEGER NOT NULL CONSTRAINT c1 UNIQUE);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p DROP CONSTRAINT t1 CASCADE;",
+        "CREATE TABLE p (k INTEGER NOT NULL); ALTER TABLE p ADD CONSTRAINT u UNIQUE (k), ADD CONSTRAINT pk PRIMARY KEY (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p DROP CONSTRAINT pk CASCADE;",
+        // one index in Postgres, the primary key named `u` (#345): dropping `u` drops the key
+        "CREATE TABLE p (k INTEGER NOT NULL, CONSTRAINT u UNIQUE (k), PRIMARY KEY (k));
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p DROP CONSTRAINT u CASCADE;",
+        // the same in Postgres's order, where the reader lost a reference Postgres kept
+        "CREATE TABLE p (k INTEGER NOT NULL, CONSTRAINT u UNIQUE (k)); ALTER TABLE p ADD CONSTRAINT v UNIQUE (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p DROP CONSTRAINT v;",
+        // the reference dropped, by name or by a name the reader does not know
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CONSTRAINT r REFERENCES p (k)); ALTER TABLE t DROP CONSTRAINT r;",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE t DROP CONSTRAINT t_a_fkey;",
+        // the parent dropped, or renamed
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); DROP TABLE p CASCADE;",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE p RENAME TO q; CREATE TABLE p (k INTEGER PRIMARY KEY);",
+        // the parent's key dropped and made again, as a constraint or as an index
+        "CREATE TABLE p (k INTEGER NOT NULL, CONSTRAINT pk PRIMARY KEY (k));
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE p DROP CONSTRAINT pk CASCADE; ALTER TABLE p ADD CONSTRAINT pk PRIMARY KEY (k);",
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         DROP INDEX pix CASCADE; CREATE UNIQUE INDEX pix ON p (k);",
+        // an index under an operator class, which the provers take no key from, dropped
+        "CREATE TABLE p (k INTEGER NOT NULL); CREATE UNIQUE INDEX px ON p (k int4_ops); CREATE UNIQUE INDEX pix ON p (k);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         DROP INDEX px CASCADE;",
+        // a trigger there when the reference is made, dropped after
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+         CREATE TRIGGER keep BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep();
+         ALTER TABLE t ADD CONSTRAINT r FOREIGN KEY (a) REFERENCES p (k) ON DELETE CASCADE; DROP TRIGGER keep ON t;",
+    ] {
+        not_read(ddl);
+    }
+}
+
+#[test]
+fn a_foreign_key_postgres_may_not_hold_is_left_out() {
+    for ddl in [
+        // checked at commit, so a query inside the transaction can read a row that breaks it
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) DEFERRABLE INITIALLY DEFERRED);",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+         ALTER TABLE t ADD CONSTRAINT r FOREIGN KEY (a) REFERENCES p (k) NOT VALID;",
+        // a parent whose columns the reader no longer knows
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p ADD COLUMN z INTEGER;",
+        // a text reference under a column collation, whose `=` need not be identity
+        "CREATE TABLE p (k TEXT COLLATE \"C\" PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT COLLATE \"C\" REFERENCES p (k));",
+        // a table another inherits from: its children's rows hold no reference
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); CREATE TABLE c () INHERITS (t);",
+        // triggers off, even for a while, let rows in that no reference checked
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE t DISABLE TRIGGER ALL;",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         ALTER TABLE p DISABLE TRIGGER ALL; ALTER TABLE p ENABLE TRIGGER ALL;",
+        // a trigger that keeps a row ON DELETE CASCADE would remove
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON DELETE CASCADE);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep();",
+        // row security on the parent: a query may see the child row and not its parent
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE p ENABLE ROW LEVEL SECURITY;",
+        // the foreign keys' own triggers off on a replica, or in a session's replication role
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k)); ALTER TABLE t ENABLE REPLICA TRIGGER \"RI_ConstraintTrigger_c_16390\";",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k));
+         SET session_replication_role = replica; SET session_replication_role = origin;",
+        // a BEFORE UPDATE trigger on the child can cancel ON DELETE SET NULL and ON UPDATE CASCADE
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON DELETE SET NULL);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep();",
+        "CREATE TABLE p (k INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (k) ON UPDATE CASCADE);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER keep BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep();",
+    ] {
+        assert_eq!(constraints(ddl, "t").1, Value::Null, "{ddl}");
+    }
+    // A TIMESTAMP column and a TIMESTAMPTZ one, both emitted as TIMESTAMP, which Postgres matches
+    // under the writer's TimeZone.
+    let ddl = "CREATE TABLE p (k TIMESTAMPTZ PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a TIMESTAMP REFERENCES p (k));";
+    let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE id > 1");
+    assert_eq!(schema(&v, "t")["references"], Value::Null);
+    assert_eq!(schema(&w, "t")["references"], Value::Null);
 }

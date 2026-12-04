@@ -20,8 +20,10 @@
 //! on instead; see [`sqleq::CatalogSource`] for what each decides, and note that they also
 //! enable the cast rules and the `DECLARE` synthesis, which are not separable from it.
 //!
-//! `--ddl <file>` reads the schema from raw Postgres DDL instead, ignoring any `CREATE TABLE`s in
-//! the input. It composes with the inference flags.
+//! `--ddl <file>` reads the schema from raw Postgres DDL instead. The input then holds the pair: a
+//! `CREATE TABLE` in it of a table the schema file declares is passed over, and any other statement
+//! before the pair's two refuses the pair, since the reader does not read it. It composes with the
+//! inference flags.
 //!
 //! `--dialect mysql` reads the pair as MySQL 8.4 does, as far as [`sqleq::mysql`] says, and
 //! `--dialect postgres` is the default. The MySQL dialect reads its schema from the input's
