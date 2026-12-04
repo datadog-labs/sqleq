@@ -73,6 +73,28 @@ the command line, the IR or the library's API.
   the JVM fork answer `unsupported`. See
   [docs/SOUNDNESS.md](docs/SOUNDNESS.md#a-pair-written-in-mysql), and the pairs under
   [`tests/pairs-mysql`](tests/pairs-mysql/README.md).
+- **The `cvc5-bounded` axis** (`sqleq-check --cvc5-bounded`, `--cvc5-bound N`, default 3): cvc5 as
+  a model finder. `sqleq-cvc5 --bound=N` makes each table a bag of exactly 0 to `N` symbolic rows,
+  the smaller databases first, and reports the first database on which the two encodings differ.
+  `no-model` (none that small) is no proof. Under `--portfolio` it runs beside the cvc5 axis on the
+  same plan; its model is an alarm against a proof, and decides nothing alone. A pin of it carries
+  its bound on a `-- cvc5-bound: N` line, which `--bless` writes and `--expect pinned` asks the pair
+  at. See `docs/CVC5.md`.
+- **The cvc5 axes assert a table's `CHECK` and `FOREIGN KEY` constraints.** The plan carries
+  them as two optional fields of a table's schema, `violations` and `references`, which only
+  `sqleq-cvc5` reads, ordinary and bounded tables alike. Only what Postgres holds every row the
+  queries read to is carried, and only after a DDL of statements the reader follows whole:
+  `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE` that adds, validates, drops or renames a constraint
+  or renames the table or a column, and `DROP TABLE`. Any other statement (a rule, a trigger, a
+  setting, a partition, a domain, a transaction) and no table keeps either. None under
+  `--catalog inferred`, which reads no DDL; no `CHECK` that reads the clock, a setting or a text
+  other than a plain ISO date, time or timestamp, nor a `timestamptz`, `timetz` or `money` column;
+  no reference once any key on its columns is gone (`docs/SOUNDNESS.md`). The pairs in
+  `tests/pairs/constraints/` that are equivalent only under one move from `model` to `proved`.
+- **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
+  other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
+  unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but
+  0, the one the pins were blessed at.
 - **`sqleq-fuzz --engine mysql`** runs a pair of `SELECT` statements on a MySQL 8.4 server and
   reads them as MySQL does: `1 / 2` is `0.5000`, `a || b` is `a OR b`, a `NULL` sorts first, and
   `'1.0' = 1` holds. Its verdict is a claim about MySQL 8.4 under its default `sql_mode` and the
@@ -83,10 +105,6 @@ the command line, the IR or the library's API.
   functions of their arguments, each one through `PREPARE`, and no mutation, parameter, view or
   routine: those pairs are `NOT-COMPARABLE`. A `FLOAT` or a `DOUBLE` is compared as a number, to
   a tolerance. See [docs/fuzz.md](docs/fuzz.md#the-mysql-engine).
-- **`sqleq-check --fuzz-seed N`** runs `sqleq-fuzz` at another seed than 0. Another seed draws
-  other instances, so it can refute a pair seed 0 finds no counterexample for. The trial count is
-  unchanged, a run that names no seed is the run it was, and `--expect pinned` takes no seed but
-  0, the one the pins were blessed at.
 - **`sqleq-fuzz` draws values its small domain left out** (#329): a negative integer and one of
   two digits, a fraction, a string of more than one character or in upper case.
   And a column of a range, a multirange, a `bit(n)` or `bit varying`, an enum or a composite type
@@ -98,6 +116,13 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **`catalog::build` reads nothing of a DDL it refuses.** A DDL that drops, renames or moves what
+  it declared, runs code, or has an `ALTER TABLE IF EXISTS` is not read (#368, #371, #374, #377),
+  and its catalog now has no table and says why (`Catalog::unsupported`), where it held the
+  tables the reader made of it. The code that followed drops and renames is gone: the builder's
+  `DROP` and `ALTER INDEX … RENAME` arms, the rename and constraint-drop operations of `ALTER
+  TABLE`, and the constraint names only they read. No pair lowers differently: each such DDL was
+  refused already.
 - **The `duckdb` feature links DuckDB 2.0.1,** where it linked 1.5.6 (the `duckdb` crate, now
   1.20001). A verdict from `--engine duckdb` is a claim about the engine's own semantics, and
   names the version. The build puts the library in `target/<profile>/`, beside the binaries, where
@@ -110,9 +135,124 @@ the command line, the IR or the library's API.
   The axis's answers are not comparable with the previous pin's: the pinned pairs
   `joins/self_join_on_a_key_is_not_distinct_from`, `windows/rank_partitioned` and
   `windows/rank_two_keys` are no longer proved.
+- **The cvc5 pin moves to `c445480c`**: `28dd0643` with cvc5/cvc5#13196, whose rewriter writes
+  out the `table.group` and `table.aggr` of a table of known rows, as the cvc5-bounded axis's
+  tables are. Run `tools/build_cvc5.sh` again. The cvc5 axis's pins hold on it unchanged.
+- **An ISO date literal is the day it names on the cvc5 axes** (`'2019-07-27'` read as a `DATE`),
+  where it was an uninterpreted conversion; one that names no day (`'0000-01-01'`, `'2019-02-29'`)
+  makes the pair `unsupported`, as Postgres refuses it. `d >= '2019-07-01'` against
+  `d > '2019-06-30'` moves from `no-proof` to `proved`, and a model that differs on a date is
+  exact, a `model` rather than a candidate: the pinned pairs `literals/off_by_one_date` and
+  `literals/literal_in_a_case_arm` move from `no-proof` to `model`. A column of a date, a time or
+  a timestamp against one of another type is `no-proof`, as Postgres never returns the two as one
+  column: `SELECT DATE '1970-01-02'` against `SELECT 1` is not proved, nor is
+  `SELECT COALESCE(DATE '1970-01-02')`. A temporal value the plan types `VARBINARY` that meets
+  another type inside a query, `COALESCE(ts, now()) > DATE '1970-01-02'`, makes the pair
+  `unsupported`.
 
 ### Fixed
 
+- **The merged column of a `JOIN … USING` over two types is not read as the left side's** (#385).
+  Postgres gives the merged column of `USING (k)` the two sides' common type, and the frontend read
+  an unqualified `k` as the left side's column, so over an `integer` and a `numeric` `k`, `SELECT k
+  / 2` and `SELECT c.k / 2` were one plan while Postgres returns `0.5` against `0`; so too for a
+  `date` and a `timestamp`, a `timestamp` and a `timestamptz`, a `real` and a `double precision`.
+  An unqualified reference to such a column is now `unsupported`, unless the two sides have one
+  frontend type and one declared type, or a type whose `=` holds only between identical values; a
+  qualified one names its side, as before.
+- **An unquoted `current_role`, `current_schema` or `system_user` is refused** (#372). The
+  parser reads the three as names, and name resolution found a column of that name, so `owner =
+  current_role` and `owner = "current_role"` lowered to one plan and were reported equivalent,
+  while Postgres compares the first with the session's role. In the pair's own two statements an
+  unquoted one now refuses the pair as `unsupported`; qualified (`t.current_role`) it is the
+  column and called (`current_schema()`) the function, as before. A `CHECK` that names one is not
+  carried.
+- **A name of more than 63 bytes is refused** (#370). Postgres cuts an identifier to its first
+  63 bytes, and the reader compared whole names, so three tables whose names differ only after
+  the 63rd byte were three to the reader and one to Postgres, and the key of the first stood
+  after a `DROP TABLE` by the second. An identifier longer than 63 bytes, quoted or not, anywhere
+  in the pair file or a schema file, now refuses the pair as `unsupported`; a long word in a
+  string literal or a comment is not an identifier.
+- **Beside `--ddl`, a pair file holds the pair** (#373). The pair file's statements before its
+  two were dropped without a word when the schema came from `--ddl`, so an `ALTER TABLE p DROP
+  CONSTRAINT p_pkey` there left `p` its key, and a pair was proved on it. Such a statement now
+  refuses the pair as `unsupported`: a `SET search_path`, a `DROP`, a temporary table, a new table,
+  an index. A `CREATE TABLE` of a permanent table that lists its columns, at a name the schema
+  file declares, is still passed over, the schema file's declaration standing for it; a query or a
+  DML statement is a third statement of the pair, refused as before.
+- **A `CREATE TABLE`, `CREATE INDEX` or `ALTER TABLE` that calls what the reader does not know
+  carries no `CHECK` or reference** (#375). Such a statement was followed whole whatever its
+  expressions call, so a `CHECK` or a `DEFAULT` calling `set_config('session_replication_role',
+  'replica', false)`, which turns off the triggers that check a reference before they fire, left
+  the reference carried and a pair proved on it. The statement is now followed only when every call
+  in it is of a short list of built-ins that change no setting and write no row: the `IMMUTABLE`
+  ones a `CHECK` may call, and those a `DEFAULT` commonly calls (`now`, `CURRENT_TIMESTAMP`,
+  `nextval`, `random`, `gen_random_uuid`, the `uuid_generate_*` family, …). Otherwise the DDL
+  carries its keys and no `CHECK` or reference. A quoted `"LOWER"` is a function of the user's,
+  here and in a `CHECK`.
+- **A schema file holds DDL, and is read as written** (#376). On the `--ddl` route and a
+  corpus row's DDL, a query or a DML statement counted as a statement the reader follows, as a
+  pair file's two do, so a schema file that turned off the reference triggers with `set_config`,
+  inserted an order with no customer and turned them back on still carried the reference, and a
+  pair was proved on it. A query or a DML statement in a schema file is now `unsupported`, `SELECT
+  … INTO` and a call of a function included; the two lines `pg_dump` writes (`SELECT
+  pg_catalog.set_config('search_path', …)` and `SELECT pg_catalog.setval(…)`) are read. A schema
+  file's backslashes are no longer unescaped: `\n`, `\t` and `\"` are undone only in a field
+  wrapped in double quotes, as an escaped corpus field arrives, so `CHECK (s <> 'a\tb')` is about
+  the four characters Postgres reads and not about a tab. The Lean axis hands Postgres a pair
+  file's DDL as written too.
+- **A `CREATE TABLE IF NOT EXISTS` whose outcome the reader cannot tell is not read** (#369).
+  The reader compared names as written, so `CREATE TABLE IF NOT EXISTS p` after `CREATE TABLE
+  public.p` made a second table, with the key the statement declares, where Postgres finds `p` and
+  makes nothing; a pair over `p` was proved on that key. Postgres decides by the place the name
+  finds, and for a bare name that place is the search path's. Where a relation of the same
+  persistence has the table's last name, the statement is still skipped when the name is the same
+  and no search path was set between the two, and still makes a second table when both names are
+  written with a schema. Any other case (`public.p` and `p` in either order, `s.p` and `p`, a bare
+  name across a `SET search_path`) is `unsupported`.
+- **A DDL that drops, renames or moves what it declared is not read** (#368, #371, #374, #377).
+  The schema reader followed such statements in order, and was wrong about them in ways that gave
+  a table a key or a reference Postgres did not have: an `ALTER TABLE IF EXISTS nosuch.p` applied
+  to `p`, a constraint's rename that renamed an index of its name, a constraint name that `DROP
+  TABLE … CASCADE` had dropped and a later statement reused, a schema dropped with its tables and
+  made again. It no longer follows them. A pair over a DDL with one is refused as `unsupported`,
+  whichever tables it reads: every `DROP`; an `ALTER TABLE` that drops a constraint or a column,
+  renames the table, a column or a constraint, or sets its schema; an `ALTER` of any other object
+  that renames or moves it; `ALTER TABLE IF EXISTS`; and `DO` and `CALL`, which run code. That
+  includes a `DROP TABLE IF EXISTS t` written in front of `CREATE TABLE t`. `CREATE` statements,
+  `ALTER TABLE … ADD CONSTRAINT`, `SET NOT NULL` and `DROP NOT NULL`, defaults and what a schema
+  dump writes are read as before. `RENAME COLUMN`, `RENAME TO`, `RENAME CONSTRAINT`, `DROP
+  CONSTRAINT` and `DROP TABLE` are off the list of statements after which `CHECK`s and references
+  are carried, where `RENAME COLUMN` never belonged, and `docs/SOUNDNESS.md` says that a dumped
+  schema, whose constraints are `ALTER TABLE ONLY … ADD CONSTRAINT`, carries keys only. The Lean
+  axis refuses the same DDL.
+- **The cvc5 axes' test of temporal values agrees with what the encoder computes** (#379). A
+  function the frontend names after a temporal or an opaque operand (`q_arith_sub_varbinary_date`)
+  and types `VARBINARY` was taken for arithmetic the encoder interprets, and a pair with one over
+  a date was `unsupported`. Only `+`, `-`, `*`, `/`, `%` and the frontend's functions over INTEGER
+  and REAL are arithmetic to it; any other is a function it does not interpret, and such a pair
+  is encoded. Three shapes the frontend never writes, each of which the encoder read as a day
+  counted as a number and proved equal to `1`, are now `unsupported` in a plan that has them: a
+  column reference that states another type than its column has, where either is temporal; a
+  `CAST` between a temporal type and another; and interpreted arithmetic over a temporal operand.
+  `docs/CVC5.md` says what the test covers: values and the sorts that carry them, so a `NULL`
+  that states a type is still the NULL of any type.
+- **`COALESCE`, `NULLIF`, `GREATEST` and `LEAST` over dates and timestamps have their arguments'
+  common type** (#378). With a `date`, a `timestamp` or a `timestamptz` argument the call was typed
+  opaque and its arguments were left as written. A `timestamp` and a `timestamptz` are both
+  `TIMESTAMP` in the plan, so the two met with no conversion between them, where Postgres reads the
+  `timestamp` in the session's zone: `WHERE COALESCE(ts, tz) = COALESCE(ts2, tz) AND tz IS NULL`
+  against `WHERE ts = ts2 AND tz IS NULL` was proved by `sqleq-cvc5`, and two local times an hour
+  apart can be one instant. `NULLIF(ts, tz) IS NULL AND NULLIF(ts2, tz) IS NULL AND ts <> ts2`
+  was proved empty by `sqleq-solver` as well. Such a call over arguments that are each a `date`, a
+  `timestamp` or a `timestamptz` now has the type Postgres gives it, the last of the three among
+  them, and each argument is converted to it as a comparison's operand is
+  (`q_conv_timestamp_timestamptz`). So a call inside another one no longer hides its type, and a
+  call over one type is a value of that type: `COALESCE(d, d2)` is a `DATE`. `NULLIF` returns its
+  first argument as it was given and compares at the common type, so `NULLIF(ts, tz)` and
+  `NULLIF(d, ts)` are `unsupported`, as `NULLIF` over an integer and a numeric is; `NULLIF(tz, ts)`
+  converts its second argument. A temporal argument beside one of any other type leaves the call
+  as it was.
 - **`sqleq-solver` answers inside its cap where one normalization round runs for minutes** (#326).
   Normalization's 25 seconds were read between rounds only, and one round on a term well inside
   the size budget can run for minutes: `SELECT g, max(a) FROM t WHERE a IN (…) GROUP BY g` against

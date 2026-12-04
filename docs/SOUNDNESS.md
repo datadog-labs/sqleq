@@ -126,15 +126,11 @@ completeness, not soundness. A key is read only over plain columns, every one of
 with no operator class or `COLLATE`: a constraint naming a column the reader cannot find, or a
 unique index on `(a, lower(b))`, gives no key, not one over the columns it found. A `CREATE UNIQUE
 INDEX` gives a key unless it is partial (`WHERE`), which makes it unique only over the rows it
-covers, or says `IF NOT EXISTS`, under which Postgres creates nothing if the name is taken. A key is
-followed by its constraint's or index's name as Postgres compares names, an unquoted one folded to
-lower case and a quoted one as written, since reading `"Ix"` and `ix` as one name makes a rename of
-one rename both and a drop of the other miss. An index's rename is followed whichever statement
-makes it, `ALTER INDEX` or an `ALTER TABLE` of the index's name, which Postgres also takes. A rename
-that names indexes in two schemas drops both keys. Two key declarations of one `CREATE TABLE` over
-the same columns in the same order are one key, as they are one constraint and one index in Postgres
-(`CONSTRAINT u UNIQUE (k), PRIMARY KEY (k)` is a primary key named `u`): read as two, a drop of the
-one name would leave the other.
+covers, or says `IF NOT EXISTS`, under which Postgres creates nothing if the name is taken. Where a
+constraint takes an index (`ADD CONSTRAINT … USING INDEX "Ix"`), the index is found by its name as
+Postgres compares names, an unquoted one folded to lower case and a quoted one as written. Two key
+declarations of one `CREATE TABLE` over the same columns in the same order are one key, as they are
+one constraint and one index in Postgres.
 `SERIAL` and an identity column are `NOT NULL`. And a key reaches a prover
 only when every one of its columns is `NOT NULL`: a prover reads a key as "two rows agreeing on these
 columns are one row", and Postgres admits any number of rows whose `UNIQUE` column is NULL, so
@@ -144,27 +140,44 @@ it when the transaction commits, or once a transaction defers it, so a query ins
 transaction can see two rows that agree on it. The `NOT NULL` a deferrable `PRIMARY KEY` implies is
 checked at once, and is kept.
 
-A constraint stands until a later statement drops it. The catalog reads the DDL in order
-(`catalog::build`), so what follows a `CREATE TABLE` can take back what it said: a `DROP
-CONSTRAINT`, a `DROP NOT NULL`, an `ALTER COLUMN … SET DEFAULT nextval(…)`. Missing one of those
-is the unsound direction, so what the reader cannot follow loses facts rather than keeping them:
+**A DDL that drops, renames or moves what it declared is not read.** The catalog reads the DDL in
+order (`catalog::build`), and what follows a `CREATE TABLE` can add to what it said: a key, a `NOT
+NULL`, a default. A statement that takes an object back, or moves it, is another matter. Following
+those is where the reader was wrong, each time in the unsound direction: a constraint name that a
+cascade had dropped and a later statement reused, an index renamed along with a constraint of its
+name, a schema dropped with its tables, an `ALTER TABLE IF EXISTS` applied to a table Postgres had
+not found. The reader does not follow them. A pair over a DDL that has one is refused,
+`unsupported`, whichever tables the pair reads (`catalog::unsupported_ddl`):
 
-- An `ALTER TABLE` operation it does not read, one that adds, drops, renames or retypes a column
-  among them, leaves the table *unread*: a query over it is refused.
-- A dropped constraint whose name it does not know, which may be the name Postgres generated for an
-  unnamed key or, from Postgres 18, a `NOT NULL`'s, takes every key and `NOT NULL` of the table.
+- every `DROP`, of any kind of object, with or without `IF EXISTS` or `CASCADE`: a `DROP TABLE IF
+  EXISTS t` in front of `CREATE TABLE t` included;
+- an `ALTER TABLE` that drops a constraint or a column, renames the table, a column or a
+  constraint, or moves the table to another schema;
+- an `ALTER` of any other kind of object that renames it, moves it or drops a part of it;
+- an `ALTER TABLE IF EXISTS`, which Postgres runs or skips by whether the name finds a table, and
+  the reader finds a table by a name whose qualifier the DDL does not declare;
+- `DO` and `CALL`, which run code that may do any of these.
+
+The refusal is of the statement, wherever it stands: a `DROP` in a transaction that is then rolled
+back is refused too. A schema dump has none of these, unless it was asked to clean first (`pg_dump
+--clean`).
+
+What is still followed can take a fact back, and no object: `ALTER COLUMN … DROP NOT NULL`, `DROP
+DEFAULT`, `SET DEFAULT nextval(…)`. Missing one of those is the unsound direction, so what the
+reader cannot follow loses facts rather than keeping them:
+
+- An `ALTER TABLE` operation it does not read, one that adds or retypes a column among them, leaves
+  the table *unread*: a query over it is refused.
 - A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other
   table's rows, which neither binds. The inheriting table, whose columns are partly its parent's,
   is unread, and a key added to a partitioned table alone (`ALTER TABLE ONLY`), which its partitions
   need not have, is not read. `ALTER TABLE … INHERIT` is read wherever it is written: beside the
-  statement's other operations, on a foreign table, and on a table that is already unread. Such a
-  table is also still renamed by a `RENAME TO`, so that its new name is not read as another
-  schema's table.
+  statement's other operations, on a foreign table, and on a table that is already unread.
 - In raw DDL, which is parsed a statement at a time, a statement the parser rejects is read off its
-  first words, as a loss of what it names (`rejected_ddl`). An `ALTER TABLE` that may change
-  columns leaves the table unread, pg_dump's `ALTER COLUMN … ADD GENERATED … (SEQUENCE NAME …)`
-  makes the column an identity column, a `DROP INDEX` drops the index's key, and an `ALTER DOMAIN`
-  makes the domain's default count as a sequence's.
+  first words (`rejected_ddl`): refused, if they are those of a statement in the list above, and
+  otherwise as a loss of what it names. An `ALTER TABLE` that may change columns leaves the table
+  unread, pg_dump's `ALTER COLUMN … ADD GENERATED … (SEQUENCE NAME …)` makes the column an identity
+  column, and an `ALTER DOMAIN` makes the domain's default count as a sequence's.
 
 The DDL is taken as what the database ran, every statement in it having succeeded. A statement that
 ran in a transaction that was then rolled back did not happen, and is not read: `BEGIN; ALTER TABLE
@@ -175,6 +188,107 @@ transaction (`PREPARE TRANSACTION`), a `ROLLBACK TO` a savepoint the transaction
 a rolled-back transaction that holds a query or a data-modifying statement, which in a pair file may
 be the pair itself, run against what the `ROLLBACK` then undid. `sqleq-fuzz` does not run a DDL
 that holds a transaction statement: it answers `error`.
+
+### `CHECK` and `FOREIGN KEY` constraints
+
+The plan carries both, for `sqleq-cvc5` alone (`lib::attach_constraints`): `sqleq-solver`, the QED
+prover and the JVM bridge read none of it. Each shrinks the instances a cvc5 proof quantifies over,
+so only what Postgres holds every row to after every statement is carried, and anything else is left
+out, which costs proofs and nothing more.
+
+**Only after a DDL the reader follows whole.** Postgres has many statements that can undo a
+`CHECK` or a reference: a rule or a trigger can cancel a cascade, a partition or a child can bring
+rows no constraint checked, a setting can turn a foreign key's triggers off, a domain can drop a
+column and its `CHECK`, a transaction can roll a constraint back. The reader models none of them.
+It carries `CHECK`s and references only when every statement of the DDL is one whose whole effect on
+them it follows (`catalog::modelled`), and none at all, for any table, otherwise:
+
+| followed | anything else, for instance |
+|---|---|
+| `CREATE TABLE` of a permanent table that lists its columns, with its column and table constraints | `CREATE RULE`, `CREATE TRIGGER`, `CREATE FUNCTION` |
+| `CREATE INDEX` | `ALTER INDEX` |
+| `ALTER TABLE … ADD CONSTRAINT`, `VALIDATE CONSTRAINT` | any other `ALTER TABLE` operation, `ALTER TABLE ONLY` |
+| the pair's queries and DML | `SET`, `BEGIN`, `CREATE DOMAIN`, `CREATE VIEW`, `PARTITION`, `INHERITS`, a temporary table, a statement the parser rejects |
+
+The first three are followed only when what they run is known (#375). A `CHECK`, a `DEFAULT`, a
+generated column and an index expression run when a row is written, and a call there can do what a
+statement does: `CHECK (set_config('session_replication_role', 'replica', false) IS NOT NULL)` turns
+off the triggers that check a reference before they fire, and the order with no customer is kept.
+So such a statement is followed only when every call in it is of a short list of built-ins that
+change no setting and write no row, unqualified or in `pg_catalog`: the `IMMUTABLE` ones a `CHECK`
+given to a prover may call (below), and those a `DEFAULT` commonly calls, the clock functions,
+`nextval`, `random`, `gen_random_uuid` and the `uuid_generate_*` family among them. Its names are
+compared as Postgres folds them, so a quoted `"LOWER"` is a function of the user's, here and in a
+`CHECK`. A subquery or an operator of the user's takes the statement off the list too. Off it, the
+statement's keys are read and the DDL carries no `CHECK` or reference.
+
+A statement that drops or renames is on neither side: a DDL with one is not read at all (above).
+`pg_dump` writes every constraint as `ALTER TABLE ONLY … ADD CONSTRAINT`, after `SET` lines of its
+own, so from a dumped schema the keys are read and no `CHECK` or reference is carried.
+
+**Beside a schema file, a pair file holds the pair** (#373). With `--ddl` the schema is the schema
+file's, and the pair file's last two statements are the pair. A statement before them is one a
+database ran between the two files, and the reader does not read it, so the pair is `unsupported`:
+an `ALTER TABLE p DROP CONSTRAINT p_pkey` there used to be dropped without a word and leave `p` its
+key. A `CREATE TABLE` of a permanent table that lists its columns, at a name the schema file
+declares, is passed over: the schema file's declaration stands for it. A query or a DML statement
+before the two is a third statement of the pair, which is refused as before.
+
+**A schema file holds DDL, read as written** (#376). The pair's queries and DML are followed
+because a pair file's two statements are the pair. In a schema file given with `--ddl`, or a
+corpus row's DDL, a query or a DML statement is one a database ran before the pair's, which may
+write a row past a constraint (`SELECT set_config('session_replication_role', 'replica', false)`,
+then an `INSERT`) or call a function that changes what the DDL declared. Such a DDL is
+`unsupported`, `SELECT … INTO` included. The two lines `pg_dump` writes are read: a lone `SELECT
+pg_catalog.set_config('search_path', …)` and a lone `SELECT pg_catalog.setval(…)`. A backslash
+in a schema file is a backslash: `\n`, `\t` and `\"` are undone only in a field wrapped in double
+quotes, which is how an escaped corpus field arrives, so a `CHECK (s <> 'a\tb')` is about the four
+characters Postgres reads.
+
+```sql
+CREATE TABLE customers (id INTEGER PRIMARY KEY);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id));
+-- the reference is carried. With this, nothing is: the rule cancels the cascade, and raises nothing
+CREATE RULE keep AS ON DELETE TO orders WHERE old.id > 0 DO INSTEAD NOTHING;
+```
+
+The VeriEQL benchmarks' DDL is `CREATE TABLE` only, so the list costs nothing there. Within it:
+
+- A `CHECK (c)` is the condition of `SELECT 1 FROM t WHERE NOT (c)`, lowered through the whole
+  pipeline against the pair's catalog, and no row meets it. Postgres refuses a row on which `c` is
+  false and takes one on which it is NULL, which are exactly the rows that query returns and those
+  it does not: a `CHECK (a > 0)` over a nullable `a` admits a NULL. Only a table the pair scans
+  carries its `CHECK`s, and none does under `--catalog inferred`, whose schemas hold only the
+  columns the queries read, so the declared table's column positions are not the plan's. Left out:
+  a `CHECK` added `NOT VALID`, which the rows before it may break; one that does not lower; and one
+  that reads a subquery, a function outside a short list Postgres marks `IMMUTABLE`, a cast to
+  anything but a number, a boolean or a date, time or timestamp without a zone, `||`, or a
+  column of a type whose conversions read a setting, `timestamptz` and `timetz` (`TimeZone`) or
+  `money` (`lc_monetary`). Postgres checks a row when it is written, under that session's clock and
+  settings: `CHECK (d >= CURRENT_DATE)` held of a row then, not at the query, and
+  `CHECK (tz > TIME '10:00')` over a `timetz` is stored as `tz > ('10:00'::time)::timetz`, a cast
+  that reads the `TimeZone` of the row's session. A literal is read once, when the constraint is
+  made: `CHECK (d > 'today')` is stored as the day it was made, and `CHECK (d > '01/02/2020')` as
+  January or February by that session's `DateStyle`. So a `CHECK` is left out when any text it
+  reads as a date, a time or a timestamp is not a literal of the plain ISO form, `2020-01-02` or
+  `2020-01-02 10:30:00`, with no zone and no special word (`'today'`, `'now'`, `'tomorrow'`), typed
+  (`DATE 'today'`) or not.
+- A `FOREIGN KEY` is read as `MATCH SIMPLE`, the default: a row whose referencing columns are all
+  non-NULL has a parent row holding those values. `MATCH FULL` holds a row to more, so this holds of
+  it too. Its referenced columns, and the key on them that Postgres requires, are read at the
+  statement that makes it, as Postgres reads them; with no column list, they are the parent's
+  primary key then. Left out: a `DEFERRABLE` one,
+  checked at commit, so a query inside the transaction can read a row with no parent; one added
+  `NOT VALID`; one whose parent the reader does not read; and one between columns not of one
+  declared type whose `=` is identity under the default collation (integers, booleans, dates,
+  times, timestamps and text: a `timestamp` against a `timestamptz` matches under the writer's
+  `TimeZone`).
+
+  The DDL is taken as all that ran: a session, or a trigger function, that runs
+  `SET session_replication_role = replica` or `ALTER TABLE ... DISABLE TRIGGER ALL` outside it (as
+  `pg_restore --disable-triggers` does) can write rows no foreign key checked, and the reader reads
+  neither sessions nor function bodies.
+- Neither is read on a table another inherits from, whose scans read its children's rows.
 
 ### Dates and timestamps are not one integer
 
@@ -215,6 +329,19 @@ where the value's type is evident from its shape (a column, a literal, a paramet
 elsewhere the value keeps its own type, which costs exactness and not soundness. Where a relation
 would put two temporal types in one column with no comparison to hang a conversion on — a set
 operation, a `VALUES` list, `ts IN (SELECT d …)` — the pair is refused.
+
+A call that returns one of its arguments (`COALESCE`, `NULLIF`, `GREATEST`, `LEAST`) has one type
+in Postgres too, resolved across its arguments. Where each of them is a `date`, a `timestamp` or a
+`timestamptz`, the call has that type, the last of the three among them, and each argument is
+converted to it as a comparison's operand is: `COALESCE(ts, tz)` is a `timestamptz` and reads `ts`
+through `q_conv_timestamp_timestamptz`. Left as written, the `timestamp` and the `timestamptz`, one
+type to the provers, were one value, and Postgres reads the `timestamp` in the session's zone, where
+two local times can be one instant (#378). `NULLIF` compares at that type and returns its first
+argument as it was given, so it is lowered only where the type is the first argument's:
+`NULLIF(tz, ts)` converts `ts`, and `NULLIF(ts, tz)` is refused. A temporal argument beside one of
+any other type (a `time`, an `interval`, a call nobody declared) leaves the call opaque with its
+arguments as written; the cvc5 axis, which would read the two in one unit, answers `unsupported`
+where such a call meets another type (`docs/CVC5.md`).
 
 More generally, a column of a set operation or a `VALUES` list has one type in Postgres, resolved
 across its branches or rows, and the provers read the column with the first branch's type. So the
@@ -719,8 +846,7 @@ what it is or refused:
   compared part by part, its schema included, by every lookup and by every statement of the DDL
   that names it (#203). So with `s.t` declared, `"S".t` is no declared table, and nor is `"T"` with
   `t` declared, or `t` with `"T"` declared. A key added by `ALTER TABLE "T"`, or a unique index on
-  `"T"`, is not `t`'s, and `ALTER TABLE t RENAME TO "U"` leaves the table named `"U"`, which `u`
-  does not read. A quoted part keeps any `.` it holds, so the one-part `"s.t"` is not the table `t`
+  `"T"`, is not `t`'s. A quoted part keeps any `.` it holds, so the one-part `"s.t"` is not the table `t`
   of schema `s`. Type inference folds names the same way, so without a DDL `"createdAt"` and
   `createdat` are two columns, and `"Orders"` and `orders` two tables. It refuses a quoted part that
   holds a `.`. Each table is still named in the IR by its lower-cased name, so a DDL that declares
@@ -738,6 +864,21 @@ what it is or refused:
   reaches. A name that misses a relation holding such a column is refused rather than looked for
   further out, since Postgres may have given the column exactly that name; a `GROUP BY` name is
   refused then too, rather than read as a select-list alias.
+- **An unquoted `current_role`, `current_schema` or `system_user` is refused** (#372). Postgres
+  reads each as the session's value (the role's name, the schema a name is created in, the
+  authenticated user), whatever columns the tables have; the frontend's parser reads it as a
+  name, and name resolution found the column of that name, so `owner = current_role` and `owner
+  = "current_role"` were one query. In the pair's own two statements such a word refuses the
+  pair; after a `.` it is a column (`t.current_role`), and before a `(` a call
+  (`current_schema()`), and both are read. A `CHECK` that names one is not carried; a `DEFAULT`
+  that is one is read.
+- **A name of more than 63 bytes is refused** (#370). Postgres cuts an identifier to its first 63
+  bytes (bytes, not characters), so two names that differ only after them are one name to it and
+  two to the reader, which compares whole names: a `DROP TABLE` by another long name dropped
+  Postgres's table and none of the reader's, and a long CTE name could stand for a long table name.
+  Every identifier of the pair file and of a schema file, quoted or not, is read off the
+  statement's tokens, and one longer than 63 bytes refuses the pair as `unsupported`. A long word
+  in a string literal or a comment is not an identifier.
 - **A schema qualifier is part of a table's name.** A reference the DDL declares as written is that
   table, compared part by part under Postgres's folding: with both `t` and `s.t` declared, `FROM s.t`
   reads `s.t`. Any other qualifier is dropped so that `s.t` meets the DDL's `t`, but only when every
@@ -756,7 +897,14 @@ what it is or refused:
   query that reads it is refused, and a later DDL statement about it leaves each of them unread
   (#351). With `p` and `s.p` declared, `SET search_path = s, public` makes a bare `p` the second,
   and an `ALTER TABLE p ADD PRIMARY KEY (id)` after it gives the key to the second. A name only
-  one relation has is that relation whatever the path, and each is still read by its schema. One
+  one relation has is that relation whatever the path, and each is still read by its schema.
+  `CREATE TABLE IF NOT EXISTS` meets the same question inside the DDL: Postgres makes nothing
+  where a relation stands at the place the table would go, and for a bare name that place is the
+  path's. The reader skips the statement where a relation of the same persistence has exactly its
+  name and no search path was set between the two, and reads a second table where both names are
+  written with a schema. Any other relation of the same last name (`public.p` and `p`, `s.p` and
+  `p`, a bare `p` declared before a `SET search_path`) leaves the DDL `unsupported` (#369): read
+  either way, the statement could give the table a key Postgres does not have. One
   path is not the input's to state: the default one starts with the schema named after the
   session's user, so a schema of that name is searched before `public`.
   An `INSERT`'s target is replaced by its source, so it is put through the same check beside the
@@ -789,11 +937,8 @@ what it is or refused:
   where it is made under `pg_temp`, and, for a view, where it reads a temporary relation. Alone, it
   is read by its bare name. Beside another relation declared under that bare name, neither is
   read, and a pair that reads the name is refused: which session a query runs in is not the
-  input's to say, and nor is which of the two a later `DROP TABLE` or `RENAME TO` is about. So
-  the refusal stands whatever follows. After `CREATE TABLE p (id INTEGER NOT NULL); CREATE TEMP
-  TABLE p (id INTEGER PRIMARY KEY); DROP TABLE p;` Postgres has the first table, and the catalog
-  read what it had left as that table, with the second one's key (#350). Beside a table declared
-  under its schema (`public.p`) the two have two names, and each is read.
+  input's to say (#350). Beside a table declared under its schema (`public.p`) the two have two
+  names, and each is read.
 - **`ONLY` is a keyword.** In `FROM ONLY t`, `UPDATE ONLY t` or `DELETE FROM ONLY t` it leaves `t`'s
   inheritance children out. The parser reads it only in `TRUNCATE`, `ALTER TABLE` and `LOCK`, and
   elsewhere takes it as a table named `ONLY` with the alias `t`, which would resolve to a table or CTE
@@ -828,7 +973,13 @@ what it is or refused:
   two, so it is refused. After a `RIGHT` or `FULL` join has merged `k`, the merged column is a
   coalesce of both sides, so a further `USING (k)` is refused rather than compared with one of them.
   A `USING (k)` whose left or right side has two `k` columns that no earlier `USING` merged is
-  refused, as Postgres rejects it, rather than compared with the first.
+  refused, as Postgres rejects it, rather than compared with the first. Under an inner join an
+  unqualified `k` is read as the left side's column, which is the merged value only when the two
+  sides are of one type: Postgres gives the merged column their common type, so over an `integer`
+  and a `numeric` `k`, `k / 2` is a numeric division (#385). So an unqualified `k` is refused unless
+  the two sides have one frontend type and either one declared type, as the DDL spells it, or a
+  type whose `=` holds only between identical values (`INTEGER`, `BOOLEAN`, `DATE`). `c.k` names
+  its side, and is read.
 - **An alias's column list renames by position.** In `t AS x(b, a)`, `x.b` is `t`'s first column,
   whatever that column is called. A list shorter than the columns, on a table or a derived table,
   renames the first ones and leaves the rest their names. A list that leaves two columns with one name

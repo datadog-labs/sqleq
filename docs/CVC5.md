@@ -14,8 +14,9 @@ proof of equivalence under the encoding: `proved`. `sat` comes with a model, a d
 cvc5's encodings of the two queries differ: `model`. The second refutes **the plan**, not the pair:
 it is a database under the encoding's readings of the types ([below](#what-the-encoding-approximates))
 and under the plan's constraints alone, and the frontend drops the constraints it cannot carry (an
-expression or opclass unique index, `UNIQUE NULLS NOT DISTINCT`, a foreign key), so the database may
-be one the DDL forbids. cvc5 checks it against its own assertions (`check-models`), but it is not
+expression or opclass unique index, `UNIQUE NULLS NOT DISTINCT`, a `DEFERRABLE` or `NOT VALID`
+`CHECK` or foreign key, see [SOUNDNESS.md](SOUNDNESS.md#check-and-foreign-key-constraints)), so the
+database may be one the DDL forbids. cvc5 checks it against its own assertions (`check-models`), but it is not
 an executed counterexample as `sqleq-fuzz`'s is, and the harness keeps the two words apart: a
 `model` contradicts a proof over the same plan -- that is an alarm, and the cross-check this axis
 adds -- and decides no portfolio verdict on its own. It is claimed only from an **exact** problem,
@@ -149,10 +150,56 @@ is `src/main.rs`'s module doc.
 | `proved` | `EQ` | `unsat`: no database the encoding admits distinguishes the two queries. |
 | `proved-literal` | `EQ`, `literal` | The two IR trees were identical (tier 0); never a proof. |
 | `model` | `NEQ` with an exact model | `sat`: a database on which the two encodings differ, with no uninterpreted symbol in the problem. Refutes the plan (the suite's `ir` binding): an alarm against a proof over the same plan; no verdict on its own, and no contradiction with a pair pinned `truth: equivalent`, whose equivalence may rest on a constraint the plan lacks -- `tests/pairs/constraints/expression_unique_index.sql` is one, and is pinned `model`. |
-| `no-proof` | `UNKNOWN`; `NEQ` under uninterpreted symbols; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, kept in the note as a candidate; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER). |
+| `no-proof` | `UNKNOWN`; `NEQ` under uninterpreted symbols; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, kept in the note as a candidate; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER); or a column of a date, a time or a timestamp on one side against one of another type on the other, which share the sort `Int` but which Postgres never compares (below). |
 | `unsupported` | `NOTRANS`, `NOIR` | The plan was not encoded: the reason, in `sqleq-solver`'s spelling where it is the IR reader's (`correlated`, `unsupported-sort`, `aggregate:ARRAY_AGG`), else `unsupported:<what>`. |
 | `timeout` | `HANG`, or anything but a claim cut off at the cap | |
 | `error` | `ERROR`, or the driver died | A cvc5 call failed, or cvc5 aborted: a model that failed its own check ends the process, which is recorded here rather than as a `model`. |
+
+## The cvc5-bounded axis: small databases
+
+`--cvc5-bounded` asks the same binary, under `--bound=N`, for a **small database** instead of a
+proof. Each table the queries read is a bag of exactly so many symbolic rows, each row once:
+
+```smt2
+; emp with 2 rows; equal rows are a repeated row
+(declare-const emp__r1 (Tuple (Nullable Int) (Nullable String)))
+(declare-const emp__r2 (Tuple (Nullable Int) (Nullable String)))
+(bag.union_disjoint (bag emp__r1 1) (bag emp__r2 1))   ; stands for the table emp
+(assert (nullable.is_some ((_ tuple.select 0) emp__r1)))   ; column 0 is NOT NULL
+(assert (and (nullable.is_some ((_ tuple.select 0) emp__r2))
+             (not (= ((_ tuple.project 0) emp__r2) ((_ tuple.project 0) emp__r1)))))   ; and a key
+```
+
+Its `CHECK`s and foreign keys are asserted of that bag as of an unbounded table (below), so a
+bounded model breaks none of the constraints a cvc5 proof over the same plan may use.
+
+Each size from 0 to `N` rows a table is tried, the smaller databases first (all empty, then one
+table at 1 row, ...), until one is `sat`. The multiplicities are constants, so cvc5's rewriter
+evaluates the queries over the rows: `GROUP BY .. HAVING COUNT(*) >= 3` over one row of symbolic
+multiplicity times out, and over `(bag r 1)` is `unsat` in 0.03 s. The pinned cvc5 also writes out
+the `table.group` and `table.aggr` of such a table (cvc5/cvc5#13196), filtered or not, so GROUP BY
+and aggregates are evaluated over the rows too. Unlike VeriEQL's lists of tuples, a table is still a
+bag, and the whole encoding above is unchanged.
+
+```sh
+sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 3 -t 10 pairs/
+```
+
+| bucket | the driver said | meaning |
+|---|---|---|
+| `model` | `NEQ` with an exact model | As the cvc5 axis's `model`, with at most `N` rows a table: the same refutation of the plan, an alarm against a proof over it. |
+| `no-model` | `BOUNDED` | No database of at most `N` rows a table tells the two encodings apart. **Not a proof**: a pair may differ only on more rows. |
+| `unknown` | `UNKNOWN`; `NEQ` under uninterpreted symbols or with no model | cvc5 gave up on some size (the note says up to which size every database was `unsat`), or a candidate model, or rows the encoding cannot compare. |
+| `proved-literal` | `EQ`, `literal` | The two plans are one. |
+
+`unsupported`, `timeout` and `error` are the cvc5 axis's; a search that runs out of time before
+the bound is a `timeout`, wherever its clock stopped, with the note saying up to which size every
+database was `unsat`. A `no-model` is true of one bound only, so a pair's pin carries its bound
+on a line of its own, `-- cvc5-bound: N`, which `--bless` writes and `--expect pinned` asks the pair
+at. The axis shares `--cvc5-bin`,
+`--cvc5-opt`, `--cvc5-timeout` and `--cvc5-mem-gib` with it, always encodes under bags, and reads
+the same job: under `--portfolio` both run beside the other backends on each case. Like the cvc5
+axis it decides no verdict alone: a pair only it refutes is `undecided`.
 
 ## The encoding
 
@@ -165,6 +212,39 @@ T)) 0)`, and a key one too: `(= (bag.setof ((_ table.project K) T)) ((_ table.pr
 the key's values form a set, so no two rows agree on it. The keys are the frontend's (`UNIQUE` over
 `NOT NULL` columns only, see `docs/SQLSOLVER.md`); under set semantics no key is asserted, since a
 set cannot repeat a row and the rest of the constraint would need cardinalities.
+
+A `CHECK` is a constraint as well. The plan carries `CHECK (a > 0)` as the condition no row meets,
+`NOT (a > 0)` as the frontend lowers it, `a <= 0` (`Schema::violations`), and the rows passing it are
+none (the printed problem's `let`s inlined):
+
+```smt2
+; t: CHECK 0: no row breaks it
+(assert (= (bag.filter
+             (lambda ((t__0 (Tuple (Nullable Int) (Nullable Int))))
+               (let ((a ((_ tuple.select 1) t__0)))
+                 (let ((le (ite (nullable.is_null a)
+                                (as nullable.null (Nullable Bool))
+                                (nullable.some (<= (nullable.val a) 0)))))
+                   (and (nullable.is_some le) (nullable.val le)))))
+             t)
+           (as bag.empty (Bag (Tuple (Nullable Int) (Nullable Int))))))
+```
+
+So is a `FOREIGN KEY` (`Schema::references`), once the queries read both its tables: the values of
+the referencing columns, on the rows where none is NULL, are among the referenced ones.
+
+```smt2
+; orders: columns (1) reference customers (0): every non-null value is the parent's
+(assert (bag.subbag
+  (bag.setof ((_ table.project 1)
+    (bag.filter (lambda ((f__0 (Tuple (Nullable Int) (Nullable Int))))
+                  (nullable.is_some ((_ tuple.select 1) f__0)))
+                orders)))
+  (bag.setof ((_ table.project 0) customers))))
+```
+
+Under set semantics the two are `set.filter` and `set.subset`. A constraint the encoding cannot read
+is left out of the problem, which only widens the databases it ranges over.
 
 Each relational operator is one term over its inputs:
 
@@ -277,6 +357,67 @@ a model Postgres would not: cvc5 picks the function's values, and the model may 
 driver therefore reports whether the problem was exact (`model_exact`), and the harness claims a
 `model` only then. A model under uninterpreted symbols is a candidate, kept in the `no-proof`
 note as `candidate model, under uninterpreted symbols: ...`, for a person or for `sqleq-fuzz`.
+
+A date literal is not one: the frontend spells `'2019-07-27'` read as a `DATE` as the conversion
+`q_conv_varchar_date` of its text, and when that text is a literal in the ISO form `Y-M-D`, which
+every `DateStyle` reads alike, the encoding writes the day it names, counted from 1970-01-01:
+
+```smt2
+; '2019-07-01' in WHERE d >= '2019-07-01', which was
+;   (|q_conv_varchar_date(VARCHAR)->DATE| "2019-07-01")
+(nullable.some 18078)
+```
+
+So `d >= '2019-07-01'` and `d > '2019-06-30'` are proved equivalent, and a model of a pair that
+differs on a date is a database, not a candidate. A literal of that form that names no day is one
+Postgres refuses, so the query does not run, and the pair is `unsupported`: `'0000-01-01'` (there is
+no year 0), `'2019-02-29'`, `'2019-13-01'`.
+
+A day is an integer to cvc5, as is a time or a timestamp, each in its own unit, so the sorts alone
+would compare a date with a number. Postgres never returns a `date` and an `integer` as one
+column, or a `date` and a `timestamp`. A pair whose two queries return a temporal type and another
+type in one column is therefore `no-proof`, the two rows incomparable:
+
+```sql
+SELECT DATE '1970-01-02' FROM t;   -- (nullable.some 1)
+SELECT 1 FROM t;                   -- (nullable.some 1) too, but an integer: no-proof
+```
+
+The type is the value's, not the plan's. The frontend gives a `COALESCE`, a `NULLIF`, a
+`GREATEST` or a `LEAST` over dates and timestamps the type Postgres gives it, and converts each
+argument to it, so `COALESCE(d, ts)` is a timestamp and `COALESCE(d, d)` against `d` is proved.
+One with a temporal argument beside a value of another kind (a call nobody declared, say) it types
+`VARBINARY` with the arguments as written, and the encoding gives a `COALESCE` or a `NULLIF` its
+operands' sort. Where a temporal value hidden that way meets another type inside a query, the pair
+is `unsupported`: the plan has no conversion between the two, and the encoding would read a day as
+a microsecond.
+
+```sql
+SELECT a FROM t WHERE COALESCE(ts, now()) > DATE '1970-01-02';  -- unsupported
+```
+
+The test is of values and the sorts that carry them, not of the types Postgres would name:
+
+* A `NULL` is the NULL of any type, whatever type the plan states for it, so in a call the plan
+  types `VARBINARY` it has no say in the call's type. The frontend types
+  `COALESCE(d, NULL::timestamp)` itself, a timestamp; in a plan from elsewhere that types it
+  `VARBINARY` it is the date beside the NULL. A column that is NULL in every row is left out of
+  the comparison of the two queries' columns for the same reason.
+* A temporal value hidden in a `VARBINARY` call is refused against any other value, one of its own
+  type included: the frontend converts that value to `VARBINARY`, and the conversion is a function
+  over the opaque sort. `COALESCE(tm, tm2) = TIME '10:00'` is `unsupported`.
+* What the encoding computes as arithmetic is `+`, `-`, `*`, `/`, `%` and the frontend's
+  `q_arith_<op>_<left>_<right>` over INTEGER and REAL. Any other `q_arith_*` (over a date, an
+  interval, an opaque value) is a function it does not interpret, of the type the plan states, and
+  no day is read as a number in it: `now() - ts` against itself is proved.
+
+Three shapes the frontend never writes are refused in a plan that has them, since the encoding
+would read each as a count in another unit: a column reference that states another type than its
+column has, where either is temporal; a `CAST` between a temporal type and another; and `+`, `-`,
+`*`, `/`, `%` or integer arithmetic by name over a temporal operand. The frontend writes the last
+two as functions it names (`q_conv_date_timestamp`, `q_arith_add_date_integer`).
+
+Any other text, and the conversion of a value that is not a literal, stays uninterpreted.
 
 ## Known limits
 
