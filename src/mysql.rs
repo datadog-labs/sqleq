@@ -24,7 +24,8 @@
 //!   rewrites into the spelling that means the same to PostgreSQL: a name in backticks, a string in
 //!   double quotes, a column name in any case, `NULL`s first in an ascending order, and the
 //!   spellings only MySQL has for what both have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT` over
-//!   strings, `JOIN` without `ON`, `LIMIT a, b`.
+//!   strings, `JOIN` without `ON`, `LIMIT a, b`. And where MySQL reads a condition as a value, or
+//!   a value as a condition, it writes that reading out (below).
 //! * `check_plan`, after it, reads the plan the provers are about to get and admits it only if
 //!   every operation in it is one MySQL computes as the plan says. The lowering converts between
 //!   types where PostgreSQL does, and MySQL converts elsewhere and otherwise: a string compared
@@ -40,7 +41,7 @@
 //!   the string), and is compared with a column only where no string column is shorter.
 //!
 //! Everything else is refused by name: `/`, `DIV`, `%`, `||`, `AVG`, a window, `ROUND`, a string
-//! against a number, a number where a condition stands. A refusal costs a proof and nothing else.
+//! against a number, a string where a condition stands. A refusal costs a proof and nothing else.
 //!
 //! ## What a string literal is
 //!
@@ -48,6 +49,20 @@
 //! (`types::is_string_literal`). To MySQL a string literal is a string, so in this dialect
 //! the lowering reads it as a string too, and the conversion PostgreSQL never needed shows in the
 //! plan, where `check_plan` refuses it.
+//!
+//! ## A condition and a number
+//!
+//! To MySQL a condition is a value, the integer 1 where it holds, 0 where it fails and NULL where
+//! it is unknown, and a value is a condition, true where it is not 0. The plan keeps the two
+//! apart, so `read` writes out each place where one stands for the other. A condition where a
+//! value is read becomes `CASE WHEN c THEN 1 WHEN NOT (c) THEN 0 ELSE NULL END` (`as_integer`;
+//! `TRUE` and `FALSE` become 1 and 0), and a value where a condition is read becomes `v <> 0`
+//! (`as_condition`), which `check_plan` reads as any other comparison: of a string or a date it is
+//! a conversion, and refused. Two readings are refused besides. A condition that is the operand of
+//! another operator without parentheses (`a = b = c`, `a = 1 IS NULL`): the two grammars group the
+//! chains that were probed alike, and neither states a table of precedences to lean on
+//! (`grouped`). And `TRUE` or `FALSE` as a whole key of `GROUP BY` or `ORDER BY`, which MySQL
+//! reads as a constant, where the 1 it is elsewhere would be a position (`truth_as_key`).
 //!
 //! ## Names
 //!
@@ -857,6 +872,7 @@ impl Admit<'_> {
                     return Err(unsupported("NULLS FIRST or NULLS LAST, which MySQL does not have"));
                 }
                 *nulls_first = Some(!descending);
+                truth_as_key(expr, "ORDER BY")?;
                 self.expr(expr)?;
                 refuse_alias(expr, &aliases, "ORDER BY", true)?;
             }
@@ -1015,7 +1031,7 @@ impl Admit<'_> {
                     | JoinOperator::Left(JoinConstraint::On(on))
                     | JoinOperator::LeftOuter(JoinConstraint::On(on))
                     | JoinOperator::Right(JoinConstraint::On(on))
-                    | JoinOperator::RightOuter(JoinConstraint::On(on)) => self.expr(on)?,
+                    | JoinOperator::RightOuter(JoinConstraint::On(on)) => self.condition(on)?,
                     JoinOperator::CrossJoin(JoinConstraint::None) => {}
                     // To MySQL `JOIN`, `INNER JOIN` and `CROSS JOIN` are one join, with `ON` or
                     // without it, and it reads a chain of them from the left, as the parser does.
@@ -1023,7 +1039,7 @@ impl Admit<'_> {
                         *join_operator = JoinOperator::CrossJoin(JoinConstraint::None);
                     }
                     JoinOperator::CrossJoin(JoinConstraint::On(on)) => {
-                        self.expr(on)?;
+                        self.condition(on)?;
                         let on = std::mem::replace(on, Expr::Value(SqlValue::Null.into()));
                         *join_operator = JoinOperator::Inner(JoinConstraint::On(on));
                     }
@@ -1069,7 +1085,7 @@ impl Admit<'_> {
             ));
         }
         if let Some(e) = selection {
-            self.expr(e)?;
+            self.condition(e)?;
         }
         let aliases = aliases_of(projection);
         // A subquery in the select list sees the aliases of that list, before a column of a query
@@ -1098,6 +1114,7 @@ impl Admit<'_> {
         let grouped = match group_by {
             GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => {
                 for key in keys.iter_mut() {
+                    truth_as_key(key, "GROUP BY")?;
                     self.expr(key)?;
                     refuse_alias(key, &aliases, "GROUP BY", true)?;
                     // The lowering reads `(2)` as the constant; a bare `2` it refuses.
@@ -1116,7 +1133,7 @@ impl Admit<'_> {
             _ => return Err(unsupported("GROUP BY ALL, or GROUP BY with a modifier (WITH ROLLUP)")),
         };
         if let Some(e) = having {
-            self.expr(e)?;
+            self.condition(e)?;
             refuse_alias(e, &aliases, "HAVING", false)?;
             // Without `GROUP BY` and without an aggregate of its own, the query is not a grouped
             // one to MySQL: `HAVING` then filters its rows, one by one. To PostgreSQL, and in the
@@ -1175,6 +1192,26 @@ impl Admit<'_> {
     fn item(&self, item: &mut SelectItem) -> Result<()> {
         match item {
             SelectItem::UnnamedExpr(e) => {
+                // Before the walk, which writes `TRUE` as the number it is.
+                let mut inner = &*e;
+                while let Expr::Nested(x) = inner {
+                    inner = x;
+                }
+                if let Expr::Value(v) = inner {
+                    // A string in double quotes too, which the walk writes in single quotes.
+                    if matches!(
+                        v.value,
+                        SqlValue::SingleQuotedString(_)
+                            | SqlValue::DoubleQuotedString(_)
+                            | SqlValue::Null
+                            | SqlValue::Boolean(_)
+                    ) {
+                        return Err(unsupported(format!(
+                            "the select item {inner} without an alias: MySQL names it after its text, a name the \
+                             rest of the query can then mean; give it an alias"
+                        )));
+                    }
+                }
                 self.expr(e)?;
                 // MySQL names an item with no alias after its text, less the parentheses around it:
                 // `(c)` is `c`, `'x'` is `x`, `NULL` is `NULL`, `c + 1` is `c + 1`, `MAX(c)` is
@@ -1198,14 +1235,6 @@ impl Admit<'_> {
                         while let Expr::Nested(x) = e {
                             *e = std::mem::replace(&mut **x, Expr::Value(SqlValue::Null.into()));
                         }
-                    }
-                    Expr::Value(v)
-                        if matches!(v.value, SqlValue::SingleQuotedString(_) | SqlValue::Null | SqlValue::Boolean(_)) =>
-                    {
-                        return Err(unsupported(format!(
-                            "the select item {inner} without an alias: MySQL names it after its text, a name the \
-                             rest of the query can then mean; give it an alias"
-                        )))
                     }
                     _ => {
                         let expr = std::mem::replace(e, Expr::Value(SqlValue::Null.into()));
@@ -1235,7 +1264,36 @@ impl Admit<'_> {
         }
     }
 
+    /// Admit `e`, which stands where MySQL reads a value, and put the integer MySQL makes of a
+    /// condition in the place of one ([`as_integer`]).
     fn expr(&self, e: &mut Expr) -> Result<()> {
+        if let Expr::Nested(x) = e {
+            return self.expr(x);
+        }
+        self.walk(e)?;
+        if is_condition(e) {
+            *e = as_integer(std::mem::replace(e, Expr::Value(SqlValue::Null.into())));
+        }
+        Ok(())
+    }
+
+    /// Admit `e`, which stands where MySQL reads a condition (`WHERE`, `ON`, `HAVING`, `WHEN`, the
+    /// first argument of `IF`, the operands of `AND`, `OR`, `NOT` and `IS TRUE`), and put the
+    /// test MySQL makes of a value in the place of one ([`as_condition`]).
+    fn condition(&self, e: &mut Expr) -> Result<()> {
+        if let Expr::Nested(x) = e {
+            return self.condition(x);
+        }
+        self.walk(e)?;
+        if !is_condition(e) && !is_null(e) {
+            *e = as_condition(std::mem::replace(e, Expr::Value(SqlValue::Null.into())));
+        }
+        Ok(())
+    }
+
+    /// Admit `e` and what is under it, each part where MySQL reads it, as a value or as a
+    /// condition.
+    fn walk(&self, e: &mut Expr) -> Result<()> {
         match e {
             Expr::Identifier(id) => column_name(id),
             Expr::CompoundIdentifier(parts) => match parts.as_mut_slice() {
@@ -1255,7 +1313,11 @@ impl Admit<'_> {
                 Ok(())
             }
             Expr::Nested(x) => self.expr(x),
-            Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Not, expr } => self.expr(expr),
+            Expr::UnaryOp { op: UnaryOperator::Not, expr } => self.condition(expr),
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr } => {
+                grouped(expr, "-")?;
+                self.expr(expr)
+            }
             // MySQL drops a `+` before a value and reads what follows as if it stood alone: `+2` in
             // `ORDER BY` is the second select item, and the select item `+c` is named `c`. The
             // lowering keeps the sign, so `+2` is the number there and `+c` has no name.
@@ -1266,6 +1328,12 @@ impl Admit<'_> {
             Expr::UnaryOp { op, .. } => Err(unsupported(format!("the operator {op}"))),
             Expr::BinaryOp { left, op, right } => {
                 use BinaryOperator::*;
+                if matches!(op, And | Or) {
+                    self.condition(left)?;
+                    return self.condition(right);
+                }
+                grouped(left, &op.to_string())?;
+                grouped(right, &op.to_string())?;
                 // `a <=> b` is 1 where the two are one value or both NULL, and 0 elsewhere, never
                 // NULL: `a IS NOT DISTINCT FROM b`.
                 if matches!(op, Spaceship) {
@@ -1278,7 +1346,7 @@ impl Admit<'_> {
                     *e = Expr::Nested(Box::new(Expr::IsNotDistinctFrom(Box::new(a), Box::new(b))));
                     return Ok(());
                 }
-                if !matches!(op, And | Or | Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply) {
+                if !matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply) {
                     return Err(unsupported(match op {
                         Divide | MyIntegerDivide | Modulo => format!(
                             "the operator {op}: MySQL's division and remainder are not read (`/` of two integers \
@@ -1290,22 +1358,26 @@ impl Admit<'_> {
                 self.expr(left)?;
                 self.expr(right)
             }
-            Expr::IsNull(x)
-            | Expr::IsNotNull(x)
-            | Expr::IsTrue(x)
-            | Expr::IsNotTrue(x)
-            | Expr::IsFalse(x)
-            | Expr::IsNotFalse(x) => self.expr(x),
+            Expr::IsNull(x) | Expr::IsNotNull(x) => {
+                grouped(x, "IS NULL")?;
+                self.expr(x)
+            }
+            Expr::IsTrue(x) | Expr::IsNotTrue(x) | Expr::IsFalse(x) | Expr::IsNotFalse(x) => self.condition(x),
             Expr::Between { expr, negated: _, low, high } => {
+                for x in [&**expr, &**low, &**high] {
+                    grouped(x, "BETWEEN")?;
+                }
                 self.expr(expr)?;
                 self.expr(low)?;
                 self.expr(high)
             }
             Expr::In { expr, target: InTarget::List(list), negated: _, global: false } if !list.is_empty() => {
+                grouped(expr, "IN")?;
                 self.expr(expr)?;
                 list.iter_mut().try_for_each(|x| self.expr(x))
             }
             Expr::In { expr, target: InTarget::Subquery(q), negated: _, global: false } => {
+                grouped(expr, "IN")?;
                 self.expr(expr)?;
                 // MySQL does not run it ("LIMIT & IN/ALL/ANY/SOME subquery"); a derived table inside
                 // the subquery may have one.
@@ -1329,17 +1401,25 @@ impl Admit<'_> {
                 Ok(())
             }
             Expr::Subquery(q) => self.query(q),
+            // `CASE x WHEN v` compares `x` with each `v`, values; `CASE WHEN c` tests `c`.
             Expr::Case { case_token: _, end_token: _, operand, conditions, else_result } => {
+                let simple = operand.is_some();
                 if let Some(x) = operand {
                     self.expr(x)?;
                 }
                 for CaseWhen { condition, result } in conditions {
-                    self.expr(condition)?;
+                    if simple {
+                        self.expr(condition)?;
+                    } else {
+                        self.condition(condition)?;
+                    }
                     self.expr(result)?;
                 }
                 else_result.as_mut().map_or(Ok(()), |x| self.expr(x))
             }
             Expr::Like { negated: _, any: false, expr, pattern, escape_char: None } => {
+                grouped(expr, "LIKE")?;
+                grouped(pattern, "LIKE")?;
                 self.expr(expr)?;
                 self.expr(pattern)
             }
@@ -1431,8 +1511,10 @@ impl Admit<'_> {
                 if distinct { " with DISTINCT" } else { "" }
             )));
         }
-        for arg in args.iter_mut() {
+        for (i, arg) in args.iter_mut().enumerate() {
             match arg {
+                // `IF` tests its first argument.
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) if function == "IF" && i == 0 => self.condition(x)?,
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => self.expr(x)?,
                 FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if star => {}
                 _ => return Err(unsupported(format!("{function} over a named argument or `t.*`"))),
@@ -1476,6 +1558,106 @@ impl Admit<'_> {
         };
         Ok(Some(Expr::Nested(Box::new(spelled))))
     }
+}
+
+/// Whether MySQL reads `e` as a condition, in parentheses or not: a comparison, `<=>`, a test
+/// (`IS`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`), `AND`, `OR`, `NOT`, `TRUE` or `FALSE`. Anything else
+/// but `NULL` is a value to it, a condition only where it is tested ([`as_condition`]).
+fn is_condition(e: &Expr) -> bool {
+    use BinaryOperator::*;
+    match e {
+        Expr::Nested(x) => is_condition(x),
+        Expr::BinaryOp { op, .. } => matches!(op, And | Or | Eq | NotEq | Lt | LtEq | Gt | GtEq | Spaceship),
+        Expr::UnaryOp { op: UnaryOperator::Not, .. } => true,
+        Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..)
+        | Expr::Between { .. }
+        | Expr::In { .. }
+        | Expr::Exists { .. }
+        | Expr::Like { .. } => true,
+        Expr::Value(v) => matches!(v.value, SqlValue::Boolean(_)),
+        _ => false,
+    }
+}
+
+/// Whether `e` is `NULL`, in parentheses or not: the one value that is the same as a condition.
+fn is_null(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(x) => is_null(x),
+        Expr::Value(v) => matches!(v.value, SqlValue::Null),
+        _ => false,
+    }
+}
+
+/// Refuse a condition that is the operand of `operator` without parentheses, as the parser handed
+/// it on. The two grammars bind `=`, `IS`, `IN`, `BETWEEN`, `LIKE` and `<=>` alike in the chains
+/// that were probed, and not by one table: this reader does not lean on either. In parentheses, or
+/// standing whole (`EXISTS (…)`, `TRUE`), a condition is one operand whoever groups the rest.
+/// `NOT EXISTS (…)` does not stand whole: the parser folds the `NOT` into the node before it looks
+/// at the operator after it, so it reads `NOT EXISTS (q) IS NULL` as `(NOT EXISTS (q)) IS NULL`,
+/// and MySQL's `NOT` takes the whole of `EXISTS (q) IS NULL`.
+fn grouped(e: &Expr, operator: &str) -> Result<()> {
+    if matches!(e, Expr::Nested(_) | Expr::Exists { negated: false, .. } | Expr::Value(_)) || !is_condition(e) {
+        return Ok(());
+    }
+    Err(unsupported(format!(
+        "the condition {e} as an operand of {operator} without parentheses: MySQL may group it otherwise than the \
+         parser; write it in parentheses"
+    )))
+}
+
+/// `c`, a condition where MySQL reads a value: the integer MySQL makes of it, 1 where it holds, 0
+/// where it does not, and NULL where it is neither. `TRUE` and `FALSE` are 1 and 0.
+fn as_integer(c: Expr) -> Expr {
+    let number = |n: &str| Expr::Value(SqlValue::Number(n.to_string(), false).into());
+    let mut inner = &c;
+    while let Expr::Nested(x) = inner {
+        inner = x;
+    }
+    if let Expr::Value(v) = inner {
+        if let SqlValue::Boolean(b) = v.value {
+            return number(if b { "1" } else { "0" });
+        }
+    }
+    let not = Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(Expr::Nested(Box::new(c.clone()))) };
+    Expr::Nested(Box::new(Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: vec![CaseWhen { condition: c, result: number("1") }, CaseWhen { condition: not, result: number("0") }],
+        else_result: Some(Box::new(Expr::Value(SqlValue::Null.into()))),
+    }))
+}
+
+/// `v`, a value where MySQL reads a condition: true where it is not 0. A string or a date MySQL
+/// converts to a number first, and the plan check refuses that comparison with 0.
+fn as_condition(v: Expr) -> Expr {
+    Expr::Nested(Box::new(Expr::BinaryOp {
+        left: Box::new(v),
+        op: BinaryOperator::NotEq,
+        right: Box::new(Expr::Value(SqlValue::Number("0".to_string(), false).into())),
+    }))
+}
+
+/// Refuse `TRUE` or `FALSE` as a whole key of `clause`. To MySQL it is the constant there, and the
+/// number it is elsewhere would be a position in the select list.
+fn truth_as_key(key: &Expr, clause: &str) -> Result<()> {
+    let mut inner = key;
+    while let Expr::Nested(x) = inner {
+        inner = x;
+    }
+    if matches!(inner, Expr::Value(v) if matches!(v.value, SqlValue::Boolean(_))) {
+        return Err(unsupported(format!(
+            "{inner} as a key of {clause}: MySQL reads it as a constant, and the number it is elsewhere as a position"
+        )));
+    }
+    Ok(())
 }
 
 /// `*` with nothing after it.
@@ -2010,8 +2192,9 @@ impl Read {
 /// a comparison, a null test, `LIKE`, `EXISTS`, `IN`, or `AND`, `OR` and `NOT` over conditions, and
 /// stands only where one is read: in a filter, in a join, in the `WHEN` of a `CASE`. MySQL has no
 /// such thing: there a comparison is the integer 1 or 0 and any number is a condition. The two
-/// readings agree while a condition is only ever read as one, so a condition used as a value, and
-/// a value used as a condition, are refused.
+/// readings agree while a condition is only ever read as one. [`read`] writes out each place where
+/// the pair crosses them, so a condition used as a value, or a value used as a condition, that
+/// still reaches this check is refused.
 ///
 /// Beside its kind, a value is followed by what the plan does not state and MySQL acts on: the
 /// digits a number may have and its scale, the digits of a second a date and time keeps

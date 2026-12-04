@@ -5,11 +5,11 @@
 
 -- dialect: mysql
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: to MySQL a comparison is the integer 1 or 0, or NULL. The plan has no such reading, so the
---   dialect refuses a condition where a value stands
+-- expect sqleq-solver: proved
+-- origin: to MySQL a comparison is the integer 1 or 0, or NULL, where a value is read. The
+--   dialect writes it out as CASE WHEN c THEN 1 WHEN NOT (c) THEN 0 ELSE NULL END
 -- argument: `(team = 1) = 1` is true where team = 1 is, false where it is false and NULL where it is
 --   NULL
 

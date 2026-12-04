@@ -349,17 +349,32 @@ fn what_mysql_means_otherwise_is_refused() {
         ("SELECT id FROM Emp WHERE hired = DATE '2020-02-30'", whole, "of a day there is"),
         ("SELECT id FROM Emp WHERE hired = DATE '20200131'", whole, "DATE 'YYYY-MM-DD'"),
         ("SELECT id FROM Emp WHERE seen = TIMESTAMP '2020-01-31'", whole, "TIMESTAMP 'YYYY-MM-DD HH:MM:SS'"),
-        // A number is a condition, true where it is not 0, and a condition is the integer 1 or 0.
-        ("SELECT id FROM Emp WHERE dept", whole, "a value read as a condition"),
-        ("SELECT id FROM Emp WHERE NOT dept", whole, "a value read as a condition"),
-        ("SELECT e.id FROM Emp e JOIN Dept d ON d.id", whole, "a value read as a condition"),
-        ("SELECT CASE WHEN dept THEN 1 ELSE 0 END AS c FROM Emp", "SELECT 1 AS c FROM Emp", "a value read as a condition"),
-        ("SELECT salary > 10 AS rich FROM Emp", "SELECT salary >= 10 AS rich FROM Emp", "a condition read as a value"),
-        ("SELECT SUM(dept = 1) AS n FROM Emp", "SELECT COUNT(*) AS n FROM Emp", "a condition read as a value"),
-        ("SELECT id FROM Emp WHERE (salary > 10) = (dept > 1)", whole, "a condition read as a value"),
-        ("SELECT id FROM Emp WHERE (dept = 1) + 1 = 2", whole, "a conversion from BOOLEAN to INTEGER"),
-        ("SELECT id FROM Emp ORDER BY dept IS NULL, id LIMIT 1", "SELECT id FROM Emp ORDER BY id LIMIT 1", "a condition read as a value"),
-        ("SELECT TRUE AS t FROM Emp", "SELECT 1 AS t FROM Emp", "a condition read as a value"),
+        // A number is a condition, true where it is not 0 ([`a_condition_is_the_integer_mysql_makes_of_it`]);
+        // a string or a date MySQL converts to a number first.
+        ("SELECT id FROM Emp WHERE name", whole, "a conversion from INTEGER to VARCHAR"),
+        ("SELECT id FROM Emp WHERE hired", whole, "a conversion from INTEGER to DATE"),
+        ("SELECT id FROM Emp WHERE NOT seen", whole, "a conversion from INTEGER to TIMESTAMP"),
+        ("SELECT IF(name, 'a', 'b') AS n FROM Emp", "SELECT name AS n FROM Emp", "a conversion from INTEGER to VARCHAR"),
+        ("SELECT id FROM Emp WHERE (dept = 1) = 'x'", whole, "a conversion from INTEGER to VARCHAR"),
+        // A condition is the integer 1 or 0, and compared as an integer is.
+        ("SELECT (salary > 10) = salary AS x FROM Emp", "SELECT 1 AS x FROM Emp", "of one scale"),
+        // A condition that is an operand of another operator is read in parentheses only: the two
+        // grammars are not relied on to group a chain alike.
+        ("SELECT id FROM Emp WHERE dept = 1 = 1", whole, "write it in parentheses"),
+        ("SELECT id FROM Emp WHERE dept = 1 IS NULL", whole, "write it in parentheses"),
+        ("SELECT id FROM Emp WHERE dept < id BETWEEN 0 AND 1", whole, "write it in parentheses"),
+        ("SELECT id FROM Emp WHERE dept = id IN (0, 1)", whole, "write it in parentheses"),
+        ("SELECT id FROM Emp WHERE dept = 1 LIKE 1", whole, "write it in parentheses"),
+        ("SELECT id FROM Emp WHERE dept <=> id = 1", whole, "write it in parentheses"),
+        ("SELECT id FROM Emp WHERE dept = id <=> 1", whole, "write it in parentheses"),
+        ("SELECT id FROM Emp WHERE dept = NOT id", whole, "write it in parentheses"),
+        ("SELECT id FROM Emp WHERE dept IS TRUE = 1", whole, "write it in parentheses"),
+        // The parser folds `NOT` into the EXISTS before it reads `IS NULL`; MySQL's `NOT` takes both.
+        ("SELECT id FROM Emp WHERE NOT EXISTS (SELECT 1 FROM Dept) IS NULL", whole, "write it in parentheses"),
+        ("SELECT id, NOT EXISTS (SELECT 1 FROM Dept) + 1 AS v FROM Emp", whole, "write it in parentheses"),
+        // `TRUE` is a constant as a key, and 1 is a position.
+        ("SELECT COUNT(*) AS n FROM Emp GROUP BY TRUE", "SELECT COUNT(*) AS n FROM Emp", "as a key of GROUP BY"),
+        ("SELECT id FROM Emp ORDER BY (FALSE), id LIMIT 1", "SELECT id FROM Emp ORDER BY id LIMIT 1", "as a key of ORDER BY"),
         // A product of decimals is rounded past thirty digits after the point; `AVG` rounds too.
         ("SELECT salary * 2 AS d FROM Emp", "SELECT 2 * salary AS d FROM Emp", "`*` over anything but two integers"),
         ("SELECT AVG(salary) AS a FROM Emp", "SELECT AVG(salary) AS a FROM Emp WHERE TRUE", "the function AVG"),
@@ -590,11 +605,8 @@ fn a_spelling_only_mysql_has_lowers_to_the_plan_of_the_one_both_have() {
         ("SELECT IFNULL(name, 0) AS n FROM Emp", "SELECT name AS n FROM Emp", "which MySQL"),
         ("SELECT IFNULL(name) AS n FROM Emp", "SELECT name AS n FROM Emp", "IFNULL over 1 argument"),
         ("SELECT IF(dept = 1, name, dept) AS n FROM Emp", "SELECT name AS n FROM Emp", "which MySQL"),
-        ("SELECT IF(dept, 'a', 'b') AS n FROM Emp", "SELECT name AS n FROM Emp", "a value read as a condition"),
         ("SELECT IF(dept = 1, 'a') AS n FROM Emp", "SELECT name AS n FROM Emp", "IF over 2 argument"),
         ("SELECT `IF`(dept = 1, 'a', 'b') AS n FROM Emp", "SELECT name AS n FROM Emp", "the function"),
-        // `ISNULL` is the integer 1 or 0, like the test it spells.
-        ("SELECT ISNULL(name) AS n FROM Emp", "SELECT 1 AS n FROM Emp", "a condition read as a value"),
         ("SELECT ISNULL(name, 'x') AS n FROM Emp", "SELECT 1 AS n FROM Emp", "ISNULL over 2 argument"),
         // `<=>` is compared as `=` is: within one kind, and where no key rounds a side.
         ("SELECT id FROM Emp WHERE name <=> 1", whole, "a conversion"),
@@ -638,6 +650,100 @@ fn a_spelling_only_mysql_has_lowers_to_the_plan_of_the_one_both_have() {
     mysql_over(long, &doubled(6), &doubled(6)).unwrap_or_else(|e| panic!("six doublings refused: {e}"));
     let (_, why) = refusal_of(mysql_over(long, &doubled(7), &doubled(7)), "seven doublings");
     assert!(why.contains("longer than MySQL makes a string"), "{why}");
+}
+
+/// The integer a condition is: 1 where it holds, 0 where it does not, NULL where it is neither.
+const INT_OF: &str = "CASE WHEN {c} THEN 1 WHEN NOT ({c}) THEN 0 ELSE NULL END";
+
+fn int_of(c: &str) -> String {
+    INT_OF.replace("{c}", c)
+}
+
+/// To MySQL a condition is the integer 1 or 0 where a value is read, and a number is a condition
+/// where one is read, true where it is not 0. Each such pair lowers to the plan of the pair that
+/// writes the integer or the test out: `CASE WHEN c THEN 1 WHEN NOT (c) THEN 0 ELSE NULL END`, and
+/// `v <> 0`.
+#[test]
+fn a_condition_is_the_integer_mysql_makes_of_it() {
+    let rows: Vec<(String, String)> = [
+        // A value where a condition is read.
+        ("SELECT id FROM Emp WHERE dept", "SELECT id FROM Emp WHERE dept <> 0".to_string()),
+        ("SELECT id FROM Emp WHERE salary", "SELECT id FROM Emp WHERE salary <> 0".to_string()),
+        ("SELECT id FROM Emp WHERE NOT dept", "SELECT id FROM Emp WHERE NOT (dept <> 0)".to_string()),
+        ("SELECT id FROM Emp WHERE dept AND salary - 1", "SELECT id FROM Emp WHERE dept <> 0 AND (salary - 1) <> 0".to_string()),
+        ("SELECT id FROM Emp WHERE dept OR id = 1", "SELECT id FROM Emp WHERE dept <> 0 OR id = 1".to_string()),
+        ("SELECT id FROM Emp WHERE 1", "SELECT id FROM Emp WHERE 1 <> 0".to_string()),
+        ("SELECT id FROM Emp WHERE dept IS TRUE", "SELECT id FROM Emp WHERE (dept <> 0) IS TRUE".to_string()),
+        ("SELECT id FROM Emp WHERE salary IS NOT FALSE", "SELECT id FROM Emp WHERE (salary <> 0) IS NOT FALSE".to_string()),
+        ("SELECT id FROM Emp WHERE (SELECT MAX(id) FROM Dept)", "SELECT id FROM Emp WHERE (SELECT MAX(id) FROM Dept) <> 0".to_string()),
+        ("SELECT e.id FROM Emp e JOIN Dept d ON d.id", "SELECT e.id FROM Emp e JOIN Dept d ON d.id <> 0".to_string()),
+        ("SELECT e.id FROM Emp e LEFT JOIN Dept d ON e.dept", "SELECT e.id FROM Emp e LEFT JOIN Dept d ON e.dept <> 0".to_string()),
+        (
+            "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept HAVING SUM(salary)",
+            "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept HAVING SUM(salary) <> 0".to_string(),
+        ),
+        (
+            "SELECT CASE WHEN dept THEN 1 ELSE 0 END AS c FROM Emp",
+            "SELECT CASE WHEN dept <> 0 THEN 1 ELSE 0 END AS c FROM Emp".to_string(),
+        ),
+        ("SELECT IF(dept, 'a', 'b') AS n FROM Emp", "SELECT CASE WHEN dept <> 0 THEN 'a' ELSE 'b' END AS n FROM Emp".to_string()),
+        // A condition where a value is read.
+        ("SELECT salary > 10 AS rich FROM Emp", format!("SELECT {} AS rich FROM Emp", int_of("salary > 10"))),
+        ("SELECT SUM(dept = 1) AS n FROM Emp", format!("SELECT SUM({}) AS n FROM Emp", int_of("dept = 1"))),
+        ("SELECT COUNT(dept = 1 OR NULL) AS n FROM Emp", format!("SELECT COUNT({}) AS n FROM Emp", int_of("dept = 1 OR NULL"))),
+        ("SELECT MAX(name IS NULL) AS n FROM Emp", format!("SELECT MAX({}) AS n FROM Emp", int_of("name IS NULL"))),
+        (
+            "SELECT id FROM Emp WHERE (salary > 10) = (dept > 1)",
+            format!("SELECT id FROM Emp WHERE {} = {}", int_of("salary > 10"), int_of("dept > 1")),
+        ),
+        ("SELECT id FROM Emp WHERE (dept = 1) + 1 = 2", format!("SELECT id FROM Emp WHERE {} + 1 = 2", int_of("dept = 1"))),
+        ("SELECT id, -(dept = 1) AS m FROM Emp", format!("SELECT id, -{} AS m FROM Emp", int_of("dept = 1"))),
+        (
+            "SELECT id FROM Emp ORDER BY dept IS NULL, id LIMIT 1",
+            format!("SELECT id FROM Emp ORDER BY {}, id LIMIT 1", int_of("dept IS NULL")),
+        ),
+        (
+            "SELECT dept > 1 AS g, COUNT(*) AS n FROM Emp GROUP BY dept > 1",
+            format!("SELECT {} AS g, COUNT(*) AS n FROM Emp GROUP BY {}", int_of("dept > 1"), int_of("dept > 1")),
+        ),
+        ("SELECT DISTINCT dept IN (1, 2) AS x FROM Emp", format!("SELECT DISTINCT {} AS x FROM Emp", int_of("dept IN (1, 2)"))),
+        ("SELECT COALESCE(dept = id, 2) AS x FROM Emp", format!("SELECT COALESCE({}, 2) AS x FROM Emp", int_of("dept = id"))),
+        ("SELECT id, NOT dept AS n FROM Emp", format!("SELECT id, {} AS n FROM Emp", int_of("NOT (dept <> 0)"))),
+        ("SELECT ISNULL(name) AS n FROM Emp", format!("SELECT {} AS n FROM Emp", int_of("name IS NULL"))),
+        ("SELECT name <=> 'x' AS n FROM Emp", format!("SELECT {} AS n FROM Emp", int_of("name <=> 'x'"))),
+        (
+            "SELECT EXISTS (SELECT 1 FROM Dept WHERE Dept.id = Emp.dept) AS n FROM Emp",
+            format!("SELECT {} AS n FROM Emp", int_of("EXISTS (SELECT 1 FROM Dept WHERE Dept.id = Emp.dept)")),
+        ),
+        (
+            "SELECT IF(dept = 1, name = 'x', 0) AS n FROM Emp",
+            format!("SELECT CASE WHEN dept = 1 THEN {} ELSE 0 END AS n FROM Emp", int_of("name = 'x'")),
+        ),
+        (
+            "SELECT id FROM Emp WHERE CASE dept WHEN id = 1 THEN 1 ELSE 0 END = 1",
+            format!("SELECT id FROM Emp WHERE CASE dept WHEN {} THEN 1 ELSE 0 END = 1", int_of("id = 1")),
+        ),
+        // `TRUE` and `FALSE` are 1 and 0.
+        ("SELECT TRUE AS t, FALSE AS f FROM Emp", "SELECT 1 AS t, 0 AS f FROM Emp".to_string()),
+        ("SELECT id FROM Emp WHERE dept = TRUE", "SELECT id FROM Emp WHERE dept = 1".to_string()),
+        ("SELECT id FROM Emp WHERE dept IN (FALSE, 2)", "SELECT id FROM Emp WHERE dept IN (0, 2)".to_string()),
+        // A chain the two grammars group alike is read as it stands.
+        ("SELECT id FROM Emp WHERE NOT dept = 1", "SELECT id FROM Emp WHERE NOT (dept = 1)".to_string()),
+        ("SELECT id FROM Emp WHERE dept = 1 IS TRUE", "SELECT id FROM Emp WHERE (dept = 1) IS TRUE".to_string()),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b))
+    .collect();
+    for (my, spelled) in &rows {
+        let plan = mysql(my, spelled).unwrap_or_else(|e| panic!("{my}\n{spelled}\n  refused: {e}"));
+        let q = queries(&plan);
+        assert_eq!(q[0], q[1], "{my}\n{spelled}");
+    }
+    // In a DATE column declared NOT NULL, `IS NULL` finds the zero date, and so does the integer of
+    // one.
+    let dated = "CREATE TABLE z (id INT PRIMARY KEY, d DATE NOT NULL);";
+    let (_, why) = refusal_of(mysql_over(dated, "SELECT id, d IS NULL AS n FROM z", "SELECT id, 0 AS n FROM z"), "d IS NULL");
+    assert!(why.contains("0000-00-00"), "{why}");
 }
 
 /// A `DECIMAL` holds 65 digits, 30 of them after the point. MySQL computes exactly while the result
