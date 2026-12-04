@@ -216,3 +216,113 @@ fn relation_shapes_that_would_mix_units_are_refused() {
     );
     assert!(ops.contains(&"q_conv_date_timestamp".to_string()), "{ops:?}");
 }
+
+/// Every node of `v` whose operator is `name`, outermost first.
+fn nodes<'a>(v: &'a Value, name: &str, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(m) => {
+            if m.get("operator").and_then(Value::as_str) == Some(name) {
+                out.push(v);
+            }
+            m.values().for_each(|x| nodes(x, name, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| nodes(x, name, out)),
+        _ => {}
+    }
+}
+
+/// The outermost call of `name` in the first query of `q` lowered against itself.
+fn call(q: &str, name: &str, src: CatalogSource) -> Value {
+    let v = lower(q, q, src);
+    let mut out = Vec::new();
+    nodes(&v["queries"][0], name, &mut out);
+    (*out.first().unwrap_or_else(|| panic!("no {name} in {v}"))).clone()
+}
+
+fn operator(v: &Value) -> &str {
+    v["operator"].as_str().unwrap_or("")
+}
+
+fn converts_nothing(call: &Value) -> bool {
+    call["operand"].as_array().unwrap().iter().all(|o| !operator(o).starts_with("q_conv_"))
+}
+
+/// Issue #378. `COALESCE`, `NULLIF`, `GREATEST` and `LEAST` over temporal arguments were typed
+/// opaque and their arguments left as written, so a timestamp met a timestamptz, both TIMESTAMP in
+/// the plan, with no conversion between them. Postgres gives the call its arguments' common type and
+/// converts each to it.
+#[test]
+fn a_call_that_returns_an_argument_converts_its_temporal_arguments() {
+    for src in [CatalogSource::InferredSeeded, CatalogSource::Declared] {
+        // A timestamptz, which leaves as TIMESTAMP: the timestamp is read in the session's zone.
+        let c = call(r#"SELECT COALESCE("ts", "tz") FROM "t""#, "COALESCE", src);
+        assert_eq!(c["type"], "TIMESTAMP", "{src:?}: {c}");
+        assert_eq!(operator(&c["operand"][0]), "q_conv_timestamp_timestamptz", "{src:?}: {c}");
+        assert!(!operator(&c["operand"][1]).starts_with("q_conv_"), "{src:?}: {c}");
+        // The same with the arguments the other way round, and for the two calls that compare.
+        let c = call(r#"SELECT COALESCE("tz", "ts") FROM "t""#, "COALESCE", src);
+        assert_eq!(operator(&c["operand"][1]), "q_conv_timestamp_timestamptz", "{src:?}: {c}");
+        let c = call(r#"SELECT GREATEST("d", "ts") FROM "t""#, "GREATEST", src);
+        assert_eq!(c["type"], "TIMESTAMP", "{src:?}: {c}");
+        assert_eq!(operator(&c["operand"][0]), "q_conv_date_timestamp", "{src:?}: {c}");
+        let c = call(r#"SELECT LEAST("tz", "d") FROM "t""#, "LEAST", src);
+        assert_eq!(operator(&c["operand"][1]), "q_conv_date_timestamptz", "{src:?}: {c}");
+        // A NULL that states its type votes: this is a timestamp, not the date it was given.
+        let c = call(r#"SELECT COALESCE("d", NULL::timestamp) FROM "t""#, "COALESCE", src);
+        assert_eq!(c["type"], "TIMESTAMP", "{src:?}: {c}");
+        assert_eq!(operator(&c["operand"][0]), "q_conv_date_timestamp", "{src:?}: {c}");
+        // Arguments of one type are that type, with nothing converted.
+        let c = call(r#"SELECT COALESCE("d", "d") FROM "t""#, "COALESCE", src);
+        assert_eq!(c["type"], "DATE", "{src:?}: {c}");
+        assert!(converts_nothing(&c), "{src:?}: {c}");
+        // A call inside a call has a type the outer one reads: typed opaque, the inner call hid a
+        // date from the timestamp beside it.
+        let c = call(r#"SELECT COALESCE(COALESCE("d", "d"), "ts") FROM "t""#, "COALESCE", src);
+        assert_eq!(c["type"], "TIMESTAMP", "{src:?}: {c}");
+        assert_eq!(operator(&c["operand"][0]), "q_conv_date_timestamp", "{src:?}: {c}");
+        assert_eq!(operator(&c["operand"][0]["operand"][0]), "COALESCE", "{src:?}: {c}");
+    }
+    // What the conversion buys: the date is not the timestamp `COALESCE` makes of it, and a date
+    // compared with a `COALESCE` of dates meets it as a date: the only conversion is the literal's
+    // own, where the opaque call had the date converted to its type (`q_conv_date_varbinary`).
+    assert!(!identical(r#"SELECT COALESCE("d", NULL::timestamp) FROM "t""#, r#"SELECT "d" FROM "t""#));
+    let ops = ops_of(
+        r#"SELECT "id" FROM "t" WHERE COALESCE("d", "d") = DATE '1970-01-02'"#,
+        r#"SELECT "id" FROM "t" WHERE DATE '1970-01-02' = COALESCE("d", "d")"#,
+        CatalogSource::Declared,
+    );
+    assert!(ops.iter().all(|o| !o.starts_with("q_conv_") || o == "q_conv_varchar_date"), "{ops:?}");
+}
+
+/// `NULLIF` returns its first argument as it was given and compares at the common type, so it is
+/// lowered only where that type is the first argument's (issue #378).
+#[test]
+fn nullif_over_two_temporal_types_keeps_its_first_arguments_type() {
+    let q = r#"SELECT "id" FROM "t""#;
+    refused(
+        r#"SELECT NULLIF("ts", "tz") FROM "t""#,
+        q,
+        "NULLIF of a value of type TIMESTAMP against one of type TIMESTAMPTZ",
+    );
+    refused(r#"SELECT NULLIF("d", "ts") FROM "t""#, q, "NULLIF of a value of type DATE against one of type TIMESTAMP");
+    for src in [CatalogSource::InferredSeeded, CatalogSource::Declared] {
+        let c = call(r#"SELECT NULLIF("tz", "ts") FROM "t""#, "NULLIF", src);
+        assert_eq!(c["type"], "TIMESTAMP", "{src:?}: {c}");
+        assert!(!operator(&c["operand"][0]).starts_with("q_conv_"), "{src:?}: {c}");
+        assert_eq!(operator(&c["operand"][1]), "q_conv_timestamp_timestamptz", "{src:?}: {c}");
+        let c = call(r#"SELECT NULLIF("ts", "d") FROM "t""#, "NULLIF", src);
+        assert_eq!(operator(&c["operand"][1]), "q_conv_date_timestamp", "{src:?}: {c}");
+        let c = call(r#"SELECT NULLIF("d", "d") FROM "t""#, "NULLIF", src);
+        assert_eq!(c["type"], "DATE", "{src:?}: {c}");
+        assert!(converts_nothing(&c), "{src:?}: {c}");
+    }
+}
+
+/// A temporal argument beside one of another kind leaves the call as it was: Postgres has no
+/// common type for a timestamp and an interval, and the provers see two types.
+#[test]
+fn a_temporal_argument_beside_another_kind_leaves_the_call_opaque() {
+    let c = call(r#"SELECT COALESCE("ts", "dur") FROM "t""#, "COALESCE", CatalogSource::Declared);
+    assert_ne!(c["type"], "TIMESTAMP", "{c}");
+    assert!(converts_nothing(&c), "{c}");
+}

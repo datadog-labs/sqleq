@@ -4,11 +4,11 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: emit
+-- expect frontend: refuse:unsupported
 -- expect fuzz: counterexample
--- expect qed: no-proof
--- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect qed: no-plan
+-- expect sqleq-solver: no-plan
+-- expect cvc5: no-plan
 -- expect lean: unsupported
 -- origin: #348. Postgres takes `ALTER TABLE` on an index's name and renames the index. The name was
 --   looked up among the tables only, so the key kept its old name and outlived the `DROP INDEX`

@@ -627,13 +627,80 @@ pub(crate) const RESERVED_PREFIX: &str = "__sqleq_";
 /// mean begins with the prefix.
 pub(crate) fn refuse_reserved_identifiers(statements: &[sqlparser::ast::Statement]) -> Result<()> {
     for st in statements {
-        if let Some(name) = reserved_identifier(&st.to_string())? {
+        let sql = st.to_string();
+        if let Some(name) = reserved_identifier(&sql)? {
             return Err(unsupported(format!(
                 "an identifier named {name}, which the frontend reserves for its own rewrites"
             )));
         }
+        if let Some(why) = long_identifier(&sql) {
+            return Err(unsupported(why));
+        }
     }
     Ok(())
+}
+
+/// The SQL value keywords the parser reads as plain names (#372): unquoted, each is Postgres's
+/// value of the session (the role's name, the schema a name is created in, the authenticated
+/// user), whatever columns the tables have; quoted, it is a column.
+pub(crate) const SESSION_VALUE_KEYWORDS: [&str; 3] = ["current_role", "current_schema", "system_user"];
+
+/// SOUNDNESS GUARD (#372): refuse an unquoted [`SESSION_VALUE_KEYWORDS`] word in the pair's own
+/// two statements, the last two of `statements`. The parser gives an identifier for it, and name
+/// resolution found the column of that name, so `owner = current_role` and `owner =
+/// "current_role"` were one query. A word after a `.` is a column (`t.current_role`), and one
+/// before a `(` is a call (`current_schema()`), and both are read. The DDL is not asked: a
+/// `DEFAULT current_role` is a value of the session, and a `CHECK` naming one is not carried
+/// (`lib::immutable_check`).
+pub(crate) fn refuse_session_value_keywords(statements: &[sqlparser::ast::Statement]) -> Result<()> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    for st in &statements[statements.len().saturating_sub(2)..] {
+        let tokens: Vec<Token> = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, &st.to_string())
+            .tokenize()
+            .map_err(|e| unsupported(format!("a statement whose text does not tokenize: {e}")))?
+            .into_iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .collect();
+        for (i, t) in tokens.iter().enumerate() {
+            let Token::Word(w) = t else { continue };
+            let keyword = w.quote_style.is_none()
+                && SESSION_VALUE_KEYWORDS.iter().any(|k| w.value.eq_ignore_ascii_case(k));
+            let qualified = i > 0 && tokens[i - 1] == Token::Period;
+            let called = tokens.get(i + 1) == Some(&Token::LParen);
+            if keyword && !qualified && !called {
+                return Err(unsupported(format!(
+                    "an unquoted {}, which Postgres reads as the session's value and the frontend's parser as a name",
+                    w.value.to_ascii_lowercase()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The longest identifier Postgres keeps, in bytes (`NAMEDATALEN - 1`).
+pub(crate) const MAX_IDENTIFIER_BYTES: usize = 63;
+
+/// SOUNDNESS GUARD (#370): why `sql` is not read, if it has an identifier of more than
+/// [`MAX_IDENTIFIER_BYTES`] bytes, quoted or not. Postgres cuts such a name to its first 63
+/// bytes, so two names that differ only after them are one name to it, and two to the reader,
+/// which compares whole names: a `DROP TABLE` by another long name dropped Postgres's table and
+/// none of the reader's. Read off the tokens, as [`reserved_identifier`] is, so every position a
+/// name can take is covered and a string literal or a comment is not. `None` for text that does
+/// not tokenize, which is refused, or read as rejected DDL, elsewhere.
+pub(crate) fn long_identifier(sql: &str) -> Option<String> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, sql).tokenize().ok()?;
+    tokens.into_iter().find_map(|t| match t {
+        Token::Word(w) if w.value.len() > MAX_IDENTIFIER_BYTES => {
+            let start: String = w.value.chars().take(20).collect();
+            Some(format!(
+                "an identifier of {} bytes ({start}…), which Postgres cuts to its first {MAX_IDENTIFIER_BYTES}",
+                w.value.len()
+            ))
+        }
+        _ => None,
+    })
 }
 
 /// The first identifier of `sql` that begins with [`RESERVED_PREFIX`], case aside, or `None`.
@@ -1888,6 +1955,7 @@ fn lower_fromless_select(cat: &Catalog, fns: &Fns, s: &Select, outer: &[Binding]
         base: Scope::outer_width(outer),
         merged: Vec::new(),
         merged_outer: false,
+        retyped: Vec::new(),
         coalesced: Vec::new(),
     };
     let targets = items.iter().map(|(e, _)| lower_expr(cat, &scope, fns, e)).collect::<Result<Vec<_>>>()?;
@@ -2304,6 +2372,8 @@ struct Factor {
     rel: Value,
     merged: Vec<String>,
     merged_outer: bool,
+    /// The merged names whose two sides may not be one value of one type ([`Scope::retyped`]).
+    retyped: Vec<String>,
     coalesced: Vec<String>,
 }
 
@@ -2335,6 +2405,7 @@ fn build_from_clause(
     let mut offset = base;
     let mut merged: Vec<String> = Vec::new();
     let mut merged_outer = false;
+    let mut retyped: Vec<String> = Vec::new();
     let mut coalesced: Vec<String> = Vec::new();
     let mut rel: Option<Value> = None;
 
@@ -2343,6 +2414,7 @@ fn build_from_clause(
         offset += f.width();
         merged.extend(f.merged);
         merged_outer |= f.merged_outer;
+        retyped.extend(f.retyped);
         coalesced.extend(f.coalesced);
         binds.extend(f.binds);
         rel = Some(match rel {
@@ -2355,7 +2427,7 @@ fn build_from_clause(
     }
     let inner_count = binds.len();
     binds.extend(outer.iter().cloned()); // outer appended for correlated resolution only
-    let scope = Scope { binds, inner_count, base, merged, merged_outer, coalesced };
+    let scope = Scope { binds, inner_count, base, merged, merged_outer, retyped, coalesced };
     Ok((scope, rel.expect("non-empty FROM")))
 }
 
@@ -2376,7 +2448,14 @@ fn join_tree_factor(
     let (inner, rel) = build_join_tree(cat, fns, item, outer)?;
     let shift = offset - Scope::outer_width(outer);
     let binds = inner.inner().iter().map(|b| Binding { offset: b.offset + shift, ..b.clone() }).collect();
-    Ok(Factor { binds, rel, merged: inner.merged, merged_outer: inner.merged_outer, coalesced: inner.coalesced })
+    Ok(Factor {
+        binds,
+        rel,
+        merged: inner.merged,
+        merged_outer: inner.merged_outer,
+        retyped: inner.retyped,
+        coalesced: inner.coalesced,
+    })
 }
 
 /// The scope and relation of one FROM item's join tree, numbered from the enclosing width: its
@@ -2395,12 +2474,14 @@ fn build_join_tree<'a>(
     let mut offset = base;
     let mut merged: Vec<String> = Vec::new();
     let mut merged_outer = false;
+    let mut retyped: Vec<String> = Vec::new();
     let mut coalesced: Vec<String> = Vec::new();
 
     let f = from_factor(cat, fns, &item.relation, offset, outer)?;
     offset += f.width();
     merged.extend(f.merged);
     merged_outer |= f.merged_outer;
+    retyped.extend(f.retyped);
     coalesced.extend(f.coalesced);
     binds.extend(f.binds);
     leaves.push(f.rel);
@@ -2420,7 +2501,8 @@ fn build_join_tree<'a>(
                 if cols.iter().any(|c| coalesced.contains(c) || f.coalesced.contains(c)) {
                     return Err(unsupported("JOIN ... USING a column a RIGHT or FULL join already merged"));
                 }
-                let c = using_condition((&binds, &merged), (&f.binds, &f.merged), &cols)?;
+                let (c, two_types) = using_condition(cat, (&binds, &merged), (&f.binds, &f.merged), &cols)?;
+                retyped.extend(two_types);
                 if kind != "INNER" {
                     merged_outer = true;
                 }
@@ -2433,6 +2515,7 @@ fn build_join_tree<'a>(
         };
         merged.extend(f.merged);
         merged_outer |= f.merged_outer;
+        retyped.extend(f.retyped);
         coalesced.extend(f.coalesced);
         binds.extend(f.binds);
         leaves.push(f.rel);
@@ -2440,7 +2523,7 @@ fn build_join_tree<'a>(
     }
     let inner_count = binds.len();
     binds.extend(outer.iter().cloned()); // outer appended for correlated resolution only
-    let scope = Scope { binds, inner_count, base, merged, merged_outer, coalesced };
+    let scope = Scope { binds, inner_count, base, merged, merged_outer, retyped, coalesced };
 
     let mut rel: Option<Value> = None;
     for (i, step) in steps.iter().enumerate() {
@@ -2469,8 +2552,8 @@ fn build_join_tree<'a>(
 fn from_factor(cat: &Catalog, fns: &Fns, tf: &TableFactor, offset: usize, outer: &[Binding]) -> Result<Factor> {
     let TableFactor::NestedJoin { table_with_joins, alias } = tf else {
         let (b, rel) = factor_instance(cat, fns, tf, offset, outer)?;
-        let (merged, coalesced) = (Vec::new(), Vec::new());
-        return Ok(Factor { binds: vec![b], rel, merged, merged_outer: false, coalesced });
+        let (merged, retyped, coalesced) = (Vec::new(), Vec::new(), Vec::new());
+        return Ok(Factor { binds: vec![b], rel, merged, merged_outer: false, retyped, coalesced });
     };
     // `(b JOIN c) AS x` hides `b` and `c` behind one name, over a row that may carry system
     // columns and repeat a name; that is not modelled.
@@ -2678,32 +2761,61 @@ fn join_op(op: &JoinOperator) -> Result<(&'static str, JoinCond<'_>)> {
 /// `a JOIN b USING (x) JOIN c USING (x)` has one `x` on the left. When there is one, the first
 /// binding that has the name holds its value: the merge of an inner join equals both sides, and
 /// a `LEFT` join's is its left side's (a `RIGHT` or `FULL` join's coalesce is refused by the caller).
+///
+/// Also the names whose two sides may not be one value of one type ([`same_merged_type`]), which
+/// the caller records in [`Scope::retyped`] (#385).
 fn using_condition(
+    cat: &Catalog,
     (left, left_merged): (&[Binding], &[String]),
     (right, right_merged): (&[Binding], &[String]),
     cols: &[String],
-) -> Result<Value> {
+) -> Result<(Value, Vec<String>)> {
     let mut terms: Vec<Value> = Vec::new();
+    let mut two_types: Vec<String> = Vec::new();
     for c in cols {
-        let find = |bs: &[Binding], merged: &[String], side: &str| -> Result<(usize, String)> {
+        let find = |bs: &[Binding], merged: &[String], side: &str| -> Result<(usize, String, Option<String>)> {
             let present: usize = bs.iter().map(|b| b.cols.iter().filter(|(n, _)| n == c).count()).sum();
             let copies = present.saturating_sub(merged.iter().filter(|m| *m == c).count());
             if copies > 1 {
                 return Err(schema(format!("common USING column {c} appears more than once on the {side}")));
             }
             bs.iter()
-                .find_map(|b| b.cols.iter().position(|(n, _)| n == c).map(|i| (b.offset + i, b.cols[i].1.clone())))
+                .find_map(|b| {
+                    b.cols.iter().position(|(n, _)| n == c).map(|i| {
+                        // The declared type of a base table's column; none for a derived one's.
+                        let declared = b.table.and_then(|t| cat.tables.get(t)).and_then(|t| t.declared_types.get(i)).cloned();
+                        (b.offset + i, b.cols[i].1.clone(), declared)
+                    })
+                })
                 .ok_or_else(|| schema(format!("USING column {c} not on the {side}")))
         };
-        let (li, lt) = find(left, left_merged, "left")?;
-        let (ri, rt) = find(right, right_merged, "right")?;
+        let (li, lt, ld) = find(left, left_merged, "left")?;
+        let (ri, rt, rd) = find(right, right_merged, "right")?;
+        if !same_merged_type((&lt, ld.as_deref()), (&rt, rd.as_deref())) {
+            two_types.push(c.clone());
+        }
         terms.push(make_cmp("=", json!({ "column": li, "type": lt }), json!({ "column": ri, "type": rt })));
     }
-    Ok(match terms.len() {
+    let cond = match terms.len() {
         0 => json!({ "operator": "TRUE", "operand": [], "type": "BOOLEAN" }),
         1 => terms.pop().unwrap(),
         _ => json!({ "operator": "AND", "operand": terms, "type": "BOOLEAN" }),
-    })
+    };
+    Ok((cond, two_types))
+}
+
+/// Whether the two sides of a `USING` column, each its frontend type and its declared type text
+/// (none for a derived table's column), are one value of one type, so that the merged column,
+/// read as the left side's, is what Postgres gives (#385). Postgres gives the merged column the
+/// two sides' common type: over an `integer` and a `numeric` it is a `numeric`, and `k / 2` is a
+/// numeric division. So the two must have one frontend type, and either one declared type, as
+/// the DDL spells it, or a type whose `=` holds only between identical values (`INTEGER`,
+/// `BOOLEAN`, `DATE`). Not `REAL`, where `numeric(10,2)` and `numeric` are equal and print
+/// differently, nor `VARCHAR`, where a padded `char(n)` equals its trimmed text.
+fn same_merged_type((lt, ld): (&str, Option<&str>), (rt, rd): (&str, Option<&str>)) -> bool {
+    let spelled = |d: &str| d.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let one_declared = matches!((ld, rd), (Some(a), Some(b)) if spelled(a) == spelled(b));
+    lt == rt && (one_declared || matches!(lt, "INTEGER" | "BOOLEAN" | "DATE"))
 }
 
 fn is_pure_wildcard(s: &Select) -> bool {
@@ -5110,6 +5222,10 @@ fn col_ref(scope: &Scope, qual: Option<&str>, name: &str) -> Result<Value> {
     // (`COALESCE` of both, for FULL) -- not whichever binding resolution happens to reach first.
     if scope.merged_conflict(qual, name) {
         return Err(unsupported(format!("unqualified {name} merged by an outer JOIN ... USING")));
+    }
+    // Under any join, a merged name over two types is the two sides' common type (#385).
+    if scope.retyped_conflict(qual, name) {
+        return Err(unsupported(format!("unqualified {name} merged by JOIN ... USING over two types")));
     }
     match scope.try_resolve(qual, name)? {
         Some((idx, ty)) => Ok(json!({ "column": idx, "type": ty })),

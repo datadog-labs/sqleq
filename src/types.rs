@@ -947,8 +947,11 @@ pub fn coerce_literal_args(operand: Vec<Value>, ret: &str) -> Vec<Value> {
 /// `LEAST`; [`crate::equality::returns_an_argument`]), brought to the call's type `ret`, as Postgres
 /// brings them to the one type it resolves for the call. Over a builtin type each is cast to it
 /// ([`cast_to`], which reads a string literal as the type says: `'00'` beside an INTEGER is the
-/// integer 0, not a string the provers would keep apart from `'0'`); over an opaque one the literals
-/// are converted as a comparison with the opaque argument converts them ([`coerce_literal_args`]).
+/// integer 0, not a string the provers would keep apart from `'0'`); over a date, a timestamp or a
+/// timestamptz ([`on_temporal_chain`]) each is converted to it, as a comparison's operand is
+/// (`COALESCE(ts, tz)` reads `ts` through `q_conv_timestamp_timestamptz`); over an opaque one the
+/// literals are converted as a comparison with the opaque argument converts them
+/// ([`coerce_literal_args`]).
 ///
 /// `NULLIF` is typed as its first argument ([`crate::equality::call_type`]), and its second is cast
 /// to that type only where the cast loses nothing: a string literal, a bare NULL, or a value whose
@@ -957,7 +960,9 @@ pub fn coerce_literal_args(operand: Vec<Value>, ret: &str) -> Vec<Value> {
 /// that `=` read it: `NULLIF(i, 1.5)` over an INTEGER `i` compares two numerics and is a numeric,
 /// `NULLIF(i, 1.5::integer)` compares two integers. Cast to INTEGER, `1.5` would be `2`, and the
 /// two would be one plan. So a second argument of a wider type than the first's is refused, as is
-/// one of another type than the first's, which Postgres rejects.
+/// one of another type than the first's, which Postgres rejects. The same holds among the temporal
+/// types: `NULLIF(ts, tz)` compares two timestamptz and returns the timestamp it was given, so it
+/// is refused, and `NULLIF(tz, ts)` converts its second argument.
 ///
 /// A parameter nothing typed is untyped as a string literal is: Postgres resolves it to the first
 /// argument's type (`NULLIF(SUM(b), $1)` prepares with `$1` a `bigint`), so it takes that type
@@ -966,7 +971,7 @@ pub fn coerce_literal_args(operand: Vec<Value>, ret: &str) -> Vec<Value> {
 /// carries a type, an explicit `$1::numeric` or a declared one included, is a typed value and is
 /// checked as one.
 pub fn coerce_select_args(name: &str, operand: Vec<Value>, ret: &str) -> Result<Vec<Value>> {
-    if is_builtin(ret) {
+    if is_builtin(ret) || on_temporal_chain(ret) {
         if name == "NULLIF" {
             // Plain VARBINARY only: a parameter declared of an opaque type (`float8`) has that type.
             let untyped_param = |v: &Value| is_untyped_param(v) && ty_of(v) == "VARBINARY";
@@ -1172,6 +1177,13 @@ fn temporal_rank(t: &str) -> Option<u8> {
         "TIMESTAMPTZ" => Some(2),
         _ => None,
     }
+}
+
+/// Whether `t` is on Postgres's implicit-promotion chain among temporal types ([`temporal_rank`]): a
+/// DATE, a TIMESTAMP or a TIMESTAMPTZ. Any two of them have a common type, the higher one, and a
+/// value of the lower is converted to it by a [`convert`] call.
+pub fn on_temporal_chain(t: &str) -> bool {
+    temporal_rank(t).is_some()
 }
 
 /// [`common_type`] when at least one side is temporal.
