@@ -215,7 +215,7 @@ pub fn catalog_flags(name: &str) -> Option<&'static [&'static str]> {
 }
 
 pub const MARKER: &str = "!known-unsound";
-pub const TEXT_KEYS: [&str; 7] = ["truth", "binding", "catalog", "dialect", "origin", "witness", "argument"];
+pub const TEXT_KEYS: [&str; 6] = ["truth", "binding", "catalog", "origin", "witness", "argument"];
 
 /// Python's `str.splitlines()`: every line boundary it knows, and no empty last line for a final
 /// terminator. `bless_text` rewrites by line index, so it has to cut the file where the rest of
@@ -291,9 +291,6 @@ pub struct Header {
     pub truth: Option<String>,
     pub binding: String,
     pub catalog: String,
-    /// The SQL the pair is written in, as [`crate::Dialect::NAMES`] spells it. A truth, a pin and a
-    /// witness are all about the pair as this dialect reads it.
-    pub dialect: String,
     /// Key -> value, for every [`TEXT_KEYS`] key present.
     pub text: HashMap<String, String>,
     /// Key -> line index, for every directive.
@@ -309,7 +306,6 @@ impl Default for Header {
             truth: None,
             binding: INDEX.to_string(),
             catalog: "declared".to_string(),
-            dialect: crate::Dialect::Postgres.name().to_string(),
             text: HashMap::new(),
             lines: HashMap::new(),
             expect: Vec::new(),
@@ -388,7 +384,6 @@ pub fn parse_header(text: &str) -> Header {
             match key {
                 "truth" => h.truth = Some(value.to_string()),
                 "catalog" => h.catalog = value.to_string(),
-                "dialect" => h.dialect = value.to_string(),
                 "binding" => h.binding = value.to_string(),
                 _ => {}
             }
@@ -428,9 +423,6 @@ pub fn lint(h: &Header) -> Vec<String> {
     if catalog_flags(&h.catalog).is_none() {
         let names: Vec<&str> = CATALOGS.iter().map(|(n, _)| *n).collect();
         errs.push(format!("`catalog: {}` is not one of {}", h.catalog, names.join(", ")));
-    }
-    if crate::Dialect::parse(&h.dialect).is_none() {
-        errs.push(format!("`dialect: {}` is not one of {}", h.dialect, crate::Dialect::NAMES.join(", ")));
     }
     if !BINDINGS.contains(&h.binding.as_str()) {
         errs.push(format!("`binding: {}` is not one of {}", h.binding, BINDINGS.join(", ")));
