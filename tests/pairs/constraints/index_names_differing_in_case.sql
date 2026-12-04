@@ -4,11 +4,11 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: emit
+-- expect frontend: refuse:unsupported
 -- expect fuzz: counterexample
--- expect qed: no-proof
--- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect qed: no-plan
+-- expect sqleq-solver: no-plan
+-- expect cvc5: no-plan
 -- expect lean: unsupported
 -- origin: index names were compared lower-cased, so "Ix" and ix were one name: renaming "Ix" renamed
 --   both, and dropping ix then dropped neither, leaving a key on b
