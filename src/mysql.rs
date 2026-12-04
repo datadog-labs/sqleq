@@ -3875,6 +3875,14 @@ impl Plan<'_> {
                     if all.summed {
                         return refuse(format!("a COALESCE or IFNULL {ZERO_SUMMED}"));
                     }
+                    // MySQL takes a COALESCE for NOT NULL where one of its values is (a date
+                    // written out, say), and finds the zero date of it with IS NULL, as of a column
+                    // declared NOT NULL: `COALESCE(n, DATE '2020-01-01')` in a derived table, over
+                    // an `n` that holds `0000-00-00`. So one that may return the zero date is held
+                    // to the rule of such a column ([`Plan::null_test`]).
+                    if all.zero != Zero::No {
+                        all.zero = Zero::NotNull;
+                    }
                     typed(all)
                 }
                 // MySQL's division ([`arith`]), of two numbers, which it does not convert. `DIV` is a
