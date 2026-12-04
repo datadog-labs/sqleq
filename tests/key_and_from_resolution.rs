@@ -502,3 +502,48 @@ fn a_shorter_derived_column_list_renames_the_first_columns() {
     refused(r#"SELECT 1 FROM (SELECT "a", "b" FROM "t") AS "s"("b")"#, r#"SELECT 1 FROM "t""#, "unsupported", "two columns named b");
     refused(r#"SELECT 1 FROM (SELECT "a" FROM "t") AS "s"("x", "y")"#, r#"SELECT 1 FROM "t""#, "schema", "fewer columns than its alias names");
 }
+
+/// #385. The merged column of a `JOIN ... USING` has the two sides' common type: over an `integer`
+/// `k` and a `numeric` `k`, `k / 2` is a numeric division, where the left side's `c.k / 2` is an
+/// integer one, and the two queries were one plan. An unqualified reference to a column merged
+/// over two types is refused, under any join; a qualified one names its side, and a merge over one
+/// type, or over a type whose `=` holds only between identical values, is read as before.
+#[test]
+fn a_column_using_merges_over_two_types_is_not_read_unqualified() {
+    const TWO: &str = "merged by JOIN ... USING over two types";
+    let pair = |ddl: &str, q0: &str, q1: &str| lower_with(&format!("{ddl}\n{q0};\n{q1};"), CatalogSource::Declared);
+    for (l, r) in [
+        ("INTEGER", "NUMERIC"),
+        ("DATE", "TIMESTAMP"),
+        ("TIMESTAMP", "TIMESTAMPTZ"),
+        ("NUMERIC(10,2)", "NUMERIC"),
+        // One frontend type, two values: a `real` read as a `double precision` is another number.
+        ("REAL", "DOUBLE PRECISION"),
+    ] {
+        let ddl = format!("CREATE TABLE c (k {l} NOT NULL, v INTEGER); CREATE TABLE d (k {r} NOT NULL, w INTEGER);");
+        for (q0, q1) in [
+            ("SELECT k FROM c JOIN d USING (k)", "SELECT c.k FROM c JOIN d USING (k)"),
+            ("SELECT v FROM c JOIN d USING (k) WHERE k IS NOT NULL", "SELECT v FROM c JOIN d USING (k)"),
+            ("SELECT k FROM c LEFT JOIN d USING (k)", "SELECT c.k FROM c LEFT JOIN d USING (k)"),
+        ] {
+            match pair(&ddl, q0, q1) {
+                Err(FrontendError::Unsupported(m)) => assert!(m.contains(TWO) || m.contains("outer JOIN"), "{l}/{r}: {m}"),
+                other => panic!("{l}/{r}: expected a refusal, got {other:?}"),
+            }
+        }
+        // Qualified, each side is its own column.
+        pair(&ddl, "SELECT c.k FROM c JOIN d USING (k)", "SELECT d.k FROM c JOIN d USING (k)")
+            .unwrap_or_else(|e| panic!("{l}/{r}: {e}"));
+    }
+    for (l, r) in [
+        ("INTEGER", "INTEGER"),
+        ("INTEGER", "BIGINT"),
+        ("NUMERIC(10,2)", "NUMERIC(10,2)"),
+        ("TEXT", "TEXT"),
+        ("DATE", "DATE"),
+    ] {
+        let ddl = format!("CREATE TABLE c (k {l} NOT NULL, v INTEGER); CREATE TABLE d (k {r} NOT NULL, w INTEGER);");
+        pair(&ddl, "SELECT k FROM c JOIN d USING (k)", "SELECT c.k FROM c JOIN d USING (k)")
+            .unwrap_or_else(|e| panic!("{l}/{r}: {e}"));
+    }
+}

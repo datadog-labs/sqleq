@@ -44,9 +44,10 @@ pub const NOT_EQUIVALENT: &str = "not-equivalent";
 pub const TRUTHS: [&str; 2] = [EQUIVALENT, NOT_EQUIVALENT];
 
 /// Canonical order: the order `--bless` inserts missing lines in, and the table's column order.
-pub const AXES: [&str; 7] = ["frontend", "fuzz", "qed", "sqleq-solver", "sqlsolver-jvm", "cvc5", "lean"];
-/// The axes handed the frontend's plan, so asking one asks the frontend.
-pub const PROVERS: [&str; 4] = ["qed", "sqleq-solver", "sqlsolver-jvm", "cvc5"];
+pub const AXES: [&str; 8] = ["frontend", "fuzz", "qed", "sqleq-solver", "sqlsolver-jvm", "cvc5", "cvc5-bounded", "lean"];
+/// The axes handed the frontend's plan, so asking one asks the frontend. cvc5-bounded proves
+/// nothing, but it reads the plan as the provers do.
+pub const PROVERS: [&str; 5] = ["qed", "sqleq-solver", "sqlsolver-jvm", "cvc5", "cvc5-bounded"];
 
 /// An axis name as [`AXES`] spells it. `sqlsolver-rust` is sqleq-solver's axis from before the
 /// rename, still read wherever an axis is named -- `--axes` and `expect` lines -- so a pin or a
@@ -67,7 +68,7 @@ pub const BINDINGS: [&str; 3] = [INDEX, GATHER, GATHER_GENERATED];
 pub const GATHERS: [&str; 2] = [GATHER, GATHER_GENERATED];
 /// The plan's own reading: the IR as the provers get it, with `$N` bound alike on both sides and
 /// without the constraints the frontend does not carry (an expression or opclass unique index,
-/// `UNIQUE NULLS NOT DISTINCT`, a foreign key). A proof under it is a proof under `index` -- fewer
+/// `UNIQUE NULLS NOT DISTINCT`; for every prover but cvc5, a `CHECK` or a foreign key). A proof under it is a proof under `index` -- fewer
 /// constraints are more databases -- so every prover claims under both; a refutation under it is
 /// only a refutation under it, since the database found may be one the DDL forbids. No pair is
 /// stated under it: it exists so that a model from cvc5 and a proof over the same plan can be the
@@ -135,6 +136,10 @@ pub fn words(axis: &str) -> &'static [&'static str] {
         // The pins are bags answers: `--expect pinned` refuses `--cvc5-semantics sets`, whose
         // `proved-sets` and `model-sets` are about an approximation and so are no pin's words.
         "cvc5" => &["proved", "proved-literal", "model", "no-proof", "unsupported", "no-plan", "error"],
+        // cvc5 under `--bound`: `model` as above, found with at most the bound's rows a table, and
+        // `no-model` when there is none that small, which is no proof. Its only proof is a literal
+        // one, the two plans being one.
+        "cvc5-bounded" => &["proved-literal", "model", "no-model", "unknown", "unsupported", "no-plan", "error"],
         // `no-witness` is a kernel proof too, only possibly vacuous, so it is a claim of
         // equivalence.
         "lean" => &[
@@ -163,6 +168,7 @@ pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
     }
     match axis {
         "qed" | "sqleq-solver" | "sqlsolver-jvm" | "cvc5" => &PROVED_WORDS,
+        "cvc5-bounded" => &["proved-literal"],
         "frontend" => &FRONTEND_SAME,
         "lean" => &["proved-gather", "no-witness"],
         _ => &[],
@@ -192,13 +198,13 @@ pub fn evidence_equivalent(axis: &str, binding: &str) -> &'static [&'static str]
 
 /// The answers that claim the opposite of equivalence under `binding`: a counterexample found
 /// with `$N` bound alike on both sides, or one found with the `unnest` side's arrays gathered from
-/// the `VALUES` side's values; and under the plan's own reading ([`IR`]) cvc5's `model`, a
-/// database on which its two encodings of the plan differ.
+/// the `VALUES` side's values; and under the plan's own reading ([`IR`]) a `model` of either cvc5
+/// axis, a database on which its two encodings of the plan differ.
 pub fn refutes(axis: &str, binding: &str) -> &'static [&'static str] {
     match (axis, binding) {
         ("fuzz", INDEX) => &["counterexample"],
         ("fuzz", GATHER) => &["counterexample-gather"],
-        ("cvc5", IR) => &["model"],
+        ("cvc5" | "cvc5-bounded", IR) => &["model"],
         _ => &[],
     }
 }
@@ -215,7 +221,12 @@ pub fn catalog_flags(name: &str) -> Option<&'static [&'static str]> {
 }
 
 pub const MARKER: &str = "!known-unsound";
-pub const TEXT_KEYS: [&str; 6] = ["truth", "binding", "catalog", "origin", "witness", "argument"];
+pub const TEXT_KEYS: [&str; 7] = ["truth", "binding", "catalog", "cvc5-bound", "origin", "witness", "argument"];
+
+/// The header line that says at which bound the pair's `expect cvc5-bounded:` was blessed: a
+/// `no-model` is true of one bound only. `--bless` writes it beside the pin, and `--expect pinned`
+/// asks the cvc5-bounded axis about the pair at that bound.
+pub const CVC5_BOUND: &str = "cvc5-bound";
 
 /// Python's `str.splitlines()`: every line boundary it knows, and no empty last line for a final
 /// terminator. `bless_text` rewrites by line index, so it has to cut the file where the rest of
@@ -317,6 +328,11 @@ impl Default for Header {
 impl Header {
     pub fn pin(&self, axis: &str) -> Option<&Pin> {
         self.expect.iter().find(|(a, _)| a == axis).map(|(_, p)| p)
+    }
+
+    /// The `cvc5-bound:` line's bound, when there is one and it is a number of rows, 1 or more.
+    pub fn cvc5_bound(&self) -> Option<u32> {
+        self.text.get(CVC5_BOUND)?.parse().ok().filter(|n| *n >= 1)
     }
 }
 
@@ -426,6 +442,14 @@ pub fn lint(h: &Header) -> Vec<String> {
     }
     if !BINDINGS.contains(&h.binding.as_str()) {
         errs.push(format!("`binding: {}` is not one of {}", h.binding, BINDINGS.join(", ")));
+    }
+    if let Some(v) = h.text.get(CVC5_BOUND).filter(|_| h.cvc5_bound().is_none()) {
+        errs.push(format!("`{CVC5_BOUND}: {v}` is not a number of rows, 1 or more"));
+    }
+    // A cvc5-bounded answer holds at one bound, so its pin carries that bound. `--bless` writes it;
+    // a pin without one was written by hand, and would be asked at whatever bound a run has.
+    if h.expect.iter().any(|(axis, _)| axis == "cvc5-bounded") && !h.text.contains_key(CVC5_BOUND) {
+        errs.push(format!("`expect cvc5-bounded:` with no `{CVC5_BOUND}:` line naming the bound it holds at"));
     }
     if h.text.get("origin").is_none_or(|o| o.is_empty()) {
         errs.push("no `origin:` line saying why this pair is pinned".to_string());
@@ -560,7 +584,9 @@ fn rank(axis: &str) -> usize {
 /// does not depend on which axes were blessed first. A marker survives only while its contradiction
 /// does, and is never added. Line endings and the final newline are kept, so a second bless is a
 /// no-op.
-pub fn bless_text(text: &str, h: &Header, judgements: &[Judgement]) -> String {
+/// `bound` is the bound the cvc5-bounded axis was asked at, when it was: a `cvc5-bound:` line with
+/// it goes beside that axis's pin ([`CVC5_BOUND`]), replacing one that is there.
+pub fn bless_text(text: &str, h: &Header, judgements: &[Judgement], bound: Option<u32>) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = splitlines(text).into_iter().map(str::to_string).collect();
     let trailing = text.ends_with('\n') || text.ends_with('\r');
@@ -597,6 +623,17 @@ pub fn bless_text(text: &str, h: &Header, judgements: &[Judgement]) -> String {
         }
         at_line.retain(|(a, _)| a != &j.axis);
         at_line.push((j.axis.clone(), at));
+    }
+    // The bound beside the cvc5-bounded pin, whenever that axis answered and the pair has the pin:
+    // written always, the default included, so that no reader has to know it.
+    let answered = judgements.iter().any(|j| j.axis == "cvc5-bounded" && !UNPINNABLE.contains(&j.observed.as_str()));
+    let pin_at = |lines: &[String]| lines.iter().position(|l| l.starts_with("-- expect cvc5-bounded:"));
+    if let (Some(n), true, Some(p)) = (bound, answered, pin_at(&lines)) {
+        let new = format!("-- {CVC5_BOUND}: {n}");
+        match lines.iter().position(|l| directive(l.trim_end()).is_some_and(|(k, _)| k == CVC5_BOUND)) {
+            Some(b) => lines[b] = new,
+            None => lines.insert(p + 1, new),
+        }
     }
     let out = lines.join(nl);
     if trailing {
@@ -756,6 +793,9 @@ mod tests {
             ),
             ("`catalog: guessed` is not one of", with(&EQ_OK, &["-- catalog: guessed"])),
             ("`binding: sideways` is not one of", with(&EQ_OK, &["-- binding: sideways"])),
+            ("`cvc5-bound: 0` is not a number of rows", with(&NEQ_OK, &["-- cvc5-bound: 0"])),
+            ("`cvc5-bound: three` is not a number of rows", with(&NEQ_OK, &["-- cvc5-bound: three"])),
+            ("with no `cvc5-bound:` line", with(&NEQ_OK, &["-- expect cvc5-bounded: no-model"])),
             // A contradicting pin can only have been written by hand; it is caught without the axis.
             ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect qed: proved"])),
             ("contradicts `truth: equivalent`", with(&EQ_OK, &["-- expect fuzz: counterexample"])),
@@ -995,7 +1035,31 @@ mod tests {
         let h = parse_header(text);
         let observed: HashMap<String, (String, String)> =
             observed.iter().map(|(a, w)| (a.to_string(), (w.to_string(), String::new()))).collect();
-        bless_text(text, &h, &judge(&h, &observed))
+        bless_text(text, &h, &judge(&h, &observed), None)
+    }
+
+    #[test]
+    fn a_cvc5_bounded_pin_is_blessed_with_the_bound_it_was_answered_at() {
+        let bless_at = |text: &str, bound: Option<u32>| {
+            let h = parse_header(text);
+            let observed: HashMap<String, (String, String)> =
+                [("cvc5-bounded".to_string(), ("no-model".to_string(), String::new()))].into();
+            bless_text(text, &h, &judge(&h, &observed), bound)
+        };
+        // a new pin gets the line beside it, the default bound included
+        let out = bless_at(&pair(&NEQ_OK), Some(3));
+        assert!(out.contains("-- expect cvc5-bounded: no-model\n-- cvc5-bound: 3\n"), "{out}");
+        assert_eq!(parse_header(&out).cvc5_bound(), Some(3));
+        // a pin that holds still gets the line when it has none, and a line already there is replaced
+        let held = pair(&with(&NEQ_OK, &["-- expect cvc5-bounded: no-model"]));
+        assert!(bless_at(&held, Some(2)).contains("-- expect cvc5-bounded: no-model\n-- cvc5-bound: 2\n"));
+        let lined = pair(&with(&NEQ_OK, &["-- expect cvc5-bounded: model", "-- cvc5-bound: 1"]));
+        let out = bless_at(&lined, Some(1));
+        assert!(out.contains("-- expect cvc5-bounded: no-model\n-- cvc5-bound: 1\n"), "{out}");
+        assert_eq!(out.matches("cvc5-bound:").count(), 1, "{out}");
+        // a run that did not ask the axis writes no line
+        let h = parse_header(&pair(&NEQ_OK));
+        assert!(!bless_text(&pair(&NEQ_OK), &h, &[], Some(3)).contains("cvc5-bound"));
     }
 
     #[test]
