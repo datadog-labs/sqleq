@@ -83,6 +83,10 @@ struct Row {
     model_exact: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     counterexample: Option<String>,
+    /// The dialect the plan was lowered under, when it is not PostgreSQL ([`ir::dialect`]): the
+    /// answer is about the pair as that dialect reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dialect: Option<&'static str>,
     /// Under `--bound`: the rows a table held in the model (`NEQ`), the bound no model was found
     /// within (`BOUNDED`), or the last bound with none (`UNKNOWN`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,6 +329,7 @@ fn blank(name: String, verdict: &'static str, sem: Semantics) -> Row {
         model: None,
         model_exact: None,
         counterexample: None,
+        dialect: None,
         bound: None,
     }
 }
@@ -347,6 +352,17 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         row.refused = job.get("refusal").and_then(|r| r.as_str()).map(str::to_string).or(Some("no plan".into()));
         row.ms = t0.elapsed().as_millis();
         return (row, false);
+    }
+    // Before tier 0: under a dialect this build does not know, nothing is said, not even that two
+    // identical plans are equal.
+    match ir::dialect(&ir) {
+        Ok(d) => row.dialect = (d != sqleq::Dialect::Postgres).then(|| d.name()),
+        Err(e) => {
+            row.verdict = "NOTRANS";
+            row.refused = Some(e.to_string());
+            row.ms = t0.elapsed().as_millis();
+            return (row, false);
+        }
     }
     if identical_sides(&ir) {
         row.verdict = "EQ";

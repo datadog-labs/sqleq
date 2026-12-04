@@ -9,6 +9,46 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`--dialect mysql`** on `sqleq-frontend` and `sqleq-check`, and a `-- dialect: mysql` header in
+  a case file: the pair is read as MySQL 8.4 reads it, under its default `sql_mode` and the
+  collation `utf8mb4_0900_bin`. The default is `postgres`, and a PostgreSQL pair lowers to the
+  plan it lowered to before. This first step is sound by refusal. It reads what the two dialects
+  mean alike (joins, `IN`, `EXISTS`, `COUNT`, `SUM`, `MIN` and `MAX`, `CASE`, `COALESCE`, set
+  operations, typed date literals) and what MySQL reads otherwise and a plan can state: a `NULL` sorts first,
+  a string may be in double quotes, a column is named in any case, a name may be in backticks.
+  It refuses, by name, everything MySQL computes otherwise than the plan's operator of that name:
+  `/`, `%` and `DIV`, `||`, a string compared with a number or a date, a number used as a
+  condition and a condition used as a number, `AVG`, a product of decimals, every function but a
+  short list, and the spellings only MySQL has (`IFNULL`, `IF`, `<=>`, `LIMIT a, b`). It also
+  refuses what MySQL does to a value the plan has no word for: a sum of decimals past the 65
+  digits a `DECIMAL` holds, a comparison of two numbers of two scales where neither is a constant
+  (joined on, an `INT` and a `DECIMAL(10,2)` are cut to one type), a comparison of a column with
+  a constant its type may not hold (`2.5` for an `INT`, a second's fraction for a `DATETIME`:
+  read off a key, the column is compared with the constant rounded), a comparison of a column
+  with a string MySQL may compute once that may be longer than the pair's shortest `VARCHAR` (a
+  subquery, a column whose derived table spells the string: read off a key, the column is
+  compared with the string cut to the key's length), a table with a key over an expression, an
+  `OFFSET` in the subquery of `EXISTS` (MySQL 8.4 skips rows of the subquery without its
+  `DISTINCT`), a column declared `NOT NULL NULL`, a whole number from 2^63 up
+  to 2^64 (unsigned), a null test on a date where a `DATE` column is `NOT NULL`, a scalar
+  subquery that returns a date off a column, and a `CASE` or `COALESCE` that returns a date `MIN`
+  or `MAX` may take off a column (MySQL reads the zero date as NULL in all three). It refuses
+  two forms MySQL's optimizer returns other rows for: a derived table or `WITH` query it merges,
+  on the side of an outer join that may be NULL, that selects more than columns (MySQL reads
+  `1 + 1 AS x` there as 2 on a row the join fills with NULL), and a null test that is not a
+  condition of its own where a column of a `UNION` is in reach (MySQL reads `x IS NULL OR x = 0`
+  off the union's key as one row). And it
+  refuses a name MySQL looks up elsewhere than the lowering does: a column two tables of the query
+  have, named without its table, and a column of the query's own tables in `HAVING` that is not
+  among the select items and the `GROUP BY` keys. A line that names a
+  dialect and is not the header (`-- Dialect: mysql`, `--dialect: mysql`) is a setup error and
+  not a comment. The plan says `"dialect": "mysql"`; `sqleq-solver` and `sqleq-cvc5` repeat it in their answer, and
+  `sqleq-check` takes no proof that names another dialect than its pair. `sqleq-check` runs
+  `sqleq-fuzz --engine mysql` on a MySQL pair, and never the Postgres engine, and it takes a fuzz
+  answer only when its `engine:` line names the engine of the pair's dialect; the Lean axis and
+  the JVM fork answer `unsupported`. See
+  [docs/SOUNDNESS.md](docs/SOUNDNESS.md#a-pair-written-in-mysql), and the pairs under
+  [`tests/pairs-mysql`](tests/pairs-mysql/README.md).
 - **The `cvc5-bounded` axis** (`sqleq-check --cvc5-bounded`, `--cvc5-bound N`, default 3): cvc5 as
   a model finder. `sqleq-cvc5 --bound=N` makes each table a bag of exactly 0 to `N` symbolic rows,
   the smaller databases first, and reports the first database on which the two encodings differ.
@@ -40,9 +80,7 @@ the command line, the IR or the library's API.
   it. It runs only what parses as a `SELECT` over the pair's own tables that calls built-in
   functions of their arguments, each one through `PREPARE`, and no mutation, parameter, view or
   routine: those pairs are `NOT-COMPARABLE`. A `FLOAT` or a `DOUBLE` is compared as a number, to
-  a tolerance.
-  `sqleq-check` does not run it yet, and the frontend still reads Postgres only. See
-  [docs/fuzz.md](docs/fuzz.md#the-mysql-engine).
+  a tolerance. See [docs/fuzz.md](docs/fuzz.md#the-mysql-engine).
 - **`sqleq-fuzz` draws values its small domain left out** (#329): a negative integer and one of
   two digits, a fraction, a string of more than one character or in upper case.
   And a column of a range, a multirange, a `bit(n)` or `bit varying`, an enum or a composite type
