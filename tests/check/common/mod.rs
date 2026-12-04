@@ -57,7 +57,7 @@ pub fn exe(path: &Path, body: &str) -> PathBuf {
 }
 
 /// Lowers every pair to two different plans and records its arguments in `$FAKE_ARGV`; packages a
-/// second-opinion job on `--sqlsolver`.
+/// second-opinion job on `--sqlsolver`. Asked for `--dialect mysql`, the plan says so.
 pub const FAKE_FRONTEND: &str = r#"printf '%s\n' "$*" >> "$FAKE_ARGV"
 case " $* " in *" --sqlsolver "*)
     name=""; out=""
@@ -84,8 +84,12 @@ case " $* " in *" --csv "*)
     esac
     exit 0 ;;
 esac
-pos=""
-for a in "$@"; do case "$a" in --*) ;; *) pos="$pos $a" ;; esac; done
+all=" $* "
+pos=""; skip=""
+for a in "$@"; do
+    if [ -n "$skip" ]; then skip=""; continue; fi
+    case "$a" in --dialect) skip=1 ;; --*) ;; *) pos="$pos $a" ;; esac
+done
 set -- $pos
 # A single pair refuses as the real binary does: the refusal last on stderr, after the reflexive
 # note ($FAKE_FE_NOTE) when the two sides are one query.
@@ -94,25 +98,40 @@ emit) ;;
 reflexive) printf '%s\n' "$FAKE_FE_NOTE" "unsupported: LIMIT" >&2; exit 1 ;;
 *) printf '%s\n' "unsupported: LIMIT" >&2; exit 1 ;;
 esac
-printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]}' > "$2"
+# The plan names the dialect it was asked for, as the real binary's does, unless $FAKE_FE_NO_DIALECT
+# is set: a frontend that took the flag and lowered the pair as PostgreSQL all the same.
+dialect=""
+case "$all" in *" --dialect mysql "*) [ -z "$FAKE_FE_NO_DIALECT" ] && dialect=', "dialect": "mysql"' ;; esac
+printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]%s}' "$dialect" > "$2"
 "#;
 
 /// Answers `$FAKE_SS` for every job, after `$FAKE_SS_SLEEP` seconds when that is set; kills itself
-/// on reaching the job named `$FAKE_SS_DIE_ON`, as a driver out of memory would die.
+/// on reaching the job named `$FAKE_SS_DIE_ON`, as a driver out of memory would die. Each row
+/// echoes the dialect `$FAKE_SS_DIALECT` when that is set, as the real driver echoes the plan's.
 pub const FAKE_SOLVER: &str = r#"[ -n "$FAKE_SS_SLEEP" ] && sleep "$FAKE_SS_SLEEP"
+dialect=""; [ -n "$FAKE_SS_DIALECT" ] && dialect=", \"dialect\": \"$FAKE_SS_DIALECT\""
 while IFS= read -r line || [ -n "$line" ]; do
     name=$(printf '%s' "$line" | sed -n 's/.*"name": *"\([^"]*\)".*/\1/p')
     [ -n "$FAKE_SS_DIE_ON" ] && [ "$name" = "$FAKE_SS_DIE_ON" ] && kill -9 $$
-    printf '{"name": "%s", "verdict": "%s", "ms": 1}\n' "$name" "$FAKE_SS" >> "$2"
+    printf '{"name": "%s", "verdict": "%s", "ms": 1%s}\n' "$name" "$FAKE_SS" "$dialect" >> "$2"
 done < "$1"
 "#;
 
 /// Prints `$FAKE_FUZZ`, after `$FAKE_FUZZ_SLEEP` seconds when that is set, then `partial:
-/// $FAKE_FUZZ_PARTIAL` when that is set; appends its arguments to `$FAKE_FUZZ_ARGV`.
+/// $FAKE_FUZZ_PARTIAL` when that is set; appends its arguments to `$FAKE_FUZZ_ARGV`. Like the real
+/// one it then says which engine ran the pair: the one `--engine` asked for, or `$FAKE_FUZZ_ENGINE`
+/// when that is set, and nothing when that is `none`.
 pub const FAKE_FUZZ: &str = r#"[ -n "$FAKE_FUZZ_ARGV" ] && printf '%s\n' "$*" >> "$FAKE_FUZZ_ARGV"
 [ -n "$FAKE_FUZZ_SLEEP" ] && sleep "$FAKE_FUZZ_SLEEP"
 echo "$FAKE_FUZZ"
 [ -n "$FAKE_FUZZ_PARTIAL" ] && echo "partial: $FAKE_FUZZ_PARTIAL"
+engine=""; prev=""
+for a in "$@"; do
+    [ "$prev" = "--engine" ] && engine="$a 0.0"
+    prev=$a
+done
+[ -n "$FAKE_FUZZ_ENGINE" ] && engine=$FAKE_FUZZ_ENGINE
+[ -n "$engine" ] && [ "$engine" != none ] && echo "engine: $engine"
 exit 0
 "#;
 

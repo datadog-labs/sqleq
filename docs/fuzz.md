@@ -48,7 +48,7 @@ floats, and has no name for many Postgres functions). It also builds its tables 
 of the DDL, which enforces `NOT NULL`, primary keys and unique constraints but not `CHECK` or
 `FOREIGN KEY` constraints, and has no table inheritance: a pair over a table that `INHERITS`
 another, or that another inherits from, is `NOT-COMPARABLE` there. Its output always says
-`engine: duckdb`, and `sqleq-check` runs the Postgres engine only. `--engine mysql` runs them on a
+`engine: duckdb`, and `sqleq-check` never runs it. `--engine mysql` runs them on a
 MySQL server, as MySQL reads them; it has a section of its own, [The MySQL engine](#the-mysql-engine).
 An engine that is not in the build, or that has no server to run on, is an error: no engine stands
 in for another.
@@ -58,7 +58,9 @@ x86_64 and arm64, unless `SQLEQ_PG_DOWNLOAD=0`) if it runs there, else the `post
 other major version is refused — serves it on a unix socket in a fresh
 temp directory, and stops and removes it when the run ends (or when the process is killed). The
 first run builds a template cluster under `$SQLEQ_PG_CACHE` (default `~/.cache/sqleq`); every later
-one copies it. `$SQLEQ_FUZZ_ENGINE` sets the default, which is how `sqleq-check` picks the engine.
+one copies it. `$SQLEQ_FUZZ_ENGINE` sets the default for a run that names no `--engine`.
+`sqleq-check` always names one, from the dialect of the pair and from nothing else: Postgres, or
+MySQL for [a pair written in MySQL](check.md#a-pair-written-in-mysql).
 
 How the Postgres engine differs from the DuckDB one:
 
@@ -116,7 +118,8 @@ verdict is a claim about **MySQL 8.4, under its default `sql_mode` and the binar
 not to the other: to MySQL `1 / 2` is `0.5000` where Postgres has `0`, `a || b` is `a OR b`, a
 `NULL` sorts first, a condition is the number `1` or `0`, and a string compared with a number is
 compared as a number, so `'1.0' = 1`. `tests/fuzz/mysql_engine.rs` runs such pairs on both engines.
-It is the `mysql` feature, off by default, and `sqleq-check` does not run it.
+It is the `mysql` feature, off by default. `sqleq-check` runs it on a pair written in MySQL
+(`-- dialect: mysql`, [check.md](check.md#a-pair-written-in-mysql)) and on no other.
 
 - **The server is one that is already up**, named by `SQLEQ_MYSQL_URL`
   (`mysql://user:password@host:port`). MySQL has no small build to fetch and takes seconds to

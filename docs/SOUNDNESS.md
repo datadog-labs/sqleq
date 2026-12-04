@@ -1213,6 +1213,263 @@ pair usually is non-equivalent under index binding. The benign rows above are th
 that shortcut. Misalignment is evidence about the *question*, not about the answer, so it gets its
 own reason and its own bucket in every harness that reports refusals.
 
+## A pair written in MySQL
+
+Everything above is about a pair as PostgreSQL 17 reads it. `--dialect mysql`, or a pair file headed
+`-- dialect: mysql`, asks the other question: are the two queries equivalent **as MySQL reads
+them**. The answer is about one server and one configuration, and about no other:
+
+* MySQL 8.4 under its default `sql_mode`;
+* every string in the collation `utf8mb4_0900_bin`, so that `=` on strings is identity and their
+  order is that of the code points. Under MySQL's own default collation `'a' = 'A'` holds, and a
+  proof made here says nothing about a database that uses it;
+* table names matched exactly (`lower_case_table_names = 0`).
+
+That is the server `sqleq-fuzz --engine mysql` runs a pair on ([fuzz.md](fuzz.md#the-mysql-engine)),
+and `sqleq-check` picks that engine for a pair written in MySQL, and for no other. It also reads
+which engine answered: `sqleq-fuzz` says so on its `engine:` line, and an answer that names another
+engine than the pair's, or none for a MySQL pair, is an `error` and no verdict. A `sqleq-fuzz` from
+before the MySQL engine took its name for DuckDB's, and its verdict is about DuckDB.
+
+### Sound by refusal, twice
+
+There is no second lowering. A pair written in MySQL goes through the PostgreSQL lowering, and only
+where the two dialects give the text one meaning. That is decided by two lists of what is read
+(`src/mysql.rs`), not by a list of what is refused, so a construct nobody thought of is refused:
+
+1. **Before the lowering, the text.** It is cut into tokens, and a token is read only if MySQL and
+   the parser are known to cut it alike: names and keywords, plain numbers, strings without a
+   backslash, the comparison signs, `+`, `-`, `*`, parentheses, `.`, `,` and `;`. A number is one
+   of no more digits than a `DECIMAL` holds (65, and 30 after the point: a longer one is a value no
+   column and no result of MySQL holds, kept to 81 digits while MySQL computes on it and cut past
+   that), not a whole number from 2^63 up to 2^64, which MySQL reads as unsigned, and with no name
+   right after it (`1e` is one name to MySQL, and a number and its alias to the parser). Then the
+   statement is parsed with sqlparser's MySQL grammar and admitted node by node: `CREATE TABLE` over the
+   integer types, `VARCHAR(n)`, `TEXT`, `DATE`, `DATETIME` and `DECIMAL`, with `NOT NULL`,
+   `PRIMARY KEY`, `UNIQUE` and indexes over columns; and `SELECT` over joins with `ON`, `WHERE`,
+   `GROUP BY`, `HAVING`, `UNION`, `INTERSECT` and `EXCEPT`, `ORDER BY` with `LIMIT`, `WITH`,
+   subqueries, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN`, `EXISTS`, `LIKE`,
+   `CASE`, `COALESCE`, `+`, `-`, `*`, the typed literals `DATE '…'` and `TIMESTAMP '…'`, and the
+   aggregates `COUNT`, `SUM`, `MIN` and `MAX`.
+2. **After the lowering, the plan.** The plan the provers are about to read is walked with a type
+   for every expression: a value of one of four kinds (a number, a string, a date, a date and
+   time), or a condition. It is admitted only if every operation in it is one MySQL computes as the
+   plan says: a comparison between two values of one kind in which no conversion MySQL may make
+   changes either of them (the paragraphs below), `+` and `-` over numbers whose result a
+   `DECIMAL` holds, `*` over two integers, a condition where a condition is read, and no
+   conversion the query does not spell.
+
+   Five things the plan does not state are followed beside the kind, because MySQL acts on them.
+   One is how many digits a decimal may have: of a column, the widest `DECIMAL` the pair declares;
+   of a sum or a difference, one more than its operands; of `SUM`, 22 more. One is the scale of a
+   number, the digits it is declared with after the point: 0 for an integer, the larger of the two
+   for a sum, a `CASE` or a `COALESCE`, and unknown for a decimal column where the pair declares
+   `DECIMAL`s of two scales. One is the digits of a second a date and time keeps: those of its
+   `DATETIME(n)`, and unknown for a column where the pair declares two. One is whether a date
+   may come from a `DATE` or `DATETIME` column, and from one declared `NOT NULL`. The last is how
+   many characters a string may have, and how many where MySQL may compute it before it reads a
+   row: the length of a string the query spells, the longest string column of the pair for what a
+   subquery returns (65,535 characters where one is a `TEXT`, which holds that many bytes), nothing
+   for a column of a table. The plan names a column by its position and
+   the walk does not follow positions, so it takes every decimal in reach of an expression to be
+   the widest one there, every date to be of such a column if one is in reach, and every string
+   to be the longest there. That refuses more than it must, and never less.
+
+   The scale is followed because of how MySQL runs a comparison. Where it compares two values it
+   compares the numbers they are. Where it joins on `a = b` by hashing, or looks `a` up among the
+   rows of a subquery (`IN`, and an `EXISTS` it turns into one), it first brings both to one type,
+   a `DECIMAL` of the larger precision and the larger scale of the two, and a value that type
+   does not hold is cut to the nearest it does: an `INT` and a `DECIMAL(10,2)` meet at
+   `DECIMAL(10,2)`, where 123456789 is 99999999.99, and the two join. Which of the two ways a
+   query is run is the optimizer's choice, so the walk does not ask where the comparison stands.
+   Two numbers of one scale fit the common type whatever their precisions, so two numbers that
+   are not constants are compared where both are of one known scale.
+
+   A constant is converted too, where MySQL reads the column it is compared with off a key: for
+   a lookup, for a range, for the least or the greatest value under a bound, for one row of each
+   group. Several of those paths keep the converted constant where the conversion changed it.
+   Over `n INT, KEY (n)`, `SELECT MAX(n) … WHERE n BETWEEN 1.5 AND 2.5` is NULL where a row has
+   2, and with `n >= 1.5 AND n <= 2.5` it is 2. Over `s VARCHAR(5), KEY (g, s)`,
+   `SELECT DISTINCT g … WHERE s IN ('abcdefgh', 'b')` returns nothing where rows have `'b'`. Over
+   `x DATETIME, KEY (x)`, `x = TIMESTAMP '2020-01-01 00:00:00.5'` finds the row of `00:00:01`.
+   So a constant is compared with a column only where every column of that kind in the pair holds
+   it as written: a whole number of fewer digits than the narrowest integer type's largest value
+   has (9 for an `INT`, 2 for a `TINYINT`), a decimal within the digits of every `DECIMAL`
+   before the point and after it, a string no longer than the shortest `VARCHAR`, a date and
+   time with no more digits of a second than the column keeps. The same holds of the pattern of
+   `LIKE`. A constant is what MySQL computes before it runs the query: a literal, an operation
+   over constants, and `(SELECT x)` with no `FROM`, which MySQL replaces by `x`. What it puts in
+   the place of any other subquery that reads no table is not followed, and a comparison over
+   one is refused. A value the query computes from a column (`n + 0`, `COALESCE(n, 0)`, a
+   subquery over a table) is in no key, and MySQL compares it with a constant as the two values.
+
+   A string has more constants than those. MySQL runs a subquery that names no column of the
+   queries around it once, and from there on its value is a constant too; and it reads the query
+   of a derived table in the table's place, so a column of `(SELECT g, s, 'abcdefgh' AS c FROM k) d`
+   is the string that query spells. Over `s VARCHAR(3), KEY (g, s)`, both
+   `SELECT DISTINCT g … WHERE s IN ((SELECT w FROM e WHERE id = 3), 'abd')` and
+   `SELECT DISTINCT d.g FROM (…) d WHERE d.s IN (d.c, 'abd')` return nothing where a row has
+   `'abd'` and the other string is longer than three characters: MySQL cuts it to the key's
+   length as it does a literal. The plan has a subquery in the first and two columns in the
+   second. So the walk follows, for every string, the characters it may have where MySQL may
+   compute it once, through the columns of the queries above it, and compares such a string with
+   a column only where no `VARCHAR` of the pair is shorter (a `TEXT` counts as one of the 16,383
+   characters it holds whatever they are). Every subquery counts as run once,
+   and a `CASE` or a `COALESCE` as the longest of its results. Numbers and dates need no such
+   rule: a `DECIMAL` or an integer past the key's type is compared as the number it is on these
+   paths, and two decimals or two dates and times of different digits are refused above.
+
+   An index says nothing of the rows, and is read past. One over an expression
+   (`KEY ((a + 1))`) is not: MySQL reads that expression in a query off the key, as a stored
+   column of the key's type, where the plan has a value the query computes. A table with a key
+   over anything but its columns is refused.
+
+   Two dates and times that are not constants are compared where both keep one known number of
+   digits of a second: MySQL rounds a `DATETIME(6)` that a subquery returns to the digits of the
+   `DATETIME` key it looks it up by.
+
+   The zero date `0000-00-00` is a value of this dialect's databases: `INSERT IGNORE` stores it
+   in any `DATE` or `DATETIME` column under the default `sql_mode`, and the plan's dates have
+   room for it as the least of them. MySQL reads it as a date except in three places, and all
+   three are refused. `IS NULL` finds it in a column declared `NOT NULL`. Where a scalar subquery
+   returns it into an expression the expression reads NULL: `d = (SELECT MIN(d) FROM t)` finds no
+   row where the least `d` is the zero date, though the same subquery joined, or under `IN`,
+   finds it. And where `MIN` or `MAX` takes it, a comparison of what a `CASE` or `COALESCE`
+   returns of that value reads NULL on some of MySQL's paths: `HAVING CASE WHEN TRUE THEN MIN(d)
+   END < DATE '2000-01-01'` holds of no group whose least `d` is the zero date, though the
+   aggregate compared as it is, and the `CASE` as a select item, read the date. MySQL moves a
+   comparison on a derived table into the query under it, so the same holds through derived
+   tables and `WITH` queries, and grouped, the answer differs with the table's keys. The check
+   follows whether a date may be such an aggregate's value, through derived tables and set
+   operations, and refuses a `CASE` or `COALESCE` that returns one. A `CASE` over a column is read.
+
+   Two of MySQL's optimizations return other rows than the query says, and what they apply to is
+   refused. MySQL merges a derived table or a `WITH` query into the query around it where the
+   query neither groups nor removes duplicates, has no `LIMIT`, is no set operation and reads a
+   table, and folds what it
+   can of a column of it to a constant: `1 + 1`, `-1`, `COALESCE(1, 2)`, `n IS NULL` of a
+   `NOT NULL` `n`. On a row an outer join fills with NULL it then reads that constant, not NULL,
+   in `WHERE`, in `HAVING`, in the `ON` of a later join, in `IN` and in `EXISTS`:
+   `t LEFT JOIN (SELECT k, 1 + 1 AS x FROM u) d ON d.k = t.k WHERE d.x IS NULL` loses every row of
+   `t` no row of `u` matches, and keeps them under `derived_merge=off`. A bare literal is read as
+   its value too, where a later join compares the column or a subquery reads it. So on the side
+   of an outer join that may be NULL, a query MySQL merges selects columns and NULL only. The
+   plan writes the select list of a grouped query as a projection over the grouping, as it writes
+   that of a query over a grouped derived table, so a grouped query there selects its keys and
+   aggregates and nothing computed from them.
+
+   And MySQL removes the duplicates of a `UNION` by a unique key on its columns. Where it reads
+   the union off that key with `x IS NULL OR x = 0` (a `WITH` query named twice, which it
+   materializes once; a `LIMIT` over the union; the `ON` of an outer join; a join on
+   `x = y OR x IS NULL`; a union of no table) it takes the key to give one row at most, and returns
+   one of the NULL and the 0. It finds that form in `0 = x OR x IS NULL` and in
+   `NOT (x IS NOT NULL AND x <> 0)` as well. So where a column of such a union, or of a query over
+   one, is in reach, a null test is read only as a condition of its own in a `WHERE`, an `ON` or a
+   `HAVING`; the walk does not follow positions here either, and takes every column in reach to
+   be the union's. `UNION ALL`, `INTERSECT`, `EXCEPT` and `DISTINCT` were not seen to do this.
+
+The second list is what catches MySQL's implicit conversions. PostgreSQL reads the literal `'1'`
+at the type of whatever it meets, and the lowering follows it; to MySQL a string literal is a
+string, and a string compared with a number is a number. So in this dialect the lowering reads a
+string literal as a string, the conversion PostgreSQL never needed appears in the plan as a node of
+its own, and the walk refuses it.
+
+### What MySQL reads otherwise, and the plan states
+
+| in the pair | to MySQL | how the plan says it |
+|---|---|---|
+| `ORDER BY x` | a `NULL` sorts below every value: first ascending, last descending | the order's `NULLS FIRST` or `NULLS LAST`, written out |
+| `"text"` | a string (`ANSI_QUOTES` is off) | the string `'text'` |
+| a column name | matched in any case, in backticks or not | folded to lower case wherever it is written |
+| a table name, an alias of a table, a `WITH` name | matched exactly | kept as written |
+| a column in parentheses as a select item, with no alias (`(a)`) | named `a` | the column, without the parentheses |
+| any other select item with no alias that is not a string, `NULL`, `TRUE` or `FALSE` (`a + 1`, `MAX(a)`, `1`, a `CASE`) | named after its text, which is no name the dialect reads | given a name no reference can spell, so that a reference by the name PostgreSQL would give it (`max`) does not resolve |
+
+### What is refused, by name
+
+| in the pair | to MySQL | to PostgreSQL |
+|---|---|---|
+| `a / b` over integers | a decimal: `7 / 2` is `3.5000` | an integer, `3` |
+| `a \|\| b` | `a OR b` | the two strings joined |
+| `a && b`, `! a`, `a <=> b`, `a XOR b`, `a DIV b`, `a % b` | MySQL's own operators | other operators, or none |
+| a string against a number | compared as numbers; a string that is not one is `0` | an error, or the literal read as a number |
+| a string against a date | compared as dates where MySQL can read one, by its own rules for the text | the literal read as a date |
+| `COALESCE`, `CASE` or a set operation across two kinds | converted to one, usually a string | converted the other way, or an error |
+| a number where a condition stands (`WHERE x`) | true where it is not `0` | an error |
+| a condition where a value stands (`SUM(a = b)`, `(a > b) = 1`) | the integer `1` or `0` | a boolean |
+| `*` over a `DECIMAL` | rounded past thirty digits after the point | exact |
+| `+`, `-`, `CASE`, `COALESCE`, `SUM` or a set operation over `DECIMAL`s whose result may need more than 65 digits, or more than 30 after the point | what fits of it: `a + b` over a `DECIMAL(65,0)` and a `DECIMAL(65,30)` drops digits of `b` | exact |
+| `=`, `<>`, `<`, `<=`, `>`, `>=` or `IN (SELECT …)` between two numbers that are not known to be of one scale, neither of them a constant (an `INT` against a `DECIMAL(10,2)`) | where it joins on the comparison or looks a value up in a subquery, compared at one `DECIMAL` type that may hold neither: the `INT` 123456789 joins with the `DECIMAL(10,2)` 99999999.99 | exact |
+| a comparison, `IN` or `LIKE` between a column and a constant that not every such column of the pair holds as written (`2.5` for an `INT`, `300` for a `TINYINT`, a string longer than a `VARCHAR(5)`, a second's fraction for a `DATETIME`) | where it reads the column off a key, compared with the constant rounded or cut to the column's type: `MAX(n)` under `n BETWEEN 1.5 AND 2.5` is NULL where a row has 2 | exact |
+| a comparison or `IN (SELECT …)` between two dates and times that are not known to keep the same digits of a second (a `DATETIME` against a `DATETIME(6)`) | where it looks one up by a key on the other, rounded to the key's digits first | exact |
+| a comparison, `IN` or `LIKE` between a column and a string MySQL may compute once (a subquery, a `CASE` over one, a column whose derived table spells it) that may be longer than the shortest `VARCHAR` of the pair | where it reads the column off a key, compared with the string cut to the key's length: `DISTINCT g … WHERE s IN ((SELECT w …), 'abd')` loses the group of `'abd'` | exact |
+| a table with a key over an expression, or over the first characters of a column (`KEY ((a + 1))`, `KEY (s(3))`) | the expression, where a query spells it, read off the key at the key's type: a `DATETIME` rounded as a key's is | no such table: the expression is a value the query computes |
+| `OFFSET` other than 0 in the subquery of `EXISTS` | under `DISTINCT` or `GROUP BY`, the rows skipped are those of the query without it: `EXISTS (SELECT DISTINCT x FROM t LIMIT 1 OFFSET 1)` holds where two rows have one `x` | the second distinct row |
+| a column that says `NULL` and also `NOT NULL` or `PRIMARY KEY` | the last of `NULL` and `NOT NULL` said (`NOT NULL NULL` holds NULL); an error for a primary key | an error |
+| `LIMIT` or `OFFSET` of 2^64 or more | a syntax error | a count |
+| a comparison over a subquery that reads no table and is more than `(SELECT x)` (`(SELECT 2 LIMIT 1)`, `(SELECT a UNION SELECT a)`) | replaced by a constant or a column before the query is run, and then compared as one | a subquery |
+| a scalar subquery that returns a `DATE` or a `DATETIME` off a column | NULL where the value is the zero date and the subquery stands in an expression; the date where it is a select item, or the same rows are joined | the date |
+| a `CASE` or `COALESCE` that returns a `DATE` or a `DATETIME` that may be the value of `MIN` or `MAX` over a column, in its query or in one under it | NULL in a comparison where the value is the zero date, on some paths and not others, and through a derived table whose comparison MySQL moves in; the date as a select item and under `IS NULL` | the date |
+| a derived table or `WITH` query that MySQL merges, on the side of an outer join that may be NULL, with a column that is neither a column of the query under it nor `NULL` (`1 + 1 AS x`, `1 AS x`, `n + 1 AS x`, a grouped query's `COUNT(*) + 1`) | on a row the join fills with NULL, the constant MySQL folds the column to: `WHERE d.x IS NULL` holds of none of them | NULL |
+| a null test, other than as a condition of its own, where a column of a `UNION` that removes duplicates, or of a query over one, is in reach (`x IS NULL OR x = 0`) | where MySQL reads the union off its key, one row at most: one of the NULL and the 0 | every row the test holds of |
+| a whole number from 2^63 up to 2^64 | an unsigned integer, which `IN` over a list that is not all constants, and the `CASE` that names its operand once, compare with a signed value by its bits: `-1` is `IN (18446744073709551615, x)` | a numeric no integer column equals |
+| `IS NULL` or `IS NOT NULL` on a date, where a `DATE` or `DATETIME` column declared `NOT NULL` is in reach, or a `COALESCE` that may return the zero date (of a column that may hold it) | `IS NULL` finds the zero date `0000-00-00` there, which `INSERT IGNORE` stores under the default `sql_mode`; a `COALESCE` with a value that is never NULL (`COALESCE(n, DATE '2020-01-01')`) is NOT NULL to MySQL, and where it writes it to a table first (a derived table under `DISTINCT`, `GROUP BY` or `LIMIT`) `IS NULL` finds its zero date | false on every row of a `NOT NULL` column, and of such a `COALESCE` |
+| `AVG`, and every function but `COUNT`, `SUM`, `MIN`, `MAX` and `COALESCE` | MySQL's own function of that name | PostgreSQL's, or none |
+| a backslash in a string | an escape | a character |
+| `/*! … */`, `/*+ … */` | SQL that is run, and a hint | a comment |
+| `--` before a no-break space, or any blank that is not an ASCII one | two signs and a name: the line is SQL | a comment, as to the parser |
+| a string after a name, a number, a string or `)` | an alias, a character set before it, or one string of two | an error |
+| `COUNT (` with a blank | a name, not a call | a call |
+| a select alias named in `HAVING`, or inside a `GROUP BY` or `ORDER BY` key | looked up among the aliases and the columns in MySQL's order | in PostgreSQL's |
+| a column named without its table where two tables of the query have one of that name | an error in `WHERE`, in `ON` and in the select list; in `GROUP BY`, `HAVING` and `ORDER BY`, the select item of that name | an error everywhere, so the lowering never chose: it takes the first table's |
+| a column of the query's own tables named in `HAVING`, outside its aggregates, that is not the one column of that name among the select items and the `GROUP BY` keys | looked up among the select items, then the `GROUP BY` keys, then the queries around, and never among the query's own tables: `… WHERE b IN (SELECT v.id FROM v GROUP BY v.id HAVING a > 0)` reads the `a` of the query around | the column of `v`, which its key determines |
+| a `GROUP BY` key that is a select alias, where no table of the query has the name and a query around has | the select item | here, the column of the query around |
+| a number in parentheses as a `GROUP BY` key (`GROUP BY (1)`) | a position in the select list | a constant |
+| two tables of one name in a `FROM`, two `WITH` queries of one name, `*` after another select item, `LIMIT ALL` | an error (a table and a derived table of one name are taken, and a column read off one of them) | read by the parser |
+| a select alias named in a subquery of its own select list | the alias | a column of that name in a query further out: PostgreSQL does not see the alias there |
+| a string, `NULL`, `TRUE` or `FALSE` as a select item, with no alias | named after its text: `'x'` is the column `x`, which `ORDER BY x`, `HAVING x > 1` and the query around then mean | given no name a query can say |
+| `+` before a value | dropped as the text is read: `ORDER BY +2` is the second select item, and the item `+a` is named `a` | an expression |
+| `HAVING` in a query with no `GROUP BY` and no aggregate | a filter on the rows, as `WHERE` is | one group of all the rows |
+| `LIMIT` in the subquery of `IN` | an error | run |
+| a reserved word of MySQL 8.4 as a name, outside backticks | a syntax error, except right after a `.` | often a name |
+| a name longer than 64 characters | an error | a name, cut at 63 bytes |
+| `JOIN` without `ON`, `LIMIT a, b`, `IFNULL`, `IF`, a window, `INTERVAL`, `CAST` | read by MySQL | not read here yet |
+
+A refusal costs a proof and nothing else. The constructs above are pinned under
+[`tests/pairs-mysql`](../tests/pairs-mysql/README.md), where there is one as a pair that is
+equivalent as PostgreSQL reads it and is not as MySQL does, with what the MySQL engine found.
+
+### What the provers are told
+
+The plan of such a pair says `"dialect": "mysql"`; a PostgreSQL plan has no such field, and is byte
+for byte the plan it was. The field changes the meaning of no operator: the frontend gives a plan
+node the name of a PostgreSQL operation only where MySQL means the same by it, which is what the
+two lists are for. What the field is for is the answer. `sqleq-solver` and `sqleq-cvc5` refuse a
+plan whose dialect they do not know and echo the one they read, and `sqleq-check` counts a proof of
+a MySQL pair only from a row that says `mysql`: a build from before the field proves such a plan
+without knowing which SQL it is a plan of, and its proof is an `error`, not a proof. The QED
+prover is another project's binary and does not know the field; its proof of a MySQL plan rests on
+the names alone, as the first sentence of this paragraph has it. The Lean axis reads the pair file
+itself, as PostgreSQL, and the JVM fork's bridge echoes nothing, so neither is asked: on a pair
+written in MySQL both answer `unsupported`.
+
+What is said above of errors holds here as well. MySQL fails on an integer past 64 bits where the
+plan's integers are unbounded, as PostgreSQL does past its own bound; a proof says the two sides
+return the same rows wherever both return any. Nor does the frontend check everything MySQL
+checks before it runs a query. An `ORDER BY` that no `LIMIT` reads is not lowered, in either
+dialect, so a key MySQL rejects there (a column outside the `GROUP BY` under `ONLY_FULL_GROUP_BY`,
+or outside the select list of a `DISTINCT`) is not seen. A derived table with two columns of one
+name is read while nothing names them, and MySQL rejects it outright. Nor is every table MySQL
+rejects refused: a default the column does not hold, a key over one column twice, a `VARCHAR` or a
+key longer than MySQL takes, a foreign key to a table that is not there and a `CHECK` over a
+column that is not there are read past. Such a pair can be proved, and returns rows on no
+database. The MySQL engine says `error` of it, so a run with the fuzz axis
+shows which proofs are of that kind.
+
+The two lists are the frontend's. A plan handed over as a `.json` file is read as it is, in this
+dialect as in the other, and one that says `"dialect": "mysql"` without having come through them
+is its writer's claim.
+
 ## Reading further
 
 * [VALIDATION.md](VALIDATION.md) — how the tool is validated, and the defects it has caught.

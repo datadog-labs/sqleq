@@ -46,12 +46,17 @@ mod collation;
 /// without going through the `.sql` intermediate format at all.
 pub mod corpus;
 mod depth;
+mod dialect;
 mod dml;
 mod equality;
 mod error;
 /// Selected on the shipping path by [`CatalogSource`], off by default.
 mod infer;
 mod lower;
+// Public for `mysql::RESERVED`, which `tests/fuzz/mysql_engine.rs` holds against a server's own
+// list. What the MySQL dialect reads and what it refuses is the module's own documentation; a doc
+// comment here would have rustdoc resolve that documentation's links from this file.
+pub mod mysql;
 mod normalize;
 /// Where the parameter assumption is checked: `$N` on one side is `$N` on the other.
 mod params;
@@ -128,6 +133,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use catalog::{parse_declare, FnDecl};
+pub use dialect::Dialect;
 pub use error::{FrontendError, Result};
 pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
 
@@ -221,6 +227,22 @@ pub fn lower_sql(src: &str) -> Result<Value> {
 
 /// Lower a two-query input, choosing where the schema comes from. See [`CatalogSource`].
 pub fn lower_with(src: &str, source: CatalogSource) -> Result<Value> {
+    lower_inner(src, None, source)
+}
+
+/// Lower a two-query input written in `dialect`. See [`Dialect`].
+///
+/// [`Dialect::Postgres`] is [`lower_with`]. [`Dialect::MySql`] reads the pair as MySQL 8.4 does, as
+/// far as [`mysql`] says, against the `CREATE TABLE`s the input states: there is no type inference
+/// for it, so any `source` but [`CatalogSource::Declared`] is refused. The plan it returns says
+/// `"dialect": "mysql"`.
+pub fn lower_with_dialect(src: &str, source: CatalogSource, dialect: Dialect) -> Result<Value> {
+    if dialect.is_mysql() && source != CatalogSource::Declared {
+        return Err(error::unsupported(
+            "type inference in the MySQL dialect: it reads the schema from the pair's CREATE TABLE statements",
+        ));
+    }
+    let _entered = dialect::enter(dialect);
     lower_inner(src, None, source)
 }
 
@@ -747,6 +769,11 @@ fn emit(
         input["identity_params"] = json!(identity);
     }
     types::rename_emitted_types(&mut input);
+    // Last, on the plan as the provers will read it: whether every operation in it is one MySQL
+    // computes as the plan says. See [`mysql`].
+    if dialect::current().is_mysql() {
+        mysql::check_plan(&mut input)?;
+    }
     Ok(input)
 }
 
@@ -1434,14 +1461,21 @@ fn parse_input(
     ddl_catalog: Option<catalog::Catalog>,
     resolve: bool,
 ) -> Result<ParsedInput> {
-    postgres_parses(src)?;
-    // Postgres parses the text, so if sqlparser does not, that is a gap in this frontend's parser.
-    let (mut fns, mut statements) = parse_statements(src).map_err(|e| match e {
-        FrontendError::Parse(m) => {
-            error::unsupported(format!("Postgres syntax the frontend's parser does not read: {m}"))
-        }
-        e => e,
-    })?;
+    // A pair in MySQL is read by its own reader, which admits and rewrites it ([`mysql::read`]); the
+    // passes below then see a tree Postgres reads the same way. It has no `declare` lines.
+    let mysql = dialect::current().is_mysql();
+    let (mut fns, mut statements) = if mysql {
+        (HashMap::new(), mysql::read(src)?)
+    } else {
+        postgres_parses(src)?;
+        // Postgres parses the text, so if sqlparser does not, that is a gap in this frontend's parser.
+        parse_statements(src).map_err(|e| match e {
+            FrontendError::Parse(m) => {
+                error::unsupported(format!("Postgres syntax the frontend's parser does not read: {m}"))
+            }
+            e => e,
+        })?
+    };
     // Before anything reads the tree: sqlparser mis-parses `IS [NOT] DISTINCT FROM`, and lowering
     // the mis-parse is a false-proof channel. See `normalize`.
     normalize::fix_precedence(&mut statements)?;
@@ -1556,7 +1590,10 @@ fn parse_input(
         normalize::strip_schema(&mut queries);
     }
     // Last, so it reads the trees lowering will actually see. After the DML reduction on purpose: an
-    // `UPDATE`'s projection is the declared table shape, not the widened one.
-    catalog::add_system_columns(&mut catalog, &queries);
+    // `UPDATE`'s projection is the declared table shape, not the widened one. They are Postgres's:
+    // to MySQL `ctid` is a column the table does not have.
+    if !mysql {
+        catalog::add_system_columns(&mut catalog, &queries);
+    }
     Ok((fns, catalog, queries, seen, stores, unread))
 }

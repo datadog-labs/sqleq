@@ -66,6 +66,56 @@ pub struct Item {
     pub path: PathBuf,
     pub name: String,
     pub row: Option<CorpusRow>,
+    /// The SQL the pair is written in ([`dialect_of`]).
+    pub dialect: crate::Dialect,
+}
+
+/// The dialect a pair file is written in: the one its `-- dialect:` header names, else `default`
+/// (`--dialect`), else PostgreSQL. A header always wins, because it states what that one pair is.
+/// A name that is no dialect is an error, where reading the pair as PostgreSQL would be a guess.
+/// So is a line that names a dialect and is not the header (`names_a_dialect`): the pair would
+/// be read, and judged, as the SQL of another server than the one its author wrote it for.
+///
+/// A `.json` plan is not SQL: it names its dialect itself, and is read as it says
+/// ([`crate::ir::dialect`]).
+pub fn dialect_of(path: &Path, default: Option<crate::Dialect>) -> Result<crate::Dialect, String> {
+    if suffix(path) != ".sql" {
+        return Ok(crate::Dialect::Postgres);
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let h = crate::check::suite::parse_header(&text);
+    let header = h.lines.get("dialect").copied();
+    if let Some(i) = (0..).zip(text.lines()).find_map(|(i, line)| (Some(i) != header && names_a_dialect(line)).then_some(i)) {
+        return Err(format!(
+            "{}: line {} names a dialect and is not the header that is read: that is `-- dialect: <name>`, spelled so, \
+             once, in the comment block the file opens with",
+            path.display(),
+            i + 1
+        ));
+    }
+    if header.is_none() {
+        return Ok(default.unwrap_or_default());
+    }
+    crate::Dialect::parse(&h.dialect).ok_or_else(|| {
+        format!("{}: `dialect: {}` is not one of {}", path.display(), h.dialect, crate::Dialect::NAMES.join(", "))
+    })
+}
+
+/// Whether `line` says `dialect:` in a comment, as the header does: in any case, with any blanks,
+/// after `--`, `/*` or `#`, and with `=` for the colon. The header itself is such a line; any
+/// other is one its author meant as the header and the reader ([`crate::check::suite`]) takes for
+/// prose: `-- Dialect: mysql`, `--dialect: mysql`, `-- dialect:mysql`, `/* dialect: mysql */`, a
+/// second header, a header below the first statement.
+fn names_a_dialect(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.match_indices("dialect").any(|(at, word)| {
+        let before = lower[..at].trim_end();
+        let after = lower[at + word.len()..].trim_start();
+        // `#` opens a comment in MySQL and is an operator in PostgreSQL, where `a # dialect = 1`
+        // is an expression: after it only the colon counts.
+        let dashes = before.ends_with("--") || before.ends_with("/*");
+        (dashes && after.starts_with([':', '='])) || (before.ends_with('#') && after.starts_with(':'))
+    })
 }
 
 /// The rows of a corpus CSV as cases, named `pair{index:04}` by the frontend's own reader -- so a
@@ -75,7 +125,13 @@ pub fn corpus_items(corpus: &Path, only: Option<&HashSet<String>>) -> Result<Vec
     let rows = crate::corpus::read(corpus)?;
     Ok(rows
         .into_iter()
-        .map(|r| Item { path: corpus.to_path_buf(), name: r.name(), row: Some(CorpusRow(Arc::new(r))) })
+        .map(|r| Item {
+            path: corpus.to_path_buf(),
+            name: r.name(),
+            row: Some(CorpusRow(Arc::new(r))),
+            // A corpus row is read by each backend's corpus mode, and those read PostgreSQL.
+            dialect: crate::Dialect::Postgres,
+        })
         .filter(|i| only.is_none_or(|o| o.contains(&i.name)))
         .collect())
 }

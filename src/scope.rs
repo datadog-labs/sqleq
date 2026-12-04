@@ -211,6 +211,9 @@ impl Scope {
     /// refuses, even at the match's own level, where Postgres would have read the match or raised an
     /// ambiguity. That is the conservative side.
     pub fn try_resolve(&self, qual: Option<&str>, col: &str) -> Result<Option<(usize, String)>> {
+        if crate::dialect::current().is_mysql() {
+            self.one_reading(qual, col)?;
+        }
         let find = |b: &Binding| b.cols.iter().position(|(n, _)| !is_unnamed(n) && n == col);
         let has_unnamed = |b: &Binding| b.cols.iter().any(|(n, _)| is_unnamed(n));
         let unknown = |b: &Binding| {
@@ -245,6 +248,53 @@ impl Scope {
             }
         }
         Ok(None)
+    }
+
+    /// In the MySQL dialect: refuse the name `col` where more than one column in reach answers to
+    /// it, which [`Scope::try_resolve`] settles by taking the first.
+    ///
+    /// Postgres rejects a bare name two tables of one query have, wherever it stands, so a pair read
+    /// as Postgres holds none and the first match is the only one. MySQL rejects it in `WHERE`, in
+    /// `ON` and in the select list, and elsewhere reads it off the select list: in
+    /// `SELECT u.a FROM t JOIN u ... GROUP BY ... HAVING a > 0` the `a` is `u.a`, the select item,
+    /// though `t` has an `a` and comes first. So in that dialect the first match is not the answer.
+    /// Nor is it for a derived table with two columns of one name, which MySQL does not accept.
+    ///
+    /// The bindings of the queries around are one list here, so a bare name that two of them have is
+    /// refused though they may be of two queries, where the nearer one is read by both dialects.
+    fn one_reading(&self, qual: Option<&str>, col: &str) -> Result<()> {
+        let count = |b: &Binding| b.cols.iter().filter(|(n, _)| n == col).count();
+        let twice = |b: &Binding| {
+            unsupported(format!(
+                "in the MySQL dialect, the column {col} of {}, which has two columns of that name: MySQL does not \
+                 accept such a derived table",
+                shown_alias(&b.alias)
+            ))
+        };
+        if let Some(q) = qual {
+            return match self.binds.iter().find(|b| b.alias == q) {
+                Some(b) if count(b) > 1 => Err(twice(b)),
+                _ => Ok(()),
+            };
+        }
+        let (inner, outer) = self.binds.split_at(self.inner_count);
+        for level in [inner, outer] {
+            let mut with = level.iter().filter(|b| count(b) > 0);
+            match (with.next(), with.next()) {
+                (None, _) => continue,
+                (Some(b), None) if count(b) > 1 => return Err(twice(b)),
+                (Some(_), None) => return Ok(()),
+                (Some(a), Some(b)) => {
+                    return Err(unsupported(format!(
+                        "in the MySQL dialect, the column {col} without its table, where {} and {} both have one: \
+                         MySQL rejects the name, or reads it off the select list or the GROUP BY keys",
+                        shown_alias(&a.alias),
+                        shown_alias(&b.alias)
+                    )))
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether any inner binding carries columns `*` must not expand to — the system columns

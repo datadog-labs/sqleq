@@ -9,6 +9,9 @@
 //! `INSERT … SELECT * FROM unnest(…)`, under the gather rule (see docs/LEAN.md). It parses the pair
 //! file itself, so it runs over every `.sql` case regardless of what the frontend made of it, and
 //! like a second opinion it never moves the exit code outside `--expect pinned`.
+//!
+//! It reads PostgreSQL. A pair written in another dialect is not handed to it, and its answer there
+//! is `unsupported` ([`unsupported_dialect`]): what it would prove is the pair as PostgreSQL reads it.
 
 use std::path::Path;
 use std::time::Instant;
@@ -31,6 +34,12 @@ pub const LEAN_ORDER: [&str; 9] = [
     "missing",
 ];
 pub const LEAN_PROVED: [&str; 2] = ["proved-gather", "proved-gather-generated"];
+
+/// The Lean axis's answer on a pair that is not written in PostgreSQL, without asking sqleq-lean.
+pub fn unsupported_dialect(x: &mut Case) {
+    x.l_verdict = Some("unsupported".into());
+    x.l_reason = format!("sqleq-lean reads PostgreSQL, and the pair is written in {}", x.dialect.name());
+}
 
 /// One record of sqleq-lean's JSON, onto its case.
 pub fn attach(x: &mut Case, rec: &Value) {
@@ -62,7 +71,11 @@ pub fn run_lean(
     keep_dir: Option<&Path>,
     replay_plan: Option<&Path>,
 ) -> Stats {
-    let files: Vec<usize> = (0..cases.len()).filter(|&i| cases[i].row.is_none() && cases[i].is_sql()).collect();
+    let pairs: Vec<usize> = (0..cases.len()).filter(|&i| cases[i].row.is_none() && cases[i].is_sql()).collect();
+    let (files, other): (Vec<usize>, Vec<usize>) = pairs.into_iter().partition(|&i| !cases[i].dialect.is_mysql());
+    for i in other {
+        unsupported_dialect(&mut cases[i]);
+    }
     let rows: Vec<usize> = (0..cases.len()).filter(|&i| cases[i].row.is_some()).collect();
     let mut stats = Stats::default();
     for group in [files, rows] {

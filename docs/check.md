@@ -65,6 +65,32 @@ An already-lowered `.json` plan is also a first-class case: the harness skips th
 hands it straight to sqleq-solver, and to the QED prover when that is asked. That is how an archived
 `Input` is re-checked. The axes that read SQL themselves, fuzz and Lean, pass a plan over.
 
+### A pair written in MySQL
+
+A case is PostgreSQL unless it says otherwise. A `.sql` case whose leading comment has
+`-- dialect: mysql`, or any `.sql` case of a run given `--dialect mysql` that has no such line, is
+read as **MySQL 8.4** reads it, under its default `sql_mode` and the collation `utf8mb4_0900_bin`
+([SOUNDNESS.md](SOUNDNESS.md#a-pair-written-in-mysql) says what of MySQL the frontend reads, and
+that it refuses the rest). The case's dialect then decides, for every axis, who is asked:
+
+| axis | a MySQL case |
+|---|---|
+| frontend | run with `--dialect mysql`; the plan it writes says `"dialect": "mysql"`, and a plan that names another dialect than its case is an `error`, not handed on |
+| `sqleq-solver`, `cvc5` | read the plan and repeat its dialect in their answer; a proof whose answer names another dialect than the case is an `error` |
+| `qed` | reads the plan. It does not know the field, and does not need to: nothing in a MySQL plan carries a name whose PostgreSQL meaning differs |
+| `fuzz` | run with `--engine mysql`, on the server `SQLEQ_MYSQL_URL` names ([fuzz.md](fuzz.md#the-mysql-engine)). The engine is named from the case's dialect and nothing else, and the answer counts only when its `engine:` line names that engine, so a MySQL pair is never judged by Postgres or DuckDB, nor the reverse; a `sqleq-fuzz` built without the `mysql` feature answers `error`, and so does one that names another engine, or none, for a MySQL pair |
+| `lean`, `sqlsolver-jvm` | not asked: both read the pair's text as PostgreSQL, and answer `unsupported` |
+
+The header is `-- dialect: <name>`, spelled so, once, in the comment block the file opens with. A
+line that names a dialect in a comment and is not that header (`-- Dialect: mysql`,
+`--dialect: mysql`, `-- dialect:mysql`, `/* dialect: mysql */`, a second header, one below the
+first statement) is a setup error, exit 2, in every mode: read as a comment it would leave the pair
+to be lowered and judged as PostgreSQL.
+
+A `.json` plan is read in the dialect it names. A corpus row has no MySQL form, so `--corpus`
+refuses `--dialect mysql`. A case's record in `--json` and `--jsonl` says `"dialect": "mysql"`, and
+says nothing for PostgreSQL.
+
 ## Usage
 
 ```sh
@@ -131,6 +157,7 @@ sqleq-check --keep ./work rewrites/
 | `--corpus FILE` | Run the rows of a corpus CSV instead of PATHs — see [Corpus runs](#corpus-runs). |
 | `--only FILE` | Run only the cases named in FILE, one per line. |
 | `--catalog C` | `declared` (default), `inferred` or `inferred-seeded`: the catalog every case is lowered against unless its own `-- catalog:` header names one. |
+| `--dialect D` | `postgres` (default) or `mysql`: the SQL every `.sql` case is written in unless its own `-- dialect:` header names one — see [A pair written in MySQL](#a-pair-written-in-mysql). Refused with `--expect pinned`, where a pin names its dialect in the file, and (`mysql`) with `--corpus`. |
 | `--jsonl FILE` / `--resume` | Write each case to FILE as one JSON line once its last axis has answered, starting FILE afresh; with `--resume`, keep FILE, skip the cases it already holds, and append the rest. |
 
 ## Status taxonomy
@@ -549,6 +576,11 @@ Two things a pin depends on, though neither is particular to this policy:
   Its `no-model` is no proof, and is evidence for no truth.
 * **The catalog header.** A case may say `-- catalog: inferred` or `-- catalog: inferred-seeded`,
   and the frontend is run with the matching flag; any `.sql` input may, not only a pinned one.
+* **The dialect header.** A case that says `-- dialect: mysql` is a claim about MySQL, and its pins
+  are answers about MySQL ([above](#a-pair-written-in-mysql)): those pairs are under
+  [`tests/pairs-mysql`](../tests/pairs-mysql/README.md), and their `fuzz` pins need the MySQL
+  engine. `--expect pinned` refuses `--dialect` (exit 2), since a flag would restate the truth of
+  every pair that has no header.
 
 A binary in this repository's `target/` that is older than its sources gets a warning, and stops
 `--bless` outright: pins blessed against a stale build record an older tree's answers. `--bless`

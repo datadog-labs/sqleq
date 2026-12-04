@@ -104,6 +104,12 @@ pub fn attach(case: &mut Case, rec: &Value) {
     if flag("killed") && bucket != PROVED && bucket != PROVED_LITERAL {
         bucket = TIMEOUT;
     }
+    // A proof is about the pair as the case's dialect reads it, or it is not this case's.
+    if let Some(why) = super::other_dialect(rec, case.dialect).filter(|_| matches!(bucket, PROVED | PROVED_LITERAL)) {
+        case.s_bucket = Some(ERROR.to_string());
+        case.s_note = why;
+        return;
+    }
     case.s_bucket = Some(bucket.to_string());
     let note = ["refused", "error"]
         .iter()
