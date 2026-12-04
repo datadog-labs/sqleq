@@ -5,12 +5,12 @@
 
 -- dialect: mysql
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: MySQL's `LIMIT offset, count`. Not read yet: the dialect refuses it and names the spelling it
---   reads
--- argument: `LIMIT 1, 2` is `LIMIT 2 OFFSET 1`, and id, the primary key, orders the rows totally
+-- expect sqleq-solver: proved-literal
+-- origin: to MySQL `CROSS JOIN` takes `ON` as `JOIN` does; PostgreSQL does not read the spelling. The
+--   dialect reads it as the inner join
+-- argument: `CROSS JOIN ... ON c` is `JOIN ... ON c`
 
 CREATE TABLE team (id INT PRIMARY KEY, title VARCHAR(40) NOT NULL);
 CREATE TABLE staff (
@@ -20,5 +20,5 @@ CREATE TABLE staff (
   pay DECIMAL(10,2),
   joined DATE
 );
-SELECT id FROM staff ORDER BY id LIMIT 1, 2;
-SELECT id FROM staff ORDER BY id LIMIT 2 OFFSET 1;
+SELECT s.id, t.title FROM staff s CROSS JOIN team t ON s.team = t.id;
+SELECT s.id, t.title FROM staff s JOIN team t ON s.team = t.id;

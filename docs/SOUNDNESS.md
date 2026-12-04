@@ -1239,25 +1239,27 @@ where the two dialects give the text one meaning. That is decided by two lists o
 
 1. **Before the lowering, the text.** It is cut into tokens, and a token is read only if MySQL and
    the parser are known to cut it alike: names and keywords, plain numbers, strings without a
-   backslash, the comparison signs, `+`, `-`, `*`, parentheses, `.`, `,` and `;`. A number is one
+   backslash, the comparison signs and `<=>`, `+`, `-`, `*`, parentheses, `.`, `,` and `;`. A number is one
    of no more digits than a `DECIMAL` holds (65, and 30 after the point: a longer one is a value no
    column and no result of MySQL holds, kept to 81 digits while MySQL computes on it and cut past
    that), not a whole number from 2^63 up to 2^64, which MySQL reads as unsigned, and with no name
    right after it (`1e` is one name to MySQL, and a number and its alias to the parser). Then the
    statement is parsed with sqlparser's MySQL grammar and admitted node by node: `CREATE TABLE` over the
    integer types, `VARCHAR(n)`, `TEXT`, `DATE`, `DATETIME` and `DECIMAL`, with `NOT NULL`,
-   `PRIMARY KEY`, `UNIQUE` and indexes over columns; and `SELECT` over joins with `ON`, `WHERE`,
+   `PRIMARY KEY`, `UNIQUE` and indexes over columns; and `SELECT` over joins, `WHERE`,
    `GROUP BY`, `HAVING`, `UNION`, `INTERSECT` and `EXCEPT`, `ORDER BY` with `LIMIT`, `WITH`,
    subqueries, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN`, `EXISTS`, `LIKE`,
    `CASE`, `COALESCE`, `+`, `-`, `*`, the typed literals `DATE '…'` and `TIMESTAMP '…'`, and the
-   aggregates `COUNT`, `SUM`, `MIN` and `MAX`.
+   aggregates `COUNT`, `SUM`, `MIN` and `MAX`. Seven spellings only MySQL has are read as the ones
+   both dialects have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT`, `JOIN` without `ON` and
+   `LIMIT a, b` (the first table below).
 2. **After the lowering, the plan.** The plan the provers are about to read is walked with a type
    for every expression: a value of one of four kinds (a number, a string, a date, a date and
    time), or a condition. It is admitted only if every operation in it is one MySQL computes as the
    plan says: a comparison between two values of one kind in which no conversion MySQL may make
    changes either of them (the paragraphs below), `+` and `-` over numbers whose result a
-   `DECIMAL` holds, `*` over two integers, a condition where a condition is read, and no
-   conversion the query does not spell.
+   `DECIMAL` holds, `*` over two integers, `CONCAT` over strings whose result MySQL holds, a
+   condition where a condition is read, and no conversion the query does not spell.
 
    Five things the plan does not state are followed beside the kind, because MySQL acts on them.
    One is how many digits a decimal may have: of a column, the widest `DECIMAL` the pair declares;
@@ -1341,7 +1343,8 @@ where the two dialects give the text one meaning. That is decided by two lists o
    comparison on a derived table into the query under it, so the same holds through derived
    tables and `WITH` queries, and grouped, the answer differs with the table's keys. The check
    follows whether a date may be such an aggregate's value, through derived tables and set
-   operations, and refuses a `CASE` or `COALESCE` that returns one. A `CASE` over a column is read.
+   operations, and refuses a `CASE` or `COALESCE` that returns one, and so an `IF` or `IFNULL`,
+   which the dialect reads as them. A `CASE` over a column is read.
 
    Two of MySQL's optimizations return other rows than the query says, and what they apply to is
    refused. MySQL merges a derived table or a `WITH` query into the query around it where the
@@ -1362,10 +1365,10 @@ where the two dialects give the text one meaning. That is decided by two lists o
    the union off that key with `x IS NULL OR x = 0` (a `WITH` query named twice, which it
    materializes once; a `LIMIT` over the union; the `ON` of an outer join; a join on
    `x = y OR x IS NULL`; a union of no table) it takes the key to give one row at most, and returns
-   one of the NULL and the 0. It finds that form in `0 = x OR x IS NULL` and in
-   `NOT (x IS NOT NULL AND x <> 0)` as well. So where a column of such a union, or of a query over
-   one, is in reach, a null test is read only as a condition of its own in a `WHERE`, an `ON` or a
-   `HAVING`; the walk does not follow positions here either, and takes every column in reach to
+   one of the NULL and the 0. It finds that form in `0 = x OR x IS NULL`, in `x <=> NULL OR x = 0`
+   and in `NOT (x IS NOT NULL AND x <> 0)` as well. So where a column of such a union, or of a
+   query over one, is in reach, a null test, and `<=>` over such a column, is read only as a
+   condition of its own in a `WHERE`, an `ON` or a `HAVING`; the walk does not follow positions here either, and takes every column in reach to
    be the union's. `UNION ALL`, `INTERSECT`, `EXCEPT` and `DISTINCT` were not seen to do this.
 
 The second list is what catches MySQL's implicit conversions. PostgreSQL reads the literal `'1'`
@@ -1384,6 +1387,13 @@ its own, and the walk refuses it.
 | a table name, an alias of a table, a `WITH` name | matched exactly | kept as written |
 | a column in parentheses as a select item, with no alias (`(a)`) | named `a` | the column, without the parentheses |
 | any other select item with no alias that is not a string, `NULL`, `TRUE` or `FALSE` (`a + 1`, `MAX(a)`, `1`, a `CASE`) | named after its text, which is no name the dialect reads | given a name no reference can spell, so that a reference by the name PostgreSQL would give it (`max`) does not resolve |
+| `IFNULL(a, b)` | the first of the two that is not NULL | `COALESCE(a, b)` |
+| `IF(c, a, b)` | `a` where `c` is true, `b` where it is false or NULL | `CASE WHEN c THEN a ELSE b END` |
+| `ISNULL(a)` | 1 where `a` is NULL, 0 elsewhere | `a IS NULL`: a condition, refused where a value is read, as any other is |
+| `a <=> b` | 1 where the two are one value or both NULL, 0 elsewhere, never NULL | `a IS NOT DISTINCT FROM b`, under every rule of a comparison below |
+| `CONCAT(a, b, …)` over two strings or more | the strings in a row, NULL where one of them is | `a \|\| b \|\| …`, which is NULL where one of them is |
+| `JOIN` or `INNER JOIN` without `ON`; `CROSS JOIN` with `ON` | one join, with a condition or without, a chain of them read from the left | `CROSS JOIN`; `JOIN … ON` |
+| `LIMIT a, b` | `b` rows after the first `a` | `LIMIT b OFFSET a` |
 
 ### What is refused, by name
 
@@ -1391,7 +1401,7 @@ its own, and the walk refuses it.
 |---|---|---|
 | `a / b` over integers | a decimal: `7 / 2` is `3.5000` | an integer, `3` |
 | `a \|\| b` | `a OR b` | the two strings joined |
-| `a && b`, `! a`, `a <=> b`, `a XOR b`, `a DIV b`, `a % b` | MySQL's own operators | other operators, or none |
+| `a && b`, `! a`, `a XOR b`, `a DIV b`, `a % b` | MySQL's own operators | other operators, or none |
 | a string against a number | compared as numbers; a string that is not one is `0` | an error, or the literal read as a number |
 | a string against a date | compared as dates where MySQL can read one, by its own rules for the text | the literal read as a date |
 | `COALESCE`, `CASE` or a set operation across two kinds | converted to one, usually a string | converted the other way, or an error |
@@ -1409,12 +1419,14 @@ its own, and the walk refuses it.
 | `LIMIT` or `OFFSET` of 2^64 or more | a syntax error | a count |
 | a comparison over a subquery that reads no table and is more than `(SELECT x)` (`(SELECT 2 LIMIT 1)`, `(SELECT a UNION SELECT a)`) | replaced by a constant or a column before the query is run, and then compared as one | a subquery |
 | a scalar subquery that returns a `DATE` or a `DATETIME` off a column | NULL where the value is the zero date and the subquery stands in an expression; the date where it is a select item, or the same rows are joined | the date |
-| a `CASE` or `COALESCE` that returns a `DATE` or a `DATETIME` that may be the value of `MIN` or `MAX` over a column, in its query or in one under it | NULL in a comparison where the value is the zero date, on some paths and not others, and through a derived table whose comparison MySQL moves in; the date as a select item and under `IS NULL` | the date |
+| a `CASE`, `IF`, `COALESCE` or `IFNULL` that returns a `DATE` or a `DATETIME` that may be the value of `MIN` or `MAX` over a column, in its query or in one under it | NULL in a comparison where the value is the zero date, on some paths and not others, and through a derived table whose comparison MySQL moves in; the date as a select item and under `IS NULL` | the date |
 | a derived table or `WITH` query that MySQL merges, on the side of an outer join that may be NULL, with a column that is neither a column of the query under it nor `NULL` (`1 + 1 AS x`, `1 AS x`, `n + 1 AS x`, a grouped query's `COUNT(*) + 1`) | on a row the join fills with NULL, the constant MySQL folds the column to: `WHERE d.x IS NULL` holds of none of them | NULL |
-| a null test, other than as a condition of its own, where a column of a `UNION` that removes duplicates, or of a query over one, is in reach (`x IS NULL OR x = 0`) | where MySQL reads the union off its key, one row at most: one of the NULL and the 0 | every row the test holds of |
+| a null test (`<=>` among them), other than as a condition of its own, where a column of a `UNION` that removes duplicates, or of a query over one, is in reach (`x IS NULL OR x = 0`, `x <=> NULL OR x = 0`) | where MySQL reads the union off its key, one row at most: one of the NULL and the 0 | every row the test holds of |
 | a whole number from 2^63 up to 2^64 | an unsigned integer, which `IN` over a list that is not all constants, and the `CASE` that names its operand once, compare with a signed value by its bits: `-1` is `IN (18446744073709551615, x)` | a numeric no integer column equals |
-| `IS NULL` or `IS NOT NULL` on a date, where a `DATE` or `DATETIME` column declared `NOT NULL` is in reach, or a `COALESCE` that may return the zero date (of a column that may hold it) | `IS NULL` finds the zero date `0000-00-00` there, which `INSERT IGNORE` stores under the default `sql_mode`; a `COALESCE` with a value that is never NULL (`COALESCE(n, DATE '2020-01-01')`) is NOT NULL to MySQL, and where it writes it to a table first (a derived table under `DISTINCT`, `GROUP BY` or `LIMIT`) `IS NULL` finds its zero date | false on every row of a `NOT NULL` column, and of such a `COALESCE` |
-| `AVG`, and every function but `COUNT`, `SUM`, `MIN`, `MAX` and `COALESCE` | MySQL's own function of that name | PostgreSQL's, or none |
+| `IS NULL`, `IS NOT NULL` or `ISNULL()` on a date, where a `DATE` or `DATETIME` column declared `NOT NULL` is in reach, or a `COALESCE` that may return the zero date (of a column that may hold it) | `IS NULL` finds the zero date `0000-00-00` there, which `INSERT IGNORE` stores under the default `sql_mode` (`<=> NULL` does not, over a column or an aggregate, and is read); a `COALESCE` with a value that is never NULL (`COALESCE(n, DATE '2020-01-01')`) is NOT NULL to MySQL, and where it writes it to a table first (a derived table under `DISTINCT`, `GROUP BY` or `LIMIT`) `IS NULL` finds its zero date | false on every row of a `NOT NULL` column, and of such a `COALESCE` |
+| `AVG`, and every function but `COUNT`, `SUM`, `MIN`, `MAX`, `COALESCE`, `IFNULL`, `IF`, `ISNULL` and `CONCAT` | MySQL's own function of that name | PostgreSQL's, or none |
+| `CONCAT` over a number or a date; `CONCAT` of one value | the value written out by MySQL's rules; the value as a string, under the call's name | PostgreSQL's function, which skips a NULL |
+| `CONCAT` whose result may be longer than four million characters, 16 MB at most (a `TEXT` may have 65,535 of one byte each, so one that doubles it through seven derived tables) | NULL past `max_allowed_packet`, 64 MB on the reference server | the string |
 | a backslash in a string | an escape | a character |
 | `/*! … */`, `/*+ … */` | SQL that is run, and a hint | a comment |
 | `--` before a no-break space, or any blank that is not an ASCII one | two signs and a name: the line is SQL | a comment, as to the parser |
@@ -1433,7 +1445,7 @@ its own, and the walk refuses it.
 | `LIMIT` in the subquery of `IN` | an error | run |
 | a reserved word of MySQL 8.4 as a name, outside backticks | a syntax error, except right after a `.` | often a name |
 | a name longer than 64 characters | an error | a name, cut at 63 bytes |
-| `JOIN` without `ON`, `LIMIT a, b`, `IFNULL`, `IF`, a window, `INTERVAL`, `CAST` | read by MySQL | not read here yet |
+| a window, `INTERVAL`, `CAST` | read by MySQL | not read here yet |
 
 A refusal costs a proof and nothing else. The constructs above are pinned under
 [`tests/pairs-mysql`](../tests/pairs-mysql/README.md), where there is one as a pair that is
@@ -1458,7 +1470,11 @@ plan's integers are unbounded, as PostgreSQL does past its own bound; a proof sa
 return the same rows wherever both return any. Nor does the frontend check everything MySQL
 checks before it runs a query. An `ORDER BY` that no `LIMIT` reads is not lowered, in either
 dialect, so a key MySQL rejects there (a column outside the `GROUP BY` under `ONLY_FULL_GROUP_BY`,
-or outside the select list of a `DISTINCT`) is not seen. A derived table with two columns of one
+or outside the select list of a `DISTINCT`) is not seen. A select item is looked for among the
+`GROUP BY` keys, and an `ORDER BY` key among the items of a `DISTINCT`, as the plan states them,
+where MySQL looks for them as they are written: `IF(c, a, b)` is found under the key
+`CASE WHEN c THEN a ELSE b END`, and `a BETWEEN 1 AND 2` under `a >= 1 AND a <= 2`, and MySQL
+rejects both queries. A derived table with two columns of one
 name is read while nothing names them, and MySQL rejects it outright. Nor is every table MySQL
 rejects refused: a default the column does not hold, a key over one column twice, a `VARCHAR` or a
 key longer than MySQL takes, a foreign key to a table that is not there and a `CHECK` over a
