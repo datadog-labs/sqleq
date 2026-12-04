@@ -18,6 +18,11 @@
 //! counterexample** ⇒ the pair is non-equivalent, under the semantics of the engine that found it:
 //! Postgres's for the Postgres engine, DuckDB's for the DuckDB one.
 //!
+//! A third engine, `--engine mysql`, runs a pair of `SELECT` statements on a MySQL 8.4 server as
+//! MySQL reads them (the `my` module, behind the `mysql` feature): its verdicts are claims about
+//! MySQL's semantics, under the settings that module pins. It binds no parameter and runs no
+//! mutation, so what is said below of `$N` and of `INSERT` is said of the other two.
+//!
 //! Binding `$N` to one value for the pair is an assumption, not a given — the row does not record which
 //! of A's placeholders the application fills from the same value as which of B's. Where the two queries
 //! mention different sets of `$N`, that assumption is visibly wrong and no verdict is available in
@@ -45,6 +50,9 @@ pub mod lex;
 pub mod limits;
 pub mod links;
 pub mod literals;
+// MySQL 8.4, the third engine, behind the off-by-default `mysql` feature.
+#[cfg(feature = "mysql")]
+pub mod my;
 pub mod pair;
 pub mod patterns;
 pub mod pg;

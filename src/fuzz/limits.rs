@@ -40,7 +40,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
 use crate::fuzz::lex::significant;
-use crate::fuzz::schema::{resolve, Schema, Table};
+use crate::fuzz::schema::{resolve, Column, Schema, Table, VType};
 
 /// Which clause a `$N` count belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,20 +75,97 @@ pub fn cuts(sql: &str, schema: &Schema) -> Vec<Cut> {
     let Ok(stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
         return unparsed(sql);
     };
+    cuts_parsed(&stmts, schema, Equality::Typed)
+}
+
+/// [`cuts`] of statements already parsed, by whichever dialect's parser, with what an equality
+/// says about its operands on the engine that will run them ([`Equality`]).
+pub fn cuts_parsed(stmts: &[Statement], schema: &Schema, eq: Equality) -> Vec<Cut> {
     let mut ctes = CteNames::default();
-    for st in &stmts {
+    for st in stmts {
         let _ = Statement::visit(st, &mut ctes);
     }
     let mut finder = Finder {
         schema,
         ctes: ctes.0,
-        counted: counted_queries(&stmts),
+        counted: counted_queries(stmts),
+        eq,
         out: Vec::new(),
     };
-    for st in &stmts {
+    for st in stmts {
         let _ = Statement::visit(st, &mut finder);
     }
     finder.out
+}
+
+/// What `x = y` being true says about `x` and `y`, which [`is_total`]'s closure rests on, and
+/// which is the engine's to say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Equality {
+    /// Postgres and DuckDB: `=` holds between two values of one type family, or the statement does
+    /// not run. So two rows that agree on `x` agree on `y`, and a column equal to a constant has
+    /// one value.
+    #[default]
+    Typed,
+    /// MySQL: `=` converts its operands until they compare, a string against a number as numbers,
+    /// so `'1' = 1`, `'1.0' = 1` and `'01' = 1` all hold. Two rows that agree on a number say
+    /// nothing of a string equal to it, and a string column equal to a number has many values.
+    /// An equality is used only where it compares without converting a string: two columns of
+    /// one family (numbers, strings, dates, timestamps, times), a number column and a number, a
+    /// string or a temporal column and a quoted string. Strings are taken to compare by identity,
+    /// which is so under the binary collation the MySQL engine requires of every column it loads
+    /// ([`crate::fuzz`]'s `my` module).
+    Coercing,
+}
+
+/// The families [`Equality::Coercing`] compares within.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Family {
+    Number,
+    Text,
+    Date,
+    Timestamp,
+    Time,
+}
+
+pub(super) fn family(vt: VType) -> Option<Family> {
+    match vt {
+        VType::Integer | VType::Double | VType::Decimal(..) => Some(Family::Number),
+        VType::Varchar => Some(Family::Text),
+        VType::Date => Some(Family::Date),
+        VType::Timestamp => Some(Family::Timestamp),
+        VType::Time => Some(Family::Time),
+        _ => None,
+    }
+}
+
+impl Equality {
+    /// Whether `x = y` between two columns makes either one determine the other.
+    fn joins(self, x: &Column, y: &Column) -> bool {
+        match self {
+            Equality::Typed => true,
+            Equality::Coercing => {
+                !x.array && !y.array && family(x.vt).is_some() && family(x.vt) == family(y.vt)
+            }
+        }
+    }
+
+    /// Whether `x = constant` leaves `x` one value. `constant` is one [`is_constant`] accepts.
+    fn pins(self, x: &Column, constant: &Expr) -> bool {
+        match self {
+            Equality::Typed => true,
+            Equality::Coercing => match (family(x.vt), strip(constant)) {
+                (Some(_), _) if x.array => false,
+                (Some(Family::Number), Expr::Value(v)) => matches!(v.value, Value::Number(..)),
+                (Some(_), Expr::Value(v)) => matches!(
+                    v.value,
+                    Value::SingleQuotedString(_) | Value::DoubleQuotedString(_)
+                ),
+                // An outer column, whose type is not read here.
+                _ => false,
+            },
+        }
+    }
 }
 
 /// A statement the parser rejected: any `LIMIT`/`OFFSET`/`FETCH` keyword is one cut that cuts, is
@@ -398,6 +475,7 @@ struct Finder<'a> {
     ctes: HashSet<String>,
     /// [`counted_queries`].
     counted: HashSet<usize>,
+    eq: Equality,
     out: Vec<Cut>,
 }
 
@@ -464,7 +542,7 @@ impl Visitor for Finder<'_> {
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
         let mut cut = clauses(q);
         if cut.fixed || !cut.params.is_empty() {
-            cut.total = is_total(q, self.schema, &self.ctes);
+            cut.total = is_total_under(q, self.schema, &self.ctes, self.eq);
             cut.counted = self.counted.contains(&(q as *const Query as usize));
             self.out.push(cut);
         }
@@ -555,6 +633,11 @@ type Col = (usize, usize);
 /// conjunct or a key really fixes, so an answer of `true` is a proof; anything outside the narrow
 /// shape answers `false`, which keeps the cardinality-only comparison.
 pub fn is_total(q: &Query, schema: &Schema, ctes: &HashSet<String>) -> bool {
+    is_total_under(q, schema, ctes, Equality::Typed)
+}
+
+/// [`is_total`], with what an equality says about its operands ([`Equality`]).
+fn is_total_under(q: &Query, schema: &Schema, ctes: &HashSet<String>, eq: Equality) -> bool {
     let Some(OrderByKind::Expressions(items)) = q.order_by.as_ref().map(|o| &o.kind) else {
         return false;
     };
@@ -564,7 +647,7 @@ pub fn is_total(q: &Query, schema: &Schema, ctes: &HashSet<String>) -> bool {
     if matches!(sel.distinct, Some(Distinct::On(_))) {
         return false;
     }
-    closure(sel, schema, ctes, |insts| {
+    closure(sel, schema, ctes, eq, |insts| {
         items
             .iter()
             .filter_map(|item| order_column(&item.expr, sel, insts))
@@ -604,6 +687,7 @@ fn closure<'a>(
     sel: &'a Select,
     schema: &'a Schema,
     ctes: &HashSet<String>,
+    eq: Equality,
     seeds: impl FnOnce(&[Inst<'a>]) -> Vec<Col>,
 ) -> Option<Closure<'a>> {
     let mut srf = HasSetReturning::default();
@@ -618,9 +702,13 @@ fn closure<'a>(
         split_and(w, &mut conjuncts);
     }
 
+    // An equality that holds says both operands are not NULL on every engine; what else it says
+    // is `eq`'s to tell.
+    let col = |(i, j): Col| &insts[i].table.cols[j];
     let mut known: HashSet<Col> = HashSet::new();
     let mut nonnull: HashSet<Col> = usings.iter().flat_map(|(x, y)| [*x, *y]).collect();
-    let mut edges: Vec<(Col, Col)> = usings;
+    let mut edges: Vec<(Col, Col)> =
+        usings.into_iter().filter(|(x, y)| eq.joins(col(*x), col(*y))).collect();
     for c in &conjuncts {
         match strip(c) {
             Expr::BinaryOp {
@@ -629,15 +717,21 @@ fn closure<'a>(
                 right,
             } => match (column(left, &insts), column(right, &insts)) {
                 (Some(x), Some(y)) => {
-                    edges.push((x, y));
+                    if eq.joins(col(x), col(y)) {
+                        edges.push((x, y));
+                    }
                     nonnull.extend([x, y]);
                 }
                 (Some(x), None) if is_constant(right, &insts) => {
-                    known.insert(x);
+                    if eq.pins(col(x), right) {
+                        known.insert(x);
+                    }
                     nonnull.insert(x);
                 }
                 (None, Some(y)) if is_constant(left, &insts) => {
-                    known.insert(y);
+                    if eq.pins(col(y), left) {
+                        known.insert(y);
+                    }
                     nonnull.insert(y);
                 }
                 _ => {}
@@ -743,9 +837,15 @@ pub fn choices(sql: &str, schema: &Schema) -> Choice {
     let Ok(stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
         return unparsed_choices(sql);
     };
+    choices_parsed(&stmts, schema, Equality::Typed)
+}
+
+/// [`choices`] of statements already parsed, by whichever dialect's parser, with what an equality
+/// says about its operands on the engine that will run them ([`Equality`]).
+pub fn choices_parsed(stmts: &[Statement], schema: &Schema, eq: Equality) -> Choice {
     let mut ctes = CteNames::default();
     let mut top: HashSet<usize> = HashSet::new();
-    for st in &stmts {
+    for st in stmts {
         let _ = Statement::visit(st, &mut ctes);
         if let Statement::Query(q) = st {
             top_selects(&q.body, &mut top);
@@ -756,9 +856,10 @@ pub fn choices(sql: &str, schema: &Schema) -> Choice {
         ctes: ctes.0,
         top,
         levels: HashMap::new(),
+        eq,
         out: Choice::Determined,
     };
-    for st in &stmts {
+    for st in stmts {
         let _ = Statement::visit(st, &mut finder);
     }
     finder.out
@@ -826,6 +927,7 @@ struct Choices<'a> {
     top: HashSet<usize>,
     /// The level of each `SELECT` that is a query's body, by the `SELECT`'s address.
     levels: HashMap<usize, Level>,
+    eq: Equality,
     out: Choice,
 }
 
@@ -873,7 +975,7 @@ impl Visitor for Choices<'_> {
                         .filter_map(|e| column(e, insts))
                         .collect()
                 };
-                closure(sel, self.schema, &self.ctes, seeds).is_some_and(|c| {
+                closure(sel, self.schema, &self.ctes, self.eq, seeds).is_some_and(|c| {
                     c.total(sel) || (specs.len() == 1 && !cut && indistinct(sel, &c))
                 })
             });
@@ -889,7 +991,7 @@ impl Visitor for Choices<'_> {
                     .filter_map(|e| order_column(e, sel, insts))
                     .collect()
             };
-            let determined = closure(sel, self.schema, &self.ctes, seeds).is_some_and(|c| {
+            let determined = closure(sel, self.schema, &self.ctes, self.eq, seeds).is_some_and(|c| {
                 c.total(sel) || (windows.is_empty() && !cut && indistinct(sel, &c))
             });
             if !determined {
@@ -1370,6 +1472,49 @@ mod tests {
         ] {
             assert_eq!(total(sql, TU), [false], "{sql}");
         }
+    }
+
+    /// MySQL's `=` converts its operands, so a string equal to a number is one of many strings
+    /// (`'1'`, `'01'`, `'1.0'`): such an equality fixes no column there.
+    #[test]
+    fn an_equality_that_converts_a_string_fixes_nothing() {
+        let schema = parse_schema(
+            "create table t (id int primary key, s text not null unique, k int not null unique, \
+             n int, d date not null unique); \
+             create table u (id int primary key, s text not null unique, k int not null unique)",
+        );
+        let total = |sql: &str, eq: Equality| -> Vec<bool> {
+            let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
+            cuts_parsed(&stmts, &schema, eq).iter().map(|c| c.total).collect()
+        };
+        for (sql, coercing) in [
+            // A string key held to a number, and a number key to a string.
+            ("SELECT n FROM t WHERE s = 1 ORDER BY n LIMIT 1", false),
+            ("SELECT n FROM t WHERE 1 = s ORDER BY n LIMIT 1", false),
+            ("SELECT n FROM t WHERE k = '1' ORDER BY n LIMIT 1", false),
+            // Held to a constant of its own kind, a key is one row.
+            ("SELECT n FROM t WHERE s = 'a' ORDER BY n LIMIT 1", true),
+            ("SELECT n FROM t WHERE k = 1 ORDER BY n LIMIT 1", true),
+            ("SELECT n FROM t WHERE d = '2020-01-01' ORDER BY n LIMIT 1", true),
+            // A join of a number to a string: t's row does not say which row of u.
+            ("SELECT t.n FROM t JOIN u ON t.k = u.s ORDER BY t.id LIMIT 1", false),
+            ("SELECT t.n FROM t, u WHERE u.s = t.k ORDER BY t.id LIMIT 1", false),
+            ("SELECT t.n FROM t JOIN u ON t.d = u.s ORDER BY t.id LIMIT 1", false),
+            // Of two strings, or of two numbers, it does.
+            ("SELECT t.n FROM t JOIN u ON t.s = u.s ORDER BY t.id LIMIT 1", true),
+            ("SELECT t.n FROM t JOIN u USING (k) ORDER BY t.id LIMIT 1", true),
+        ] {
+            assert_eq!(total(sql, Equality::Typed), [true], "{sql}");
+            assert_eq!(total(sql, Equality::Coercing), [coercing], "{sql}");
+        }
+        // A choice among tied rows is read by the same closure.
+        let choice = |sql: &str, eq: Equality| {
+            let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
+            choices_parsed(&stmts, &schema, eq)
+        };
+        let ranked = "SELECT id, row_number() OVER (ORDER BY n) FROM t WHERE s = 1";
+        assert_eq!(choice(ranked, Equality::Typed), Choice::Determined);
+        assert_eq!(choice(ranked, Equality::Coercing), Choice::Unbounded);
     }
 
     #[test]
