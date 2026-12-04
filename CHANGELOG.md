@@ -64,7 +64,28 @@ the command line, the IR or the library's API.
   off the union's key as one row). And it
   refuses a name MySQL looks up elsewhere than the lowering does: a column two tables of the query
   have, named without its table, and a column of the query's own tables in `HAVING` that is not
-  among the select items and the `GROUP BY` keys. A line that names a
+  among the select items and the `GROUP BY` keys. `GROUP BY` is read as MySQL reads it under
+  `ONLY_FULL_GROUP_BY`: a column outside the keys is one value in each group where the keys
+  determine a `UNIQUE` key of `NOT NULL` columns of its table, or an equality in `WHERE` or in the
+  `ON` of an inner join ties it to one that is (`ON t.id = s.team`, `WHERE id = 3`); a key that
+  is an expression is matched with a whole select item or `ORDER BY` key and no part of one
+  (`SELECT (team + 1) * 2 … GROUP BY team + 1` is ERROR 1055), written alike, parentheses that
+  group nothing and a chain of `AND` or `OR` however grouped aside (`a - (b - c)` is not
+  `a - b - c`); an expression that holds a query is matched with nothing written alike, the item
+  being its own key only by its position or alias; a name of `HAVING` is the select
+  alias of that name before it is a column, and the column where a `GROUP BY` key is written as
+  it; a number that is no position (`1.5`, `-1`) is a constant in `ORDER BY` as in `GROUP BY`; and
+  an `ORDER BY` without a `LIMIT` is read before it is dropped, so that a key MySQL rejects there
+  (1055, 3065, 1054, 1052) or the frontend cannot read is refused; a page both sides take alike
+  is kept for the lowering to read where its key holds a query, and a position in parentheses
+  is a position to it, in both dialects (`ORDER BY (2)`). A position of 2^32 or more,
+  which MySQL reads modulo 2^32, is refused, and so is a key MySQL may read as a select item
+  of another value: one written as an item that reads a column of a query around, and a simple
+  `CASE` beside a searched one of one list of arguments in one select, which MySQL takes for
+  one another, and merges as two keys. A select alias inside an
+  aggregate or a subquery of `HAVING`, one whose `GROUP BY` key is another alias or the position of
+  an item that is the column of its name, a name that two select items answer to (1052), and a
+  dependence MySQL reads off the `ON` of an outer join or a derived table's keys are refused. A line that names a
   dialect and is not the header (`-- Dialect: mysql`, `--dialect: mysql`) is a setup error and
   not a comment. The plan says `"dialect": "mysql"`; `sqleq-solver` and `sqleq-cvc5` repeat it in their answer, and
   `sqleq-check` takes no proof that names another dialect than its pair. `sqleq-check` runs
@@ -73,6 +94,10 @@ the command line, the IR or the library's API.
   the JVM fork answer `unsupported`. See
   [docs/SOUNDNESS.md](docs/SOUNDNESS.md#a-pair-written-in-mysql), and the pairs under
   [`tests/pairs-mysql`](tests/pairs-mysql/README.md).
+- **A `GROUP BY` position** (`GROUP BY 1`, `GROUP BY (1)`) is read, in both dialects, as the select
+  item at that position, where it was refused. A position past the select list, of an item with
+  an aggregate in it, or at or after a `*` is refused, and in a PostgreSQL pair so is every other
+  constant, which PostgreSQL rejects (see Fixed).
 - **The `cvc5-bounded` axis** (`sqleq-check --cvc5-bounded`, `--cvc5-bound N`, default 3): cvc5 as
   a model finder. `sqleq-cvc5 --bound=N` makes each table a bag of exactly 0 to `N` symbolic rows,
   the smaller databases first, and reports the first database on which the two encodings differ.
@@ -103,7 +128,10 @@ the command line, the IR or the library's API.
   that is already up, named by `SQLEQ_MYSQL_URL`; it creates a database per pair there and drops
   it. It runs only what parses as a `SELECT` over the pair's own tables that calls built-in
   functions of their arguments, each one through `PREPARE`, and no mutation, parameter, view or
-  routine: those pairs are `NOT-COMPARABLE`. A `FLOAT` or a `DOUBLE` is compared as a number, to
+  routine: those pairs are `NOT-COMPARABLE`. Each instance is read by statements prepared for it,
+  since MySQL 8.4 may return other rows the second time it runs a prepared statement than the
+  first (a `WITH` query read in `FROM` and under `NOT IN` loses some, which made a counterexample
+  of an equivalent pair). A `FLOAT` or a `DOUBLE` is compared as a number, to
   a tolerance. See [docs/fuzz.md](docs/fuzz.md#the-mysql-engine).
 - **`sqleq-fuzz` draws values its small domain left out** (#329): a negative integer and one of
   two digits, a fraction, a string of more than one character or in upper case.
@@ -152,6 +180,17 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A constant key of `GROUP BY`, `ORDER BY` or `DISTINCT ON` is read as PostgreSQL reads it.**
+  PostgreSQL reads an integer constant as a position in the select list, through parentheses and
+  under a `-` its grammar folds into the constant, in each base it writes integers in, and rejects
+  every other constant. The frontend lowered `GROUP BY (1)`, `GROUP BY -(-1)`, `ORDER BY -(-1)` and
+  `DISTINCT ON (-(-1))` as the numbers, which sort and group nothing, and `GROUP BY -1`, `'a'` or
+  `NULL` and `ORDER BY 'a'` as constants, which PostgreSQL rejects; so `SELECT max(b) FROM t
+  GROUP BY (1)`, which PostgreSQL rejects (an aggregate in `GROUP BY`), lowered to one group of all
+  the rows. It rejected `GROUP BY 0x1` and `ORDER BY 0x1`, positions to PostgreSQL. Each is now a
+  position or an error, as PostgreSQL has it. And a page both sides take alike is read so too
+  before it is dropped: `SELECT (2) AS k … ORDER BY (2) LIMIT 1` on both sides, an error
+  (42P10), was taken for a page over the item `(2)` and proved.
 - **The merged column of a `JOIN … USING` over two types is not read as the left side's** (#385).
   Postgres gives the merged column of `USING (k)` the two sides' common type, and the frontend read
   an unqualified `k` as the left side's column, so over an `integer` and a `numeric` `k`, `SELECT k
