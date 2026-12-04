@@ -1249,13 +1249,11 @@ where the two dialects give the text one meaning. That is decided by two lists o
    `PRIMARY KEY`, `UNIQUE` and indexes over columns; and `SELECT` over joins, `WHERE`,
    `GROUP BY`, `HAVING`, `UNION`, `INTERSECT` and `EXCEPT`, `ORDER BY` with `LIMIT`, `WITH`,
    subqueries, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN`, `EXISTS`, `LIKE`,
-   `CASE`, `COALESCE`, `+`, `-`, `*`, the typed literals `DATE '…'` and `TIMESTAMP '…'`, the
-   date functions `DATEDIFF`, `DATE`, `DATE_ADD`, `DATE_SUB`, `ADDDATE` and `SUBDATE` and
-   `± INTERVAL n DAY`, and the aggregates `COUNT`, `SUM`, `MIN` and `MAX`. Seven spellings only
-   MySQL has are read as the ones both dialects have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT`,
-   `JOIN` without `ON` and `LIMIT a, b`; a condition where a value is read, or a value where a
-   condition is, is written out as the plan states it; and so is a date written out in a string
-   where it is compared with a date, or moved by days (the first table below).
+   `CASE`, `COALESCE`, `+`, `-`, `*`, the typed literals `DATE '…'` and `TIMESTAMP '…'`, and the
+   aggregates `COUNT`, `SUM`, `MIN` and `MAX`. Seven spellings only MySQL has are read as the ones
+   both dialects have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT`, `JOIN` without `ON` and
+   `LIMIT a, b`; and a condition where a value is read, or a value where a condition is, is
+   written out as the plan states it (the first table below).
 2. **After the lowering, the plan.** The plan the provers are about to read is walked with a type
    for every expression: a value of one of four kinds (a number, a string, a date, a date and
    time), or a condition. It is admitted only if every operation in it is one MySQL computes as the
@@ -1334,18 +1332,8 @@ where the two dialects give the text one meaning. That is decided by two lists o
    `DATETIME` key it looks it up by.
 
    The zero date `0000-00-00` is a value of this dialect's databases: `INSERT IGNORE` stores it
-   in any `DATE` or `DATETIME` column under the default `sql_mode`, a date moved a little before
-   `0001-01-01` is one, and the plan's dates have room for it as the least of them. A date moved
-   by days is held to the rules of a column's date below, but one: where it is NULL is the
-   function's own (MySQL's `DATE_ADD` is NULL past `9999-12-31`), so `IS NULL` of it is read
-   whatever its arguments are declared. The zero date MySQL computes, of a date moved to a day
-   before `0001-01-01`, equals the one a column holds and is not it to `DATEDIFF` and `DATE_ADD`:
-   of one they return a number and a date, of the other NULL, and where MySQL writes the computed
-   one into a table of its own (a `UNION`, a derived table it does not merge) it becomes the
-   other. A date moved forward gets there too: a plain `INSERT` stores `'0000-01-01'` under the
-   default `sql_mode`, and `ADDDATE` of it by one day is the zero date. So the check follows
-   whether a date may have been moved by days, either way, through derived tables and set
-   operations, and refuses those two of it. MySQL reads the zero date as a date except in three places, and all
+   in any `DATE` or `DATETIME` column under the default `sql_mode`, and the plan's dates have
+   room for it as the least of them. MySQL reads it as a date except in three places, and all
    three are refused. `IS NULL` finds it in a column declared `NOT NULL`. Where a scalar subquery
    returns it into an expression the expression reads NULL: `d = (SELECT MIN(d) FROM t)` finds no
    row where the least `d` is the zero date, though the same subquery joined, or under `IN`,
@@ -1388,8 +1376,7 @@ The second list is what catches MySQL's implicit conversions. PostgreSQL reads t
 at the type of whatever it meets, and the lowering follows it; to MySQL a string literal is a
 string, and a string compared with a number is a number. So in this dialect the lowering reads a
 string literal as a string, the conversion PostgreSQL never needed appears in the plan as a node of
-its own, and the walk refuses it. One string is read as MySQL reads it: a date written out,
-compared with a date (the first table below).
+its own, and the walk refuses it.
 
 ### What MySQL reads otherwise, and the plan states
 
@@ -1411,11 +1398,6 @@ compared with a date (the first table below).
 | a condition where a value is read (`SUM(a = 1)`, `(a = 1) + 1`, `x > 10 AS rich`, `NOT x` as a select item) | the integer `1` where it holds, `0` where it fails, `NULL` where it is unknown | `CASE WHEN c THEN 1 WHEN NOT (c) THEN 0 ELSE NULL END` |
 | a value where a condition is read (`WHERE x`, `x AND y - 1`, `NOT x`, `ON d.id`, `IF(x, a, b)`) | true where it is not `0` | `x <> 0`, under every rule of a comparison below: of a string or a date, a conversion, and refused |
 | `TRUE`, `FALSE` as values | the integers `1` and `0` | `1`, `0` |
-| a date written out, `'YYYY-MM-DD'` of a day there is, compared with a `DATE` or a `DATETIME` (`=`, `<`, `<=>`; `IN` and `BETWEEN` with the date on the left, or with dates only beside the string; a simple `CASE` over the date); a date and a time written out, `'YYYY-MM-DD HH:MM:SS'` with no fraction of a second, compared with a `DATETIME` | that date; against a `DATETIME`, its midnight; that date and time | `DATE '…'`, `TIMESTAMP '… 00:00:00'`, `TIMESTAMP '…'` |
-| `DATE_ADD(d, INTERVAL n DAY)`, `DATE_SUB`, `ADDDATE`, `SUBDATE`, `d + INTERVAL n DAY`, `d - INTERVAL n DAY`, of a `DATE` or a `DATETIME` `d` and a whole number of days `n` written out | the date `n` days on, of the type of `d`; NULL past `9999-12-31`, and the zero date a little before `0001-01-01` | `q_my_adddays_date` or `q_my_adddays_timestamp` of `d` and `n` (`-n` where it subtracts): a function every prover reads as nothing more, NULL or not whatever its arguments are |
-| `DATEDIFF(a, b)` of two dates, dates and times, or dates written out | the days from the day of `b` to the day of `a`; NULL of the zero date | `q_my_datediff` of the two days, an integer function read as nothing more |
-| `DATE(x)` of a date, or of a date and a time | the date; the day of the date and time | `x`; `q_my_date_timestamp(x)`, a function read as nothing more |
-| `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` or `± INTERVAL n DAY` of a date written out in a string, to a day from `1000-01-01` to `9999-12-31` | the string of the date it gives, computed before a row is read: `DATE_SUB('2019-07-27', INTERVAL 30 DAY)` is `'2019-06-27'` | that string |
 
 ### What is refused, by name
 
@@ -1425,15 +1407,7 @@ compared with a date (the first table below).
 | `a \|\| b` | `a OR b` | the two strings joined |
 | `a && b`, `! a`, `a XOR b`, `a DIV b`, `a % b` | MySQL's own operators | other operators, or none |
 | a string against a number | compared as numbers; a string that is not one is `0` | an error, or the literal read as a number |
-| a string against a date, other than a date written out (`'2019-1-5'`, `'20190105'`, `'2019-01-05 10:00:00'` against a `DATE`, a fraction of a second against a `DATETIME`) | compared as dates where MySQL can read one, by its own rules for the text: against a `DATE`, a date and a time makes the comparison one of dates and times | the literal read as a date, its time of day dropped |
-| `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` or `± INTERVAL` of another unit than `DAY`, or of a day count other than a whole number written out (`INTERVAL 1 MONTH`, `INTERVAL 1.5 DAY`, `INTERVAL k DAY`) | a date moved by months, a date and a time, or a date moved by the count rounded: `INTERVAL 1.5 DAY` is two days | an interval of that length |
-| an `INTERVAL` before the date (`INTERVAL 1 DAY + d`) | the rest of the expression is the date: `INTERVAL 1 DAY + d <=> NULL` is `INTERVAL 1 DAY + (d <=> NULL)`, NULL | the sum, then the comparison |
-| `DATE_ADD` or `DATE_SUB` of a string other than a date written out, of a string column, or of a number; `DATEDIFF` or `DATE` of a string other than a date written out, or of a number | `DATE_ADD` of a string reads it as a date by MySQL's rules (`'2024-1-5'` is one) and returns a string, compared as one; the others read the value as a date by MySQL's rules | a date |
-| a string beside a date in `IN` or `BETWEEN` with an operand that is no date (`'2019-01-05' IN (d, '2019-1-5')`, `'2019-01-05' BETWEEN '2019-1-04' AND d`); a simple `CASE` over a string with a date in a `WHEN` | all of them compared as dates and times, the strings with one another too; each `WHEN` compared with the string as a string, a date as its text | each pair compared as `=` or `<=` compares it |
-| `DATEDIFF`, `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` or `± INTERVAL` of a date that may have been moved by days, either way, in its query or in one under it (`DATEDIFF(d - INTERVAL 1 DAY, e)`, `DATEDIFF(d + INTERVAL 1 DAY, e)`) | of a day before `0001-01-01`, moved back to or moved forward from the year 0 (`'0000-01-01'`, which a plain `INSERT` stores), the zero date MySQL computes: `DATEDIFF` of it is a number, of the one a column holds NULL, and through a `UNION` it becomes the other | one function of one date |
-| `DATE` of a `DATE` or a `DATETIME` that may be the value of `MIN` or `MAX` over a column | where the value is the zero date, NULL on some paths (a query without `GROUP BY`) and the date on others | the date |
-| `IFNULL` and `COALESCE`, `IF` and `CASE`, a date moved forward (`DATE_ADD`, `ADDDATE`, `+ INTERVAL`) and one moved back (`DATE_SUB`, `SUBDATE`, `- INTERVAL`), a date written out moved by days (or a move of one) and a date written out or another such move, or a `CONCAT` over a `CONCAT` and a `CONCAT` of three values or more: one of a pair in a `GROUP BY` key, or in the select item a key names by its alias, and the other in the select list, `HAVING` or `ORDER BY`, or one in the select list of a `SELECT DISTINCT` and the other in its `ORDER BY`; and two such moves spelled apart that give one date, anywhere among those | an error where the two would be matched (`SELECT IFNULL(a, 0) … GROUP BY COALESCE(a, 0)`): MySQL matches an expression with a key as each is spelled | one expression, matched by what it means |
-| a select item or `HAVING` matched with a `GROUP BY` key, or an `ORDER BY` key with a select item of a grouped select or a `SELECT DISTINCT`, where the two lower to one value and are written apart (`d = '2019-01-05'` and `d = DATE '2019-01-05'`, `DATEDIFF(dt, x)` and `DATEDIFF(DATE(dt), x)`, `n BETWEEN 1 AND 2` and `n >= 1 AND n <= 2`, `TRUE` and `1`) | an error (1055, 3065): MySQL matches them as written, but for parentheses, a column's table and the case of a name | one expression, matched by its value |
+| a string against a date | compared as dates where MySQL can read one, by its own rules for the text | the literal read as a date |
 | `COALESCE`, `CASE` or a set operation across two kinds | converted to one, usually a string | converted the other way, or an error |
 | a string or a date where a condition is read (`WHERE s`) | converted to a number by MySQL's rules, then compared with `0` | an error |
 | a condition as the operand of a comparison, `IS`, `BETWEEN`, `IN`, `LIKE`, `+`, `-` or `*` without parentheses (`a = b = c`, `a = 1 IS NULL`) | grouped by MySQL's grammar, which states no table of precedences this reader leans on, though the chains probed group as the parser groups them | an error, or grouped by PostgreSQL's rules |
@@ -1455,14 +1429,14 @@ compared with a date (the first table below).
 | a null test (`<=>` among them), other than as a condition of its own, where a column of a `UNION` that removes duplicates, or of a query over one, is in reach (`x IS NULL OR x = 0`, `x <=> NULL OR x = 0`) | where MySQL reads the union off its key, one row at most: one of the NULL and the 0 | every row the test holds of |
 | a whole number from 2^63 up to 2^64 | an unsigned integer, which `IN` over a list that is not all constants, and the `CASE` that names its operand once, compare with a signed value by its bits: `-1` is `IN (18446744073709551615, x)` | a numeric no integer column equals |
 | `IS NULL`, `IS NOT NULL` or `ISNULL()` on a date, where a `DATE` or `DATETIME` column declared `NOT NULL` is in reach | `IS NULL` finds the zero date `0000-00-00` there, which `INSERT IGNORE` stores under the default `sql_mode` (`<=> NULL` does not, over a column or an aggregate, and is read) | false on every row of a `NOT NULL` column |
-| `AVG`, and every function but `COUNT`, `SUM`, `MIN`, `MAX`, `COALESCE`, `IFNULL`, `IF`, `ISNULL`, `CONCAT`, `DATEDIFF`, `DATE`, `DATE_ADD`, `DATE_SUB`, `ADDDATE` and `SUBDATE` (`YEAR`, `MONTH`, `DATE_FORMAT`, `TIMESTAMPDIFF` among them) | MySQL's own function of that name | PostgreSQL's, or none |
+| `AVG`, and every function but `COUNT`, `SUM`, `MIN`, `MAX`, `COALESCE`, `IFNULL`, `IF`, `ISNULL` and `CONCAT` | MySQL's own function of that name | PostgreSQL's, or none |
 | `CONCAT` over a number or a date; `CONCAT` of one value | the value written out by MySQL's rules; the value as a string, under the call's name | PostgreSQL's function, which skips a NULL |
 | `CONCAT` whose result may be longer than four million characters, 16 MB at most (a `TEXT` may have 65,535 of one byte each, so one that doubles it through seven derived tables) | NULL past `max_allowed_packet`, 64 MB on the reference server | the string |
 | a backslash in a string | an escape | a character |
 | `/*! … */`, `/*+ … */` | SQL that is run, and a hint | a comment |
 | `--` before a no-break space, or any blank that is not an ASCII one | two signs and a name: the line is SQL | a comment, as to the parser |
 | a string after a name, a number, a string or `)` | an alias, a character set before it, or one string of two | an error |
-| `COUNT (`, `SUM (`, `MIN (`, `MAX (`, `DATE_ADD (`, `DATE_SUB (`, `ADDDATE (` or `SUBDATE (` with a blank | a name, not a call: an error for the four dates | a call |
+| `COUNT (` with a blank | a name, not a call | a call |
 | a select alias named in `HAVING`, or inside a `GROUP BY` or `ORDER BY` key | looked up among the aliases and the columns in MySQL's order | in PostgreSQL's |
 | a column named without its table where two tables of the query have one of that name | an error in `WHERE`, in `ON` and in the select list; in `GROUP BY`, `HAVING` and `ORDER BY`, the select item of that name | an error everywhere, so the lowering never chose: it takes the first table's |
 | a column of the query's own tables named in `HAVING`, outside its aggregates, that is not the one column of that name among the select items and the `GROUP BY` keys | looked up among the select items, then the `GROUP BY` keys, then the queries around, and never among the query's own tables: `… WHERE b IN (SELECT v.id FROM v GROUP BY v.id HAVING a > 0)` reads the `a` of the query around | the column of `v`, which its key determines |
@@ -1476,7 +1450,7 @@ compared with a date (the first table below).
 | `LIMIT` in the subquery of `IN` | an error | run |
 | a reserved word of MySQL 8.4 as a name, outside backticks | a syntax error, except right after a `.` | often a name |
 | a name longer than 64 characters | an error | a name, cut at 63 bytes |
-| a window, `INTERVAL` other than as above, `CAST` | read by MySQL | not read here yet |
+| a window, `INTERVAL`, `CAST` | read by MySQL | not read here yet |
 
 A refusal costs a proof and nothing else. The constructs above are pinned under
 [`tests/pairs-mysql`](../tests/pairs-mysql/README.md), where there is one as a pair that is
