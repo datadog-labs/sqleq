@@ -19,8 +19,9 @@
 //! * `read`, before the lowering, takes the text apart with sqlparser's MySQL grammar and admits
 //!   a statement only if every token and every node of it is on the list: `CREATE TABLE` over a
 //!   few column types, and `SELECT` over joins, `WHERE`, `GROUP BY`, `HAVING`, set
-//!   operations, `ORDER BY` with `LIMIT`, subqueries, the comparisons, `+`, `-`, `*`, `CASE`,
-//!   `COALESCE`, `LIKE` and the aggregates `COUNT`, `SUM`, `MIN` and `MAX`. What it admits it
+//!   operations, `ORDER BY` with `LIMIT`, subqueries, the comparisons, `+`, `-`, `*`, `/`, `DIV`,
+//!   `%`, `CASE`, `COALESCE`, `LIKE` and the aggregates `COUNT`, `SUM`, `MIN`, `MAX` and `AVG`.
+//!   What it admits it
 //!   rewrites into the spelling that means the same to PostgreSQL: a name in backticks, a string in
 //!   double quotes, a column name in any case, `NULL`s first in an ascending order, and the
 //!   spellings only MySQL has for what both have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT` over
@@ -41,8 +42,8 @@
 //!   constant though the plan has none there (a subquery, a column whose derived table spells
 //!   the string), and is compared with a column only where no string column is shorter.
 //!
-//! Everything else is refused by name: `/`, `DIV`, `%`, `||`, `AVG`, a window, `ROUND`, a string
-//! against a number, a string where a condition stands. A refusal costs a proof and nothing else.
+//! Everything else is refused by name: `||`, a window, `ROUND`, a string against a number, a
+//! string where a condition stands. A refusal costs a proof and nothing else.
 //!
 //! ## What a string literal is
 //!
@@ -116,6 +117,32 @@
 //! date moved forward and one moved back, a date written out moved by days and the date it gives,
 //! a `CONCAT` over a `CONCAT` and one of three values. A key that names a select alias is its
 //! item there.
+//!
+//! ## Division
+//!
+//! MySQL divides, takes a remainder and averages by rules the plan has no operation for, and each
+//! is a function of its own name (`arith`), which every prover reads as a function and nothing
+//! more, NULL or not whatever its arguments: MySQL's are NULL of a zero divisor. `a DIV b` is
+//! `q_my_intdiv`, the quotient cut toward zero to an integer, and `a % b` (and `MOD(a, b)`, one
+//! item to MySQL) is `q_my_mod`, the remainder of the dividend's sign, an integer of two integers
+//! and a decimal of the larger scale otherwise. Both are exact, so they are read wherever a value
+//! is.
+//!
+//! `a / b` is `q_my_div`, and `AVG(x)` is `SUM(x) / COUNT(x)`, which MySQL computes alike, to the
+//! last digit it keeps; `read` writes it so, as its own spelling. MySQL gives the quotient a scale
+//! four digits past the dividend's and keeps more digits than that: `1 / 3` is shown as `0.3333`,
+//! and `1 / 3 = 0.3333` is false, since it compares `0.333333333`. Which digits a query reads then
+//! depends on how MySQL runs it: `x * 3` over `SELECT a / b AS x` is `1.0000` where MySQL merges
+//! the derived table into the query and `0.9999` where it writes it to a table first, as it does
+//! for a `SELECT DISTINCT`, and a set operation converts the quotient to the scale of its other
+//! branch. Only the value as shown is one function of the operands: the quotient of their values
+//! rounded to the scale, whatever the divisor's scale. So `check_plan` admits a quotient only
+//! where nothing reads it on its way to the result: a whole select item, which a query around may
+//! pass on as its own column, and which no condition, expression, aggregate, `GROUP BY`,
+//! `DISTINCT`, `ORDER BY` key, set operation or subquery but `EXISTS` reads (`Plan::shown`). And
+//! only of a number of scale 0: an integer, a sum of integers, a `DECIMAL(p, 0)`. The scale of
+//! another `DECIMAL`'s quotient follows the dividend's, which the check does not follow to the
+//! column.
 //!
 //! ## Names
 //!
@@ -478,7 +505,9 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
                         | Token::Spaceship
                         | Token::Plus
                         | Token::Minus
-                        | Token::Mul,
+                        | Token::Mul
+                        | Token::Div
+                        | Token::Mod,
                     ) => true,
                     Some(_) => false,
                 };
@@ -510,6 +539,8 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
             | Token::Plus
             | Token::Minus
             | Token::Mul
+            | Token::Div
+            | Token::Mod
             | Token::EOF => {}
             other => return Err(unsupported(format!("`{other}`: {}", not_read(other)))),
         }
@@ -536,8 +567,6 @@ const BEFORE_A_STRING: [&str; 20] = [
 /// Why a token the list does not hold is not read, for the ones MySQL gives a meaning of its own.
 fn not_read(token: &Token) -> &'static str {
     match token {
-        Token::Div => "MySQL divides two integers into a decimal, which the plan has no operator for",
-        Token::Mod => "MySQL's remainder is not read",
         Token::StringConcat | Token::Pipe => "to MySQL `||` is OR, and `|` an operation on bits",
         Token::Overlap | Token::Ampersand => "to MySQL `&&` is AND, and `&` an operation on bits",
         Token::ExclamationMark => "MySQL's `!` binds tighter than NOT",
@@ -1083,6 +1112,54 @@ fn fold_base(e: &Expr) -> Option<Option<String>> {
         _ => None,
     };
     Some(date.zip(days).and_then(|(date, n)| days_after(&date, n)))
+}
+
+/// MySQL's quotient, `a / b`, and its average, which `read` writes as one: a decimal of
+/// [`QUOTIENT_SCALE`] digits past the point, of a number of scale 0, as shown. Read only where it
+/// is shown ([`Plan::shown`]).
+const QUOTIENT: &str = "q_my_div";
+/// MySQL's `a DIV b`: the quotient cut toward zero, a `BIGINT`.
+const INTEGER_QUOTIENT: &str = "q_my_intdiv";
+/// MySQL's `a % b` and `MOD(a, b)`: the remainder, of the dividend's sign.
+const REMAINDER: &str = "q_my_mod";
+
+/// The scale MySQL gives the quotient of a number of scale 0: its `div_precision_increment`, at
+/// its default.
+const QUOTIENT_SCALE: u32 = 4;
+
+/// Whether `e` holds a quotient of `/` or `AVG`, as written or as `read` wrote it, at any depth:
+/// a value MySQL keeps more digits of than it shows (see "Division").
+pub(crate) fn holds_quotient(e: &Expr) -> bool {
+    visit_expressions(e, |x| match x {
+        Expr::BinaryOp { op: BinaryOperator::Divide, .. } => ControlFlow::Break(()),
+        Expr::Function(Function { name: ObjectName(parts), .. })
+            if matches!(parts.as_slice(), [ObjectNamePart::Identifier(id)] if id.value.eq_ignore_ascii_case("AVG")) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// MySQL's `/`, `DIV` and `%` of `l` and `r`, in the plan's terms: a function of its own name
+/// over the operands as written, which every prover reads as a function and nothing more. Each is
+/// NULL of a zero divisor, and `%` is an INTEGER of two INTEGERs and a REAL otherwise, as `DIV` is
+/// always an INTEGER and `/` a REAL. `None` of any other operator, and in the PostgreSQL dialect.
+/// Whether MySQL computes each as the plan says over the operands at hand is [`check_plan`]'s to
+/// decide (see "Division").
+pub(crate) fn arith(op: &str, l: &Value, r: &Value) -> Option<Value> {
+    if !crate::dialect::current().is_mysql() {
+        return None;
+    }
+    let integers = crate::types::ty_of(l) == "INTEGER" && crate::types::ty_of(r) == "INTEGER";
+    let (operator, ty) = match op {
+        "/" => (QUOTIENT, "REAL"),
+        "DIV" => (INTEGER_QUOTIENT, "INTEGER"),
+        "%" => (REMAINDER, if integers { "INTEGER" } else { "REAL" }),
+        _ => return None,
+    };
+    Some(json!({ "operator": operator, "operand": [l, r], "type": ty }))
 }
 
 /// A call of MySQL's dates, as [`Admit::call`] spelled it, in the plan's terms; `None` of any other
@@ -1795,14 +1872,11 @@ impl Admit<'_> {
                         return Ok(());
                     }
                 }
-                if !matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply) {
-                    return Err(unsupported(match op {
-                        Divide | MyIntegerDivide | Modulo => format!(
-                            "the operator {op}: MySQL's division and remainder are not read (`/` of two integers \
-                             is a decimal there)"
-                        ),
-                        _ => format!("the operator {op}"),
-                    }));
+                if !matches!(
+                    op,
+                    Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply | Divide | MyIntegerDivide | Modulo
+                ) {
+                    return Err(unsupported(format!("the operator {op}")));
                 }
                 self.expr(left)?;
                 self.expr(right)
@@ -1945,7 +2019,8 @@ impl Admit<'_> {
         let plain = !star && duplicate_treatment.is_none();
         let admitted = match function.as_str() {
             "COUNT" => (star && duplicate_treatment.is_none()) || (!star && args.len() == 1),
-            "SUM" | "MIN" | "MAX" => !star && args.len() == 1,
+            "SUM" | "MIN" | "MAX" | "AVG" => !star && args.len() == 1,
+            "MOD" => plain && args.len() == 2,
             "COALESCE" => plain && !args.is_empty(),
             "IFNULL" => plain && args.len() == 2,
             "IF" => plain && args.len() == 3,
@@ -1957,8 +2032,8 @@ impl Admit<'_> {
             "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" => plain && args.len() == 2,
             _ => {
                 return Err(unsupported(format!(
-                    "the function {function}: the MySQL dialect reads COUNT, SUM, MIN, MAX, COALESCE, IFNULL, IF, \
-                     ISNULL, CONCAT, DATEDIFF, DATE, DATE_ADD, DATE_SUB, ADDDATE and SUBDATE"
+                    "the function {function}: the MySQL dialect reads COUNT, SUM, MIN, MAX, AVG, MOD, COALESCE, \
+                     IFNULL, IF, ISNULL, CONCAT, DATEDIFF, DATE, DATE_ADD, DATE_SUB, ADDDATE and SUBDATE"
                 )))
             }
         };
@@ -2004,7 +2079,20 @@ impl Admit<'_> {
                 }
             }
         }
-        if !matches!(function.as_str(), "IF" | "ISNULL" | "CONCAT") {
+        // `AVG(x)` is `SUM(x) / COUNT(x)` to MySQL, to the last digit it keeps (see "Division"),
+        // with `DISTINCT` on both where the call has it. Written as `read`'s own spelling, which
+        // MySQL does not match with a `SUM(x) / COUNT(x)` written out.
+        if function == "AVG" {
+            let aggregate = |name: &str| {
+                let mut f = f.clone();
+                f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]);
+                Box::new(Expr::Function(f))
+            };
+            let quotient =
+                Expr::BinaryOp { left: aggregate("SUM"), op: BinaryOperator::Divide, right: aggregate("COUNT") };
+            return Ok(Some(Expr::Nested(Box::new(quotient))));
+        }
+        if !matches!(function.as_str(), "IF" | "ISNULL" | "CONCAT" | "MOD") {
             return Ok(None);
         }
         // The call's values, each admitted above, for the spelling that takes its place.
@@ -2028,6 +2116,11 @@ impl Admit<'_> {
                 }
             }
             "ISNULL" => Expr::IsNull(Box::new(values.pop().ok_or_else(internal)?)),
+            // One item to MySQL with `a % b`, so spelled alike.
+            "MOD" => {
+                let [dividend, divisor] = <[Expr; 2]>::try_from(values).map_err(|_| internal())?;
+                Expr::BinaryOp { left: Box::new(dividend), op: BinaryOperator::Modulo, right: Box::new(divisor) }
+            }
             _ => values
                 .into_iter()
                 .reduce(|left, right| Expr::BinaryOp {
@@ -2260,8 +2353,12 @@ fn shallow<'a>(e: &'a Expr, each: &mut dyn FnMut(&'a Expr), subquery: &mut dyn F
     }
 }
 
-/// Whether `e` holds a call of an aggregate that is this query's own: one of the four the dialect
-/// reads, and not inside a subquery.
+/// The aggregates the dialect reads. `read` writes `AVG` as `SUM` over `COUNT`, wherever it meets
+/// it, and a check may meet it before.
+const AGGREGATES: [&str; 5] = ["COUNT", "SUM", "MIN", "MAX", "AVG"];
+
+/// Whether `e` holds a call of an aggregate that is this query's own: one of [`AGGREGATES`], and
+/// not inside a subquery.
 fn aggregates(e: &Expr) -> bool {
     let mut found = false;
     shallow(
@@ -2269,7 +2366,7 @@ fn aggregates(e: &Expr) -> bool {
         &mut |x| {
             if let Expr::Function(Function { name: ObjectName(parts), .. }) = x {
                 if let [ObjectNamePart::Identifier(id)] = parts.as_slice() {
-                    found |= ["COUNT", "SUM", "MIN", "MAX"].iter().any(|a| id.value.eq_ignore_ascii_case(a));
+                    found |= AGGREGATES.iter().any(|a| id.value.eq_ignore_ascii_case(a));
                 }
             }
         },
@@ -2654,7 +2751,7 @@ fn refuse_having_alias(e: &Expr, aliases: &BTreeSet<String>) -> Result<()> {
     let aggregate = |x: &Expr| {
         matches!(x, Expr::Function(Function { name: ObjectName(parts), .. })
             if matches!(parts.as_slice(), [ObjectNamePart::Identifier(id)]
-                if ["COUNT", "SUM", "MIN", "MAX"].iter().any(|a| id.value.eq_ignore_ascii_case(a))))
+                if AGGREGATES.iter().any(|a| id.value.eq_ignore_ascii_case(a))))
     };
     let (mut calls, mut queries) = (Vec::new(), Vec::new());
     shallow(
@@ -3078,6 +3175,7 @@ pub(crate) fn check_plan(input: &mut Value) -> Result<()> {
     for q in &plan.queries {
         check.relation(q, Sight::NONE)?;
         check.kinds(q)?;
+        check.shown(q, &[])?;
     }
     unmark(input);
     input["dialect"] = json!(crate::Dialect::MySql.name());
@@ -3118,6 +3216,13 @@ fn refuse<T>(what: impl std::fmt::Display) -> Result<T> {
 const AS_VALUE: &str = "a condition read as a value: to MySQL it is the integer 1 or 0";
 const AS_CONDITION: &str = "a value read as a condition: to MySQL a number is one, true where it is not 0";
 const TOO_WIDE: &str = "of more digits together than a DECIMAL holds: MySQL drops digits of the result";
+const QUOTIENT_READ: &str = "a quotient of `/` or `AVG` read on its way to the result (compared, computed with, \
+                             aggregated, grouped, made distinct, sorted by, or in a set operation or a subquery): \
+                             MySQL keeps more digits of it than it shows, and which of them it reads there depends \
+                             on how it runs the query";
+const QUOTIENT_OF_DECIMAL: &str = "`/` or `AVG` of a DECIMAL not known to be of scale 0: MySQL shows the quotient \
+                                   to four digits past the dividend's scale, which the check does not follow to its \
+                                   column";
 const ACROSS_SCALES: &str = "two numbers that are not known to be of one scale (an integer and a DECIMAL(10,2), say), \
                              neither of them a constant: where MySQL joins on it or looks one up among the rows of a \
                              subquery, it compares them at one DECIMAL type and cuts the value that type does not hold";
@@ -3356,6 +3461,113 @@ fn width(e: &ir::Expr) -> Option<Width> {
 /// The digits of a second's fraction in a date and time [`is_datetime`] admitted.
 fn fraction(text: &str) -> u32 {
     text.split_once('.').map_or(0, |(_, fraction)| fraction.len() as u32)
+}
+
+/// Where a quotient may stand (see "Division").
+impl Plan<'_> {
+    /// Admit `r` as reading no quotient of `/` or `AVG` ([`QUOTIENT`]), and say which of its columns
+    /// are one, on their way to the result. `outer` says which columns of the queries around are,
+    /// which `r`'s expressions name before its own, as a subquery's do.
+    ///
+    /// A quotient is a column of the projection that computes it, as a whole, and of every
+    /// projection, join, filter and sort above that passes it on as it is, which all keep what
+    /// MySQL shows of it. Anything else that meets it reads it, and is refused: an expression or a
+    /// condition over it, an aggregate, a key of a group, a `DISTINCT` (a group of every column),
+    /// a key of an `ORDER BY`, a set operation, which converts it to the type of the other branch,
+    /// and a subquery that returns it, unless `EXISTS` takes the subquery, which reads no value.
+    fn shown(&self, r: &Relation, outer: &[bool]) -> Result<Vec<bool>> {
+        let within = |own: &[bool]| [outer, own].concat();
+        let none = |r: &Relation| vec![false; r.output_types(self.schemas).len()];
+        match r {
+            Relation::Scan(_) => Ok(none(r)),
+            Relation::Values { content, .. } => {
+                for cell in content.iter().flatten() {
+                    self.unread(cell, outer)?;
+                }
+                Ok(none(r))
+            }
+            Relation::Distinct(source) => {
+                let own = self.shown(source, outer)?;
+                match own.contains(&true) {
+                    true => refuse(QUOTIENT_READ),
+                    false => Ok(own),
+                }
+            }
+            Relation::Filter { source, condition } => {
+                let own = self.shown(source, outer)?;
+                self.unread(condition, &within(&own))?;
+                Ok(own)
+            }
+            Relation::Project { source, target } => {
+                let sight = within(&self.shown(source, outer)?);
+                target
+                    .iter()
+                    .map(|e| match e {
+                        ir::Expr::Call { operator, operand, .. } if operator == QUOTIENT => {
+                            operand.iter().try_for_each(|x| self.unread(x, &sight)).map(|()| true)
+                        }
+                        ir::Expr::Column { index, .. } => Ok(sight.get(*index as usize).copied().unwrap_or(false)),
+                        e => self.unread(e, &sight).map(|()| false),
+                    })
+                    .collect()
+            }
+            Relation::Join { left, right, condition, .. } => {
+                let mut own = self.shown(left, outer)?;
+                own.extend(self.shown(right, outer)?);
+                self.unread(condition, &within(&own))?;
+                Ok(own)
+            }
+            Relation::Group { source, keys, function } => {
+                let sight = within(&self.shown(source, outer)?);
+                for e in keys.iter().chain(function.iter().flat_map(|f| &f.operand)) {
+                    self.unread(e, &sight)?;
+                }
+                Ok(none(r))
+            }
+            Relation::Sort { source, offset, limit, keys } => {
+                let own = self.shown(source, outer)?;
+                if keys.iter().any(|k| own.get(k.column as usize) == Some(&true)) {
+                    return refuse(QUOTIENT_READ);
+                }
+                for bound in [offset, limit].into_iter().flatten() {
+                    self.unread(bound, outer)?;
+                }
+                Ok(own)
+            }
+            Relation::Union(sides)
+            | Relation::Except(sides)
+            | Relation::Intersect(sides)
+            | Relation::IntersectAll(sides)
+            | Relation::ExceptAll(sides) => {
+                let (a, b) = (self.shown(&sides[0], outer)?, self.shown(&sides[1], outer)?);
+                match a.contains(&true) || b.contains(&true) {
+                    true => refuse(QUOTIENT_READ),
+                    false => Ok(a),
+                }
+            }
+        }
+    }
+
+    /// Admit `e`, an expression over the columns `sight` says are quotients or not, as reading
+    /// none of them, nor computing one ([`Plan::shown`]).
+    fn unread(&self, e: &ir::Expr, sight: &[bool]) -> Result<()> {
+        match e {
+            ir::Expr::Column { index, .. } if sight.get(*index as usize) == Some(&true) => refuse(QUOTIENT_READ),
+            ir::Expr::Call { operator, .. } if operator == QUOTIENT => refuse(QUOTIENT_READ),
+            ir::Expr::Column { .. } | ir::Expr::Literal { .. } => Ok(()),
+            ir::Expr::Call { operand, .. } => operand.iter().try_for_each(|x| self.unread(x, sight)),
+            ir::Expr::Cast { operand, .. } => self.unread(operand, sight),
+            // A subquery's columns follow the columns of the expression it stands in.
+            ir::Expr::Subquery { operator, operand, query, .. } => {
+                operand.iter().try_for_each(|x| self.unread(x, sight))?;
+                let own = self.shown(query, sight)?;
+                match operator != "EXISTS" && own.contains(&true) {
+                    true => refuse(QUOTIENT_READ),
+                    false => Ok(()),
+                }
+            }
+        }
+    }
 }
 
 impl Plan<'_> {
@@ -3672,6 +3884,48 @@ impl Plan<'_> {
                         all.zero = Zero::NotNull;
                     }
                     typed(all)
+                }
+                // MySQL's division ([`arith`]), of two numbers, which it does not convert. `DIV` is a
+                // whole number, and so is `%` of two; `%` of a decimal is one of the larger scale, no
+                // longer before the point than either operand, since it is exact and smaller than
+                // both. The quotient of an integer has four digits past the point as shown, and
+                // before it as many as the dividend has and the divisor past it: a divisor that is
+                // not 0 is no smaller than its last digit. Where it may be read, [`Plan::shown`]
+                // says.
+                (QUOTIENT | INTEGER_QUOTIENT | REMAINDER, [a, b]) => {
+                    let (x, y) = (self.value(a, sight)?, self.value(b, sight)?);
+                    if x.kind != Kind::Number || y.kind != Kind::Number {
+                        let written = match operator.as_str() {
+                            QUOTIENT => "`/` or `AVG`",
+                            INTEGER_QUOTIENT => "`DIV`",
+                            _ => "`%` or `MOD`",
+                        };
+                        return refuse(format!("{written} over a value that is not a number, which MySQL converts to one"));
+                    }
+                    let integers = a.ty() == Type::Integer && b.ty() == Type::Integer;
+                    match operator.as_str() {
+                        INTEGER_QUOTIENT => typed(Read::WHOLE),
+                        REMAINDER if integers => typed(Read::WHOLE),
+                        REMAINDER => {
+                            let digits = Digits {
+                                int: x.digits.int.min(y.digits.int),
+                                frac: x.digits.frac.max(y.digits.frac),
+                                least: x.digits.least.max(y.digits.least),
+                            };
+                            typed(Read { digits, ..Read::of(Kind::Number) })
+                        }
+                        // Of an integer, a sum of integers (a REAL to the plan, a DECIMAL of scale 0
+                        // to MySQL) and a DECIMAL of scale 0, all of one scale.
+                        _ if x.digits.scale() != Some(0) => refuse(QUOTIENT_OF_DECIMAL),
+                        _ => {
+                            let digits =
+                                Digits { int: x.digits.int + y.digits.frac, frac: QUOTIENT_SCALE, least: QUOTIENT_SCALE };
+                            if !digits.fits() {
+                                return refuse(format!("`/` or `AVG` {TOO_WIDE}"));
+                            }
+                            typed(Read { digits, ..Read::of(Kind::Number) })
+                        }
+                    }
                 }
                 // A decimal literal the lowering spells by its text ([`crate::types::number_literal`]).
                 ("q_numeric", [ir::Expr::Literal { value, ty: Type::Varchar }]) => {

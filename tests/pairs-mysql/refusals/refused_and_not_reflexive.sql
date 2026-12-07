@@ -10,8 +10,8 @@
 -- expect sqleq-solver: no-plan
 -- origin: a pair the frontend refuses is still settled as `reflexive` when its two sides normalize to
 --   one query, and that normalization is PostgreSQL's: to it "name" is the column, and the two sides
---   here are one query. To MySQL "name" is a string. The pair is refused for its `/`, and the
---   reflexivity check must not be asked about a pair written in MySQL
+--   here are one query. To MySQL "name" is a string. The pair is refused for its quotient, which
+--   it compares, and the reflexivity check must not be asked about a pair written in MySQL
 -- witness: staff = {(2, 'ann', NULL, NULL, NULL)}: A returns 'name', and B returns 'ann'
 
 CREATE TABLE team (id INT PRIMARY KEY, title VARCHAR(40) NOT NULL);

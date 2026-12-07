@@ -229,7 +229,7 @@ fn the_dialect_does_not_outlive_its_lowering() {
     let before = postgres(pg_a, pg_b).unwrap();
     mysql("SELECT id FROM Emp", "SELECT id FROM Emp WHERE TRUE").unwrap();
     assert_eq!(postgres(pg_a, pg_b).unwrap(), before);
-    refused("SELECT id / 2 AS h FROM Emp", "SELECT id AS h FROM Emp", "`/`");
+    refused("SELECT ROUND(id) AS h FROM Emp", "SELECT id AS h FROM Emp", "the function ROUND");
     assert_eq!(postgres(pg_a, pg_b).unwrap(), before);
     // To PostgreSQL the untyped literal '1' takes the type of what it meets; had the MySQL reading
     // stayed entered, this would be a conversion, and refused.
@@ -323,11 +323,9 @@ fn what_mysql_means_otherwise_is_refused() {
             whole,
             "two WITH queries named c",
         ),
-        // Division of two integers is a decimal; the remainder and `DIV` are not read either.
-        ("SELECT id FROM Emp WHERE id / 2 = 1", whole, "`/`"),
-        ("SELECT id FROM Emp WHERE id % 2 = 1", whole, "`%`"),
-        ("SELECT id FROM Emp WHERE id DIV 2 = 1", whole, "DIV"),
-        ("SELECT id FROM Emp WHERE MOD(id, 2) = 1", whole, "the function MOD"),
+        // A quotient MySQL compares with more digits than it shows
+        // ([`a_division_is_a_function_of_its_own`]).
+        ("SELECT id FROM Emp WHERE id / 2 = 1", whole, "a quotient of `/` or `AVG` read"),
         // `||` is OR, `&&` is AND, `!` binds tighter than NOT.
         ("SELECT name || 'x' AS n FROM Emp", "SELECT name AS n FROM Emp", "`||`"),
         ("SELECT id FROM Emp WHERE id = 1 && dept = 1", whole, "`&&`"),
@@ -378,9 +376,14 @@ fn what_mysql_means_otherwise_is_refused() {
         // `TRUE` is a constant as a key, and 1 is a position.
         ("SELECT COUNT(*) AS n FROM Emp GROUP BY TRUE", "SELECT COUNT(*) AS n FROM Emp", "as a key of GROUP BY"),
         ("SELECT id FROM Emp ORDER BY (FALSE), id LIMIT 1", "SELECT id FROM Emp ORDER BY id LIMIT 1", "as a key of ORDER BY"),
-        // A product of decimals is rounded past thirty digits after the point; `AVG` rounds too.
+        // A product of decimals is rounded past thirty digits after the point; `AVG` of a decimal
+        // is shown to a scale the check does not follow.
         ("SELECT salary * 2 AS d FROM Emp", "SELECT 2 * salary AS d FROM Emp", "`*` over anything but two integers"),
-        ("SELECT AVG(salary) AS a FROM Emp", "SELECT AVG(salary) AS a FROM Emp WHERE TRUE", "the function AVG"),
+        (
+            "SELECT AVG(salary) AS a FROM Emp",
+            "SELECT AVG(salary) AS a FROM Emp WHERE TRUE",
+            "`/` or `AVG` of a DECIMAL not known to be of scale 0",
+        ),
         // The columns of a set operation, the results of a CASE, the arguments of COALESCE: MySQL
         // converts across kinds by its own rules.
         ("SELECT CASE WHEN id = 1 THEN name ELSE dept END AS c FROM Emp", "SELECT name AS c FROM Emp", "MySQL"),
@@ -1206,6 +1209,106 @@ fn a_date_is_what_mysql_makes_of_it() {
 /// A `DECIMAL` holds 65 digits, 30 of them after the point. MySQL computes exactly while the result
 /// is a number a `DECIMAL` holds and keeps what fits past that, so an operation whose result may be
 /// wider is refused: the plan's numbers have no such limit.
+/// MySQL's `/`, `DIV`, `%` and `AVG` in the plan's terms: functions of their own names, which every
+/// prover reads as functions and nothing more (MySQL's are NULL of a zero divisor). `AVG(x)` is
+/// `SUM(x) / COUNT(x)` and `MOD(a, b)` is `a % b`. `DIV` and `%` are exact, and read wherever a
+/// value is. MySQL keeps more digits of a quotient than it shows (`1 / 3 = 0.3333` is false), and
+/// which of them a query reads depends on how MySQL runs it, so a quotient is read only as shown:
+/// a whole select item, passed on as it is, of a number of scale 0. Every query here was run on
+/// MySQL 8.4.
+#[test]
+fn a_division_is_a_function_of_its_own() {
+    let whole = "SELECT id FROM Emp";
+    // Spellings MySQL computes alike lower to one plan.
+    for (my, spelled) in [
+        ("SELECT dept, AVG(id) AS v FROM Emp GROUP BY dept", "SELECT dept, SUM(id) / COUNT(id) AS v FROM Emp GROUP BY dept"),
+        ("SELECT AVG(DISTINCT dept) AS v FROM Emp", "SELECT SUM(DISTINCT dept) / COUNT(DISTINCT dept) AS v FROM Emp"),
+        ("SELECT AVG (dept) AS v FROM Emp", "SELECT SUM(dept) / COUNT(dept) AS v FROM Emp"),
+        ("SELECT id FROM Emp WHERE MOD(dept, 3) = 1", "SELECT id FROM Emp WHERE dept % 3 = 1"),
+        ("SELECT dept % 3 AS m, COUNT(*) AS n FROM Emp GROUP BY MOD(dept, 3)", "SELECT dept % 3 AS m, COUNT(*) AS n FROM Emp GROUP BY dept % 3"),
+    ] {
+        let plan = mysql(my, spelled).unwrap_or_else(|e| panic!("{my}\n  refused: {e}"));
+        assert_eq!(queries(&plan)[0], queries(&plan)[1], "{my}\n  does not lower as\n{spelled}");
+    }
+    // Each operator is a function of its own name, never PostgreSQL's.
+    for (q, name) in [
+        ("SELECT id, id / dept AS q FROM Emp", "q_my_div"),
+        ("SELECT dept, AVG(id) AS v FROM Emp GROUP BY dept", "q_my_div"),
+        ("SELECT id, id DIV dept AS q FROM Emp", "q_my_intdiv"),
+        ("SELECT id, id % dept AS r FROM Emp", "q_my_mod"),
+        ("SELECT id, salary % 2 AS r FROM Emp", "q_my_mod"),
+    ] {
+        let plan = mysql(q, q).unwrap_or_else(|e| panic!("{q}\n  refused: {e}"));
+        assert!(node(&plan, name).is_some(), "{q}: no {name} in {plan}");
+        assert!(!plan.to_string().contains("q_arith_"), "{q}: PostgreSQL's arithmetic in {plan}");
+    }
+    // `DIV` and `%` are exact: read wherever a value is. A quotient is read as shown: a whole
+    // select item, passed on through a derived table, a join, a filter or a sort by other keys,
+    // of an integer, a sum of integers or a count, over any divisor; and `EXISTS` reads no value.
+    for (a, b) in [
+        ("SELECT id FROM Emp WHERE id DIV 2 = 1", "SELECT id FROM Emp WHERE id DIV 2 = 1 AND TRUE"),
+        ("SELECT id FROM Emp WHERE salary DIV 2 > dept", "SELECT id FROM Emp WHERE dept < salary DIV 2"),
+        ("SELECT id % 3 AS m, COUNT(*) AS n FROM Emp GROUP BY id % 3", "SELECT id % 3 AS m, COUNT(*) AS n FROM Emp GROUP BY 1"),
+        ("SELECT id FROM Emp WHERE salary % 2 = 0.5", "SELECT id FROM Emp WHERE 0.5 = salary % 2"),
+        ("SELECT id, id / salary AS q FROM Emp", "SELECT id, id / salary AS q FROM Emp WHERE TRUE"),
+        ("SELECT COUNT(dept) / COUNT(*) AS r FROM Emp", "SELECT COUNT(dept) / COUNT(*) AS r FROM Emp WHERE TRUE"),
+        ("SELECT x.q FROM (SELECT id, id / dept AS q FROM Emp) x WHERE x.id > 1", "SELECT id / dept AS q FROM Emp WHERE id > 1"),
+        (
+            "SELECT d.name, x.v FROM (SELECT dept, AVG(id) AS v FROM Emp GROUP BY dept) x JOIN Dept d ON d.id = x.dept",
+            "SELECT d.name, x.v FROM Dept d JOIN (SELECT dept, AVG(id) AS v FROM Emp GROUP BY dept) x ON x.dept = d.id",
+        ),
+        ("SELECT id, id / dept AS q FROM Emp ORDER BY id LIMIT 2", "SELECT id, id / dept AS q FROM Emp ORDER BY id LIMIT 2"),
+        ("SELECT id FROM Emp WHERE EXISTS (SELECT id / 2 FROM Dept)", "SELECT id FROM Emp WHERE EXISTS (SELECT 1 FROM Dept)"),
+    ] {
+        mysql(a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+    // A quotient anything reads on its way to the result.
+    let read = "a quotient of `/` or `AVG` read";
+    for (a, b) in [
+        ("SELECT id FROM Emp WHERE id / dept > 1", whole),
+        ("SELECT dept FROM Emp GROUP BY dept HAVING AVG(id) > 1", "SELECT dept FROM Emp GROUP BY dept"),
+        ("SELECT dept, AVG(id) AS v FROM Emp GROUP BY dept ORDER BY v DESC LIMIT 1", whole),
+        ("SELECT dept, AVG(id) AS v FROM Emp GROUP BY dept ORDER BY 2 DESC LIMIT 1", whole),
+        ("SELECT id FROM Emp ORDER BY id / dept LIMIT 1", whole),
+        ("SELECT DISTINCT id / dept AS q FROM Emp", "SELECT id / dept AS q FROM Emp"),
+        ("SELECT id / dept AS q, COUNT(*) AS n FROM Emp GROUP BY q", whole),
+        ("SELECT id / dept AS q FROM Emp UNION ALL SELECT id FROM Dept", whole),
+        ("SELECT x.q FROM (SELECT id / dept AS q FROM Emp) x WHERE x.q > 1", whole),
+        ("SELECT x.q + 1 AS w FROM (SELECT id / dept AS q FROM Emp) x", whole),
+        ("SELECT id, (SELECT AVG(id) FROM Dept) AS v FROM Dept", "SELECT id FROM Dept"),
+        ("SELECT id, COALESCE(id / dept, 0) AS q FROM Emp", whole),
+        ("SELECT SUM(id / dept) AS s FROM Emp", "SELECT SUM(id) AS s FROM Emp"),
+        ("SELECT -(id / dept) AS q FROM Emp", whole),
+        ("SELECT e.id FROM Emp e JOIN Dept d ON d.id = e.dept AND e.id / 2 > 1", whole),
+        // Written alike on both sides, the page is still read, and its sort by a quotient refused.
+        (
+            "SELECT dept, AVG(id) AS v FROM Emp GROUP BY dept ORDER BY v DESC LIMIT 1",
+            "SELECT dept, AVG(id) AS v FROM Emp WHERE TRUE GROUP BY dept ORDER BY v DESC LIMIT 1",
+        ),
+    ] {
+        refused(a, b, read);
+    }
+    // A quotient of a DECIMAL of another scale, whose scale MySQL shows it to; a quotient's is 4.
+    for a in [
+        "SELECT salary / 2 AS q FROM Emp",
+        "SELECT 1.5 / dept AS q FROM Emp",
+        "SELECT AVG(salary) AS v FROM Emp",
+        "SELECT id / dept / 2 AS q FROM Emp",
+    ] {
+        refused(a, whole, "`/` or `AVG` of a DECIMAL not known to be of scale 0");
+    }
+    // Of a string or a date MySQL makes a number first.
+    for (a, fragment) in [
+        ("SELECT name / 2 AS q FROM Emp", "`/` or `AVG` over a value that is not a number"),
+        ("SELECT hired DIV 2 AS q FROM Emp", "`DIV` over a value that is not a number"),
+        ("SELECT name % 2 AS q FROM Emp", "`%` or `MOD` over a value that is not a number"),
+    ] {
+        refused(a, whole, fragment);
+    }
+    // MySQL's `a MOD b`, which the parser does not read.
+    assert_eq!(refusal("SELECT id MOD 2 AS r FROM Emp", whole).0, "parse");
+}
+
 #[test]
 fn a_decimal_is_computed_on_while_the_result_fits_one() {
     let wide = "CREATE TABLE d (id INT PRIMARY KEY, a DECIMAL(65,0) NOT NULL, b DECIMAL(65,30) NOT NULL);";

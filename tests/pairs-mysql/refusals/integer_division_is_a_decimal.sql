@@ -9,7 +9,8 @@
 -- expect fuzz: counterexample
 -- expect sqleq-solver: no-plan
 -- origin: to MySQL `/` of two integers is a decimal, 7 / 2 = 3.5; to PostgreSQL it is 3, and read that
---   way the pair is equivalent. The dialect refuses `/`
+--   way the pair is equivalent. The dialect reads a quotient only where nothing reads it, and
+--   refuses one compared
 -- witness: staff = {(1, 'ann', NULL, NULL, NULL)}: A returns no row, and B the row
 
 CREATE TABLE team (id INT PRIMARY KEY, title VARCHAR(40) NOT NULL);
