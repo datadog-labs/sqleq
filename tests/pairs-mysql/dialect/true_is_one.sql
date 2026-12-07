@@ -5,12 +5,12 @@
 
 -- dialect: mysql
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: to MySQL a number is a condition, true where it is not 0. The plan has no such reading, so
---   the dialect refuses a value where a condition stands
--- argument: `WHERE team` keeps a row where team is neither 0 nor NULL, and so does `team <> 0`
+-- expect sqleq-solver: proved-literal
+-- origin: to MySQL TRUE is the integer 1 where a value is read, so a column compared with TRUE
+--   is compared with 1 (PostgreSQL rejects an integer compared with a boolean)
+-- argument: `team = TRUE` is `team = 1`
 
 CREATE TABLE team (id INT PRIMARY KEY, title VARCHAR(40) NOT NULL);
 CREATE TABLE staff (
@@ -20,5 +20,5 @@ CREATE TABLE staff (
   pay DECIMAL(10,2),
   joined DATE
 );
-SELECT id FROM staff WHERE team;
-SELECT id FROM staff WHERE team <> 0;
+SELECT id FROM staff WHERE team = TRUE;
+SELECT id FROM staff WHERE team = 1;
