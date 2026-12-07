@@ -41,7 +41,10 @@
 //! and functions named so, with no `INTO`, no locking clause, no parameter and no user or system
 //! variable (`read_query`, `read_ddl`). Anything else is `NOT-COMPARABLE` and nothing of it is
 //! sent. What is sent goes through `PREPARE`, which takes one statement, so that a side is one
-//! statement is MySQL's reading and not only this crate's (`Session::prepare`). So this engine
+//! statement is MySQL's reading and not only this crate's (`Session::prepare`); it is prepared
+//! anew for each instance, since MySQL 8.4 may return other rows the second time it runs a
+//! prepared statement than the first (a `WITH` query read in `FROM` and under `NOT IN` loses
+//! some), so every `EXECUTE` is its statement's first. So this engine
 //! compares query pairs only: no mutations, no parameters, no views, routines or triggers. And a
 //! side calls only a function known to return what its arguments determine (`KNOWN_FUNCS`),
 //! whatever quotes its name is in: a server registers functions of its own, some of which write
@@ -2609,22 +2612,19 @@ const B_LESS_A: &str = "sqleq_b_less_a";
 const DDL: &str = "sqleq_ddl";
 
 /// Whether MySQL finds a row of one side that the other has not got, on the instance as loaded:
-/// `Ok(true)` when it does, `Err` when it cannot say. `ready` is whether the two statements that
-/// ask are prepared, which the first call sees to.
+/// `Ok(true)` when it does, `Err` when it cannot say. The two statements that ask are prepared
+/// for the call, so that each is run once (see the trials' loop in [`test_pair_mysql`]).
 ///
 /// Each side goes on lines of its own between its parentheses, since it may end in a `--`
 /// comment that would swallow the rest of a line.
-fn differ_on_server(s: &mut Session, a: &Side, b: &Side, ready: &mut bool) -> Result<bool, Raised> {
-    if !*ready {
-        for (name, x, y) in [(A_LESS_B, a, b), (B_LESS_A, b, a)] {
-            match s.prepare(name, &format!("(\n{}\n) EXCEPT ALL (\n{}\n) LIMIT 1", x.body, y.body)) {
-                Ok(()) => {}
-                // Rows of two widths are not the same rows.
-                Err(e) if e.code == Some(ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT) => return Ok(true),
-                Err(e) => return Err(e),
-            }
+fn differ_on_server(s: &mut Session, a: &Side, b: &Side) -> Result<bool, Raised> {
+    for (name, x, y) in [(A_LESS_B, a, b), (B_LESS_A, b, a)] {
+        match s.prepare(name, &format!("(\n{}\n) EXCEPT ALL (\n{}\n) LIMIT 1", x.body, y.body)) {
+            Ok(()) => {}
+            // Rows of two widths are not the same rows.
+            Err(e) if e.code == Some(ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT) => return Ok(true),
+            Err(e) => return Err(e),
         }
-        *ready = true;
     }
     for name in [A_LESS_B, B_LESS_A] {
         if !s.run(name)?.rows.is_empty() {
@@ -2785,7 +2785,7 @@ fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &
         _ => true,
     };
 
-    // --- the two sides, prepared once and run on every instance ---
+    // --- the two sides, prepared here and again for every instance after the first ---
     // What MySQL rejects here (a column that is not there, a select list `ONLY_FULL_GROUP_BY`
     // forbids, a second statement) it would reject on every instance, and is an error whatever
     // else is so of the pair: a side MySQL does not take has no result to be undetermined.
@@ -2850,7 +2850,8 @@ fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &
     let mut last_err: Option<String> = None;
     let mut ok_trials = 0usize;
 
-    let mut comparison_ready = false;
+    // Whether the sides are as prepared above, and not yet run.
+    let mut sides_fresh = true;
     let until = Instant::now() + PAIR_BUDGET;
     let out_of_time =
         || format!("the pair's trials were not through in {} s: the rest were not run", PAIR_BUDGET.as_secs());
@@ -2936,7 +2937,17 @@ fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &
             e.1 += kept[ti];
         }
 
-        let sides = s.run(SIDE_A).and_then(|ra| s.run(SIDE_B).map(|rb| (ra, rb)));
+        // MySQL 8.4 may return other rows the second time it runs a prepared statement than the
+        // first (a `WITH` query read in `FROM` and under `NOT IN` loses some), so each instance is
+        // read by statements prepared for it: every `EXECUTE` is its statement's first, the
+        // comparison's too ([`differ_on_server`]).
+        let prepared = if sides_fresh {
+            Ok(())
+        } else {
+            [(SIDE_A, &side_a), (SIDE_B, &side_b)].into_iter().try_for_each(|(name, side)| s.prepare(name, &side.body))
+        };
+        sides_fresh = false;
+        let sides = prepared.and_then(|()| s.run(SIDE_A)).and_then(|ra| s.run(SIDE_B).map(|rb| (ra, rb)));
         let (ra, rb) = match sides {
             Ok(both) => both,
             // Nothing more is said on a connection that is down, or that gave no answer.
@@ -2982,7 +2993,7 @@ fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &
                 _ if ra.len() != rb.len() => true,
                 Floats::Same => false,
                 Floats::Differ => true,
-                Floats::Unsettled { exact } => match differ_on_server(s, &side_a, &side_b, &mut comparison_ready) {
+                Floats::Unsettled { exact } => match differ_on_server(s, &side_a, &side_b) {
                     Ok(true) if exact => true,
                     Ok(true) => {
                         timing.uncomparable += 1;

@@ -323,9 +323,6 @@ fn what_mysql_means_otherwise_is_refused() {
             whole,
             "two WITH queries named c",
         ),
-        // `GROUP BY (1)` is a position to MySQL, as `GROUP BY 1` is.
-        ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY (1)", "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept", "a number in parentheses"),
-        ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept, ((2))", "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept", "a number in parentheses"),
         // Division of two integers is a decimal; the remainder and `DIV` are not read either.
         ("SELECT id FROM Emp WHERE id / 2 = 1", whole, "`/`"),
         ("SELECT id FROM Emp WHERE id % 2 = 1", whole, "`%`"),
@@ -399,9 +396,9 @@ fn what_mysql_means_otherwise_is_refused() {
         ("SELECT SUM(id) OVER () AS r FROM Emp", "SELECT id AS r FROM Emp", "window function SUM"),
         // An alias where MySQL may read it and PostgreSQL a column, or the other way round.
         (
-            "SELECT dept, SUM(salary) AS s FROM Emp GROUP BY dept HAVING s > 10",
+            "SELECT dept, SUM(salary) AS s FROM Emp GROUP BY dept HAVING SUM(s) > 10",
             "SELECT dept, SUM(salary) AS s FROM Emp GROUP BY dept HAVING SUM(salary) > 10",
-            "the select alias s named in HAVING",
+            "the select alias s named in HAVING inside an aggregate or a subquery",
         ),
         (
             "SELECT id + 1 AS dept FROM Emp GROUP BY dept + 0, id",
@@ -1183,7 +1180,7 @@ fn a_date_is_what_mysql_makes_of_it() {
         (
             "SELECT hired = DATE '2019-01-05' AS b, COUNT(*) AS c FROM Emp GROUP BY hired = DATE '2019-01-05' ORDER BY hired = '2019-01-05' LIMIT 3",
             "SELECT 1 AS b, 1 AS c FROM Emp",
-            "ORDER BY key is not an output column",
+            "an ORDER BY key of a grouped select",
         ),
         (
             "SELECT DISTINCT hired = DATE '2019-01-05' AS b FROM Emp ORDER BY hired = '2019-01-05' LIMIT 3",
@@ -1322,11 +1319,11 @@ fn a_name_is_read_where_mysql_finds_the_column_the_plan_reads() {
             "SELECT id FROM Emp e WHERE EXISTS (SELECT e.name FROM Dept d GROUP BY d.id, d.name HAVING name = 'x')",
             whole,
         ),
-        // From a subquery of HAVING, too; and there a name that may be the subquery's own is held
-        // to the same rule.
+        // From a subquery of HAVING, too, where the subquery's own tables do not have the name, or
+        // where what it reads is not a table the catalog declares.
         ("SELECT dept FROM Emp GROUP BY dept HAVING EXISTS (SELECT 1 FROM Dept d WHERE d.id = salary)", whole),
         (
-            "SELECT dept FROM Emp GROUP BY dept HAVING COUNT(*) > (SELECT COUNT(*) FROM Emp WHERE salary > 100)",
+            "SELECT dept FROM Emp GROUP BY dept HAVING COUNT(*) > (SELECT COUNT(*) FROM (SELECT id FROM Emp) x WHERE salary > 100)",
             "SELECT dept FROM Emp GROUP BY dept",
         ),
     ] {
@@ -1334,6 +1331,9 @@ fn a_name_is_read_where_mysql_finds_the_column_the_plan_reads() {
     }
     let grouped = "SELECT dept FROM Emp GROUP BY dept";
     for (a, b) in [
+        // A name a table of the subquery's own has is the subquery's, to MySQL as to the plan.
+        ("SELECT dept FROM Emp GROUP BY dept HAVING COUNT(*) > (SELECT COUNT(*) FROM Emp WHERE salary > 100)", grouped),
+        ("SELECT dept FROM Emp GROUP BY dept HAVING COUNT(*) > (SELECT COUNT(*) FROM Emp f WHERE f.salary > 100)", grouped),
         ("SELECT dept, COUNT(*) AS c FROM Emp GROUP BY dept HAVING dept > 1 AND COUNT(*) > 1", "SELECT dept, COUNT(*) AS c FROM Emp GROUP BY dept"),
         ("SELECT e.dept FROM Emp e GROUP BY e.dept HAVING dept > 1", grouped),
         ("SELECT dept FROM Emp GROUP BY dept HAVING Emp.dept > 1", grouped),
@@ -1360,6 +1360,204 @@ fn a_name_is_read_where_mysql_finds_the_column_the_plan_reads() {
         ("SELECT id FROM Emp WHERE EXISTS (SELECT d.id AS name FROM Dept d GROUP BY name, d.id)", whole),
     ] {
         mysql(a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+}
+
+/// MySQL 8.4 reads a grouped query by rules of its own, and the lowering follows them: a whole
+/// number written out as a `GROUP BY` key is a position in the select list, in parentheses too; a
+/// column is grouped where the keys determine it, through a key of its table that is `NOT NULL` or
+/// an equality among the conjuncts of `WHERE` or of an inner `ON`; a bare name of `HAVING` is the
+/// select item that goes by it, unless a key that is a column has it; and an `ORDER BY` with no
+/// `LIMIT`, which the plan drops, is read as MySQL reads it first. A key that is an expression is
+/// matched with a whole select item or `ORDER BY` key alone. Each reading below, and each refusal,
+/// was run on MySQL 8.4, which rejects each refused query but the five said to be its.
+#[test]
+fn a_grouped_query_is_read_as_mysql_reads_it() {
+    for (a, b) in [
+        ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY 1", "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept"),
+        ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY (1)", "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept"),
+        ("SELECT dept, name, COUNT(*) AS n FROM Emp GROUP BY 1, ((2))", "SELECT dept, name, COUNT(*) AS n FROM Emp GROUP BY dept, name"),
+        // A select alias in HAVING is the item; a GROUP BY key may be the alias too.
+        ("SELECT dept + 1 AS d, COUNT(*) AS n FROM Emp GROUP BY d HAVING d > 2", "SELECT dept + 1 AS d, COUNT(*) AS n FROM Emp GROUP BY dept + 1 HAVING d > 2"),
+        // An alias over a column of the table of that name: the item, `id`.
+        ("SELECT id AS dept, COUNT(*) AS n FROM Emp GROUP BY id HAVING dept > 2", "SELECT id AS dept, COUNT(*) AS n FROM Emp GROUP BY id HAVING id > 2"),
+        // A GROUP BY key that is the column of that name: the column, `Emp.dept`.
+        ("SELECT id AS dept, COUNT(*) AS n FROM Emp GROUP BY dept, id HAVING dept > 2", "SELECT id AS dept, COUNT(*) AS n FROM Emp GROUP BY dept, id HAVING Emp.dept > 2"),
+        // An ORDER BY with no LIMIT whose keys MySQL takes is dropped.
+        ("SELECT dept FROM Emp GROUP BY dept ORDER BY COUNT(*) DESC", "SELECT dept FROM Emp GROUP BY dept"),
+        ("SELECT COUNT(*) AS n FROM Emp GROUP BY dept ORDER BY dept", "SELECT COUNT(*) AS n FROM Emp GROUP BY dept"),
+        ("SELECT id FROM Emp GROUP BY id ORDER BY name", "SELECT id FROM Emp GROUP BY id"),
+        ("SELECT DISTINCT dept FROM Emp ORDER BY dept + 1", "SELECT DISTINCT dept FROM Emp"),
+        ("SELECT dept FROM Emp ORDER BY name", "SELECT dept FROM Emp"),
+        // A number that is no position is a constant to MySQL, in ORDER BY as in GROUP BY.
+        ("SELECT dept FROM Emp ORDER BY 1.5", "SELECT dept FROM Emp"),
+        ("SELECT dept FROM Emp ORDER BY 18446744073709551616", "SELECT dept FROM Emp"),
+        // A key that is an expression is matched with a whole select item, parentheses aside.
+        ("SELECT ((dept + 1)) AS d FROM Emp GROUP BY dept + 1", "SELECT dept + 1 AS d FROM Emp GROUP BY (dept + 1)"),
+        // An ORDER BY key is the select item it is written as, a column named alone the item's
+        // column of that name, though two tables have one.
+        (
+            "SELECT e.dept AS g, COUNT(e.id) AS c FROM Emp e LEFT JOIN Emp f ON e.id = f.id GROUP BY e.dept ORDER BY COUNT(id) DESC",
+            "SELECT e.dept AS g, COUNT(e.id) AS c FROM Emp e LEFT JOIN Emp f ON e.id = f.id GROUP BY e.dept",
+        ),
+        (
+            "SELECT DISTINCT e.id + 1 AS k FROM Emp e JOIN Emp f ON e.dept = f.dept ORDER BY id + 1",
+            "SELECT DISTINCT e.id + 1 AS k FROM Emp e JOIN Emp f ON e.dept = f.dept",
+        ),
+        // An item that holds a query is the key a GROUP BY names it as, by its position or alias.
+        (
+            "SELECT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m, COUNT(*) AS n FROM Emp GROUP BY 1",
+            "SELECT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m, COUNT(*) AS n FROM Emp GROUP BY m",
+        ),
+    ] {
+        let one = mysql(a, a).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+        let other = mysql(b, b).unwrap_or_else(|e| panic!("{b}\n  refused: {e}"));
+        assert_eq!(queries(&one)[0], queries(&other)[0], "{a}\n{b}");
+    }
+    for a in [
+        "SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept HAVING n > 1",
+        // Determined by the table's key, or through an equality and the other table's key.
+        "SELECT id, name, salary FROM Emp GROUP BY id",
+        "SELECT e.dept, d.name FROM Emp e JOIN Dept d ON d.id = e.dept GROUP BY e.dept",
+        "SELECT e.dept, d.name FROM Emp e, Dept d WHERE d.id = e.dept GROUP BY e.dept",
+        "SELECT e.dept, e.name FROM Emp e WHERE e.dept = e.id GROUP BY e.dept",
+        "SELECT dept, name FROM Emp WHERE id = 3 GROUP BY dept",
+        // A part of an item that is a key is read through the columns the keys are; a whole
+        // ORDER BY key is matched with a key.
+        "SELECT (dept + 1) * 2 AS d FROM Emp GROUP BY dept + 1, dept",
+        "SELECT COUNT(*) AS n FROM Emp GROUP BY dept + 1 ORDER BY dept + 1",
+        "SELECT dept FROM Emp ORDER BY 1.5 LIMIT 2",
+        "SELECT COUNT(*) AS n FROM Emp GROUP BY 18446744073709551616",
+        // The key `t` is another alias of the item `dept`, and HAVING names `n`.
+        "SELECT dept AS t, COUNT(*) AS n FROM Emp GROUP BY t HAVING n > 0",
+        // An item that holds a query, as its own key; an ORDER BY key that holds one, read through
+        // the columns it reads, which the select list holds; a chain of AND, however grouped.
+        "SELECT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m, COUNT(*) AS n FROM Emp GROUP BY m HAVING m > 0",
+        "SELECT EXISTS (SELECT 1 FROM Dept d WHERE d.id = Emp.dept) AS m FROM Emp GROUP BY 1",
+        "SELECT DISTINCT dept, (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m FROM Emp ORDER BY (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept)",
+        "SELECT (dept > 1 AND salary > 1) AND id > 1 AS x FROM Emp GROUP BY dept > 1 AND (salary > 1 AND id > 1)",
+        "SELECT (dept > 1 AND salary > 1) AND id > 1 AS x, COUNT(*) AS n FROM Emp GROUP BY 1 ORDER BY dept > 1 AND (salary > 1 AND id > 1)",
+    ] {
+        mysql(a, a).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+    let whole = "SELECT id FROM Emp";
+    for (a, fragment) in [
+        // A dependence the lowering does not read: MySQL reads the first, the `ON` of an outer join
+        // that is the equality alone, and none of the rest (an equality under OR or of an
+        // expression; `-1` is a constant to it).
+        ("SELECT e.dept, d.name FROM Emp e LEFT JOIN Dept d ON d.id = e.dept GROUP BY e.dept", "not functionally dependent"),
+        ("SELECT e.dept, e.name FROM Emp e WHERE e.dept = e.id OR e.id = 0 GROUP BY e.dept", "not functionally dependent"),
+        ("SELECT e.dept, e.name FROM Emp e WHERE e.dept = e.id + 0 GROUP BY e.dept", "not functionally dependent"),
+        ("SELECT dept FROM Emp GROUP BY -1", "not functionally dependent"),
+        // A position at or after a `*`, which MySQL counts in the columns it expands to.
+        ("SELECT Emp.*, COUNT(*) AS n FROM Emp GROUP BY 1", "at or after a * of the select list"),
+        // A position of 2^32 or more, which MySQL reads modulo 2^32: the first is `GROUP BY 1`.
+        ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY 4294967297", "of 32 bits or more"),
+        ("SELECT dept, name FROM Emp ORDER BY 4294967298 DESC LIMIT 1", "of 32 bits or more"),
+        // Two select items that answer to a name (ERROR 1052).
+        ("SELECT name AS dept, dept FROM Emp GROUP BY dept", "which two select items answer to"),
+        ("SELECT id AS x, dept AS x, COUNT(*) AS n FROM Emp GROUP BY id, dept HAVING x > 0", "a select alias that two select items answer"),
+        // An alias in HAVING inside an aggregate or a subquery, which MySQL reads, where no table has
+        // the name, by rules not followed here.
+        ("SELECT dept AS d, COUNT(*) AS n FROM Emp GROUP BY dept HAVING SUM(d) > 0", "inside an aggregate or a subquery"),
+        ("SELECT dept AS d, COUNT(*) AS n FROM Emp GROUP BY dept HAVING EXISTS (SELECT 1 FROM Dept WHERE Dept.id = d)", "inside an aggregate or a subquery"),
+        // An alias in HAVING where the GROUP BY key is another alias of an item that is the
+        // column of that name: MySQL runs it, reading the column `Emp.dept`.
+        ("SELECT dept AS d, COUNT(*) AS dept FROM Emp GROUP BY d HAVING dept > 1", "by another alias of its item"),
+        // A key that is an expression, matched with a part of an item or of an ORDER BY key
+        // (ERROR 1055), an alias of the key's item among them.
+        ("SELECT (dept + 1) * 2 AS d FROM Emp GROUP BY dept + 1", "not functionally dependent"),
+        ("SELECT COALESCE(dept + 1, 0) AS d FROM Emp GROUP BY dept + 1", "not functionally dependent"),
+        ("SELECT dept + 1 AS k, (dept + 1) * 2 AS d FROM Emp GROUP BY k", "not functionally dependent"),
+        ("SELECT COUNT(*) AS n FROM Emp GROUP BY dept + 1 ORDER BY (dept + 1) * 2", "an ORDER BY key of a grouped select"),
+        // An ORDER BY key of a plain select with no LIMIT that MySQL rejects otherwise than as a
+        // name no table has: a name two tables have (ERROR 1052), a subquery it rejects (1055), an
+        // aggregate (3029).
+        ("SELECT e.id FROM Emp e JOIN Emp f ON e.id = f.id ORDER BY name", "an ORDER BY key, which MySQL reads"),
+        ("SELECT id FROM Emp ORDER BY (SELECT f.name FROM Emp f GROUP BY f.dept LIMIT 1)", "an ORDER BY key, which MySQL reads"),
+        ("SELECT 1 AS one FROM Emp ORDER BY COUNT(*)", "an ORDER BY key, which MySQL reads"),
+        // The key written out in HAVING, beside GROUP BY of its position or of itself (ERROR 1054).
+        ("SELECT dept + 1 AS d, COUNT(*) AS n FROM Emp GROUP BY 1 HAVING dept + 1 > 2", "HAVING names the column dept"),
+        ("SELECT dept + 1 AS d, COUNT(*) AS n FROM Emp GROUP BY dept + 1 HAVING dept + 1 > 2", "HAVING names the column dept"),
+        // ORDER BY keys MySQL rejects with no LIMIT too (ERROR 1055, 3065, 1250).
+        ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY dept ORDER BY name", "an ORDER BY key of a grouped select"),
+        ("SELECT DISTINCT dept FROM Emp ORDER BY name", "an ORDER BY key of a SELECT DISTINCT"),
+        ("SELECT DISTINCT id FROM Emp ORDER BY name", "an ORDER BY key of a SELECT DISTINCT"),
+        ("SELECT DISTINCT dept FROM Emp GROUP BY dept, name ORDER BY name", "an ORDER BY key of a SELECT DISTINCT"),
+        ("SELECT x.dept FROM (SELECT DISTINCT dept FROM Emp ORDER BY name) x", "an ORDER BY key of a SELECT DISTINCT"),
+        // A key spelled as a select item, of another table's column of that name.
+        ("SELECT DISTINCT e.id FROM Emp e JOIN Emp f ON e.dept = f.dept ORDER BY f.id", "an ORDER BY key of a SELECT DISTINCT"),
+        ("SELECT e.name FROM Emp e JOIN Emp f ON e.dept = f.dept GROUP BY e.name ORDER BY f.name", "an ORDER BY key of a grouped select"),
+        // Written as no select item, the key's name two tables have (ERROR 1052).
+        ("SELECT e.dept AS g, COUNT(e.id) AS c FROM Emp e LEFT JOIN Emp f ON e.id = f.id GROUP BY e.dept ORDER BY MAX(id) DESC", "without its table"),
+        ("SELECT dept FROM Emp UNION SELECT id FROM Dept ORDER BY Emp.dept", "not an output column of a set operation"),
+        // An expression that holds a query, which MySQL matches with nothing written alike
+        // (ERROR 1055, 3065): a subquery as the key and as the item, `IN (SELECT …)` so, a second
+        // item written as the first, and an ORDER BY key written as a key or an item, with a LIMIT
+        // and without one.
+        ("SELECT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m FROM Emp GROUP BY (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept)", "post-aggregate expression"),
+        ("SELECT dept IN (SELECT id FROM Dept) AS m FROM Emp GROUP BY dept IN (SELECT id FROM Dept)", "post-aggregate expression"),
+        ("SELECT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m, (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m2 FROM Emp GROUP BY m", "post-aggregate expression"),
+        ("SELECT COUNT(*) AS n FROM Emp GROUP BY (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) ORDER BY (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept)", "an ORDER BY key of a grouped select"),
+        ("SELECT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m, COUNT(*) AS n FROM Emp GROUP BY m ORDER BY (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) DESC LIMIT 2", "an ORDER BY key of a grouped select"),
+        ("SELECT DISTINCT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m FROM Emp ORDER BY (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept)", "an ORDER BY key of a SELECT DISTINCT"),
+        ("SELECT DISTINCT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m FROM Emp ORDER BY (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) LIMIT 2", "which no select item is written as"),
+        // Written as an item but grouped otherwise: MySQL tells `a - (b - c)` from `a - b - c`, as
+        // it does not `(a AND b) AND c` from `a AND (b AND c)`.
+        ("SELECT DISTINCT dept - (salary - id) AS x FROM Emp ORDER BY dept - salary - id", "an ORDER BY key of a SELECT DISTINCT"),
+        ("SELECT DISTINCT dept + (salary + id) AS x FROM Emp ORDER BY dept + salary + id", "an ORDER BY key of a SELECT DISTINCT"),
+        ("SELECT dept - (salary - id) AS x, COUNT(*) AS n FROM Emp GROUP BY 1 ORDER BY dept - salary - id", "an ORDER BY key of a grouped select"),
+        // A simple CASE and a searched one of one list of arguments, which MySQL takes for one
+        // another though their values differ where `dept` is not `id`: on the reference server two
+        // such GROUP BY keys are one group, a second key is read as the item `x`, an ORDER BY key
+        // sorts by the item, two ORDER BY keys and two items of a SELECT DISTINCT are merged.
+        ("SELECT COUNT(*) AS n FROM Emp GROUP BY CASE WHEN id THEN 7 ELSE dept END, CASE dept WHEN id THEN 7 END", "in one select"),
+        ("SELECT CASE WHEN id THEN 7 ELSE dept END AS x, COUNT(*) AS n FROM Emp GROUP BY x, CASE dept WHEN id THEN 7 END", "in one select"),
+        ("SELECT CASE dept WHEN id THEN 7 ELSE 8 END AS x, COUNT(*) AS n FROM Emp GROUP BY CASE WHEN id THEN 7 WHEN dept THEN 8 END", "in one select"),
+        ("SELECT id, CASE dept WHEN id THEN 7 END AS x FROM Emp ORDER BY CASE WHEN id THEN 7 ELSE dept END, id LIMIT 3", "in one select"),
+        ("SELECT id FROM Emp ORDER BY CASE WHEN id THEN 7 ELSE dept END, CASE dept WHEN id THEN 7 END DESC, id DESC LIMIT 2", "in one select"),
+        ("SELECT DISTINCT CASE WHEN id THEN 7 ELSE dept END AS x, CASE dept WHEN id THEN 7 END AS y FROM Emp", "in one select"),
+        // An ORDER BY key with a slice, written as an item that reads a column of a query around:
+        // MySQL sorts by the item, `o.dept + e.id`, where the key alone is `e.dept + e.id`.
+        ("SELECT o.id, (SELECT o.dept + e.id FROM Emp e ORDER BY dept + id DESC LIMIT 1) AS m FROM Emp AS o", "which MySQL may read as a select item"),
+    ] {
+        refused(a, whole, fragment);
+    }
+    // Of one form, or not alike, the two are read as written; and a key that names its column by a
+    // table is no item of another table's column of that name.
+    for a in [
+        "SELECT d.id, COUNT(*) AS n FROM Emp e JOIN Dept d ON d.id = e.id GROUP BY e.id",
+        "SELECT CASE WHEN id THEN 7 ELSE dept END AS x, COUNT(*) AS n FROM Emp GROUP BY CASE WHEN id THEN 7 ELSE dept END",
+        "SELECT id, CASE dept WHEN 1 THEN 7 END AS x FROM Emp ORDER BY CASE WHEN id > 1 THEN 7 END, id LIMIT 2",
+    ] {
+        mysql(a, whole).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+    // Neither is a page both sides take alike read in their place.
+    refused(
+        "SELECT id, CASE dept WHEN id THEN 7 END AS x FROM Emp ORDER BY CASE WHEN id THEN 7 ELSE dept END, id LIMIT 3",
+        "SELECT id, CASE dept WHEN id THEN 7 END AS x FROM Emp WHERE 1 = 1 ORDER BY CASE WHEN id THEN 7 ELSE dept END, id LIMIT 3",
+        "in one select",
+    );
+    // A position in parentheses is a position, past the select list ERROR 1054, and so is it to the
+    // page both sides take alike, which is not the item `(2)` written as it.
+    let (a, b) = ("SELECT (2) AS k FROM Emp ORDER BY (2) LIMIT 1", "SELECT (2) AS k FROM Emp WHERE 1 = 1 ORDER BY (2) LIMIT 1");
+    let (kind, why) = refusal_of(mysql(a, b), a);
+    assert_eq!(kind, "schema", "{a}: {why}");
+    assert!(why.contains("ORDER BY position 2 out of range"), "{a}\n  refused for: {why}");
+    // Nor does a page both sides take alike stand in for such a key: the ORDER BY is read.
+    refused(
+        "SELECT DISTINCT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m FROM Emp ORDER BY (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) LIMIT 2",
+        "SELECT DISTINCT (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) AS m FROM Emp WHERE 1 = 1 ORDER BY (SELECT MAX(f.id) FROM Emp f WHERE f.dept = Emp.dept) LIMIT 2",
+        "which no select item is written as",
+    );
+    for (a, fragment) in [
+        ("SELECT dept, COUNT(*) AS n FROM Emp GROUP BY 3", "GROUP BY position 3 is not in the select list"),
+        ("SELECT COUNT(*) AS n, dept FROM Emp GROUP BY 1", "of an item with an aggregate in it"),
+        ("SELECT dept FROM Emp ORDER BY nosuch", "nosuch"),
+    ] {
+        let (kind, why) = refusal(a, whole);
+        assert_eq!(kind, "schema", "{a}: {why}");
+        assert!(why.contains(fragment), "{a}\n  refused for: {why}\n  expected to say: {fragment}");
     }
 }
 

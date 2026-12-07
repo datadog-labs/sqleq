@@ -163,7 +163,9 @@ It is the `mysql` feature, off by default. `sqleq-check` runs it on a pair writt
   no `/*! … */` and no optimizer hint, and no `TABLE t`, which reads a table no check on a
   `SELECT`'s tables sees. Anything else is `NOT-COMPARABLE` and nothing of it is
   sent. What is sent goes through `PREPARE`, which takes one statement, so that a side is one
-  statement is MySQL's own reading too. So there are no mutations, no parameters, and no views,
+  statement is MySQL's own reading too. Each instance is read by statements prepared for it:
+  MySQL 8.4 may return other rows the second time it runs a prepared statement than the first (a
+  `WITH` query read in `FROM` and under `NOT IN` loses some). So there are no mutations, no parameters, and no views,
   routines or triggers on this engine.
 - **Only a function known to be one of its arguments is called.** A server has functions of its
   own registering (a default MySQL 8.4 has `asynchronous_connection_failover_add_source` and
