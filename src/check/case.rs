@@ -144,6 +144,35 @@ pub struct Case {
     /// The corpus row this case is, when it is one.
     #[serde(skip)]
     pub row: Option<CorpusRow>,
+    /// The SQL the pair is written in, when it is not PostgreSQL: every answer on the case is about
+    /// the pair as this dialect reads it. A pair file's is its header's or `--dialect`'s
+    /// ([`crate::check::inputs::dialect_of`]); a `.json` plan's is the one the plan names.
+    #[serde(skip_serializing_if = "is_postgres", serialize_with = "dialect_name")]
+    pub dialect: crate::Dialect,
+}
+
+fn is_postgres(d: &crate::Dialect) -> bool {
+    !d.is_mysql()
+}
+
+fn dialect_name<S: serde::Serializer>(d: &crate::Dialect, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(d.name())
+}
+
+/// The dialect the plan at `path` names ([`crate::ir::dialect`]), read without the plan: only the
+/// one key is looked at, and the rest is skipped without recursing into it, however deep it nests.
+/// A file that is not a JSON object is PostgreSQL's here, and its prover's to complain about.
+fn plan_dialect(path: &Path) -> Result<crate::Dialect, String> {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        dialect: Option<Value>,
+    }
+    let head = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Head>(&t).ok());
+    match head.and_then(|h| h.dialect) {
+        None => Ok(crate::Dialect::Postgres),
+        Some(name) => crate::ir::dialect(&serde_json::json!({ "dialect": name }))
+            .map_err(|e| format!("the plan is lowered under a dialect this build does not read ({e})")),
+    }
 }
 
 impl Case {
@@ -207,6 +236,7 @@ impl Case {
             q_rc: None,
             qed_unasked: None,
             row: None,
+            dialect: crate::Dialect::Postgres,
         }
     }
 
@@ -227,6 +257,7 @@ impl Case {
     pub fn of(item: &Item) -> Case {
         let mut c = Case::new(&item.name, &item.path.to_string_lossy());
         c.row = item.row.clone();
+        c.dialect = item.dialect;
         c
     }
 
@@ -426,6 +457,9 @@ pub struct Stage {
     pub catalog: Option<String>,
     /// `--qed-mem-gib`, in bytes.
     pub qed_mem: Option<u64>,
+    /// Whether the SQLSolver axis is the JVM fork. Its bridge reads a plan as PostgreSQL's and
+    /// echoes no dialect, so a plan lowered under another one is not packaged for it.
+    pub ss_jvm: bool,
 }
 
 fn s(v: &str) -> String {
@@ -477,7 +511,12 @@ pub fn run_case(item: &Item, st: &Stage) -> Case {
     // discounted from `case.wall` so a second-opinion run's timings stay comparable to one without
     // it.
     if let Some(job) = &job {
-        t0 += Duration::from_secs_f64(package(&mut case, &st.frontend, &wd.path, &json_name, job, st.timeout));
+        if st.ss_jvm && case.dialect.is_mysql() {
+            case.s_bucket = Some(s(crate::check::axes::solver::UNSUPPORTED));
+            case.s_note = format!("the JVM fork reads PostgreSQL, and the pair is written in {}", case.dialect.name());
+        } else {
+            t0 += Duration::from_secs_f64(package(&mut case, &st.frontend, &wd.path, &json_name, job, st.timeout));
+        }
     }
 
     let Some(prover) = &st.prover else {
@@ -530,6 +569,11 @@ pub fn lower(
         };
         let mut argv = vec![frontend.to_string()];
         argv.extend(flags);
+        // Named only where it is not the frontend's own: a PostgreSQL case is lowered by the very
+        // command it always was.
+        if case.dialect.is_mysql() {
+            argv.extend([s("--dialect"), s(case.dialect.name())]);
+        }
         argv.extend([sql_name, json_name.clone()]);
         let fr = run_cmd(&argv, workdir, timeout, &[]);
         case.lower_wall = fr.wall;
@@ -554,6 +598,22 @@ pub fn lower(
                 case.message = failed("frontend", &fr, "without writing a plan");
             }
             set_triviality(case, None, src);
+            return None;
+        }
+    }
+    // The plan says which SQL it is a plan of. A plan handed in as one is read as it says; the plan
+    // of a pair file has to say what the case does, or every prover's answer would be about another
+    // pair than the one the fuzz runs.
+    match plan_dialect(&json_path) {
+        Ok(said) if suffix(src) == ".json" => case.dialect = said,
+        Ok(said) if said == case.dialect => {}
+        Ok(said) => {
+            case.message =
+                format!("the frontend lowered the pair as {}, and the case is written in {}", said.name(), case.dialect.name());
+            return None;
+        }
+        Err(e) => {
+            case.message = e;
             return None;
         }
     }

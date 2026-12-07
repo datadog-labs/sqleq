@@ -785,6 +785,23 @@ fn a_batch_outlives_its_connection() {
     assert!(verdict(ROWS).starts_with("NOT-COMPARABLE") && verdict(ROWS).contains("nested more than"), "{v}");
 }
 
+/// The frontend's MySQL dialect takes a word for a name only if MySQL does, by a list of the words
+/// MySQL 8.4 reserves (`sqleq::mysql::RESERVED`). The list is this server's own: a word the server
+/// reserves and the list lacks is a keyword to MySQL where the frontend read a name.
+#[test]
+fn the_frontends_reserved_words_are_the_servers() {
+    if My::open().is_none() {
+        return;
+    }
+    let theirs: Vec<String> = outside()
+        .query("SELECT WORD FROM information_schema.KEYWORDS WHERE RESERVED = 1")
+        .expect("the server's keywords");
+    let ours = sqleq::mysql::RESERVED;
+    let lacking: Vec<&String> = theirs.iter().filter(|w| !ours.contains(&w.as_str())).collect();
+    let surplus: Vec<&&str> = ours.iter().filter(|w| !theirs.iter().any(|t| t == *w)).collect();
+    assert!(lacking.is_empty() && surplus.is_empty(), "the server reserves {lacking:?}; only the list has {surplus:?}");
+}
+
 /// With no server named, the engine says what it needs and repeats nothing of a URL it was given.
 #[test]
 fn the_engine_says_what_it_needs() {

@@ -406,7 +406,9 @@ fn fuzz_labels_map_to_their_kind() {
     for (i, (body, (word, note))) in rows.iter().enumerate() {
         let fake = exe(&f.path().join(format!("fz{i}")), &format!("{body}\n"));
         let path = case.to_string_lossy();
-        let a = spawning(|| sqleq::check::axes::fuzz::fuzz_one(&fake.to_string_lossy(), Pair::File(&path), 10.0, 0));
+        let a = spawning(|| {
+            sqleq::check::axes::fuzz::fuzz_one(&fake.to_string_lossy(), Pair::File(&path), 10.0, 0, sqleq::Dialect::Postgres)
+        });
         assert_eq!((a.word.as_str(), a.note.as_str()), (*word, *note), "{body}");
         // The default seed is not written out, so a default run's record is the one it always was.
         assert!(a.raw.iter().all(|r| r.get("seed").is_none()), "{body}: {:?}", a.raw);
@@ -481,5 +483,322 @@ fn a_refused_pairs_text_is_cut_where_postgres_ends_its_statements() {
         let v: serde_json::Value = serde_json::from_str(&read(&out)).unwrap();
         let c = &v["cases"][0];
         assert_eq!((c["trivial"].as_bool(), c["trivial_basis"].as_str()), (Some(trivial), Some("text")), "{b}: {c}");
+    }
+}
+
+const MYSQL: &str = "-- dialect: mysql";
+
+/// One report-only run over the stand-ins, `-j 1`, and its report.
+fn reported(f: &Fakes, axes: &str, extra: &[&str], env: &[(&str, &str)]) -> (Ran, serde_json::Value) {
+    let out = f.path().join("report.json");
+    let _ = std::fs::remove_file(&out);
+    let mut argv: Vec<String> = ["--expect", "report-only", "--axes", axes, "-j", "1"].iter().map(|x| s(x)).collect();
+    for (flag, bin) in [
+        ("--frontend", &f.frontend),
+        ("--sqleq-solver-bin", &f.solver),
+        ("--fuzz-bin", &f.fuzz),
+        ("--cvc5-bin", &f.cvc5),
+        ("--lean-bin", &f.lean),
+        ("--json", &out),
+    ] {
+        argv.extend([s(flag), bin.to_string_lossy().into_owned()]);
+    }
+    argv.extend(extra.iter().map(|x| s(x)));
+    argv.push(f.case.to_string_lossy().into_owned());
+    let ran = run(f.path(), &argv, env);
+    let report: serde_json::Value =
+        std::fs::read_to_string(&out).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    (ran, report)
+}
+
+/// A pair's dialect is its header's. It goes to the frontend by name and picks the engine
+/// sqleq-fuzz runs the pair on, whatever the environment says; a pair with no header is
+/// PostgreSQL's, lowered and fuzzed by the commands it always was.
+#[test]
+fn the_dialect_header_reaches_the_frontend_and_picks_the_fuzz_engine() {
+    let f = Fakes::new();
+    let fuzz_argv = f.path().join("fuzz.argv");
+    let (log, fz) = (f.argv_log.to_string_lossy().into_owned(), fuzz_argv.to_string_lossy().into_owned());
+    let env = [
+        ("FAKE_ARGV", log.as_str()),
+        ("FAKE_FUZZ", "NO-COUNTEREXAMPLE"),
+        ("FAKE_FUZZ_ARGV", fz.as_str()),
+        ("SQLEQ_FUZZ_ENGINE", "duckdb"),
+    ];
+    let rows: [(&[&str], Option<&str>, &str); 3] =
+        [(&[MYSQL], Some("mysql"), "mysql"), (&[], None, "postgres"), (&["-- dialect: postgres"], None, "postgres")];
+    for (header, dialect, engine) in rows {
+        let _ = std::fs::remove_file(&f.argv_log);
+        let _ = std::fs::remove_file(&fuzz_argv);
+        std::fs::write(&f.case, pair(&NEQ_OK, header)).unwrap();
+        let (ran, report) = reported(&f, "frontend,fuzz", &[], &env);
+        assert_eq!(ran.code, 0, "{header:?}: {}{}", ran.out, ran.err);
+        let frontend = read(&f.argv_log);
+        assert_eq!(frontend.contains("--dialect mysql"), dialect.is_some(), "{header:?}: {frontend}");
+        assert!(!frontend.contains("--dialect postgres"), "PostgreSQL is lowered by the command it always was: {frontend}");
+        let fuzz = read(&fuzz_argv);
+        assert!(fuzz.contains(&format!("--engine {engine}")), "{header:?}: {fuzz}");
+        let case = &report["cases"][0];
+        assert_eq!(case["dialect"].as_str(), dialect, "{header:?}: {case}");
+        assert_eq!(case["f_verdict"], "no-counterexample", "{case}");
+        // And so does the report's fuzz section.
+        let database = if engine == "mysql" { "MySQL" } else { "PostgreSQL" };
+        let section: Vec<&str> = ran.out.lines().filter(|l| l.starts_with("  Fuzz axis")).collect();
+        assert_eq!(section, [format!("  Fuzz axis  — sqleq-fuzz, random instances in {database}")], "{}", ran.out);
+        // The run's record of how sqleq-fuzz was asked names the engine too.
+        let args: Vec<&str> =
+            report["meta"]["fuzz"]["args"].as_array().unwrap().iter().filter_map(|a| a.as_str()).collect();
+        assert!(args.ends_with(&["--engine", engine]), "{header:?}: {args:?}");
+    }
+}
+
+/// A fuzz verdict is about the database that ran the pair, and sqleq-fuzz says which that was. One
+/// that names another engine than the pair's dialect asks for is no verdict on the pair: a
+/// sqleq-fuzz from before the MySQL engine took its name for DuckDB's. Nor is one that names no
+/// engine at all, of a pair written in MySQL.
+#[test]
+fn a_fuzz_verdict_counts_only_from_the_engine_of_the_pairs_dialect() {
+    let f = Fakes::new();
+    let verdict = |header: &[&str], engine: Option<&str>| {
+        std::fs::write(&f.case, pair(&NEQ_OK, header)).unwrap();
+        let mut env = vec![("FAKE_FUZZ", "NOT-EQUIVALENT")];
+        env.extend(engine.map(|e| ("FAKE_FUZZ_ENGINE", e)));
+        let (ran, report) = reported(&f, "fuzz", &[], &env);
+        assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+        let case = &report["cases"][0];
+        (case["f_verdict"].as_str().unwrap_or("").to_string(), case["f_note"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(verdict(&[MYSQL], None).0, "counterexample");
+    assert_eq!(verdict(&[MYSQL], Some("mysql 8.4.13")).0, "counterexample");
+    let (word, note) = verdict(&[MYSQL], Some("duckdb 2.0.1"));
+    assert_eq!(word, "error");
+    assert!(note.contains("ran the pair on duckdb 2.0.1") && note.contains("written in mysql"), "{note}");
+    assert_eq!(verdict(&[MYSQL], Some("postgres 17.11")).0, "error");
+    let (word, note) = verdict(&[MYSQL], Some("none"));
+    assert_eq!(word, "error");
+    assert!(note.contains("does not say which engine"), "{note}");
+    // A PostgreSQL pair: the engine it asked for, or none named, as before the line existed.
+    assert_eq!(verdict(&[], None).0, "counterexample");
+    assert_eq!(verdict(&[], Some("none")).0, "counterexample");
+    assert_eq!(verdict(&[], Some("mysql 8.4.13")).0, "error");
+    assert_eq!(verdict(&[], Some("duckdb 2.0.1")).0, "error");
+}
+
+/// `--dialect` is the dialect of a pair whose header names none, and a header wins over it.
+#[test]
+fn the_dialect_flag_is_the_default_and_a_header_wins() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    let env = [("FAKE_ARGV", log.as_str())];
+    let rows: [(&[&str], &str, bool); 4] = [
+        (&[], "mysql", true),
+        (&[], "postgres", false),
+        (&["-- dialect: postgres"], "mysql", false),
+        (&[MYSQL], "postgres", true),
+    ];
+    for (header, flag, mysql) in rows {
+        let _ = std::fs::remove_file(&f.argv_log);
+        std::fs::write(&f.case, pair(&NEQ_OK, header)).unwrap();
+        let (ran, report) = reported(&f, "frontend", &["--dialect", flag], &env);
+        assert_eq!(ran.code, 0, "{header:?} --dialect {flag}: {}{}", ran.out, ran.err);
+        assert_eq!(read(&f.argv_log).contains("--dialect mysql"), mysql, "{header:?} --dialect {flag}");
+        assert_eq!(report["cases"][0]["dialect"].as_str(), mysql.then_some("mysql"), "{header:?} --dialect {flag}");
+    }
+}
+
+/// A prover's proof counts for a pair written in MySQL only when its row says the plan was read as
+/// MySQL's. A row that names no dialect is a build older than the field, or a prover that was handed
+/// another plan: an error, not a proof. What is not a claim is left as it is.
+#[test]
+fn a_proof_counts_only_when_the_prover_names_the_dialect_of_the_pair() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    std::fs::write(&f.case, pair(&EQ_OK, &[MYSQL])).unwrap();
+    let ss = |verdict: &'static str, dialect: Option<&'static str>| {
+        let mut env = vec![("FAKE_ARGV", log.as_str()), ("FAKE_SS", verdict)];
+        env.extend(dialect.map(|d| ("FAKE_SS_DIALECT", d)));
+        let (ran, report) = reported(&f, FE_SS, &[], &env);
+        assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+        let case = &report["cases"][0];
+        (case["s_bucket"].as_str().unwrap_or("").to_string(), case["s_note"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(ss("EQ", Some("mysql")).0, "proved");
+    let (bucket, note) = ss("EQ", None);
+    assert_eq!(bucket, "error");
+    assert!(note.contains("as postgres reads it") && note.contains("written in mysql"), "{note}");
+    assert_eq!(ss("EQ", Some("postgres")).0, "error");
+    assert_eq!(ss("NEQ", None).0, "no-proof");
+    // And the other way round: a PostgreSQL pair answered as MySQL's.
+    std::fs::write(&f.case, pair(&EQ_OK, &[])).unwrap();
+    assert_eq!(ss("EQ", None).0, "proved");
+    assert_eq!(ss("EQ", Some("mysql")).0, "error");
+}
+
+/// The plan of a pair file has to name the dialect the case is in: a frontend that takes
+/// `--dialect mysql` and lowers the pair as PostgreSQL all the same has lowered another pair than
+/// the one the fuzz runs, and nothing is asked about its plan.
+#[test]
+fn a_plan_of_another_dialect_than_its_pair_is_not_handed_on() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    std::fs::write(&f.case, pair(&EQ_OK, &[MYSQL])).unwrap();
+    let env =
+        [("FAKE_ARGV", log.as_str()), ("FAKE_SS", "EQ"), ("FAKE_SS_DIALECT", "mysql"), ("FAKE_FE_NO_DIALECT", "1")];
+    let (ran, report) = reported(&f, FE_SS, &["--no-retry"], &env);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    let case = &report["cases"][0];
+    assert_eq!((case["status"].as_str(), case["lowered"].as_bool()), (Some("error"), Some(false)), "{case}");
+    assert!(case["message"].as_str().unwrap_or("").contains("lowered the pair as postgres"), "{case}");
+    assert_ne!(case["s_bucket"], "proved", "{case}");
+}
+
+/// A `.json` plan names its own dialect, and is read as it says: the case is in that dialect, and a
+/// plan of a dialect this build does not know is not handed to a prover at all.
+#[test]
+fn a_plan_handed_in_is_read_in_the_dialect_it_names() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    let plan = f.path().join("plan.json");
+    let run_plan = |text: &str, env: &[(&str, &str)]| {
+        std::fs::write(&plan, text).unwrap();
+        let out = f.path().join("plan-report.json");
+        let argv: Vec<String> = [
+            "--expect",
+            "report-only",
+            "--axes",
+            FE_SS,
+            "-j",
+            "1",
+            "--no-retry",
+            "--frontend",
+            &f.frontend.to_string_lossy(),
+            "--sqleq-solver-bin",
+            &f.solver.to_string_lossy(),
+            "--json",
+            &out.to_string_lossy(),
+            &plan.to_string_lossy(),
+        ]
+        .iter()
+        .map(|x| s(x))
+        .collect();
+        let mut all = vec![("FAKE_ARGV", log.as_str()), ("FAKE_SS", "EQ")];
+        all.extend_from_slice(env);
+        let ran = run(f.path(), &argv, &all);
+        assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+        let v: serde_json::Value = serde_json::from_str(&read(&out)).unwrap();
+        v["cases"][0].clone()
+    };
+    let mysql = r#"{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}], "dialect": "mysql"}"#;
+    let case = run_plan(mysql, &[("FAKE_SS_DIALECT", "mysql")]);
+    assert_eq!((case["dialect"].as_str(), case["s_bucket"].as_str()), (Some("mysql"), Some("proved")), "{case}");
+    assert_eq!(run_plan(mysql, &[])["s_bucket"], "error", "a proof that names no dialect is not one of a MySQL plan");
+    let unknown = r#"{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}], "dialect": "oracle"}"#;
+    let case = run_plan(unknown, &[("FAKE_SS_DIALECT", "oracle")]);
+    assert_eq!(case["status"], "error", "{case}");
+    assert!(case["message"].as_str().unwrap_or("").contains("unknown-dialect:oracle"), "{case}");
+    assert!(case.get("s_bucket").is_none_or(|b| b != "proved"), "{case}");
+    // No field at all is PostgreSQL, as every plan was before there was one.
+    let case = run_plan(r#"{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]}"#, &[]);
+    assert_eq!((case.get("dialect"), case["s_bucket"].as_str()), (None, Some("proved")), "{case}");
+}
+
+/// sqleq-lean reads the pair file itself, as PostgreSQL: a pair written in MySQL is not handed to
+/// it, and its answer there is `unsupported`.
+#[test]
+fn lean_is_not_asked_about_a_pair_written_in_mysql() {
+    let f = Fakes::new();
+    let lean_argv = f.path().join("lean.argv");
+    let la = lean_argv.to_string_lossy().into_owned();
+    let env = [("FAKE_LEAN", "proved-gather"), ("FAKE_LEAN_ARGV", la.as_str())];
+    std::fs::write(&f.case, pair(&NEQ_OK, &[MYSQL])).unwrap();
+    let modes: [&[&str]; 2] = [&[], &["--portfolio"]];
+    for extra in modes {
+        let _ = std::fs::remove_file(&lean_argv);
+        let (ran, report) = reported(&f, "lean", extra, &env);
+        assert_eq!(ran.code, 0, "{extra:?}: {}{}", ran.out, ran.err);
+        let case = &report["cases"][0];
+        assert_eq!(case["l_verdict"], "unsupported", "{extra:?}: {case}");
+        assert!(case["l_reason"].as_str().unwrap_or("").contains("written in mysql"), "{extra:?}: {case}");
+        assert!(!lean_argv.exists(), "{extra:?}: sqleq-lean was run");
+    }
+    // The same pair without the header is PostgreSQL's, and Lean's to answer.
+    std::fs::write(&f.case, pair(&NEQ_OK, &[])).unwrap();
+    let (_, report) = reported(&f, "lean", &[], &env);
+    assert_eq!(report["cases"][0]["l_verdict"], "proved-gather", "{report}");
+}
+
+/// What a dialect cannot go with is refused before a case runs, exit 2.
+#[test]
+fn a_dialect_that_cannot_be_honoured_is_a_setup_error() {
+    let f = Fakes::new();
+    let fe = f.frontend.to_string_lossy().into_owned();
+    let case = f.case.to_string_lossy().into_owned();
+    let go = |argv: &[&str]| run(f.path(), &argv.iter().map(|x| s(x)).collect::<Vec<_>>(), &[]);
+    // A pin is about the pair as its own file's dialect reads it.
+    std::fs::write(&f.case, pair(&NEQ_OK, &[])).unwrap();
+    let ran = go(&["--expect", "pinned", "--axes", "frontend", "--frontend", &fe, "--dialect", "mysql", &case]);
+    assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("`-- dialect:` header"), "{}", ran.err);
+    // A corpus row is read by each backend's corpus mode, as PostgreSQL.
+    let corpus = f.path().join("rows.csv");
+    std::fs::write(&corpus, "\"SELECT 1\",\"SELECT 1\",\"\"\n").unwrap();
+    let corpus = corpus.to_string_lossy().into_owned();
+    let ran =
+        go(&["--expect", "report-only", "--axes", "frontend", "--frontend", &fe, "--dialect", "mysql", "--corpus", &corpus]);
+    assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("corpus"), "{}", ran.err);
+    // A header that names no dialect is not read as PostgreSQL: which engine judges the pair hangs
+    // on it.
+    std::fs::write(&f.case, pair(&NEQ_OK, &["-- dialect: MySQL"])).unwrap();
+    let ran = go(&["--expect", "report-only", "--axes", "frontend", "--frontend", &fe, &case]);
+    assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("`dialect: MySQL` is not one of postgres, mysql"), "{}", ran.err);
+    let ran = go(&["--expect", "report-only", "--axes", "frontend", "--frontend", &fe, "--dialect", "oracle", &case]);
+    assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
+}
+
+/// A line that names a dialect and is not the header the reader takes is not a comment to skip: the
+/// pair would be lowered as PostgreSQL and judged by PostgreSQL, whatever its author wrote it for.
+#[test]
+fn a_line_that_names_a_dialect_and_is_not_the_header_is_a_setup_error() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    let env = [("FAKE_ARGV", log.as_str())];
+    let body = pair(&NEQ_OK, &[]);
+    for (text, line) in [
+        (format!("-- Dialect: mysql\n{body}"), 1),
+        (format!("--dialect: mysql\n{body}"), 1),
+        (format!("-- dialect:mysql\n{body}"), 1),
+        (format!("-- dialect : mysql\n{body}"), 1),
+        (format!("-- dialect = mysql\n{body}"), 1),
+        (format!("--\tdialect: mysql\n{body}"), 1),
+        (format!("  -- dialect: mysql\n{body}"), 1),
+        (format!("/* dialect: mysql */\n{body}"), 1),
+        (format!("# dialect: mysql\n{body}"), 1),
+        // Below the first statement, and a second time.
+        (format!("{body}-- dialect: mysql\n"), body.lines().count() + 1),
+        (format!("-- dialect: mysql\n-- dialect: postgres\n{body}"), 2),
+    ] {
+        std::fs::write(&f.case, &text).unwrap();
+        for flag in [&[][..], &["--dialect", "mysql"][..]] {
+            let _ = std::fs::remove_file(&f.argv_log);
+            let (ran, _) = reported(&f, "frontend", flag, &env);
+            assert_eq!(ran.code, 2, "{text:?}: {}{}", ran.out, ran.err);
+            let said = format!("line {line} names a dialect and is not the header that is read");
+            assert!(ran.err.contains(&said), "{text:?}: {}", ran.err);
+            assert!(!f.argv_log.exists(), "{text:?}: no case runs");
+        }
+    }
+    // Prose about a dialect, and a column of that name, are neither.
+    for text in [
+        format!("-- The dialect: see below. Dialect notes: none.\n-- dialect: mysql\n{body}"),
+        format!("-- dialect: mysql\n{body}-- where a # dialect = 1 and a - dialect = 2 are expressions\n"),
+    ] {
+        let _ = std::fs::remove_file(&f.argv_log);
+        std::fs::write(&f.case, &text).unwrap();
+        let (ran, report) = reported(&f, "frontend", &[], &env);
+        assert_eq!(ran.code, 0, "{text:?}: {}{}", ran.out, ran.err);
+        assert!(read(&f.argv_log).contains("--dialect mysql"), "{text:?}");
+        assert_eq!(report["cases"][0]["dialect"], "mysql", "{text:?}");
     }
 }

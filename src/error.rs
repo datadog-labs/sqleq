@@ -22,6 +22,10 @@ use std::fmt;
 /// and the frontend cannot tell the two apart from the syntax in front of it (a function it does not
 /// know, a column functionally dependent through a key, an implicit coercion), the refusal is
 /// `Unsupported`.
+///
+/// For a pair written in MySQL ([`Dialect::MySql`](crate::Dialect::MySql)) there is no MySQL
+/// grammar to ask, so the kinds say less: `Parse` is text the parser's MySQL grammar does not read,
+/// which MySQL may or may not, and everything the dialect declines is `Unsupported`.
 #[derive(Debug, Clone)]
 pub enum FrontendError {
     /// Postgres cannot parse the text: its own grammar, libpg_query, rejects it.

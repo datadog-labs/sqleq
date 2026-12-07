@@ -6,8 +6,9 @@
 //! The fuzz axis.
 //!
 //! sqleq-fuzz is the only axis that can refute: it runs both statements on random instances in
-//! PostgreSQL and compares the results. It reads the pair file itself and binds `$N` on its own, so it
-//! needs no frontend and ignores the catalog header. The trial budget is always passed explicitly
+//! the pair's own database -- PostgreSQL, or MySQL for a pair written in MySQL -- and compares the
+//! results. It reads the pair file itself and binds `$N` on its own, so it needs no frontend and
+//! ignores the catalog header. The trial budget is always passed explicitly
 //! -- the tool's defaults are free to change, and a pinned `no-counterexample` is only a claim about
 //! one budget. The seed is the caller's to choose (`--fuzz-seed`): another seed draws other
 //! instances, so it can refute a pair the default one finds nothing on. A pin is a claim at the
@@ -34,15 +35,72 @@ pub const DEFAULT_SEED: u64 = 0;
 
 /// The budget sqleq-fuzz is given, as its arguments: the trials and the rows, which are fixed, and
 /// the seed.
-///
-/// The engine is named too: only the Postgres engine's verdicts are claims about Postgres. The
-/// DuckDB engine answers as DuckDB evaluates the pair, so a counterexample from it is no evidence for
-/// a portfolio or an alarm, and `SQLEQ_FUZZ_ENGINE` must not be able to swap it in.
-pub fn fuzz_args(seed: u64) -> Vec<String> {
-    ["--trials", &FUZZ_TRIALS.to_string(), "--rows", &FUZZ_ROWS.to_string(), "--seed", &seed.to_string(), "--engine", "postgres"]
+fn budget_args(seed: u64) -> Vec<String> {
+    ["--trials", &FUZZ_TRIALS.to_string(), "--rows", &FUZZ_ROWS.to_string(), "--seed", &seed.to_string()]
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+/// The engine that judges a pair written in `dialect`: the database whose SQL it is.
+fn engine(dialect: crate::Dialect) -> &'static str {
+    match dialect {
+        crate::Dialect::Postgres => "postgres",
+        crate::Dialect::MySql => "mysql",
+    }
+}
+
+/// What sqleq-fuzz is given for a pair written in `dialect`: the budget, and the engine.
+///
+/// The engine is always named, and by the pair's dialect alone: an engine's verdict is a claim
+/// about the database it ran the pair on. The DuckDB engine answers as DuckDB evaluates the pair,
+/// so a counterexample from it is no evidence for a portfolio or an alarm, and a MySQL
+/// counterexample says nothing about a pair a prover read as PostgreSQL. `SQLEQ_FUZZ_ENGINE` must
+/// not be able to swap either in.
+pub fn fuzz_args(seed: u64, dialect: crate::Dialect) -> Vec<String> {
+    let mut args = budget_args(seed);
+    args.extend(["--engine".to_string(), engine(dialect).to_string()]);
+    args
+}
+
+/// The arguments a whole run's report records: [`fuzz_args`] when every pair of the run is of one
+/// dialect, and the budget alone when they are not -- each case's record names its own dialect
+/// then, and with it the engine.
+pub fn run_args(seed: u64, dialects: impl Iterator<Item = crate::Dialect>) -> Vec<String> {
+    let mut seen: Vec<crate::Dialect> = Vec::new();
+    for d in dialects {
+        if !seen.contains(&d) {
+            seen.push(d);
+        }
+    }
+    match seen.as_slice() {
+        [] => fuzz_args(seed, crate::Dialect::Postgres),
+        [one] => fuzz_args(seed, *one),
+        _ => budget_args(seed),
+    }
+}
+
+/// Why an answer is not one about the pair, when it is not: sqleq-fuzz says which engine ran the
+/// pair (`engine: mysql 8.4.13`), and `ran` is what it said.
+///
+/// Asking for an engine by name is not enough. A sqleq-fuzz from before an engine existed takes
+/// its name for another's, and its verdict is then about another database than the one the pair is
+/// written for. So an answer that names another engine than the pair's is refused, and so is one
+/// that names none, for a pair that is not PostgreSQL's: every sqleq-fuzz that has the MySQL engine
+/// says so. A PostgreSQL pair's answer may still name none, as answers did before the line.
+fn other_engine(ran: Option<&str>, dialect: crate::Dialect) -> Option<String> {
+    let asked = engine(dialect);
+    match ran {
+        Some(ran) if ran.split_whitespace().next() == Some(asked) => None,
+        Some(ran) => {
+            Some(format!("sqleq-fuzz ran the pair on {ran}, and the pair is written in {}", dialect.name()))
+        }
+        None if dialect == crate::Dialect::Postgres => None,
+        None => Some(format!(
+            "sqleq-fuzz does not say which engine ran the pair, and the pair is written in {}",
+            dialect.name()
+        )),
+    }
 }
 
 /// The label's kind is the part before the first `:` (`ERROR:…`, `PARAM-MISALIGNED:…`).
@@ -99,7 +157,9 @@ impl Answer {
 ///
 /// A seed other than the default is written into the answer's record, so a result file says which
 /// seed each of its answers is from.
-pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64) -> Answer {
+///
+/// `dialect` is the pair's, and picks the engine ([`fuzz_args`]).
+pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: crate::Dialect) -> Answer {
     let tmp;
     let (argv_tail, dir): (Vec<String>, std::path::PathBuf) = match pair {
         Pair::File(path) => {
@@ -120,7 +180,7 @@ pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64) -> Answer
     };
     let mut argv = vec![fuzz_bin.to_string()];
     argv.extend(argv_tail);
-    argv.extend(fuzz_args(seed));
+    argv.extend(fuzz_args(seed, dialect));
     let r = crate::check::proc::run_cmd(&argv, &dir, timeout_s, &[]);
     let ms = (r.wall * 1000.0) as u64;
     if r.timed_out {
@@ -147,6 +207,10 @@ pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64) -> Answer
     let mut raw = json!({ "label": label });
     if seed != DEFAULT_SEED {
         raw["seed"] = json!(seed);
+    }
+    let ran = lines[1..].iter().find_map(|l| l.strip_prefix("engine: "));
+    if let Some(note) = other_engine(ran, dialect) {
+        return Answer { word: "error".into(), note, ms, raw: Some(raw) };
     }
     let partial = lines[1..].iter().find_map(|l| l.strip_prefix("partial: "));
     if let Some((ok, err)) = partial.and_then(|p| p.split_once(" trials compared both sides; last error: ")) {
@@ -184,7 +248,7 @@ pub fn run_fuzz(
                 let Some(slot) = shared.get(k) else { break };
                 let mut c = slot.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pair) = Pair::of(&c) {
-                    let a = fuzz_one(fuzz_bin, pair, timeout_s, seed);
+                    let a = fuzz_one(fuzz_bin, pair, timeout_s, seed, c.dialect);
                     a.attach(&mut c);
                     done(&c);
                 }

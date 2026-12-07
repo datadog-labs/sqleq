@@ -16,7 +16,7 @@ use crate::check::axes::{cvc5, fuzz, lean, solver};
 use crate::check::case::{run_case, status_rank, Case, Stage, ERROR, LOWERED, PANIC, PROVABLE, TIMEOUT};
 use crate::check::cli::{primary_prover, resolve_axes, Args, Expect};
 use crate::check::discover::{self, Cvc5Driver, SsDriver};
-use crate::check::inputs::{collect_inputs, common_root, corpus_items, display_name, read_names, suffix, Item};
+use crate::check::inputs::{collect_inputs, common_root, corpus_items, dialect_of, display_name, read_names, suffix, Item};
 use crate::check::pinned;
 use crate::check::portfolio;
 use crate::check::report::{self, Color, Cvc5Meta, Finding, FuzzMeta, LeanMeta, Meta, PinnedMeta, PortfolioMeta, SsMeta};
@@ -85,6 +85,19 @@ pub fn setup(args: &Args) -> Result<Env, String> {
     if pinned && args.corpus.is_some() {
         return Err("error: --expect pinned reads each case's header, and a corpus row has none; pin pair files".into());
     }
+    // A pin is an answer about the pair as one dialect reads it, and the file is where that is
+    // said: read under another, every pin of the suite would be judged against a different pair.
+    if pinned && args.dialect.is_some() {
+        return Err("error: --expect pinned reads each case's dialect from its `-- dialect:` header; \
+                    run --dialect with --expect report-only"
+            .into());
+    }
+    let dialect = args.dialect.map(|d| d.get());
+    if args.corpus.is_some() && dialect.is_some_and(|d| d.is_mysql()) {
+        return Err("error: --dialect mysql reads pair files; a corpus row is read by each backend's corpus \
+                    mode, as PostgreSQL"
+            .into());
+    }
     if args.expect == Expect::Equivalent && !args.portfolio && primary_prover(&axes).is_none() {
         return Err("error: --expect equivalent is a policy on the run's prover, sqleq-solver (or qed when \
                     sqleq-solver is not asked), and this run asks neither (sqlsolver-jvm never decides it); \
@@ -146,11 +159,17 @@ pub fn setup(args: &Args) -> Result<Env, String> {
                 return Err("error: no .sql or .json inputs found.".into());
             }
             let root = common_root(&files);
-            files
-                .iter()
-                .map(|f| Item { path: f.clone(), name: display_name(f, &root), row: None })
-                .filter(|i| only.as_ref().is_none_or(|o| o.contains(&i.name)))
-                .collect()
+            let mut items = Vec::new();
+            for f in &files {
+                let name = display_name(f, &root);
+                if only.as_ref().is_some_and(|o| !o.contains(&name)) {
+                    continue;
+                }
+                // Read before a case runs: the dialect decides which engine judges the pair.
+                let dialect = dialect_of(f, dialect).map_err(|e| format!("error: {e}"))?;
+                items.push(Item { path: f.clone(), name, row: None, dialect });
+            }
+            items
         }
     };
     if pinned {
@@ -221,7 +240,7 @@ impl Stream {
 
 /// A case back as the item it was run from, for the retry pass.
 fn item_of(case: &Case) -> Item {
-    Item { path: PathBuf::from(&case.path), name: case.name.clone(), row: case.row.clone() }
+    Item { path: PathBuf::from(&case.path), name: case.name.clone(), row: case.row.clone(), dialect: case.dialect }
 }
 
 /// How the retry pass runs, for its progress line.
@@ -478,6 +497,7 @@ pub fn main(args: Args) -> i32 {
         cvc5_axes: [env.cvc5.is_some(), env.cvc5_bounded.is_some()],
         catalog: args.catalog.map(|c| c.name().to_string()),
         qed_mem: gib(args.qed_mem_gib),
+        ss_jvm: env.ss.as_ref().is_some_and(|d| d.imp != "sqleq-solver"),
     };
     // The retry pass's own tier: a longer budget, when one was given, for what the first ran out of.
     let retry_stage = Stage {
@@ -887,7 +907,7 @@ pub fn main(args: Args) -> i32 {
         fuzz: env.fuzz.as_ref().map(|b| FuzzMeta {
             stats: fuzz_stats.clone().unwrap_or_default(),
             bin: b.clone(),
-            args: fuzz::fuzz_args(args.fuzz_seed),
+            args: fuzz::run_args(args.fuzz_seed, cases.iter().filter(|x| x.has_pair()).map(|x| x.dialect)),
         }),
         cvc5: env.cvc5.as_ref().map(|d| Cvc5Meta {
             stats: cvc5_stats.clone().unwrap_or_default(),
