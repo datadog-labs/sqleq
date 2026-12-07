@@ -5,12 +5,12 @@
 
 -- dialect: mysql
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: MySQL compares a DATE column with a string constant as dates, by rules of its own for what
---   text is a date. The dialect reads the typed literal only, and refuses the string
--- argument: '2024-01-05' is the date DATE '2024-01-05' when MySQL converts it for the comparison
+-- expect sqleq-solver: proved-literal
+-- origin: MySQL's DATE_SUB(d, INTERVAL n DAY) is DATE_ADD(d, INTERVAL -n DAY), the zero date and
+--   NULL it gives past either end of the calendar included
+-- argument: the dialect reads both as one function of the date and the day count, -7 in each
 
 CREATE TABLE team (id INT PRIMARY KEY, title VARCHAR(40) NOT NULL);
 CREATE TABLE staff (
@@ -20,5 +20,5 @@ CREATE TABLE staff (
   pay DECIMAL(10,2),
   joined DATE
 );
-SELECT id FROM staff WHERE joined = '2024-01-05';
-SELECT id FROM staff WHERE joined = DATE '2024-01-05';
+SELECT id, DATE_SUB(joined, INTERVAL 7 DAY) AS d FROM staff;
+SELECT id, DATE_ADD(joined, INTERVAL -7 DAY) AS d FROM staff;
