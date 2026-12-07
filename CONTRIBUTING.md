@@ -11,6 +11,7 @@ cargo test                         # adds sqleq-fuzz and sqleq-solver, the defau
 cargo test --features lean         # adds the Lean axis (needs Lean, see below)
 cargo test --features cvc5         # adds the cvc5 axis (after `sh tools/build_cvc5.sh`, see docs/CVC5.md)
 cargo test --features duckdb       # adds sqleq-fuzz's DuckDB engine and the tests that drive it
+cargo test --features mysql        # adds sqleq-fuzz's MySQL engine; its tests need a MySQL 8.4 (below)
 cargo build
 target/debug/sqleq-check --expect pinned --axes frontend,fuzz,sqleq-solver tests/pairs examples/*.sql
 ```
@@ -33,6 +34,12 @@ the `postgres` on `PATH`. Its pinned pairs need one, as does `sqleq-check --axes
 `cargo test` tests the Postgres engine against it, skipping those tests without one
 unless `SQLEQ_PG_REQUIRED` is set, as CI sets it. CI uses the fetched one. The engine builds a template cluster on its first run, in
 `~/.cache/sqleq` unless `SQLEQ_PG_CACHE` says otherwise.
+
+Its MySQL engine (the `mysql` feature) starts no server: its tests run on the MySQL 8.4 that
+`SQLEQ_MYSQL_URL` names (`mysql://user:password@host:port`), in databases of their own that they
+drop, and are skipped without one unless `SQLEQ_MYSQL_REQUIRED` is set, as CI's `sqleq-fuzz
+(mysql)` job sets it. `docker run -d -e MYSQL_ROOT_PASSWORD=… -p 127.0.0.1:3306:3306 mysql:8.4`
+is such a server. A pair written for those tests is written by hand, like any other pair here.
 
 sqleq is one crate, with a cargo feature for each axis whose build is heavy. The defaults, `fuzz`
 and `solver`, make a bare `cargo build` or `cargo test` slow the first time: the `fuzz` feature

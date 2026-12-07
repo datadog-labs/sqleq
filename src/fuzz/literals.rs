@@ -22,7 +22,9 @@
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{BinaryOperator, Expr, InTarget, Query, UnaryOperator, Value, Visit, Visitor};
+use sqlparser::ast::{
+    BinaryOperator, Expr, InTarget, Query, Statement, UnaryOperator, Value, Visit, Visitor,
+};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
@@ -52,6 +54,16 @@ pub fn harvest(a: &str, b: &str) -> BTreeMap<String, Vec<Lit>> {
                 let _ = st.visit(&mut h);
             }
         }
+    }
+    h.0
+}
+
+/// [`harvest`] of statements already parsed, by whichever dialect's parser. A MySQL statement's
+/// `"…"` is a string there, and is read as one.
+pub fn harvest_parsed<'a>(stmts: impl IntoIterator<Item = &'a Statement>) -> BTreeMap<String, Vec<Lit>> {
+    let mut h = Harvest(BTreeMap::new());
+    for st in stmts {
+        let _ = st.visit(&mut h);
     }
     h.0
 }
@@ -284,6 +296,8 @@ fn literal(e: &Expr) -> Option<Lit> {
         Expr::Value(v) => match &v.value {
             Value::Number(n, _) => Some(Lit::Number(n.clone())),
             Value::SingleQuotedString(s) => Some(Lit::Text(s.clone())),
+            // Only MySQL's parser gives one: to Postgres's, `"…"` is an identifier.
+            Value::DoubleQuotedString(s) => Some(Lit::Text(s.clone())),
             _ => None,
         },
         Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match literal(expr)? {
