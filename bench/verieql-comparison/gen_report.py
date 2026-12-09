@@ -618,6 +618,7 @@ dl.truth dt {{ font-weight: 600; }} dl.truth dd {{ margin: 0; color: var(--fg2);
   <div class="eyebrow">{esc(META["date"])} · {T:g} s a pair · {esc(META["machine"])}</div>
   <h1>{N_WORD.capitalize()} Solvers on {ON}</h1>
   <p class="lede">{META["lede"]}</p>
+  <p class="note">{META["judged"]}</p>
 </header>
 
 <section aria-labelledby="h-solved">

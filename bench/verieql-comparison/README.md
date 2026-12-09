@@ -4,6 +4,15 @@ Eleven solvers on VeriEQL's three benchmark sets and, when named, three of SQLut
 page with an answer table per set (proved, refuted, no counterexample up to k rows, gave up, timeout,
 unsupported, error, wrong proofs) and cactus plots, unsat and sat apart.
 
+> **PostgreSQL 17 judges every set, and the results are preliminary.** LeetCode's queries are
+> written for MySQL and Spider's for SQLite. On those sets a pair PostgreSQL rejects, a
+> counterexample it cannot confirm or finds wrong, and a proof it cannot check say what PostgreSQL
+> makes of another engine's SQL, not what a tool got wrong: a pair can differ on one engine and not
+> on the other. The solvers also do not yet run under the same limits, or from the same
+> constraints (see [What the tables cannot yet say](#what-the-tables-cannot-yet-say)). So the
+> tables are not a ranking, and no figure from them should be quoted as one. The work that
+> changes this is tracked in [#405](https://github.com/datadog-labs/sqleq/issues/405).
+
 ```sh
 sh bench/verieql-comparison/setup.sh              # once: every tool at its pin, under target/verieql-comparison/tools
 SAMPLE=2000 sh bench/verieql-comparison/run.sh    # LeetCode on 2,000 random pairs: ~1 h on 18 cores
@@ -36,7 +45,7 @@ packages come from its `*-requirements.txt`, with hashes: the versions the origi
 
 | name | what |
 |---|---|
-| `sqlsolver_original` | SQLSolver (Java), its own Calcite front end, with `patches/sqlsolver-sqleq-input.patch` to read the case files |
+| `sqlsolver_original` | SQLSolver (Java), its own Calcite front end, behind the input layer of `patches/sqlsolver-sqleq-input.patch`: not SQLSolver as shipped ([below](#what-the-patches-change)) |
 | `sqleq_sqlsolver` | `sqleq-solver`, sqleq's rewrite of SQLSolver's prover, on sqleq's frontend |
 | `qed_original` | QED's prover with its own parser |
 | `sqleq_qed` | the same QED prover (`$QED_PROVER`) on sqleq's frontend |
@@ -44,7 +53,7 @@ packages come from its `*-requirements.txt`, with hashes: the versions the origi
 | `sqleq_cvc5_bounded` | cvc5 looking for a counterexample of at most k rows a table, k = 0, 1, 2, … until the time is up |
 | `verieql` | VeriEQL in its own timeout mode: bound 1, 2, 3, … until the time is up |
 | `polygon` | Polygon (PLDI 2025), counterexamples up to a fixed bound, with its authors' bounds per set |
-| `sqlution` | SQLution (VLDB 2027), bounded verification: bound 1, 2, 3, … until the time is up; `patches/sqlution-sqleq-input.patch` reads the case files |
+| `sqlution` | SQLution (VLDB 2027), bounded verification: bound 1, 2, 3, … until the time is up, behind `patches/sqlution-sqleq-input.patch`: not SQLution as shipped ([below](#what-the-patches-change)) |
 | `sqlwitness` | SQLWitness (SIGMOD 2027), counterexamples it generates and confirms on PostgreSQL 17 |
 | `parseval` | ParSEval (PVLDB 2025), test databases from the queries' plans, run on PostgreSQL 17 |
 
@@ -62,6 +71,51 @@ case files.
 
 All get the same seconds per pair (`T`, default 10), and the same pairs at once (`J`, default 16).
 They run one after the other: every limit is wall clock, so two at once would cost each other answers.
+
+### What the patches change
+
+Two tools are run behind an input layer of ours, which is more than a reader. Their rows are those
+tools with that layer, not the tools as their authors ship them.
+
+- **`patches/sqlsolver-sqleq-input.patch`** (seven commits on SQLSolver):
+  - reads the case file and hands SQLSolver a schema in its own spelling, without CHECK constraints;
+  - answers `proved-literal` when both sides plan to one Calcite tree, without asking the prover;
+  - refuses pairs SQLSolver would otherwise answer, where Calcite reads the SQL differently than
+    the case file means it (commits 3 and 6: volatile functions, aggregates Calcite lacks, and more);
+  - gives every Z3 call the pair's time budget, where SQLSolver ships a limit of 10 s a call.
+- **`patches/sqlution-sqleq-input.patch`**:
+  - reads the case file without its CHECK constraints, which SQLution's schema reader cannot parse,
+    so a counterexample of SQLution's can break one;
+  - refuses a pair Calcite does not plan, where SQLution would go on;
+  - raises the bound 1, 2, 3, … within the pair's time, and answers `BOUNDED` with the last bound
+    that finished when a later one fails, with the reason in `note`;
+  - answers `EQ` only from SQLution's literal-equality shortcut, which is not a proof by search.
+
+### What the tables cannot yet say
+
+The page states these among its caveats; the tables do not carry them.
+
+- **One engine judges every dialect**, as the note at the top says.
+- **The limits differ by tool.** Start-up is outside the limit for the JVM tools and inside it for
+  the Python ones. A pair is killed at `T` + 2 s to `T` + 20 s, depending on the runner, and a
+  claim past `T` is turned into a timeout afterwards from each tool's own clock. `qed_original`
+  has `T` to parse and then `T` to prove. `sqleq_qed` leaves QED's limit per SMT call at its
+  default 10 s, where `qed_original` sets it to `T`. cvc5's own limit is `T` only up to `T` = 16 s.
+  SQLWitness and ParSEval each run all their workers on one PostgreSQL server. Only SQLution's JVM
+  has a memory limit, and nothing records CPU time.
+- **The constraints differ by tool.** VeriEQL and Polygon read VeriEQL's own constraint list. The
+  others read the case file, which leaves out what a `CREATE TABLE` cannot state
+  (`manifest.jsonl` says which, pair by pair). Each runner then drops or adds what its tool cannot
+  be told: QED loses the foreign keys, SQLution the CHECKs, SQLWitness the CHECKs beyond the simple
+  forms, Polygon `imply`, `inc`, `consec` and comparisons across tables, and on SQLution's sets
+  VeriEQL is told a UNIQUE that may be NULL as a primary key.
+- **"No counterexample up to k"** is exactly k rows in every table for VeriEQL, every mix of 0 to k
+  rows for `sqleq_cvc5_bounded`, k distinct rows of any multiplicity for SQLution, and k rows with
+  each operator's output cut to a limit for Polygon.
+- **The truth is built from the answers.** A pair counts as equivalent when some solver proves it
+  and nothing shows it differs, so one unrefuted proof scores as correct. `sqleq-fuzz`, which is
+  not in the tables, is one source of the counterexamples and gets 20 s where the solvers get `T`.
+- **LeetCode's 23,994 pairs come from 56 problems.** A count of pairs overstates the sample.
 
 ## What `run.sh` does
 
@@ -91,12 +145,14 @@ They run one after the other: every limit is wall clock, so two at once would co
    refute those, so their proofs count as unchecked.
 6. `compare.py`, then `gen_report.py`: every set the WORK has results for, not only this run's.
 
-Every step resumes: run `run.sh` again after an interruption.
+Every step resumes but SQLSolver's, which writes its results once all its pairs are done and so
+starts over: run `run.sh` again after an interruption.
 
 `test_converters.py` checks the two converters on made-up input, with no download; CI runs it.
 
-Truth: a pair differs if sqleq-fuzz or a replayed counterexample shows it. It is equivalent if some
-solver proves it and nothing shows it differs. A proof of a pair that differs is a wrong proof.
+Truth, as PostgreSQL 17 sees it: a pair differs if sqleq-fuzz or a replayed counterexample shows
+it. It is equivalent if some solver proves it and nothing shows it differs. A proof of a pair that
+differs is a wrong proof.
 
 ## Settings
 

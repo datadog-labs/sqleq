@@ -22,7 +22,9 @@ case $AXIS in
   # limit is 1.25 T - 2 x 0.125 T = T, as every other solver has, and the kill comes at 1.25 T.
   cvc5) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5"; TT=$(echo "$T*1.25" | bc) ;;
   cvc5-bounded) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5 --cvc5-bound $CVC5_BOUND"; TT=$(echo "$T*1.25" | bc) ;;
-  sqleq-solver) extra="--sqleq-solver-bin $SQLEQ_BIN/sqleq-solver" ;;
+  # sqleq-check runs one sqleq-solver driver unless told otherwise: with $J of them, this solver
+  # works under the load every other one has, $J pairs at once
+  sqleq-solver) extra="--sqleq-solver-bin $SQLEQ_BIN/sqleq-solver --sqleq-solver-jobs $J" ;;
   # the prover qed_original runs too ($QED_PROVER, which sqleq-check reads), with its z3 and cvc5
   qed) extra="--prover $QED_PROVER"; PATH=$QED_SOLVERS:$PATH; export PATH ;;
   fuzz) extra=""; TT=$FUZZ_T ;;   # the truth's counterexamples, not a solver in the tables
