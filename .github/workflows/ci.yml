@@ -3,13 +3,15 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2026-Present Datadog, Inc.
 
-# Eight jobs, seven of them split on build cost rather than on subject.
+# Nine jobs, eight of them split on build cost, or on what the build runs against, rather than on
+# subject.
 #
 # The crate has a cargo feature for each heavy build. `duckdb` links DuckDB, whose release library its
 # first build downloads -- a much larger cache than anything else here -- `solver` compiles Z3,
 # `lean` needs a Lean toolchain, the largest download of all, and `cvc5` links a cvc5 that no
 # release has yet, built from source here: a quarter of an hour, cached apart from everything
-# else so that it is paid for only when the pinned commit changes. Each job builds with
+# else so that it is paid for only when the pinned commit changes. `mysql` builds little, a MySQL
+# client, but its tests run on a MySQL server, which only its job starts. Each job builds with
 # `--no-default-features` plus its own feature, which means the frontend's answer -- the one that
 # gates most changes -- arrives in under a minute, and the caches do not evict each other. Each job
 # lints everything its feature set compiles, so every feature is linted alone. No code is compiled
@@ -145,13 +147,15 @@ jobs:
           cargo doc --no-deps --no-default-features --features internals --document-private-items
 
       # The pinned pairs on the frontend axis. A non-equivalent pair that lowers to the same IR on
-      # both sides fails here, with no prover anywhere in the job.
+      # both sides fails here, with no prover anywhere in the job. Those written in MySQL
+      # (tests/pairs-mysql) name their dialect in the file: a construct MySQL gives another meaning
+      # that starts to lower moves its `refuse:unsupported` here.
       - run: cargo build --no-default-features --bin sqleq-frontend --bin sqleq-check
       - name: pinned pairs (frontend)
         run: |
           test -x target/debug/sqleq-frontend
           target/debug/sqleq-check --expect pinned --axes frontend \
-            --frontend target/debug/sqleq-frontend tests/pairs examples/*.sql
+            --frontend target/debug/sqleq-frontend tests/pairs tests/pairs-mysql examples/*.sql
 
       # No path from the machine something was developed on survives into the tree. On a GitHub
       # runner such a path cannot exist, which is exactly what makes the check worth running here.
@@ -268,6 +272,83 @@ jobs:
           test -x target/debug/sqleq-fuzz
           target/debug/sqleq-check --expect pinned --axes fuzz \
             --fuzz-bin target/debug/sqleq-fuzz tests/pairs examples/*.sql
+
+  mysql:
+    name: sqleq-fuzz (mysql)
+    # The fuzz job's image, for its reason: this job's tests ask Postgres too, to show a pair that
+    # the two databases answer differently, and Postgres is the one the build fetches.
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      SQLEQ_PG_REQUIRED: "1"
+      # The service below, which is this job's alone and gone with it. With `REQUIRED` the MySQL
+      # tests fail, not skip, if it cannot be reached.
+      SQLEQ_MYSQL_URL: mysql://root:sqleq@127.0.0.1:3306
+      SQLEQ_MYSQL_REQUIRED: "1"
+
+    services:
+      mysql:
+        # `mysql:8.4` (8.4.13), by the digest of its index, which holds the amd64 and the arm64
+        # image. This org pins every Action to a commit; the server the tests take MySQL's
+        # answers from deserves the same. The engine refuses any series but 8.4, so moving to
+        # another is a change to `SERIES` in src/fuzz/my.rs and to this digest together.
+        image: mysql@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+        env:
+          MYSQL_ROOT_PASSWORD: sqleq
+        ports:
+          - 3306:3306
+        # Over TCP, not the socket: the image first runs a server with no network to set itself
+        # up, and that one must not count as up.
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -psqleq"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rustc
+        run: |
+          rustc --version && cargo --version
+          echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      # A cache of its own, as every job has: this one carries the MySQL client's build and the
+      # fetched PostgreSQL, and no DuckDB.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mysql-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: mysql-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
+
+      # The library's unit tests as this feature set compiles them (the engine's own among them,
+      # some of which ask the server), the binaries', and the engine's integration tests, which
+      # are named apart from the `fuzz_*` suites the fuzz job runs.
+      - run: cargo test --no-default-features --features mysql --lib --bins --test 'mysql_*'
+      - run: cargo clippy --no-default-features --features mysql --all-targets -- -D warnings
+      # As in the frontend job: intra-doc links are checked only when the docs are built.
+      - name: docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps --no-default-features --features mysql
+          cargo doc --no-deps --no-default-features --features mysql --document-private-items
+
+      # The pinned pairs written in MySQL, judged by the server above: `sqleq-check` names the
+      # MySQL engine for each from its `-- dialect: mysql` header. The frontend runs beside it, so
+      # a pair the frontend finds reflexive and MySQL tells apart is an alarm here, and the truth
+      # of every pair, a claim about MySQL 8.4, is checked against the one axis that can refute it.
+      - run: cargo build --no-default-features --features mysql --bin sqleq-frontend --bin sqleq-fuzz --bin sqleq-check
+      - name: pinned pairs (frontend and fuzz, MySQL)
+        run: |
+          test -x target/debug/sqleq-fuzz
+          target/debug/sqleq-check --expect pinned --axes frontend,fuzz \
+            --frontend target/debug/sqleq-frontend --fuzz-bin target/debug/sqleq-fuzz tests/pairs-mysql
 
   msrv:
     name: MSRV
@@ -423,11 +504,12 @@ jobs:
 
       # The pinned pairs on sqleq-solver. It proves from the frontend's IR, so this job builds the
       # frontend binary too; the frontend's own pins are checked again on the way, at no extra cost.
+      # The pairs written in MySQL are among them: a proof of one that MySQL tells apart fails here.
       - name: pinned pairs (sqleq-solver)
         run: |
           target/debug/sqleq-check --expect pinned --axes sqleq-solver \
             --frontend target/debug/sqleq-frontend --sqleq-solver-bin target/debug/sqleq-solver \
-            tests/pairs examples/*.sql
+            tests/pairs tests/pairs-mysql examples/*.sql
 
   lean:
     name: sqleq-lean

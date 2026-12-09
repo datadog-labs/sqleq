@@ -100,8 +100,15 @@ pub struct Scope {
     pub merged: Vec<String>,
     /// Whether any merged name is unsafe to reach unqualified — true once a non-`INNER` join uses
     /// `USING`. Under an inner join the merged column equals both sides (the equality holds and
-    /// excludes NULLs), so resolving to either is faithful.
+    /// excludes NULLs), so resolving to either is faithful, when the two are of one type
+    /// ([`Scope::retyped`]).
     pub merged_outer: bool,
+    /// The merged names whose two sides may not be one value of one type (#385): an `integer`
+    /// beside a `numeric`, a `date` beside a `timestamp`, a `numeric(10,2)` beside a `numeric`.
+    /// Postgres gives the merged column the two sides' common type, so `k / 2` over an `integer` `k`
+    /// merged with a `numeric` one is a numeric division, not the left side's integer one. An
+    /// unqualified reference to one is refused, under any join; a qualified one names its side.
+    pub retyped: Vec<String>,
     /// The merged names a `RIGHT` or `FULL` join merged. Each is a coalesce of its two sides, which
     /// no one binding holds; after a `LEFT` join the merged column is the left side's, which is the
     /// first binding with that name. A further `USING` over one of these is refused.
@@ -117,6 +124,7 @@ impl Scope {
             base: 0,
             merged: Vec::new(),
             merged_outer: false,
+            retyped: Vec::new(),
             coalesced: Vec::new(),
         }
     }
@@ -136,6 +144,12 @@ impl Scope {
     /// Whether this reference reaches a `USING`-merged column whose value we do not model.
     pub fn merged_conflict(&self, qual: Option<&str>, col: &str) -> bool {
         self.merged_outer && qual.is_none() && self.merged.iter().any(|m| m == col)
+    }
+
+    /// Whether this reference reaches, unqualified, a `USING`-merged column whose two sides may
+    /// not be one value of one type ([`Scope::retyped`]).
+    pub fn retyped_conflict(&self, qual: Option<&str>, col: &str) -> bool {
+        qual.is_none() && self.retyped.iter().any(|m| m == col)
     }
 
     /// This query's own bindings (excluding enclosing/correlation bindings).
@@ -166,6 +180,7 @@ impl Scope {
             base: self.base,
             merged: self.merged.clone(),
             merged_outer: self.merged_outer,
+            retyped: self.retyped.clone(),
             coalesced: self.coalesced.clone(),
         }
     }
@@ -196,6 +211,9 @@ impl Scope {
     /// refuses, even at the match's own level, where Postgres would have read the match or raised an
     /// ambiguity. That is the conservative side.
     pub fn try_resolve(&self, qual: Option<&str>, col: &str) -> Result<Option<(usize, String)>> {
+        if crate::dialect::current().is_mysql() {
+            self.one_reading(qual, col)?;
+        }
         let find = |b: &Binding| b.cols.iter().position(|(n, _)| !is_unnamed(n) && n == col);
         let has_unnamed = |b: &Binding| b.cols.iter().any(|(n, _)| is_unnamed(n));
         let unknown = |b: &Binding| {
@@ -230,6 +248,53 @@ impl Scope {
             }
         }
         Ok(None)
+    }
+
+    /// In the MySQL dialect: refuse the name `col` where more than one column in reach answers to
+    /// it, which [`Scope::try_resolve`] settles by taking the first.
+    ///
+    /// Postgres rejects a bare name two tables of one query have, wherever it stands, so a pair read
+    /// as Postgres holds none and the first match is the only one. MySQL rejects it in `WHERE`, in
+    /// `ON` and in the select list, and elsewhere reads it off the select list: in
+    /// `SELECT u.a FROM t JOIN u ... GROUP BY ... HAVING a > 0` the `a` is `u.a`, the select item,
+    /// though `t` has an `a` and comes first. So in that dialect the first match is not the answer.
+    /// Nor is it for a derived table with two columns of one name, which MySQL does not accept.
+    ///
+    /// The bindings of the queries around are one list here, so a bare name that two of them have is
+    /// refused though they may be of two queries, where the nearer one is read by both dialects.
+    fn one_reading(&self, qual: Option<&str>, col: &str) -> Result<()> {
+        let count = |b: &Binding| b.cols.iter().filter(|(n, _)| n == col).count();
+        let twice = |b: &Binding| {
+            unsupported(format!(
+                "in the MySQL dialect, the column {col} of {}, which has two columns of that name: MySQL does not \
+                 accept such a derived table",
+                shown_alias(&b.alias)
+            ))
+        };
+        if let Some(q) = qual {
+            return match self.binds.iter().find(|b| b.alias == q) {
+                Some(b) if count(b) > 1 => Err(twice(b)),
+                _ => Ok(()),
+            };
+        }
+        let (inner, outer) = self.binds.split_at(self.inner_count);
+        for level in [inner, outer] {
+            let mut with = level.iter().filter(|b| count(b) > 0);
+            match (with.next(), with.next()) {
+                (None, _) => continue,
+                (Some(b), None) if count(b) > 1 => return Err(twice(b)),
+                (Some(_), None) => return Ok(()),
+                (Some(a), Some(b)) => {
+                    return Err(unsupported(format!(
+                        "in the MySQL dialect, the column {col} without its table, where {} and {} both have one: \
+                         MySQL rejects the name, or reads it off the select list or the GROUP BY keys",
+                        shown_alias(&a.alias),
+                        shown_alias(&b.alias)
+                    )))
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether any inner binding carries columns `*` must not expand to — the system columns

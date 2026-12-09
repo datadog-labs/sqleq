@@ -3168,8 +3168,8 @@ fn strict_function(op: &str) -> bool {
 /// INTEGER is read as a REAL beside one ([`Encoder::widen`]), so the sorts alone would compare the
 /// day `DATE '1970-01-02'` is with the integer `1`. Postgres returns each column at its own type,
 /// and never returns a date and an integer, or a date and a timestamp, as one column. The types
-/// are the values' ([`value_types`]), not the IR's: `COALESCE(DATE '1970-01-02')`, which the IR
-/// types VARBINARY, is a date. A column NULL in every row is the NULL of any type
+/// are the values' ([`value_types`]), not the IR's: `COALESCE(tm, tm2)` over two `time` columns,
+/// which the IR types VARBINARY, is a time. A column NULL in every row is the NULL of any type
 /// ([`Encoder::coerce_null_columns`]), and is left out.
 fn temporal_mismatch(input: &Input, values: &[Vec<ValueType>; 2]) -> Option<String> {
     let [a, b] = &input.queries;
@@ -3192,10 +3192,12 @@ fn temporal(t: Type) -> bool {
 }
 
 /// The type of the value the encoding computes for an expression or a column, where the IR may
-/// state less. The frontend types `COALESCE` and `NULLIF`, which it lowers as calls, VARBINARY,
-/// and the encoding gives such a node its operands' sort ([`Encoder::result_sort`],
-/// [`Encoder::as_type`]): over dates `Int`, which is also an integer's, a time's and a
-/// timestamp's, each a count in its own unit.
+/// state less. The frontend types a `COALESCE` or a `NULLIF`, which it lowers as calls, VARBINARY
+/// unless its arguments are all of the four builtin types or all dates and timestamps
+/// ([`crate::equality::call_type`]): one over `time` columns, say, or a plan written by hand. The
+/// encoding gives such a node its operands' sort ([`Encoder::result_sort`], [`Encoder::as_type`]):
+/// over times `Int`, which is also an integer's, a date's and a timestamp's, each a count in its
+/// own unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValueType {
     /// A NULL literal: the NULL of any type.
@@ -3242,8 +3244,15 @@ fn clash(a: ValueType, b: ValueType) -> Option<(Type, Type)> {
 }
 
 fn meet(op: &str, a: ValueType, b: ValueType) -> Result<(), String> {
+    // A temporal value the plan types VARBINARY is said to be one: the plan may well convert the
+    // other operand to VARBINARY, and it is the hidden value the encoding would misread.
+    let said = |v: ValueType| match v {
+        ValueType::Of { ty, hidden: true } if temporal(ty) => format!("a {} the plan types VARBINARY", ty.name()),
+        ValueType::Of { ty, .. } => format!("a {}", ty.name()),
+        ValueType::Null => "a NULL".to_string(),
+    };
     match clash(a, b) {
-        Some((x, y)) => Err(format!("`{op}` between a {} and a {}, which the plan does not convert", x.name(), y.name())),
+        Some(_) => Err(format!("`{op}` between {} and {}, which the encoding would read in one unit", said(a), said(b))),
         None => Ok(()),
     }
 }
@@ -3282,8 +3291,17 @@ fn branches_value(op: &str, ty: Type, branches: &[ValueType]) -> Result<ValueTyp
 /// The values of the two queries' output columns ([`ValueType`]), or a refusal where two values
 /// meet that the encoding would read in two units as one ([`clash`]), or a temporal value the plan
 /// types VARBINARY reaches an operation that reads it by that type: arithmetic, a cast, a function.
-/// `COALESCE(ts) > COALESCE(DATE '1970-01-02')` is such a meeting; Postgres converts the date to a
-/// timestamp, and the plan, which types both sides VARBINARY, has no conversion between them.
+/// `COALESCE(ts) > COALESCE(DATE '1970-01-02')` in a plan that types both sides VARBINARY is such
+/// a meeting: Postgres converts the date to a timestamp, and that plan has no conversion between
+/// them. The frontend types both calls and converts the date (#378); what it still types
+/// VARBINARY is a call with a temporal argument beside one of another kind, `COALESCE(ts, now())`.
+///
+/// The test is of values and the sorts that carry them, not of the types Postgres would name: a
+/// NULL is the NULL of any type whatever type it states, and only what the encoder computes as
+/// arithmetic is read as arithmetic ([`expr_value`]). It also refuses three shapes the frontend
+/// never writes, which the encoder would read as a count in another unit: a column reference that
+/// states another type than its column has, a `CAST` into or out of a temporal type, and
+/// interpreted arithmetic over a temporal operand (#379).
 fn value_types(input: &Input) -> R<[Vec<ValueType>; 2]> {
     let [a, b] = &input.queries;
     let va = rel_values(a, &[], &input.schemas).map_err(unsupported)?;
@@ -3386,12 +3404,26 @@ fn expr_value(e: &Expr, row: &[ValueType], schemas: &[Schema]) -> Result<ValueTy
         Expr::Column { index, ty } => match row.get(*index as usize) {
             Some(ValueType::Null) => Ok(ValueType::Null),
             Some(v) if *ty == Type::Varbinary => v.stated("a column", *ty),
+            // The encoding reads the slot, whatever type the reference states. The frontend states
+            // the slot's own; a plan from elsewhere that states a count in another unit over it
+            // would pass every test below as that other type.
+            Some(ValueType::Of { ty: slot, .. }) if *slot != *ty && (temporal(*slot) || temporal(*ty)) => {
+                Err(format!("a column the plan states {} where it is {}", ty.name(), slot.name()))
+            }
             _ => Ok(ValueType::of(*ty)),
         },
         Expr::Literal { value, ty } => Ok(if value == "NULL" { ValueType::Null } else { ValueType::of(*ty) }),
         Expr::Cast { ty, operand } => {
             let v = expr_value(operand, row, schemas)?;
             hidden_temporal("CAST", v)?;
+            // The frontend writes a crossing into or out of a temporal type as a conversion it
+            // names (`q_conv_date_timestamp`), never as a `CAST`, which the encoding reads as the
+            // same count in another unit.
+            if let ValueType::Of { ty: from, .. } = v {
+                if from != *ty && (temporal(from) || temporal(*ty)) {
+                    return Err(format!("`CAST` of a {} to {}, which the encoding does not convert", from.name(), ty.name()));
+                }
+            }
             Ok(if v == ValueType::Null { ValueType::Null } else { ValueType::of(*ty) })
         }
         Expr::Subquery { operator, ty, operand, query } => {
@@ -3430,8 +3462,24 @@ fn expr_value(e: &Expr, row: &[ValueType], schemas: &[Schema]) -> Result<ValueTy
                     for v in &vs {
                         hidden_temporal(op, *v)?;
                     }
-                    let arithmetic = matches!(op, "+" | "-" | "*" | "/" | "%") || op.starts_with("q_arith_");
-                    if *ty == Type::Varbinary && arithmetic {
+                    // What the encoder computes as arithmetic: the operators, and the frontend's
+                    // functions over INTEGER and REAL ([`numeric_arith`]). Any other `q_arith_*`,
+                    // over a date, an interval or an opaque value, is a function it does not
+                    // interpret, whose result is of the type the plan states.
+                    let arithmetic = matches!(op, "+" | "-" | "*" | "/" | "%") || numeric_arith(op).is_some();
+                    if !arithmetic {
+                        return Ok(ValueType::of(*ty));
+                    }
+                    // The frontend names every operation over a temporal operand
+                    // (`q_arith_add_date_integer`). Computed as arithmetic, a day would be a number.
+                    let temporal_operand = vs.iter().find_map(|v| match v {
+                        ValueType::Of { ty, .. } if temporal(*ty) => Some(*ty),
+                        _ => None,
+                    });
+                    if let Some(t) = temporal_operand {
+                        return Err(format!("`{op}` over a {}, which the encoding would compute as a number", t.name()));
+                    }
+                    if *ty == Type::Varbinary {
                         branches_value(op, *ty, &vs)
                     } else {
                         Ok(ValueType::of(*ty))

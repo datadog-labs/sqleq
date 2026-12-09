@@ -947,8 +947,11 @@ pub fn coerce_literal_args(operand: Vec<Value>, ret: &str) -> Vec<Value> {
 /// `LEAST`; [`crate::equality::returns_an_argument`]), brought to the call's type `ret`, as Postgres
 /// brings them to the one type it resolves for the call. Over a builtin type each is cast to it
 /// ([`cast_to`], which reads a string literal as the type says: `'00'` beside an INTEGER is the
-/// integer 0, not a string the provers would keep apart from `'0'`); over an opaque one the literals
-/// are converted as a comparison with the opaque argument converts them ([`coerce_literal_args`]).
+/// integer 0, not a string the provers would keep apart from `'0'`); over a date, a timestamp or a
+/// timestamptz ([`on_temporal_chain`]) each is converted to it, as a comparison's operand is
+/// (`COALESCE(ts, tz)` reads `ts` through `q_conv_timestamp_timestamptz`); over an opaque one the
+/// literals are converted as a comparison with the opaque argument converts them
+/// ([`coerce_literal_args`]).
 ///
 /// `NULLIF` is typed as its first argument ([`crate::equality::call_type`]), and its second is cast
 /// to that type only where the cast loses nothing: a string literal, a bare NULL, or a value whose
@@ -957,7 +960,9 @@ pub fn coerce_literal_args(operand: Vec<Value>, ret: &str) -> Vec<Value> {
 /// that `=` read it: `NULLIF(i, 1.5)` over an INTEGER `i` compares two numerics and is a numeric,
 /// `NULLIF(i, 1.5::integer)` compares two integers. Cast to INTEGER, `1.5` would be `2`, and the
 /// two would be one plan. So a second argument of a wider type than the first's is refused, as is
-/// one of another type than the first's, which Postgres rejects.
+/// one of another type than the first's, which Postgres rejects. The same holds among the temporal
+/// types: `NULLIF(ts, tz)` compares two timestamptz and returns the timestamp it was given, so it
+/// is refused, and `NULLIF(tz, ts)` converts its second argument.
 ///
 /// A parameter nothing typed is untyped as a string literal is: Postgres resolves it to the first
 /// argument's type (`NULLIF(SUM(b), $1)` prepares with `$1` a `bigint`), so it takes that type
@@ -966,7 +971,7 @@ pub fn coerce_literal_args(operand: Vec<Value>, ret: &str) -> Vec<Value> {
 /// carries a type, an explicit `$1::numeric` or a declared one included, is a typed value and is
 /// checked as one.
 pub fn coerce_select_args(name: &str, operand: Vec<Value>, ret: &str) -> Result<Vec<Value>> {
-    if is_builtin(ret) {
+    if is_builtin(ret) || on_temporal_chain(ret) {
         if name == "NULLIF" {
             // Plain VARBINARY only: a parameter declared of an opaque type (`float8`) has that type.
             let untyped_param = |v: &Value| is_untyped_param(v) && ty_of(v) == "VARBINARY";
@@ -1082,8 +1087,14 @@ fn common_type_of_names(a: &str, b: &str) -> String {
 
 /// Whether `v` is a string literal: a nullary VARCHAR constant other than `NULL`. That is how the
 /// lowering writes one, and how both provers read one.
+///
+/// Every caller asks in order to read the literal as Postgres does, at the type of what it meets.
+/// To MySQL a string literal is a string, so in that dialect nothing is one here: it is typed
+/// VARCHAR like any other string, and a conversion MySQL would make shows in the plan
+/// ([`crate::mysql`]).
 pub(crate) fn is_string_literal(v: &Value) -> bool {
-    ty_of(v) == "VARCHAR"
+    !crate::dialect::current().is_mysql()
+        && ty_of(v) == "VARCHAR"
         && !is_null_lit(v)
         && v.get("operand").and_then(|o| o.as_array()).is_some_and(|a| a.is_empty())
         && v.get("operator").is_some_and(Value::is_string)
@@ -1174,6 +1185,13 @@ fn temporal_rank(t: &str) -> Option<u8> {
     }
 }
 
+/// Whether `t` is on Postgres's implicit-promotion chain among temporal types ([`temporal_rank`]): a
+/// DATE, a TIMESTAMP or a TIMESTAMPTZ. Any two of them have a common type, the higher one, and a
+/// value of the lower is converted to it by a [`convert`] call.
+pub fn on_temporal_chain(t: &str) -> bool {
+    temporal_rank(t).is_some()
+}
+
 /// [`common_type`] when at least one side is temporal.
 ///
 /// Two types on the promotion chain meet at the higher one, as in Postgres (`d < ts` compares
@@ -1219,7 +1237,22 @@ pub fn conv_name(from: &str, to: &str, qualifier: Option<&str>) -> String {
 /// type as well as the target: a date's and a timestamp's conversion to text are different functions
 /// even where the two values are the same integer. A NULL is relabelled rather than converted, for
 /// the reason [`cast_to`] gives.
+///
+/// This is the conversion nothing in the query wrote, the one a comparison or a `CASE` makes of its
+/// operand. In the MySQL dialect it is named apart, `q_my_conv_<from>_<to>`: MySQL converts there
+/// too, by rules of its own (a string beside a `DATE` column is read as a date in a comparison,
+/// and the `DATE` as a string in a `COALESCE`), so it is not the function a typed literal's
+/// `q_conv_varchar_date` is, and [`crate::mysql::check_plan`] refuses it.
 pub fn convert(v: Value, to: &str) -> Value {
+    if crate::dialect::current().is_mysql() && !is_null_lit(&v) {
+        let name = format!(
+            "{}{}_{}",
+            crate::mysql::IMPLICIT,
+            name_part(&ty_of(&v)).to_lowercase(),
+            name_part(to).to_lowercase()
+        );
+        return json!({ "operator": name, "operand": [v], "type": to });
+    }
     convert_qualified(v, to, None)
 }
 
@@ -1446,6 +1479,13 @@ pub fn coerce_cmp(l: Value, r: Value) -> (Value, Value) {
     if a == b || (is_num(&a) && is_num(&b)) {
         return (l, r);
     }
+    // To MySQL a date written out in a string, compared with a date, is that date.
+    if let Some(r) = crate::mysql::compared_date(&r, &a) {
+        return (l, r);
+    }
+    if let Some(l) = crate::mysql::compared_date(&l, &b) {
+        return (l, r);
+    }
     let ct = common_type_of(&l, &r);
     let lc = cast_into(l.clone(), &ct, &r);
     (lc, cast_into(r, &ct, &l))
@@ -1481,6 +1521,10 @@ pub fn make_cmp(opstr: &str, l: Value, r: Value) -> Value {
 ///
 /// Integer `/` and `%` are never native either ([`integer_arith`]).
 pub fn make_arith(opstr: &str, l: Value, r: Value, num_ty: &str) -> Value {
+    // MySQL's `/`, `DIV` and `%`, over the operands as written.
+    if let Some(call) = crate::mysql::arith(opstr, &l, &r) {
+        return call;
+    }
     let int = |v: &Value| opstr != "||" && ty_of(v) == "INTEGER";
     let (l, r) = match (is_string_literal(&l), is_string_literal(&r)) {
         (true, false) if int(&r) => (cast_to(l, "INTEGER"), r),

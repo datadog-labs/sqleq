@@ -20,8 +20,14 @@
 //! on instead; see [`sqleq::CatalogSource`] for what each decides, and note that they also
 //! enable the cast rules and the `DECLARE` synthesis, which are not separable from it.
 //!
-//! `--ddl <file>` reads the schema from raw Postgres DDL instead, ignoring any `CREATE TABLE`s in
-//! the input. It composes with the inference flags.
+//! `--ddl <file>` reads the schema from raw Postgres DDL instead. The input then holds the pair: a
+//! `CREATE TABLE` in it of a table the schema file declares is passed over, and any other statement
+//! before the pair's two refuses the pair, since the reader does not read it. It composes with the
+//! inference flags.
+//!
+//! `--dialect mysql` reads the pair as MySQL 8.4 does, as far as [`sqleq::mysql`] says, and
+//! `--dialect postgres` is the default. The MySQL dialect reads its schema from the input's
+//! `CREATE TABLE`s only, so it goes with none of the flags above.
 //!
 //! `--csv <corpus.csv> -o <dir>` is the batch form: every row of the corpus is lowered directly,
 //! reading its DDL out of the row, and no `.sql` intermediate is written. `--report <report.json>`
@@ -39,9 +45,10 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sqleq::{corpus, CatalogSource};
+use sqleq::{corpus, CatalogSource, Dialect};
 
 const USAGE: &str = "usage: sqleq-frontend [--infer|--infer-seeded] [--ddl <schema.sql>] <input.sql> [out.json]
+       sqleq-frontend --dialect mysql <input.sql> [out.json]
        sqleq-frontend [--infer|--infer-seeded] --csv <corpus.csv> -o <dir> [--report <report.json>] [--limit N]
        sqleq-frontend --sqlsolver --ir <input.json> [--name <id>] [-o <job.jsonl>]
 
@@ -82,6 +89,16 @@ fn main() -> ExitCode {
         }
         None => None,
     };
+    let dialect = match opt("--dialect") {
+        None => Dialect::Postgres,
+        Some(name) => match Dialect::parse(&name) {
+            Some(d) => d,
+            None => {
+                eprintln!("--dialect {name}: not one of {}", Dialect::NAMES.join(", "));
+                return ExitCode::from(2);
+            }
+        },
+    };
     let ddl_path = opt("--ddl");
     let csv_path = opt("--csv");
     let outdir = opt("-o").or_else(|| opt("--outdir"));
@@ -91,6 +108,12 @@ fn main() -> ExitCode {
 
     if ir && !sqlsolver {
         eprintln!("--ir is only meaningful with --sqlsolver");
+        return ExitCode::from(2);
+    }
+    // The MySQL dialect reads one pair file, with its own CREATE TABLEs: `--ddl` is Postgres DDL,
+    // the corpus is Postgres's, and a plan already lowered has its dialect in it.
+    if dialect.is_mysql() && (ddl_path.is_some() || csv_path.is_some() || sqlsolver) {
+        eprintln!("--dialect mysql reads a pair file: it does not go with --ddl, --csv or --sqlsolver");
         return ExitCode::from(2);
     }
     // The one SQLSolver-axis mode: package one already-lowered plan. It has no corpus form, because
@@ -136,7 +159,7 @@ fn main() -> ExitCode {
 
     let lowered = match &ddl {
         Some(d) => sqleq::lower_with_ddl(&src, d, source),
-        None => sqleq::lower_with(&src, source),
+        None => sqleq::lower_with_dialect(&src, source, dialect),
     };
     match lowered {
         Ok(input) => {
@@ -150,8 +173,9 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             // The corpus mode gives such a row a status of its own; a single pair says it here,
-            // ahead of the refusal, so the refusal is still the line a caller classifies.
-            if sqleq::reflexive(&src) {
+            // ahead of the refusal, so the refusal is still the line a caller classifies. Only of a
+            // pair in Postgres: the question is asked of the text as Postgres reads it.
+            if !dialect.is_mysql() && sqleq::reflexive(&src) {
                 eprintln!("{}", sqleq::REFLEXIVE_NOTE);
             }
             eprintln!("{e}");

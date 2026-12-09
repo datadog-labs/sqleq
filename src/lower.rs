@@ -627,13 +627,85 @@ pub(crate) const RESERVED_PREFIX: &str = "__sqleq_";
 /// mean begins with the prefix.
 pub(crate) fn refuse_reserved_identifiers(statements: &[sqlparser::ast::Statement]) -> Result<()> {
     for st in statements {
-        if let Some(name) = reserved_identifier(&st.to_string())? {
+        let sql = st.to_string();
+        if let Some(name) = reserved_identifier(&sql)? {
             return Err(unsupported(format!(
                 "an identifier named {name}, which the frontend reserves for its own rewrites"
             )));
         }
+        if let Some(why) = long_identifier(&sql) {
+            return Err(unsupported(why));
+        }
     }
     Ok(())
+}
+
+/// The SQL value keywords the parser reads as plain names (#372): unquoted, each is Postgres's
+/// value of the session (the role's name, the schema a name is created in, the authenticated
+/// user), whatever columns the tables have; quoted, it is a column.
+pub(crate) const SESSION_VALUE_KEYWORDS: [&str; 3] = ["current_role", "current_schema", "system_user"];
+
+/// SOUNDNESS GUARD (#372): refuse an unquoted [`SESSION_VALUE_KEYWORDS`] word in the pair's own
+/// two statements, the last two of `statements`. The parser gives an identifier for it, and name
+/// resolution found the column of that name, so `owner = current_role` and `owner =
+/// "current_role"` were one query. A word after a `.` is a column (`t.current_role`), and one
+/// before a `(` is a call (`current_schema()`), and both are read. The DDL is not asked: a
+/// `DEFAULT current_role` is a value of the session, and a `CHECK` naming one is not carried
+/// (`lib::immutable_check`).
+pub(crate) fn refuse_session_value_keywords(statements: &[sqlparser::ast::Statement]) -> Result<()> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    for st in &statements[statements.len().saturating_sub(2)..] {
+        let tokens: Vec<Token> = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, &st.to_string())
+            .tokenize()
+            .map_err(|e| unsupported(format!("a statement whose text does not tokenize: {e}")))?
+            .into_iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .collect();
+        for (i, t) in tokens.iter().enumerate() {
+            let Token::Word(w) = t else { continue };
+            let keyword = w.quote_style.is_none()
+                && SESSION_VALUE_KEYWORDS.iter().any(|k| w.value.eq_ignore_ascii_case(k));
+            let qualified = i > 0 && tokens[i - 1] == Token::Period;
+            let called = tokens.get(i + 1) == Some(&Token::LParen);
+            if keyword && !qualified && !called {
+                return Err(unsupported(format!(
+                    "an unquoted {}, which Postgres reads as the session's value and the frontend's parser as a name",
+                    w.value.to_ascii_lowercase()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The longest identifier Postgres keeps, in bytes (`NAMEDATALEN - 1`).
+pub(crate) const MAX_IDENTIFIER_BYTES: usize = 63;
+
+/// SOUNDNESS GUARD (#370): why `sql` is not read, if it has an identifier of more than
+/// [`MAX_IDENTIFIER_BYTES`] bytes, quoted or not. Postgres cuts such a name to its first 63
+/// bytes, so two names that differ only after them are one name to it, and two to the reader,
+/// which compares whole names: a `DROP TABLE` by another long name dropped Postgres's table and
+/// none of the reader's. Read off the tokens, as [`reserved_identifier`] is, so every position a
+/// name can take is covered and a string literal or a comment is not. `None` for text that does
+/// not tokenize, which is refused, or read as rejected DDL, elsewhere.
+pub(crate) fn long_identifier(sql: &str) -> Option<String> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    // MySQL cuts no name: it compares a name whole, as the reader does, and rejects one past 64
+    // characters, which `crate::mysql` refuses (its names are ASCII, a byte a character).
+    if crate::dialect::current().is_mysql() {
+        return None;
+    }
+    let tokens = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, sql).tokenize().ok()?;
+    tokens.into_iter().find_map(|t| match t {
+        Token::Word(w) if w.value.len() > MAX_IDENTIFIER_BYTES => {
+            let start: String = w.value.chars().take(20).collect();
+            Some(format!(
+                "an identifier of {} bytes ({start}…), which Postgres cuts to its first {MAX_IDENTIFIER_BYTES}",
+                w.value.len()
+            ))
+        }
+        _ => None,
+    })
 }
 
 /// The first identifier of `sql` that begins with [`RESERVED_PREFIX`], case aside, or `None`.
@@ -986,7 +1058,15 @@ fn apply_pagination(
     sortable: Option<&SortScope>,
 ) -> Result<Value> {
     refuse_distinct_on_over_dropped_order(q)?;
-    let Some((limit, offset)) = row_slice(cat, fns, q)? else { return Ok(rel) };
+    let Some((limit, offset)) = row_slice(cat, fns, q)? else {
+        if crate::dialect::current().is_mysql() {
+            mysql_unsliced_order(cat, fns, q, out_cols, sortable)?;
+        }
+        return Ok(rel);
+    };
+    if crate::dialect::current().is_mysql() {
+        mysql_sliced_order_items(cat, fns, q, out_cols, sortable)?;
+    }
     let collation = match collation(cat, fns, q, out_cols, sortable)? {
         CollationPlan::Direct(c) => c,
         // At least one key is an input expression, so the `Sort` has nothing to point at until it
@@ -1017,6 +1097,157 @@ fn apply_pagination(
     Ok(json!({
         "sort": { "collation": collation, "limit": limit, "offset": offset, "source": rel }
     }))
+}
+
+/// In the MySQL dialect, refuse an `ORDER BY` of `q` that takes no slice, which the lowering drops,
+/// where MySQL may reject a key of it. MySQL resolves every key, whether or not anything takes a
+/// slice of the rows, and rejects the query over one it does not take; so the keys are read here as
+/// far as its rules for them go, and nothing of them is kept. A key that is an output column, a
+/// position or a name the select list gives ([`resolve_order_key`]), it takes; of the rest:
+///
+/// * of a `SELECT DISTINCT`, one written as a select item, or one every column of this query's
+///   tables in which is an output column that is that column, and no other (ERROR 3065);
+/// * of a set operation, or a select with no `FROM`, none (ERROR 1054, 1250), and a select item
+///   written alike of the second;
+/// * of a plain select, any expression over its tables, whose columns are read here, so that a
+///   name no table has is refused as it is elsewhere;
+/// * of a grouped select, what [`mysql_grouped_order`] reads there.
+///
+/// PostgreSQL takes of a `SELECT DISTINCT` only an output column, and the lowering with a slice
+/// too, so with a slice nothing is read here.
+fn mysql_unsliced_order(
+    cat: &Catalog,
+    fns: &Fns,
+    q: &Query,
+    out_cols: &OutCols,
+    sortable: Option<&SortScope>,
+) -> Result<()> {
+    use sqlparser::ast::OrderByKind;
+
+    let Some(order_by) = &q.order_by else { return Ok(()) };
+    let OrderByKind::Expressions(keys) = &order_by.kind else { return Err(unsupported("ORDER BY ALL")) };
+    for key in keys {
+        let OrderKey::Input(e) = resolve_order_key(&key.expr, out_cols, "ORDER BY")? else { continue };
+        match sortable {
+            Some(SortScope { outputs: SortOutputs::Grouped(_), .. }) => {}
+            // Every error of the key: MySQL rejects a name two tables have (ERROR 1052) and a
+            // subquery it rejects elsewhere, and a key the lowering cannot read is one it cannot
+            // say MySQL takes.
+            Some(SortScope { scope, outputs: SortOutputs::Widened }) => {
+                lower_expr(cat, scope, fns, e).map_err(|err| match err {
+                    crate::error::FrontendError::Unsupported(m) => unsupported(format!(
+                        "in the MySQL dialect, an ORDER BY key, which MySQL reads with or without a LIMIT: {m}"
+                    )),
+                    err => err,
+                })?;
+            }
+            Some(SortScope { scope, outputs: SortOutputs::Distinct(outputs) }) => {
+                let SetExpr::Select(s) = q.body.as_ref() else {
+                    return Err(unsupported("ORDER BY key of a SELECT DISTINCT that is not a select"));
+                };
+                if s.projection.iter().filter_map(item_expr).any(|x| mysql_order_key_is_item(x, e)) {
+                    continue;
+                }
+                let mut read = Vec::new();
+                ir_levels(&lower_expr(cat, scope, fns, e)?, &mut read);
+                let output = |level: usize| {
+                    outputs.iter().any(|o| o.get("column").and_then(Value::as_u64) == Some(level as u64))
+                };
+                if !read.into_iter().filter(|&level| own_level(scope, level)).all(output) {
+                    return Err(unsupported(
+                        "in the MySQL dialect, an ORDER BY key of a SELECT DISTINCT that reads a column the select \
+                         list does not hold: MySQL rejects it (ERROR 3065), with or without a LIMIT",
+                    ));
+                }
+            }
+            None => {
+                if projected_as(q, e).is_none() {
+                    return Err(unsupported(
+                        "in the MySQL dialect, an ORDER BY key that is not an output column of a set operation or a \
+                         select with no FROM: MySQL rejects it, with or without a LIMIT",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// In the MySQL dialect, refuse an `ORDER BY` key of a grouped select that MySQL may reject.
+///
+/// MySQL reads an `ORDER BY` of a grouped select as it reads the select list, with a `LIMIT` or
+/// without one: a key that is no output column (a position, a name the select list gives) and no
+/// select item as written it rejects where it reads a column the `GROUP BY` keys do not determine
+/// (ERROR 1055). With a slice the lowering takes only an output column or such an item
+/// ([`grouped_position`]); without one it drops the `ORDER BY`. So the rest of the keys are read
+/// here, over the groups as an item is ([`AggCtx::lower_whole`], from a copy of `ag`, which keeps
+/// nothing of them), and one the lowering cannot read so is refused. With a slice none is left that
+/// [`apply_pagination`] does not refuse.
+///
+/// A column of the key that `grouped`, the columns the dependence is read from
+/// ([`extend_with_determined`]), determines is a key of the copy, as one an item reads is of `ag`:
+/// MySQL takes `GROUP BY id ORDER BY name` of a table whose key is `id`.
+///
+/// Of a `SELECT DISTINCT` MySQL also holds the key to the rule [`mysql_unsliced_order`] says
+/// (ERROR 3065, and 3066 of an aggregate): every column of this query in it is a select item that is
+/// that column, and it holds no aggregate.
+fn mysql_grouped_order(
+    ag: &AggCtx,
+    s: &Select,
+    order: &OrderBy,
+    out_cols: &OutCols,
+    grouped: &[usize],
+) -> Result<()> {
+    use sqlparser::ast::OrderByKind;
+
+    let OrderByKind::Expressions(keys) = &order.kind else { return Err(unsupported("ORDER BY ALL")) };
+    for key in keys {
+        let OrderKey::Input(e) = resolve_order_key(&key.expr, out_cols, "ORDER BY")? else { continue };
+        if s.projection.iter().filter_map(item_expr).any(|x| mysql_order_key_is_item(x, e)) {
+            continue;
+        }
+        if matches!(s.distinct, Some(Distinct::Distinct)) {
+            let held: Vec<usize> = s
+                .projection
+                .iter()
+                .filter_map(item_expr)
+                .filter_map(column_name)
+                .filter_map(|(q, n)| ag.scope.try_resolve(q.as_deref(), &n).ok().flatten().map(|(level, _)| level))
+                .collect();
+            let mut read = Vec::new();
+            if !contains_agg(ag.fns, e) {
+                if let Ok(v) = lower_expr(ag.cat, ag.scope, ag.fns, e) {
+                    ir_levels(&v, &mut read);
+                    read.retain(|&level| own_level(ag.scope, level));
+                    if read.iter().all(|level| held.contains(level)) {
+                        continue;
+                    }
+                }
+            }
+            return Err(unsupported(
+                "in the MySQL dialect, an ORDER BY key of a SELECT DISTINCT that reads a column the select list does \
+                 not hold, or an aggregate: MySQL rejects it (ERROR 3065, 3066), with or without a LIMIT",
+            ));
+        }
+        // `HAVING` reads an alias, and an `ORDER BY` key none but whole (the reader's rule).
+        let mut probe = AggCtx { aliases: HashMap::new(), ..ag.clone() };
+        let mut cands = Vec::new();
+        post_columns(ag.cat, ag.scope, ag.fns, e, &mut cands);
+        for v in cands {
+            if !probe.key_vals.contains(&v) && constant_per_group(ag.cat, ag.scope, grouped, &v) {
+                probe.key_vals.push(v);
+                probe.key_spelled.push(None);
+            }
+        }
+        probe.lower_whole(e).map_err(|err| match err {
+            crate::error::FrontendError::Unsupported(m) => unsupported(format!(
+                "in the MySQL dialect, an ORDER BY key of a grouped select, which MySQL reads with or without a \
+                 LIMIT: {m}"
+            )),
+            err => err,
+        })?;
+    }
+    Ok(())
 }
 
 /// SOUNDNESS GUARD: refuse a row slice of `q` that the order of its input rows can decide, where a
@@ -1113,6 +1344,9 @@ fn sort_sandwich(
             return Err(unsupported("ORDER BY ... WITH FILL"));
         }
         let v = order_key_value(cat, scope, fns, &key.expr, &targets, out_cols, "ORDER BY")?;
+        if outputs.is_some() && crate::dialect::current().is_mysql() {
+            mysql_distinct_order_key(q, &key.expr, out_cols, &targets, &v)?;
+        }
         if outputs.is_some() && !targets.contains(&v) {
             // Under a plain `DISTINCT` Postgres rejects a key outside the select list; under
             // `DISTINCT ON` it accepts one.
@@ -1148,6 +1382,35 @@ fn sort_sandwich(
         .map(|(i, (_, t))| json!({ "column": base + i, "type": t }))
         .collect();
     Ok(json!({ "project": { "target": trim, "source": sorted } }))
+}
+
+/// In the MySQL dialect: refuse an `ORDER BY` key of a `SELECT DISTINCT` (`q`) that is an expression
+/// whose value `v` an output column holds, where no select item of that value is written as it.
+///
+/// MySQL matches such a key with the select items as each is written ([`mysql_spelling`]) and
+/// rejects the query where none is (ERROR 3065): `SELECT DISTINCT d = DATE '2019-01-05' AS x … ORDER
+/// BY d = '2019-01-05'`. A key that holds a query it matches with no item ([`holds_query`]), and
+/// takes where the key reads only columns the select list holds; that is refused here, at the cost
+/// of a proof. A select list with a wildcard is not followed, and refused; a key that is
+/// an output name or position is the output column to both. `targets` begins with the values of
+/// the output columns, of which there are as many as `out_cols`.
+fn mysql_distinct_order_key(q: &Query, key: &Expr, out_cols: &OutCols, targets: &[Value], v: &Value) -> Result<()> {
+    let OrderKey::Input(e) = resolve_order_key(key, out_cols, "ORDER BY")? else { return Ok(()) };
+    let SetExpr::Select(s) = q.body.as_ref() else { return Ok(()) };
+    let items: Option<Vec<&Expr>> = s.projection.iter().map(item_expr).collect();
+    let spelled = mysql_spelling(e);
+    let found = !holds_query(e)
+        && items.is_some_and(|items| {
+            items.len() == out_cols.len()
+                && items.iter().zip(targets).any(|(x, t)| t == v && mysql_spelling(x) == spelled)
+        });
+    if found || !targets[..out_cols.len().min(targets.len())].contains(v) {
+        return Ok(());
+    }
+    Err(unsupported(format!(
+        "in the MySQL dialect, the ORDER BY key {e} of a SELECT DISTINCT, which no select item is written as: MySQL \
+         matches the key with the select list as each is written, and rejects the query where none is"
+    )))
 }
 
 /// The `(limit, offset)` counts a query slices by, or `None` if it takes no slice.
@@ -1351,7 +1614,8 @@ enum OrderKey<'e> {
 /// Resolve one `ORDER BY` or `DISTINCT ON` key by Postgres's rules (`findTargetlistEntrySQL92`,
 /// which `DISTINCT ON` shares with `ORDER BY`), in this order:
 ///
-/// 1. an integer is a 1-based position in the select list;
+/// 1. an integer constant is a 1-based position in the select list, and another constant an
+///    error in Postgres, an expression in MySQL ([`key_position`]);
 /// 2. a *bare* name is the output column of that name, if there is one;
 /// 3. anything else — a qualified name like `t.a` included, always — is an expression over the
 ///    FROM clause.
@@ -1377,38 +1641,28 @@ enum OrderKey<'e> {
 /// A wildcard needs no special case: `expand_projection` has already resolved `*` into named
 /// columns by the time `out_cols` exists, so `SELECT * FROM t ORDER BY b` resolves like any other.
 fn resolve_order_key<'e>(e: &'e Expr, out_cols: &OutCols, clause: &str) -> Result<OrderKey<'e>> {
-    match crate::casts::unwrap_nested(e) {
-        Expr::Value(v) => {
-            if let SqlValue::Number(n, _) = &v.value {
-                // A number that is not a position, such as `1.5`, Postgres rejects as a non-integer
-                // constant.
-                let pos: usize = n.parse().map_err(|_| schema(format!("{clause} position {n}")))?;
-                return match pos.checked_sub(1).filter(|&i| i < out_cols.len()) {
-                    Some(i) => Ok(OrderKey::Output(i)),
-                    None => Err(schema(format!("{clause} position {pos} out of range"))),
-                };
-            }
+    // A constant that is no position, such as `1.5`, Postgres rejects, and MySQL orders by.
+    if let Some(n) = key_position(e, clause)? {
+        return match usize::try_from(n - 1).ok().filter(|&i| i < out_cols.len()) {
+            Some(i) => Ok(OrderKey::Output(i)),
+            None => Err(schema(format!("{clause} position {n} out of range"))),
+        };
+    }
+    if let Expr::Identifier(id) = crate::casts::unwrap_nested(e) {
+        let name = fold_name(id);
+        let mut found = out_cols.iter().enumerate().filter(|(_, (n, _))| !is_unnamed(n) && *n == name);
+        match (found.next(), found.next()) {
+            (Some((i, _)), None) => return Ok(OrderKey::Output(i)),
+            // Which one the key means is a resolution question we decline rather than answer
+            // arbitrarily. Widening the projection would not help: the ambiguity is in the name.
+            // Postgres accepts the key when the two outputs are one expression and rejects it
+            // otherwise; only their names are here, so the refusal is unsupported.
+            (Some(_), Some(_)) => return Err(unsupported(format!("ambiguous {clause} key {name}"))),
+            (None, _) => {}
         }
-        Expr::Identifier(id) => {
-            let name = fold_name(id);
-            let mut found =
-                out_cols.iter().enumerate().filter(|(_, (n, _))| !is_unnamed(n) && *n == name);
-            match (found.next(), found.next()) {
-                (Some((i, _)), None) => return Ok(OrderKey::Output(i)),
-                // Which one the key means is a resolution question we decline rather than answer
-                // arbitrarily. Widening the projection would not help: the ambiguity is in the name.
-                // Postgres accepts the key when the two outputs are one expression and rejects it
-                // otherwise; only their names are here, so the refusal is unsupported.
-                (Some(_), Some(_)) => return Err(unsupported(format!("ambiguous {clause} key {name}"))),
-                (None, _) => {}
-            }
-            if out_cols.iter().any(|(n, _)| is_unnamed(n)) {
-                return Err(unsupported(format!(
-                    "{clause} key {name} beside an output column whose name is not known"
-                )));
-            }
+        if out_cols.iter().any(|(n, _)| is_unnamed(n)) {
+            return Err(unsupported(format!("{clause} key {name} beside an output column whose name is not known")));
         }
-        _ => {}
     }
     Ok(OrderKey::Input(e))
 }
@@ -1483,7 +1737,15 @@ fn grouped_position(
     out_cols: &OutCols,
     e: &Expr,
 ) -> Result<Option<usize>> {
-    if let Some(i) = projected_as(q, e) {
+    // In the MySQL dialect only an item written as the key is the key ([`mysql_spelling`]), and
+    // none that holds a query ([`holds_query`]).
+    let spelled = |i: usize| {
+        !crate::dialect::current().is_mysql()
+            || (!holds_query(e)
+                && matches!(q.body.as_ref(), SetExpr::Select(s)
+                    if s.projection.get(i).and_then(item_expr).is_some_and(|x| mysql_spelling(x) == mysql_spelling(e))))
+    };
+    if let Some(i) = projected_as(q, e).filter(|&i| spelled(i)) {
         return Ok(Some(i));
     }
     // One item per output column, which [`lower_aggregate`] sees to by refusing a wildcard; checked
@@ -1492,7 +1754,7 @@ fn grouped_position(
         return Ok(None);
     }
     let v = lower_expr(cat, scope, fns, e)?;
-    Ok(items.iter().position(|it| it.as_ref() == Some(&v)))
+    Ok(items.iter().enumerate().position(|(i, it)| it.as_ref() == Some(&v) && spelled(i)))
 }
 
 /// The direction tag for one collation entry.
@@ -1888,6 +2150,7 @@ fn lower_fromless_select(cat: &Catalog, fns: &Fns, s: &Select, outer: &[Binding]
         base: Scope::outer_width(outer),
         merged: Vec::new(),
         merged_outer: false,
+        retyped: Vec::new(),
         coalesced: Vec::new(),
     };
     let targets = items.iter().map(|(e, _)| lower_expr(cat, &scope, fns, e)).collect::<Result<Vec<_>>>()?;
@@ -1930,7 +2193,11 @@ fn lower_select_ctx(
 
     let aggregated = is_aggregated(fns, s);
     let (result, out_cols) = if aggregated {
-        lower_aggregate(cat, &scope, fns, rel, s)?
+        let order = match ord {
+            OrderCtx::Known(o) => o,
+            OrderCtx::Unknown => None,
+        };
+        lower_aggregate(cat, &scope, fns, rel, s, order)?
     } else if is_pure_wildcard(s) && !scope.hides_columns() && scope.merged.is_empty() {
         // `SELECT *` over the FROM relation *is* that relation — but only while every one of its
         // columns is visible. A system column is not, so taking the shortcut there would hand the
@@ -2304,6 +2571,8 @@ struct Factor {
     rel: Value,
     merged: Vec<String>,
     merged_outer: bool,
+    /// The merged names whose two sides may not be one value of one type ([`Scope::retyped`]).
+    retyped: Vec<String>,
     coalesced: Vec<String>,
 }
 
@@ -2335,6 +2604,7 @@ fn build_from_clause(
     let mut offset = base;
     let mut merged: Vec<String> = Vec::new();
     let mut merged_outer = false;
+    let mut retyped: Vec<String> = Vec::new();
     let mut coalesced: Vec<String> = Vec::new();
     let mut rel: Option<Value> = None;
 
@@ -2343,6 +2613,7 @@ fn build_from_clause(
         offset += f.width();
         merged.extend(f.merged);
         merged_outer |= f.merged_outer;
+        retyped.extend(f.retyped);
         coalesced.extend(f.coalesced);
         binds.extend(f.binds);
         rel = Some(match rel {
@@ -2355,7 +2626,7 @@ fn build_from_clause(
     }
     let inner_count = binds.len();
     binds.extend(outer.iter().cloned()); // outer appended for correlated resolution only
-    let scope = Scope { binds, inner_count, base, merged, merged_outer, coalesced };
+    let scope = Scope { binds, inner_count, base, merged, merged_outer, retyped, coalesced };
     Ok((scope, rel.expect("non-empty FROM")))
 }
 
@@ -2376,7 +2647,14 @@ fn join_tree_factor(
     let (inner, rel) = build_join_tree(cat, fns, item, outer)?;
     let shift = offset - Scope::outer_width(outer);
     let binds = inner.inner().iter().map(|b| Binding { offset: b.offset + shift, ..b.clone() }).collect();
-    Ok(Factor { binds, rel, merged: inner.merged, merged_outer: inner.merged_outer, coalesced: inner.coalesced })
+    Ok(Factor {
+        binds,
+        rel,
+        merged: inner.merged,
+        merged_outer: inner.merged_outer,
+        retyped: inner.retyped,
+        coalesced: inner.coalesced,
+    })
 }
 
 /// The scope and relation of one FROM item's join tree, numbered from the enclosing width: its
@@ -2395,12 +2673,14 @@ fn build_join_tree<'a>(
     let mut offset = base;
     let mut merged: Vec<String> = Vec::new();
     let mut merged_outer = false;
+    let mut retyped: Vec<String> = Vec::new();
     let mut coalesced: Vec<String> = Vec::new();
 
     let f = from_factor(cat, fns, &item.relation, offset, outer)?;
     offset += f.width();
     merged.extend(f.merged);
     merged_outer |= f.merged_outer;
+    retyped.extend(f.retyped);
     coalesced.extend(f.coalesced);
     binds.extend(f.binds);
     leaves.push(f.rel);
@@ -2420,7 +2700,8 @@ fn build_join_tree<'a>(
                 if cols.iter().any(|c| coalesced.contains(c) || f.coalesced.contains(c)) {
                     return Err(unsupported("JOIN ... USING a column a RIGHT or FULL join already merged"));
                 }
-                let c = using_condition((&binds, &merged), (&f.binds, &f.merged), &cols)?;
+                let (c, two_types) = using_condition(cat, (&binds, &merged), (&f.binds, &f.merged), &cols)?;
+                retyped.extend(two_types);
                 if kind != "INNER" {
                     merged_outer = true;
                 }
@@ -2433,6 +2714,7 @@ fn build_join_tree<'a>(
         };
         merged.extend(f.merged);
         merged_outer |= f.merged_outer;
+        retyped.extend(f.retyped);
         coalesced.extend(f.coalesced);
         binds.extend(f.binds);
         leaves.push(f.rel);
@@ -2440,7 +2722,7 @@ fn build_join_tree<'a>(
     }
     let inner_count = binds.len();
     binds.extend(outer.iter().cloned()); // outer appended for correlated resolution only
-    let scope = Scope { binds, inner_count, base, merged, merged_outer, coalesced };
+    let scope = Scope { binds, inner_count, base, merged, merged_outer, retyped, coalesced };
 
     let mut rel: Option<Value> = None;
     for (i, step) in steps.iter().enumerate() {
@@ -2469,8 +2751,8 @@ fn build_join_tree<'a>(
 fn from_factor(cat: &Catalog, fns: &Fns, tf: &TableFactor, offset: usize, outer: &[Binding]) -> Result<Factor> {
     let TableFactor::NestedJoin { table_with_joins, alias } = tf else {
         let (b, rel) = factor_instance(cat, fns, tf, offset, outer)?;
-        let (merged, coalesced) = (Vec::new(), Vec::new());
-        return Ok(Factor { binds: vec![b], rel, merged, merged_outer: false, coalesced });
+        let (merged, retyped, coalesced) = (Vec::new(), Vec::new(), Vec::new());
+        return Ok(Factor { binds: vec![b], rel, merged, merged_outer: false, retyped, coalesced });
     };
     // `(b JOIN c) AS x` hides `b` and `c` behind one name, over a row that may carry system
     // columns and repeat a name; that is not modelled.
@@ -2678,32 +2960,61 @@ fn join_op(op: &JoinOperator) -> Result<(&'static str, JoinCond<'_>)> {
 /// `a JOIN b USING (x) JOIN c USING (x)` has one `x` on the left. When there is one, the first
 /// binding that has the name holds its value: the merge of an inner join equals both sides, and
 /// a `LEFT` join's is its left side's (a `RIGHT` or `FULL` join's coalesce is refused by the caller).
+///
+/// Also the names whose two sides may not be one value of one type ([`same_merged_type`]), which
+/// the caller records in [`Scope::retyped`] (#385).
 fn using_condition(
+    cat: &Catalog,
     (left, left_merged): (&[Binding], &[String]),
     (right, right_merged): (&[Binding], &[String]),
     cols: &[String],
-) -> Result<Value> {
+) -> Result<(Value, Vec<String>)> {
     let mut terms: Vec<Value> = Vec::new();
+    let mut two_types: Vec<String> = Vec::new();
     for c in cols {
-        let find = |bs: &[Binding], merged: &[String], side: &str| -> Result<(usize, String)> {
+        let find = |bs: &[Binding], merged: &[String], side: &str| -> Result<(usize, String, Option<String>)> {
             let present: usize = bs.iter().map(|b| b.cols.iter().filter(|(n, _)| n == c).count()).sum();
             let copies = present.saturating_sub(merged.iter().filter(|m| *m == c).count());
             if copies > 1 {
                 return Err(schema(format!("common USING column {c} appears more than once on the {side}")));
             }
             bs.iter()
-                .find_map(|b| b.cols.iter().position(|(n, _)| n == c).map(|i| (b.offset + i, b.cols[i].1.clone())))
+                .find_map(|b| {
+                    b.cols.iter().position(|(n, _)| n == c).map(|i| {
+                        // The declared type of a base table's column; none for a derived one's.
+                        let declared = b.table.and_then(|t| cat.tables.get(t)).and_then(|t| t.declared_types.get(i)).cloned();
+                        (b.offset + i, b.cols[i].1.clone(), declared)
+                    })
+                })
                 .ok_or_else(|| schema(format!("USING column {c} not on the {side}")))
         };
-        let (li, lt) = find(left, left_merged, "left")?;
-        let (ri, rt) = find(right, right_merged, "right")?;
+        let (li, lt, ld) = find(left, left_merged, "left")?;
+        let (ri, rt, rd) = find(right, right_merged, "right")?;
+        if !same_merged_type((&lt, ld.as_deref()), (&rt, rd.as_deref())) {
+            two_types.push(c.clone());
+        }
         terms.push(make_cmp("=", json!({ "column": li, "type": lt }), json!({ "column": ri, "type": rt })));
     }
-    Ok(match terms.len() {
+    let cond = match terms.len() {
         0 => json!({ "operator": "TRUE", "operand": [], "type": "BOOLEAN" }),
         1 => terms.pop().unwrap(),
         _ => json!({ "operator": "AND", "operand": terms, "type": "BOOLEAN" }),
-    })
+    };
+    Ok((cond, two_types))
+}
+
+/// Whether the two sides of a `USING` column, each its frontend type and its declared type text
+/// (none for a derived table's column), are one value of one type, so that the merged column,
+/// read as the left side's, is what Postgres gives (#385). Postgres gives the merged column the
+/// two sides' common type: over an `integer` and a `numeric` it is a `numeric`, and `k / 2` is a
+/// numeric division. So the two must have one frontend type, and either one declared type, as
+/// the DDL spells it, or a type whose `=` holds only between identical values (`INTEGER`,
+/// `BOOLEAN`, `DATE`). Not `REAL`, where `numeric(10,2)` and `numeric` are equal and print
+/// differently, nor `VARCHAR`, where a padded `char(n)` equals its trimmed text.
+fn same_merged_type((lt, ld): (&str, Option<&str>), (rt, rd): (&str, Option<&str>)) -> bool {
+    let spelled = |d: &str| d.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let one_declared = matches!((ld, rd), (Some(a), Some(b)) if spelled(a) == spelled(b));
+    lt == rt && (one_declared || matches!(lt, "INTEGER" | "BOOLEAN" | "DATE"))
 }
 
 fn is_pure_wildcard(s: &Select) -> bool {
@@ -3040,7 +3351,7 @@ fn expand_grouping_sets(cat: &Catalog, fns: &Fns, s: &Select, outer: &[Binding])
     for set in &sets {
         let mut ix = Vec::new();
         for e in set {
-            let v = lower_group_key(cat, &scope, fns, s, e)?;
+            let (v, _) = lower_group_key(cat, &scope, fns, s, e)?;
             if !reads_own_column(&scope, &v) {
                 return Err(unsupported(
                     "a grouping expression that reads no column of the query's own tables",
@@ -3136,6 +3447,109 @@ fn unparenthesized(e: &Expr) -> &Expr {
     }
 }
 
+/// In the MySQL dialect, whether MySQL reads the `ORDER BY` key `e` as the select item `x`, which
+/// it then orders by and holds to nothing more (`find_order_in_list`).
+///
+/// MySQL compares the key, before it resolves a name of it, with each select item, resolved
+/// (`Item::eq`): the two are to be written alike ([`mysql_spelling`]), and hold no query
+/// ([`holds_query`]), and a column of the key is
+/// the item's column of that name where the key names it alone, and where it names it by a table
+/// that is the table the item's column is of. So `ORDER BY COUNT(id)` is the item `COUNT(s.id)`,
+/// though `id` is a column of two tables of the query, and `ORDER BY t.id` is not the item `p.id`
+/// (of a `SELECT DISTINCT`, ERROR 3065). A column the key names by a table and the item alone is
+/// taken for no match here, which leaves the key to be read on its own.
+fn mysql_order_key_is_item(x: &Expr, e: &Expr) -> bool {
+    /// The table each column `e` names is named by, in turn; `None` of a column named alone.
+    fn tables(e: &Expr) -> Vec<Option<Vec<String>>> {
+        let mut out = Vec::new();
+        let _ = visit_expressions(e, |x| {
+            match x {
+                Expr::Identifier(_) => out.push(None),
+                Expr::CompoundIdentifier(parts) => {
+                    out.push(parts.split_last().map(|(_, table)| table.iter().map(|p| p.value.clone()).collect()))
+                }
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        out
+    }
+    let (item, key) = (tables(x), tables(e));
+    !holds_query(e)
+        && mysql_spelling(x) == mysql_spelling(e)
+        && item.len() == key.len()
+        && item.iter().zip(&key).all(|(i, k)| k.is_none() || i == k)
+}
+
+/// In the MySQL dialect, refuse a `GROUP BY` key, or a key of an `ORDER BY` that takes a slice, `e`
+/// of the select `s` over `scope`, that MySQL may read as a select item of another value.
+///
+/// MySQL compares such a key, before it resolves a name of it, with the select items, and groups or
+/// sorts by the first it takes the key for (`find_order_in_list`, `Item::eq`). The lowering reads the
+/// key by its own value. The two part where `Item::eq` takes the key for an item of another value: a
+/// column the key names alone and the item by another table (`ORDER BY x + y` is the item `o.x +
+/// u.y`, of a query around, and sorts by `o.x`), and a simple `CASE` and a searched one of one list
+/// of arguments (`GROUP BY x, CASE a WHEN b THEN c END` groups by `x` twice where `x` is `CASE WHEN
+/// b THEN c ELSE a END`), which the reader refuses first, as the tree here is the one it rewrote
+/// (`mysql::case_forms`). So each item MySQL takes the key for ([`mysql_order_key_is_item`]: written
+/// alike, and of the table the key names a column by, where it names one) and not written as it is
+/// to lower to the key's value; one that does not, or that cannot be lowered here, is refused. An
+/// item written as the key is the key, and `GROUP BY s.id` beside the item `p.id` is no match.
+fn mysql_key_items_agree(cat: &Catalog, scope: &Scope, fns: &Fns, s: &Select, e: &Expr) -> Result<()> {
+    use crate::casts::unwrap_nested;
+
+    if holds_query(e) {
+        return Ok(());
+    }
+    let others: Vec<&Expr> = s
+        .projection
+        .iter()
+        .filter_map(item_expr)
+        .filter(|x| unwrap_nested(x) != unwrap_nested(e) && mysql_order_key_is_item(x, e))
+        .collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    let refuse = || {
+        unsupported(format!(
+            "in the MySQL dialect, the key {e}, which MySQL may read as a select item spelled as it of another \
+             value: it compares the key with the select items before it reads a name of it"
+        ))
+    };
+    let key = lower_expr(cat, scope, fns, e).map_err(|_| refuse())?;
+    for x in others {
+        if lower_expr(cat, scope, fns, x).map_err(|_| refuse())? != key {
+            return Err(refuse());
+        }
+    }
+    Ok(())
+}
+
+/// In the MySQL dialect, refuse a key of `q`'s `ORDER BY`, which takes a slice, that MySQL may sort
+/// by a select item of another value ([`mysql_key_items_agree`]). An output column, a position or a
+/// name the select list gives, is that column to both.
+fn mysql_sliced_order_items(
+    cat: &Catalog,
+    fns: &Fns,
+    q: &Query,
+    out_cols: &OutCols,
+    sortable: Option<&SortScope>,
+) -> Result<()> {
+    use sqlparser::ast::OrderByKind;
+
+    let (Some(order_by), Some(SortScope { scope, .. }), SetExpr::Select(s)) = (&q.order_by, sortable, q.body.as_ref())
+    else {
+        return Ok(());
+    };
+    let OrderByKind::Expressions(keys) = &order_by.kind else { return Ok(()) };
+    for key in keys {
+        if let OrderKey::Input(e) = resolve_order_key(&key.expr, out_cols, "ORDER BY")? {
+            mysql_key_items_agree(cat, scope, fns, s, e)?;
+        }
+    }
+    Ok(())
+}
+
 /// SOUNDNESS GUARD: two expressions that lower to one value are taken to be one grouping expression,
 /// as Postgres takes two that are `equal()`. The lowering can identify two that Postgres tells apart
 /// (`NOT a = 1` and `a <> 1` lower alike), so they are the same only when written alike, parentheses
@@ -3143,6 +3557,128 @@ fn unparenthesized(e: &Expr) -> &Expr {
 /// are qualified.
 fn same_grouping_expression(a: &Expr, b: &Expr) -> bool {
     (is_column_ref(a) && is_column_ref(b)) || unparenthesized(a).to_string() == unparenthesized(b).to_string()
+}
+
+/// In the MySQL dialect, `e` as MySQL tells it from another expression where it matches one with
+/// the other: a select item or `HAVING` with a `GROUP BY` key, an `ORDER BY` key with a key or a
+/// select item of a grouped select, and with a select item of a `SELECT DISTINCT` (MySQL's
+/// `Item::eq`). MySQL matches them as written, and rejects the query where they are written apart
+/// (ERROR 1055, 3065), where the lowering matched two that lower to one value: `d = '2019-01-05'`
+/// and `d = DATE '2019-01-05'`, `n BETWEEN 1 AND 2` and `n >= 1 AND n <= 2`, `DATEDIFF(dt, x)` and
+/// `DATEDIFF(DATE(dt), x)`. So a match is taken in this dialect only where the two spellings are
+/// one as well.
+///
+/// The spelling is the tree of `e`, compared as a tree (`==`, which reads no place in the text),
+/// without parentheses, with a column by its name alone and every name in lower case, and with a
+/// chain of `AND` or of `OR` as one chain, as MySQL matches them: on the reference server
+/// `DATEDIFF(t.d, x)` is `datediff(d, x)` there, and `(a AND b) AND c` is `a AND (b AND c)`; but
+/// `a - (b - c)` is not `a - b - c`, nor `a + (b + c)` `a + b + c`, which the text without its
+/// parentheses would make one; and with a `CASE` as the list of its arguments MySQL compares, which
+/// makes a simple `CASE` and a searched one alike (`CASE a WHEN b THEN c END` is `CASE WHEN b THEN
+/// c ELSE a END` to MySQL, though the two differ where `a` is not `b`). And beside it, for each literal, `CASE` and
+/// call, whether [`crate::mysql::read`] wrote it in another's place: what it wrote has no place in
+/// the text it read (an empty span, a `CASE` without its token), so `IF(c, a, b)` is not `CASE WHEN c
+/// THEN a ELSE b END` here, `IFNULL` not `COALESCE`, `TRUE` not `1`, nor the integer MySQL makes of
+/// a condition the `CASE` that says it. What the reader writes alike, and from words of its own,
+/// it refuses where MySQL tells them apart (`mysql::Spelled`).
+///
+/// An expression that holds a query MySQL matches with nothing written alike ([`holds_query`]).
+pub(crate) fn mysql_spelling(e: &Expr) -> (Expr, Vec<bool>) {
+    use sqlparser::ast::{visit_expressions_mut, ObjectNamePart};
+    use sqlparser::tokenizer::{Span, Token};
+
+    let mut written = Vec::new();
+    let _ = visit_expressions(e, |x| {
+        let mark = match x {
+            Expr::Value(v) => Some(v.span != Span::empty()),
+            Expr::TypedString(t) => Some(t.value.span != Span::empty()),
+            Expr::Case { case_token, .. } => Some(case_token.0.token != Token::EOF),
+            Expr::Function(f) => Some(f.name.0.iter().all(|p| p.as_ident().is_none_or(|id| id.span != Span::empty()))),
+            _ => None,
+        };
+        written.extend(mark);
+        ControlFlow::<()>::Continue(())
+    });
+    let mut e = e.clone();
+    let _ = visit_expressions_mut(&mut e, |x| {
+        while let Expr::Nested(inner) = x {
+            *x = std::mem::replace(&mut **inner, Expr::Value(SqlValue::Null.into()));
+        }
+        if let Expr::CompoundIdentifier(parts) = x {
+            if let Some(last) = parts.pop() {
+                *x = Expr::Identifier(last);
+            }
+        }
+        let lower = |id: &mut sqlparser::ast::Ident| {
+            id.value.make_ascii_lowercase();
+            id.quote_style = None;
+        };
+        match x {
+            Expr::Identifier(id) => lower(id),
+            Expr::Function(f) => f.name.0.iter_mut().for_each(|p| {
+                if let ObjectNamePart::Identifier(id) = p {
+                    lower(id);
+                }
+            }),
+            _ => {}
+        }
+        // MySQL's `CASE` is one call over the `WHEN` and `THEN` of each branch, then the operand of
+        // a simple `CASE`, then the `ELSE`, and `Item::eq` compares those alone: on the reference
+        // server `CASE a WHEN b THEN c END` is `CASE WHEN b THEN c ELSE a END`, and `CASE a WHEN b
+        // THEN c ELSE d END` is `CASE WHEN b THEN c WHEN a THEN d END`. A row, which the reader
+        // refuses, holds the arguments here, after a mark no query can write.
+        if let Expr::Case { operand, conditions, else_result, .. } = x {
+            let mut args = vec![Expr::Value(SqlValue::Placeholder("CASE".into()).into())];
+            for when in std::mem::take(conditions) {
+                args.push(when.condition);
+                args.push(when.result);
+            }
+            args.extend(operand.take().map(|o| *o));
+            args.extend(else_result.take().map(|e| *e));
+            *x = Expr::Tuple(args);
+        }
+        // Children first, so each operand is a chain of its own already, without parentheses.
+        if let Expr::BinaryOp { op: op @ (BinaryOperator::And | BinaryOperator::Or), .. } = x {
+            fn operands(e: Expr, op: &BinaryOperator, out: &mut Vec<Expr>) {
+                match e {
+                    Expr::BinaryOp { left, op: o, right } if o == *op => {
+                        operands(*left, op, out);
+                        operands(*right, op, out);
+                    }
+                    e => out.push(e),
+                }
+            }
+            let op = op.clone();
+            let mut parts = Vec::new();
+            operands(std::mem::replace(x, Expr::Value(SqlValue::Null.into())), &op, &mut parts);
+            let mut parts = parts.into_iter();
+            if let Some(first) = parts.next() {
+                *x = parts.fold(first, |l, r| Expr::BinaryOp { left: Box::new(l), op: op.clone(), right: Box::new(r) });
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    (e, written)
+}
+
+/// Whether `e` holds a query: a scalar subquery, `EXISTS`, `IN (SELECT …)`, at any depth.
+///
+/// MySQL matches such an expression with no other written alike: on the reference server
+/// `SELECT (SELECT …) AS m … GROUP BY (SELECT …)`, the same subquery twice, is ERROR 1055, as is a
+/// second select item written as the first under `GROUP BY m`, and an `ORDER BY` key written as an
+/// item that holds one is read on its own, through the columns it reads. The item is its own key
+/// where the `GROUP BY` names it by its position or alias, and its own `ORDER BY` key so.
+pub(crate) fn holds_query(e: &Expr) -> bool {
+    use sqlparser::ast::{Visit, Visitor};
+
+    struct Find;
+    impl Visitor for Find {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+    e.visit(&mut Find).is_break()
 }
 
 fn require_same_spelling(a: &Expr, b: &Expr) -> Result<()> {
@@ -3643,25 +4179,60 @@ fn agg_of(e: &Expr) -> Result<Agg> {
 /// Both scopes this juggles — the pre-aggregation projection and the group output — are binders the
 /// frontend introduces, so positions in them become levels only after adding [`Scope::base`]
 /// (reachable through `scope`). See that field for why.
+#[derive(Clone)]
 struct AggCtx<'a> {
     cat: &'a Catalog,
     scope: &'a Scope, // the FROM (pre-aggregation) scope
     fns: &'a Fns,
     key_vals: Vec<Value>,
+    /// In the MySQL dialect, each key of `key_vals` as written ([`mysql_spelling`]); `None` for
+    /// one the keys determine ([`extend_with_determined`]), and in the other dialect.
+    key_spelled: Vec<Option<(Expr, Vec<bool>)>>,
+    /// The expression each key the `GROUP BY` writes is, as [`lower_group_key`] gives it: for a
+    /// position or an alias the select item itself, which is that key in the MySQL dialect where
+    /// it holds a query ([`holds_query`]), and no other expression written alike is.
+    key_exprs: Vec<&'a Expr>,
+    /// In the MySQL dialect, for each key the `GROUP BY` writes, whether it is an expression and no
+    /// column, which MySQL matches only with a whole select item or `ORDER BY` key
+    /// ([`AggCtx::lower_at`]). A key past these, one the keys determine, is a column.
+    key_whole: Vec<bool>,
     m: usize,
     preproj: Vec<Value>, // initialised to key_vals; aggregate args appended
     funcs: Vec<Value>,   // AggCall JSONs; output position = m + index
+    /// In the MySQL dialect, once the select items are lowered, for `HAVING`: the bare names it
+    /// reads as a select item ([`mysql_having_aliases`]), and the items as lowered.
+    aliases: HashMap<String, Option<usize>>,
+    items: Vec<Value>,
 }
 
 impl AggCtx<'_> {
-    fn key_match(&self, e: &Expr) -> Result<Option<usize>> {
+    /// The key `e` is, if it is one; `whole` is whether `e` is a whole select item or `ORDER BY`
+    /// key ([`AggCtx::lower_at`]).
+    fn key_match(&self, e: &Expr, whole: bool) -> Result<Option<usize>> {
         // An expression containing an aggregate can never *be* a GROUP BY key, and lowering it in
-        // the pre-aggregation scope would trip the aggregate-in-scalar-position guard.
-        if contains_agg(self.fns, e) {
+        // the pre-aggregation scope would trip the aggregate-in-scalar-position guard. One naming
+        // a select alias is no key as written, and in that scope the name is another column, or
+        // none.
+        if contains_agg(self.fns, e) || self.names_alias(e) {
             return Ok(None);
         }
         let v = lower_expr(self.cat, self.scope, self.fns, e)?;
-        Ok(self.key_vals.iter().position(|k| *k == v))
+        if !crate::dialect::current().is_mysql() {
+            return Ok(self.key_vals.iter().position(|k| *k == v));
+        }
+        // MySQL matches an expression with a key as each is written. What the keys determine (a
+        // column, a subquery over such columns) it reads off the columns, as the lowering does.
+        // One that holds a query it matches with no key the `GROUP BY` writes alike: a select item
+        // so is the key the `GROUP BY` names it as, by its position or alias, and no other is.
+        if holds_query(e) {
+            return Ok(self.key_vals.iter().zip(&self.key_spelled).enumerate().position(|(i, (k, s))| {
+                *k == v && (s.is_none() || (whole && self.key_exprs.get(i).is_some_and(|x| std::ptr::eq(*x, e))))
+            }));
+        }
+        let spelled = mysql_spelling(e);
+        Ok(self.key_vals.iter().zip(&self.key_spelled).enumerate().position(|(i, (k, s))| {
+            *k == v && s.as_ref().is_none_or(|s| *s == spelled) && (whole || self.key_whole.get(i) != Some(&true))
+        }))
     }
 
     fn add_agg(&mut self, a: Agg) -> Result<Value> {
@@ -3769,21 +4340,66 @@ impl AggCtx<'_> {
         Ok(json!({ "column": self.scope.base + self.m + self.funcs.len() - 1, "type": rty }))
     }
 
-    /// Lower an expression that lives in the post-aggregation scope (group keys + aggregate results).
+    /// Whether `e` names one of [`AggCtx::aliases`] bare.
+    fn names_alias(&self, e: &Expr) -> bool {
+        !self.aliases.is_empty()
+            && sqlparser::ast::visit_expressions(e, |x| match x {
+                Expr::Identifier(id) if self.aliases.contains_key(&fold_name(id)) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            })
+            .is_break()
+    }
+
+    /// Lower a select item, or an `ORDER BY` key, over the groups ([`AggCtx::lower_at`]).
+    fn lower_whole(&mut self, e: &Expr) -> Result<Value> {
+        self.lower_at(e, true)
+    }
+
+    /// Lower a part of a select item or of an `ORDER BY` key, or a `HAVING`, over the groups
+    /// ([`AggCtx::lower_at`]).
     fn lower_post(&mut self, e: &Expr) -> Result<Value> {
+        self.lower_at(e, false)
+    }
+
+    /// Lower an expression that lives in the post-aggregation scope (group keys + aggregate results).
+    ///
+    /// MySQL matches a `GROUP BY` key that is an expression with a select item or an `ORDER BY` key
+    /// that is that expression whole, and with nothing else: on the reference server
+    /// `SELECT (team + 1) * 2 … GROUP BY team + 1` is ERROR 1055, though `team + 1` is one value in
+    /// each group, and so is `ORDER BY (team + 1) * 2`, where `ORDER BY team + 1` runs. A name of
+    /// `HAVING` it looks up among the select items and the keys that are columns alone
+    /// ([`mysql_having_names`]). So in that dialect such a key is matched only where `whole` says
+    /// `e` is a whole item or key; a part of one is read through its columns, as far as the keys
+    /// are those columns or determine them, and refused where they do not. A key that is a column,
+    /// and one the keys determine, is matched anywhere, as PostgreSQL matches every key.
+    fn lower_at(&mut self, e: &Expr, whole: bool) -> Result<Value> {
+        if let Expr::Identifier(id) = e {
+            let name = fold_name(id);
+            match self.aliases.get(&name) {
+                Some(Some(i)) => return Ok(self.items[*i].clone()),
+                Some(None) => {
+                    return Err(unsupported(format!(
+                        "in the MySQL dialect, HAVING names {name}, a select alias that two select items answer \
+                         to, or a GROUP BY key by its position, by another alias of its item or as a column of a \
+                         query around: MySQL reads one of them by rules not followed here"
+                    )));
+                }
+                None => {}
+            }
+        }
         if is_agg_call(self.fns, e) {
             let a = agg_of(e)?;
             return self.add_agg(a);
         }
-        if let Some(j) = self.key_match(e)? {
+        if let Some(j) = self.key_match(e, whole)? {
             return Ok(json!({ "column": self.scope.base + j, "type": ty_of(&self.key_vals[j]) }));
         }
         match e {
-            Expr::Nested(i) => self.lower_post(i),
+            Expr::Nested(i) => self.lower_at(i, whole),
             Expr::Value(v) => lower_value(&v.value),
             // A sub-chain can itself be a GROUP BY key, so the descent stops at one.
             Expr::BinaryOp { left, op, right } if matches!(op, BinaryOperator::And | BinaryOperator::Or) => {
-                let parts = chain_operands(left, op, right, |x| Ok(self.key_match(x)?.is_some()))?;
+                let parts = chain_operands(left, op, right, |x| Ok(self.key_match(x, false)?.is_some()))?;
                 let parts =
                     parts.into_iter().map(|x| Ok(coerce_bool(self.lower_post(x)?))).collect::<Result<_>>()?;
                 Ok(connective(op, parts))
@@ -3850,6 +4466,10 @@ impl AggCtx<'_> {
                 reject_call_by_name(&name, &bare)?;
                 let operand =
                     scalar_args(f, &name)?.into_iter().map(|e| self.lower_post(e)).collect::<Result<Vec<_>>>()?;
+                // MySQL's dates, as `lower_expr` reads them.
+                if let Some(v) = crate::mysql::date_call(&name, &operand) {
+                    return v;
+                }
                 let ret = crate::equality::call_type(&name, &operand, fn_ret(self.fns, &name, &bare));
                 let operand = if crate::equality::returns_an_argument(&name) {
                     coerce_select_args(&name, operand, &ret)?
@@ -4099,10 +4719,27 @@ fn post_columns(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr, out: &mut Vec
 ///
 /// Dependence is tested against the *declared* keys only, computed before any column is appended, so
 /// the result does not depend on the order candidates are visited.
-fn extend_with_determined(cat: &Catalog, scope: &Scope, fns: &Fns, s: &Select, key_vals: &mut Vec<Value>) {
-    let grouped: Vec<usize> = key_vals.iter().filter_map(plain_col).collect();
+///
+/// `columns` says, of each key, whether it may count as grouping by the column it lowers to: in the
+/// MySQL dialect only where it is written as that column. Returns the columns the dependence is read
+/// from: those keys, and in the MySQL dialect what they determine ([`mysql_determined`]). A name of
+/// `aliases`, which `HAVING` reads as a select item ([`mysql_having_aliases`]), is no column there.
+fn extend_with_determined(
+    cat: &Catalog,
+    scope: &Scope,
+    fns: &Fns,
+    s: &Select,
+    key_vals: &mut Vec<Value>,
+    columns: &[bool],
+    aliases: &HashMap<String, Option<usize>>,
+) -> Vec<usize> {
+    let mut grouped: Vec<usize> =
+        key_vals.iter().zip(columns).filter(|(_, c)| **c).filter_map(|(v, _)| plain_col(v)).collect();
+    if crate::dialect::current().is_mysql() && !key_vals.is_empty() {
+        grouped = mysql_determined(cat, scope, s, &grouped);
+    }
     if grouped.is_empty() {
-        return;
+        return grouped;
     }
     let mut cands: Vec<Value> = Vec::new();
     for it in &s.projection {
@@ -4111,7 +4748,14 @@ fn extend_with_determined(cat: &Catalog, scope: &Scope, fns: &Fns, s: &Select, k
         }
     }
     if let Some(h) = &s.having {
-        post_columns(cat, scope, fns, h, &mut cands);
+        let mut h = h.clone();
+        let _ = sqlparser::ast::visit_expressions_mut(&mut h, |x: &mut Expr| {
+            if matches!(x, Expr::Identifier(id) if aliases.contains_key(&fold_name(id))) {
+                *x = Expr::Value(SqlValue::Null.into());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        post_columns(cat, scope, fns, &h, &mut cands);
     }
     for v in cands {
         if key_vals.contains(&v) {
@@ -4121,6 +4765,116 @@ fn extend_with_determined(cat: &Catalog, scope: &Scope, fns: &Fns, s: &Select, k
             key_vals.push(v);
         }
     }
+    grouped
+}
+
+/// In the MySQL dialect, the columns of this query MySQL 8.4 reads as one value in each group of
+/// `grouped`, the columns its `GROUP BY` keys are as written: those, and what they determine.
+///
+/// MySQL reads a dependence off more than PostgreSQL's primary key (`ONLY_FULL_GROUP_BY`, "detection
+/// of functional dependence"), and accepts the queries that rest on it. Of what it reads, this
+/// takes the part that holds of every row the query groups, until nothing more follows:
+///
+/// * the columns of a table instance where it determines every column of a `UNIQUE` key whose
+///   columns are all `NOT NULL`, a primary key among them ([`crate::catalog::Table::not_null_keys`]).
+///   A row of the instance that an outer join fills with NULL has NULL for the key and for the rest,
+///   so a group of it holds those rows alone ([`key_determines`]);
+/// * a column `x` of an equality `x = y` between two columns of this query, written as one of the
+///   conjuncts of `WHERE` or of the `ON` of an inner join, where it determines `y`, and the other
+///   way round. A row of the join has `x` and `y` equal and not NULL, or, where a later outer join
+///   fills both with NULL, both NULL;
+/// * a column `x` of an equality `x = v` with a value written out, as a conjunct of `WHERE`: every
+///   row the query groups has that `x`. Not of an `ON`, since a later outer join may fill `x` with
+///   NULL on some of the rows and not on others.
+///
+/// Only an equality of two values of one kind (two numbers, two strings, two dates, two dates and
+/// times): of two kinds, the equality converts one, and many values of it are equal to one of the
+/// other (`'1'` and `'01'` to the integer 1). MySQL reads a dependence off that too, and returns one
+/// of the strings for a group that holds both. What MySQL reads besides (an `ON` of an outer join,
+/// a derived table's keys) is not read, which refuses the queries resting on it.
+fn mysql_determined(cat: &Catalog, scope: &Scope, s: &Select, grouped: &[usize]) -> Vec<usize> {
+    use std::collections::BTreeSet;
+    fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match crate::casts::unwrap_nested(e) {
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+                conjuncts(left, out);
+                conjuncts(right, out);
+            }
+            x => out.push(x),
+        }
+    }
+    let kind = |ty: &str| match ty {
+        "INTEGER" | "REAL" => Some(0),
+        "VARCHAR" => Some(1),
+        "DATE" => Some(2),
+        "TIMESTAMP" => Some(3),
+        _ => None,
+    };
+    // A column of this query's own tables, and the kind of its values.
+    let column = |e: &Expr| {
+        let (qual, name) = column_name(e)?;
+        let (level, ty) = scope.try_resolve(qual.as_deref(), &name).ok().flatten()?;
+        own_level(scope, level).then_some(())?;
+        Some((level, kind(&ty)?))
+    };
+    // The kind of a value written out.
+    let written = |e: &Expr| match crate::casts::unwrap_nested(e) {
+        Expr::Value(v) => match &v.value {
+            SqlValue::Number(..) => Some(vec![0]),
+            SqlValue::SingleQuotedString(_) | SqlValue::DoubleQuotedString(_) => Some(vec![1, 2, 3]),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut filters = Vec::new();
+    if let Some(w) = &s.selection {
+        conjuncts(w, &mut filters);
+    }
+    let mut ons = Vec::new();
+    for from in &s.from {
+        for join in &from.joins {
+            if let JoinOperator::Join(JoinConstraint::On(c)) | JoinOperator::Inner(JoinConstraint::On(c)) =
+                &join.join_operator
+            {
+                conjuncts(c, &mut ons);
+            }
+        }
+    }
+    let mut pairs = Vec::new();
+    let mut det: BTreeSet<usize> = grouped.iter().copied().collect();
+    for (c, filter) in filters.iter().map(|c| (c, true)).chain(ons.iter().map(|c| (c, false))) {
+        let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = c else { continue };
+        match (column(left), column(right)) {
+            (Some((x, k)), Some((y, l))) if k == l => pairs.push((x, y)),
+            (Some((x, k)), None) | (None, Some((x, k))) if filter => {
+                let value = if column(left).is_some() { right } else { left };
+                if written(value).is_some_and(|kinds| kinds.contains(&k)) {
+                    det.insert(x);
+                }
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let before = det.len();
+        for &(x, y) in &pairs {
+            if det.contains(&x) || det.contains(&y) {
+                det.insert(x);
+                det.insert(y);
+            }
+        }
+        for b in scope.inner() {
+            let Some(t) = b.table else { continue };
+            let keyed = cat.tables[t].not_null_keys().any(|k| k.iter().all(|&ci| det.contains(&(b.offset + ci))));
+            if keyed {
+                det.extend(b.offset..b.offset + b.cols.len());
+            }
+        }
+        if det.len() == before {
+            break;
+        }
+    }
+    det.into_iter().collect()
 }
 
 /// Lower one `GROUP BY` item, falling back to a select-list alias when the FROM scope has no such
@@ -4154,28 +4908,49 @@ fn extend_with_determined(cat: &Catalog, scope: &Scope, fns: &Fns, s: &Select, k
 ///   lowering a query that does not run;
 /// * when the alias path also fails, the **original** error is what is reported — the fallback
 ///   should not move a row's blocker onto a construct that was never the cause.
-fn lower_group_key(
+///
+/// A whole number is a position in the select list, and the key the item there ([`group_position`]).
+///
+/// Beside the value, the expression it is the value of: `e`, or the select item a position or the
+/// alias names.
+fn lower_group_key<'a>(
     cat: &Catalog,
     scope: &Scope,
     fns: &Fns,
-    s: &Select,
-    e: &Expr,
-) -> Result<Value> {
-    // `GROUP BY 1` is a 1-based position in the select list, not the integer 1, and nothing here
-    // resolves it — `group_by_exprs` has no positional arm, so it would lower as the literal and
-    // group every row together. There are no such rows in any corpus measured, so this is a guard
-    // against a silent wrong answer rather than a feature declined. Position 0, or a constant that
-    // is not a position at all, Postgres refuses outright.
-    if let Expr::Value(v) = e {
-        if let SqlValue::Number(n, _) = &v.value {
-            return Err(match n.parse::<usize>() {
-                Ok(p) if p > 0 => unsupported(format!("GROUP BY position {n}")),
-                _ => schema(format!("GROUP BY position {n} is not in the select list")),
-            });
+    s: &'a Select,
+    e: &'a Expr,
+) -> Result<(Value, &'a Expr)> {
+    // `GROUP BY 1` is a 1-based position in the select list, not the integer 1.
+    if let Some(item) = group_position(fns, s, e)? {
+        return Ok((lower_expr(cat, scope, fns, item)?, item));
+    }
+    // The lookup below reads a bare name as a column of a query around before it reads it as a
+    // select alias. MySQL, as Postgres, reads the alias there.
+    if let (true, Expr::Identifier(id)) = (crate::dialect::current().is_mysql(), e) {
+        let name = fold_name(id);
+        // MySQL looks the name up among the select items first, and rejects the query where two
+        // answer to it that are not one column (ERROR 1052), which Postgres, reading a column of
+        // the query's tables first, accepts.
+        let answering = answering_items(s, &name);
+        if let [(_, first), rest @ ..] = answering.as_slice() {
+            if rest.iter().any(|(_, x)| crate::casts::unwrap_nested(x) != crate::casts::unwrap_nested(first)) {
+                return Err(unsupported(format!(
+                    "in the MySQL dialect, the GROUP BY key {name}, which two select items answer to: MySQL \
+                     rejects it unless they are one column (ERROR 1052)"
+                )));
+            }
+        }
+        let around = matches!(scope.try_resolve(None, &name), Ok(Some((level, _))) if !own_level(scope, level));
+        let alias = |it: &SelectItem| matches!(it, SelectItem::ExprWithAlias { alias, .. } if fold_name(alias) == name);
+        if around && s.projection.iter().any(alias) {
+            return Err(unsupported(format!(
+                "in the MySQL dialect, the GROUP BY key {name}, which is a select alias and a column of a query \
+                 around: MySQL groups by the select item"
+            )));
         }
     }
     let err = match lower_expr(cat, scope, fns, e) {
-        Ok(v) => return Ok(v),
+        Ok(v) => return Ok((v, e)),
         Err(err) => err,
     };
     let Expr::Identifier(id) = e else { return Err(err) };
@@ -4186,7 +4961,7 @@ fn lower_group_key(
         return Err(err);
     }
     match alias_target(fns, s, id)? {
-        Some(target) => lower_expr(cat, scope, fns, target),
+        Some(target) => Ok((lower_expr(cat, scope, fns, target)?, target)),
         None => Err(err),
     }
 }
@@ -4217,24 +4992,417 @@ fn alias_target<'a>(fns: &Fns, s: &'a Select, id: &sqlparser::ast::Ident) -> Res
     }
 }
 
-fn lower_aggregate(cat: &Catalog, scope: &Scope, fns: &Fns, rel: Value, s: &Select) -> Result<(Value, OutCols)> {
+/// The select item a `GROUP BY` key names by its position; `Ok(None)` of a key that is no position.
+///
+/// PostgreSQL and MySQL each read a whole number written out as a 1-based position in the select
+/// list, in parentheses as well (`GROUP BY (1)`: each parser drops them before it looks), and
+/// group by the item there. So the key is the item's expression, which it lowers to, and which it
+/// is written as wherever the item is matched with it. Anything else is an expression, a constant
+/// one for `GROUP BY 2 - 1`.
+///
+/// Refused, as each server answers it:
+///
+/// * a position at or after a `*` of the select list, which counts the columns `*` expands to;
+/// * a position past the end of the list, 0 or below, or of an item with an aggregate in it
+///   (PostgreSQL: aggregate functions are not allowed in GROUP BY; MySQL: ERROR 1056): errors;
+/// * in PostgreSQL, a constant that is no position ([`key_position`]): an error.
+fn group_position<'a>(fns: &Fns, s: &'a Select, e: &Expr) -> Result<Option<&'a Expr>> {
+    let Some(n) = key_position(e, "GROUP BY")? else { return Ok(None) };
+    let Some(i) = usize::try_from(n - 1).ok().filter(|&i| i < s.projection.len()) else {
+        return Err(schema(format!("GROUP BY position {n} is not in the select list")));
+    };
+    let star = || unsupported(format!("GROUP BY position {n} at or after a * of the select list"));
+    if s.projection[..i].iter().any(|it| item_expr(it).is_none()) {
+        return Err(star());
+    }
+    let Some(item) = item_expr(&s.projection[i]) else { return Err(star()) };
+    if contains_agg(fns, item) {
+        return Err(schema(format!("GROUP BY position {n}, of an item with an aggregate in it")));
+    }
+    Ok(Some(item))
+}
+
+/// The position in the select list that a key of `clause` (`GROUP BY`, `ORDER BY`, `DISTINCT ON`)
+/// is, 1-based and not yet held to the list's length; `None` of a key that is no position.
+///
+/// * PostgreSQL reads an integer constant as a position, and rejects every other constant written
+///   alone (ERROR 42601, "non-integer constant in GROUP BY"). An integer constant is a literal of
+///   32 bits, decimal, `0x`, `0o` or `0b`, with `_` between its digits, through parentheses and
+///   under as many `-` as there are: its grammar folds a `-` into the constant, so `-(-1)` is the
+///   position 1 and `-1` the position -1, an error. Another number (`1.5`, `2147483648`, a
+///   `numeric` to its lexer, with or without `-`), a string, `NULL` or a boolean is a non-integer
+///   constant; `+1`, `1::int` and `-'a'` are expressions.
+/// * MySQL reads an integer written in decimal digits, below 2^64, as a position, in parentheses
+///   too, and any other value as a constant: `-1`, `-(-1)`, `1.5`, `0x1`, `18446744073709551616`.
+///   A `+` before a value it drops, and the reader refuses it (`mysql::read`). It reads the
+///   position modulo 2^32 (on the reference server `GROUP BY 4294967297` is `GROUP BY 1`, and
+///   `4294967296` ERROR 1054), which is not followed: one of 2^32 or more is refused.
+pub(crate) fn key_position(e: &Expr, clause: &str) -> Result<Option<i128>> {
+    use crate::casts::unwrap_nested;
+
+    /// The value of a PostgreSQL number `e`, under the `-`s before it: `Some(None)` of one that is
+    /// no integer of 32 bits as its lexer reads one.
+    fn pg_integer(e: &Expr) -> Option<Option<i128>> {
+        match unwrap_nested(e) {
+            Expr::Value(v) => match &v.value {
+                SqlValue::Number(n, _) => {
+                    let n = n.replace('_', "");
+                    let (digits, radix) = match n.get(..2).map(str::to_ascii_lowercase).as_deref() {
+                        Some("0x") => (&n[2..], 16),
+                        Some("0o") => (&n[2..], 8),
+                        Some("0b") => (&n[2..], 2),
+                        _ => (n.as_str(), 10),
+                    };
+                    let digit = |c: char| c.is_digit(radix);
+                    Some(
+                        (!digits.is_empty() && digits.chars().all(digit))
+                            .then(|| i128::from_str_radix(digits, radix).ok())
+                            .flatten()
+                            .filter(|&v| v <= i128::from(i32::MAX)),
+                    )
+                }
+                _ => None,
+            },
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr } => pg_integer(expr).map(|v| v.map(|v| -v)),
+            _ => None,
+        }
+    }
+
+    if crate::dialect::current().is_mysql() {
+        let n = match unwrap_nested(e) {
+            Expr::Value(v) => match &v.value {
+                SqlValue::Number(n, _) if n.bytes().all(|c| c.is_ascii_digit()) => n.parse::<u64>().ok(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if n.is_some_and(|n| n > u64::from(u32::MAX)) {
+            return Err(unsupported(format!(
+                "in the MySQL dialect, the {clause} position {e}, of 32 bits or more: MySQL reads it modulo 2^32"
+            )));
+        }
+        return Ok(n.map(i128::from));
+    }
+    match pg_integer(e) {
+        Some(Some(n)) => Ok(Some(n)),
+        Some(None) => Err(schema(format!("{clause} position {e}, a non-integer constant"))),
+        None => match unwrap_nested(e) {
+            Expr::Value(v) if !matches!(v.value, SqlValue::Placeholder(_)) => {
+                Err(schema(format!("non-integer constant {e} in {clause}")))
+            }
+            _ => Ok(None),
+        },
+    }
+}
+
+/// The select items MySQL finds by the bare name `name` in `GROUP BY`, `HAVING` and `ORDER BY`, with
+/// their positions: each that goes by it, an item by its alias, a column with none by the column's
+/// name (`find_item_in_list`). A column with an alias of another name it finds by the column's
+/// name only where nothing goes by the name, and that is the column the name reads anyway.
+fn answering_items<'a>(s: &'a Select, name: &str) -> Vec<(usize, &'a Expr)> {
+    s.projection
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| match it {
+            SelectItem::ExprWithAlias { expr, alias } if fold_name(alias) == name => Some((i, expr)),
+            SelectItem::UnnamedExpr(x) if column_name(x).is_some_and(|(_, n)| n == name) => Some((i, x)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// In the MySQL dialect, what a bare name of `HAVING` reads where it is a select alias: the name,
+/// and the position of the item it reads, or `None` where the lowering does not follow MySQL's
+/// choice. A name not here is read as a column ([`mysql_having_names`]).
+///
+/// MySQL looks a bare name of `HAVING`, outside an aggregate, up among the select items, by the
+/// name each goes by ([`answering_items`]), and among the `GROUP BY` keys that are columns, by the
+/// column's name (`resolve_ref_in_select_and_group`):
+///
+/// * one item answers and no key: the item, an alias read before a column of the query's tables
+///   of that name (`SELECT b AS a … GROUP BY b HAVING a > 0` reads `b`, whatever column `a` the
+///   table has);
+/// * a key answers that is a column of this query's tables, written by its name: the column, and
+///   where an item answers too and is another expression, MySQL warns and reads the column. The name
+///   is not mapped, so it is read as the column it is;
+/// * two items answer: an error unless they are one column (ERROR 1052), `None`;
+/// * a key answers by its position, or by another alias of an item that is a column of the name, or
+///   is a column of a query around: `None`.
+///
+/// A `GROUP BY` key of the name that no column has is the alias itself, which groups by the item,
+/// and the item is what the name reads. The reader lets a select alias through in `HAVING` only
+/// outside aggregates and subqueries (`mysql::refuse_having_alias`), so only there is one read.
+fn mysql_having_aliases(scope: &Scope, fns: &Fns, s: &Select) -> Result<HashMap<String, Option<usize>>> {
     let keys = group_by_exprs(s)?;
-    let mut key_vals: Vec<Value> = keys
+    let mut map = HashMap::new();
+    for it in &s.projection {
+        let SelectItem::ExprWithAlias { expr, alias } = it else { continue };
+        let name = fold_name(alias);
+        // The column of that name under its own name, which reads as that column either way; the
+        // reader's mark for an item MySQL names by its text; a name already seen.
+        if name == crate::mysql::NO_NAME
+            || column_name(expr).is_some_and(|(_, n)| n == name)
+            || map.contains_key(&name)
+        {
+            continue;
+        }
+        let (mut column_key, mut other_key) = (false, false);
+        let names_column = |x: &Expr| column_name(x).is_some_and(|(_, n)| n == name);
+        for k in &keys {
+            if let Some(item) = group_position(fns, s, k)? {
+                other_key |= names_column(item);
+                continue;
+            }
+            let Some((qual, n)) = column_name(k) else { continue };
+            // A key that is another select alias, of an item that is a column of the name, is that
+            // column to MySQL, as a position of the item is: `SELECT team AS t, count(*) AS team …
+            // GROUP BY t HAVING team > 1` reads `staff.team`.
+            let own_column = matches!(scope.try_resolve(None, &n), Ok(Some((level, _))) if own_level(scope, level));
+            if qual.is_none() && n != name && !own_column {
+                other_key |= answering_items(s, &n).into_iter().any(|(_, x)| names_column(x));
+                continue;
+            }
+            if n != name {
+                continue;
+            }
+            match scope.try_resolve(qual.as_deref(), &n) {
+                Ok(Some((level, _))) if own_level(scope, level) => column_key = true,
+                Ok(None) if qual.is_none() => {}
+                _ => other_key = true,
+            }
+        }
+        let answering = answering_items(s, &name);
+        let read = match answering.as_slice() {
+            [(i, _)] if !other_key && !column_key => Some(*i),
+            [_] if !other_key => continue,
+            _ => None,
+        };
+        map.insert(name, read);
+    }
+    Ok(map)
+}
+
+/// Whether `level` is a column of one of this query's own `FROM` items.
+fn own_level(scope: &Scope, level: usize) -> bool {
+    scope.inner().iter().any(|b| level >= b.offset && level < b.offset + b.cols.len())
+}
+
+/// A plain column reference, as the qualifier and the name [`Scope::try_resolve`] takes.
+fn column_name(e: &Expr) -> Option<(Option<String>, String)> {
+    match e {
+        Expr::Nested(x) => column_name(x),
+        Expr::Identifier(id) => Some((None, fold_name(id))),
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [q, c] => Some((Some(fold_name(q)), fold_name(c))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// In the MySQL dialect: refuse a column of this query that its `HAVING` names where MySQL would
+/// not read that column there.
+///
+/// MySQL looks a name of `HAVING` up among the select items, then among the `GROUP BY` keys, then
+/// in the queries around, and never among the columns of the query's own tables. In
+///
+/// ```text
+/// SELECT id FROM t WHERE b IN (SELECT v.id FROM v GROUP BY v.id HAVING a > 0)
+/// ```
+///
+/// the `a` is `t.a` where `t` has one, and an error where it has none, though `v` has an `a`, which
+/// its key `v.id` determines. The lowering reads the name as Postgres does: off `v` first. The two
+/// agree where the column the lowering reads is the one column, of that name, among the select
+/// items and the `GROUP BY` keys: then MySQL finds it there, and finds nothing else. Any other
+/// column of this query named in `HAVING` is refused. One named inside an aggregate of this query
+/// is read off the tables by both. A select alias, as `aliases` maps it ([`mysql_having_aliases`]),
+/// is read as the item and is not held to this.
+///
+/// One named inside a subquery of `HAVING` is the subquery's own where a table of its own `FROM`
+/// has it (or, qualified, is the table it names), to MySQL as to the lowering, which reads the
+/// innermost query's first. That is known of a subquery whose `FROM` is tables the catalog declares
+/// and nothing else; a name inside any other is held to the same rule as one outside, wherever this
+/// query has a column that answers to it.
+fn mysql_having_names(
+    cat: &Catalog,
+    scope: &Scope,
+    fns: &Fns,
+    s: &Select,
+    h: &Expr,
+    aliases: &HashMap<String, Option<usize>>,
+) -> Result<()> {
+    use sqlparser::ast::{Visit, Visitor};
+    use std::collections::BTreeSet;
+
+    /// The names of the columns a query's own `FROM` holds, and of its tables as a qualifier
+    /// names them, where every item of that `FROM` is a table the catalog declares the columns of.
+    type Own = Option<(BTreeSet<String>, BTreeSet<String>)>;
+    fn own_names(cat: &Catalog, q: &Query) -> Own {
+        let SetExpr::Select(s) = q.body.as_ref() else { return None };
+        let (mut cols, mut tables) = (BTreeSet::new(), BTreeSet::new());
+        for from in &s.from {
+            for factor in std::iter::once(&from.relation).chain(from.joins.iter().map(|j| &j.relation)) {
+                let TableFactor::Table { name, alias, args: None, .. } = factor else { return None };
+                let table = &cat.tables[cat.find_name(name)?];
+                cols.extend(table.cols.iter().map(|(c, _)| c.clone()));
+                let named = match alias {
+                    Some(a) if a.columns.is_empty() => fold_name(&a.name),
+                    Some(_) => return None,
+                    None => fold_name(name.0.last()?.as_ident()?),
+                };
+                tables.insert(named);
+            }
+        }
+        Some((cols, tables))
+    }
+
+    // The column each select item and each key is, under the name it is a column by. `None` is a
+    // name that does not resolve, which then anchors nothing.
+    let mut anchors: HashMap<String, BTreeSet<Option<usize>>> = HashMap::new();
+    for e in s.projection.iter().filter_map(item_expr).chain(group_by_exprs(s)?) {
+        if let Some((qual, name)) = column_name(e) {
+            let level = scope.try_resolve(qual.as_deref(), &name).ok().flatten().map(|(level, _)| level);
+            anchors.entry(name).or_default().insert(level);
+        }
+    }
+
+    struct Names<'a> {
+        cat: &'a Catalog,
+        scope: &'a Scope,
+        fns: &'a Fns,
+        anchors: HashMap<String, BTreeSet<Option<usize>>>,
+        aliases: &'a HashMap<String, Option<usize>>,
+        /// The subqueries the walk is inside, innermost last, each with what [`own_names`] knows
+        /// of it; and how many aggregates of this query it is inside.
+        queries: Vec<Own>,
+        aggregates: usize,
+    }
+    impl Visitor for Names<'_> {
+        type Break = String;
+
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<String> {
+            self.queries.push(own_names(self.cat, q));
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<String> {
+            self.queries.pop();
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+            if self.queries.is_empty() && is_agg_call(self.fns, e) {
+                self.aggregates += 1;
+            }
+            let (Expr::Identifier(_) | Expr::CompoundIdentifier(_)) = e else { return ControlFlow::Continue(()) };
+            let Some((qual, name)) = column_name(e) else { return ControlFlow::Continue(()) };
+            if self.queries.is_empty() && (self.aggregates > 0 || (qual.is_none() && self.aliases.contains_key(&name))) {
+                return ControlFlow::Continue(());
+            }
+            // A subquery's own column, innermost first, as far as the subqueries are known.
+            for own in self.queries.iter().rev() {
+                let Some((cols, tables)) = own else { break };
+                let mine = match &qual {
+                    None => cols.contains(&name),
+                    Some(q) => tables.contains(q),
+                };
+                if mine {
+                    return ControlFlow::Continue(());
+                }
+            }
+            // A name that does not resolve here is the lowering's to refuse, or a subquery's own.
+            let Ok(Some((level, _))) = self.scope.try_resolve(qual.as_deref(), &name) else {
+                return ControlFlow::Continue(());
+            };
+            if !own_level(self.scope, level) {
+                return ControlFlow::Continue(());
+            }
+            match self.anchors.get(&name) {
+                Some(found) if found.len() == 1 && found.contains(&Some(level)) => ControlFlow::Continue(()),
+                _ => ControlFlow::Break(name),
+            }
+        }
+        fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+            if self.queries.is_empty() && is_agg_call(self.fns, e) {
+                self.aggregates -= 1;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    match h.visit(&mut Names { cat, scope, fns, anchors, aliases, queries: Vec::new(), aggregates: 0 }) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(name) => Err(unsupported(format!(
+            "in the MySQL dialect, HAVING names the column {name}, which is not the one column of that name among \
+             the select items and the GROUP BY keys: MySQL looks a name of HAVING up there and in the queries \
+             around, and not among the columns of the query's own tables"
+        ))),
+    }
+}
+
+/// Lower a grouped select over its FROM relation `rel`. `order` is its query's `ORDER BY`, which
+/// the MySQL dialect reads here ([`mysql_grouped_order`]); the `Sort`, where there is one, is
+/// [`apply_pagination`]'s.
+fn lower_aggregate(
+    cat: &Catalog,
+    scope: &Scope,
+    fns: &Fns,
+    rel: Value,
+    s: &Select,
+    order: Option<&OrderBy>,
+) -> Result<(Value, OutCols)> {
+    let aliases = match (crate::dialect::current().is_mysql(), &s.having) {
+        (true, Some(h)) => {
+            let aliases = mysql_having_aliases(scope, fns, s)?;
+            mysql_having_names(cat, scope, fns, s, h, &aliases)?;
+            aliases
+        }
+        _ => HashMap::new(),
+    };
+    let keys = group_by_exprs(s)?;
+    let lowered = keys
         .iter()
         .map(|e| lower_group_key(cat, scope, fns, s, e))
         .collect::<Result<Vec<_>>>()?;
+    let mut key_vals: Vec<Value> = lowered.iter().map(|(v, _)| v.clone()).collect();
+    // In the MySQL dialect a key is matched as written, and a column is grouped by where the key
+    // is the column as written: MySQL reads a dependence off nothing else.
+    let mysql = crate::dialect::current().is_mysql();
+    // A key written out, and not a position or an alias, MySQL may read as a select item.
+    if mysql {
+        for (e, (_, written)) in keys.iter().zip(&lowered) {
+            if std::ptr::eq(*e, *written) {
+                mysql_key_items_agree(cat, scope, fns, s, e)?;
+            }
+        }
+    }
+    let mut key_spelled: Vec<_> = lowered.iter().map(|(_, e)| mysql.then(|| mysql_spelling(e))).collect();
+    let columns: Vec<bool> = lowered.iter().map(|(_, e)| !mysql || is_column_ref(e)).collect();
+    let key_whole = columns.iter().map(|column| !column).collect();
+    let key_exprs = lowered.iter().map(|(_, e)| *e).collect();
     // Must happen before `m` is read: the aggregate-result levels are numbered from the end of the
     // key list, so a key appended later would shift every one of them.
-    extend_with_determined(cat, scope, fns, s, &mut key_vals);
+    let grouped = extend_with_determined(cat, scope, fns, s, &mut key_vals, &columns, &aliases);
+    key_spelled.resize(key_vals.len(), None);
     let m = key_vals.len();
-    let mut ag = AggCtx { cat, scope, fns, key_vals: key_vals.clone(), m, preproj: key_vals.clone(), funcs: Vec::new() };
+    let mut ag = AggCtx {
+        cat,
+        scope,
+        fns,
+        key_vals: key_vals.clone(),
+        key_spelled,
+        key_exprs,
+        key_whole,
+        m,
+        preproj: key_vals.clone(),
+        funcs: Vec::new(),
+        aliases: HashMap::new(),
+        items: Vec::new(),
+    };
 
     // Lower SELECT items and HAVING over the post-aggregation scope (both may introduce aggregates).
     let mut out_cols: OutCols = Vec::new();
     let mut targets: Vec<Value> = Vec::new();
     for (idx, it) in s.projection.iter().enumerate() {
         let e = item_expr(it).ok_or_else(|| unsupported(format!("aggregate projection item {it:?}")))?;
-        let v = ag.lower_post(e)?;
+        let v = ag.lower_whole(e)?;
         let name = match it {
             SelectItem::ExprWithAlias { alias, .. } => fold_name(alias),
             _ => expr_name(e, idx),
@@ -4242,10 +5410,16 @@ fn lower_aggregate(cat: &Catalog, scope: &Scope, fns: &Fns, rel: Value, s: &Sele
         out_cols.push((name, ty_of(&v)));
         targets.push(v);
     }
+    // `HAVING` reads an alias as the item, in MySQL; the select list reads none.
+    ag.aliases = aliases;
+    ag.items = targets.clone();
     let having = match &s.having {
         Some(h) => Some(coerce_bool(ag.lower_post(h)?)),
         None => None,
     };
+    if let (true, Some(order)) = (mysql, order) {
+        mysql_grouped_order(&ag, s, order, &out_cols, &grouped)?;
+    }
 
     // Build Group over the pre-projection (keys ++ aggregate args).
     let source = if ag.preproj.is_empty() {
@@ -4369,6 +5543,10 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
                 .into_iter()
                 .map(|e| lower_expr(cat, scope, fns, e))
                 .collect::<Result<Vec<_>>>()?;
+            // MySQL's dates, which have names and types of their own in the plan.
+            if let Some(v) = crate::mysql::date_call(&name, &operand) {
+                return v;
+            }
             let ret = crate::equality::call_type(&name, &operand, fn_ret(fns, &name, &bare));
             let operand = if crate::equality::returns_an_argument(&name) {
                 coerce_select_args(&name, operand, &ret)?
@@ -4506,8 +5684,10 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
                 }
             } else {
                 let lhs = lower_expr(cat, scope, fns, expr)?;
-                for item in list {
-                    terms.push(make_cmp(cmp, lhs.clone(), lower_expr(cat, scope, fns, item)?));
+                let items = list.iter().map(|item| lower_expr(cat, scope, fns, item)).collect::<Result<Vec<_>>>()?;
+                crate::mysql::compared_together(&lhs, &items.iter().collect::<Vec<_>>(), false)?;
+                for item in items {
+                    terms.push(make_cmp(cmp, lhs.clone(), item));
                 }
             }
             Ok(if terms.len() == 1 {
@@ -4520,11 +5700,12 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
             let mut ops: Vec<Value> = Vec::new();
             for w in conditions {
                 let cond = match operand {
-                    Some(scrut) => make_cmp(
-                        "=",
-                        lower_expr(cat, scope, fns, scrut)?,
-                        lower_expr(cat, scope, fns, &w.condition)?,
-                    ),
+                    Some(scrut) => {
+                        let (scrut, when) =
+                            (lower_expr(cat, scope, fns, scrut)?, lower_expr(cat, scope, fns, &w.condition)?);
+                        crate::mysql::compared_together(&scrut, &[&when], true)?;
+                        make_cmp("=", scrut, when)
+                    }
                     None => lower_expr(cat, scope, fns, &w.condition)?,
                 };
                 ops.push(cond);
@@ -4563,6 +5744,7 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
             let e = lower_expr(cat, scope, fns, expr)?;
             let lo = lower_expr(cat, scope, fns, low)?;
             let hi = lower_expr(cat, scope, fns, high)?;
+            crate::mysql::compared_together(&e, &[&lo, &hi], false)?;
             let ge = crate::collation::compare(">=", e.clone(), lo, |a, b| {
                 crate::collation::comparison(cat, scope, ec || lc, &[(expr, a), (low, b)])
             })?;
@@ -5111,6 +6293,10 @@ fn col_ref(scope: &Scope, qual: Option<&str>, name: &str) -> Result<Value> {
     if scope.merged_conflict(qual, name) {
         return Err(unsupported(format!("unqualified {name} merged by an outer JOIN ... USING")));
     }
+    // Under any join, a merged name over two types is the two sides' common type (#385).
+    if scope.retyped_conflict(qual, name) {
+        return Err(unsupported(format!("unqualified {name} merged by JOIN ... USING over two types")));
+    }
     match scope.try_resolve(qual, name)? {
         Some((idx, ty)) => Ok(json!({ "column": idx, "type": ty })),
         // A bare name that is a binding's own is Postgres's whole-row reference.
@@ -5156,6 +6342,8 @@ fn binop(op: &BinaryOperator, l: &Value, r: &Value) -> Result<(String, String)> 
         Multiply => "*",
         Divide => "/",
         Modulo => "%",
+        // MySQL's integer division, which only its grammar has ([`crate::mysql::arith`]).
+        MyIntegerDivide => "DIV",
         And => "AND",
         Or => "OR",
         StringConcat => "||",
@@ -5164,6 +6352,7 @@ fn binop(op: &BinaryOperator, l: &Value, r: &Value) -> Result<(String, String)> 
     let ty = match op {
         Eq | NotEq | Lt | Gt | LtEq | GtEq | And | Or => "BOOLEAN".to_string(),
         StringConcat => "VARCHAR".to_string(),
+        MyIntegerDivide => "INTEGER".to_string(),
         _ if ty_of(l) == "REAL" || ty_of(r) == "REAL" => "REAL".to_string(),
         _ => "INTEGER".to_string(),
     };

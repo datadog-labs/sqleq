@@ -8,9 +8,9 @@
 use std::collections::HashMap;
 
 use sqlparser::ast::{
-    visit_expressions, AlterColumnOperation, AlterIndexOperation, AlterTable, AlterTableOperation, ArrayElemTypeDef,
+    visit_expressions, AlterColumnOperation, AlterTable, AlterTableOperation, ArrayElemTypeDef,
     ColumnDef, ColumnOption, ConstraintCharacteristics, CreateIndex, CreateTable, DataType, DeferrableInitial, Expr,
-    FunctionArguments, GeneratedAs, IndexColumn, ObjectName, ObjectNamePart, ObjectType, Query, RenameTableNameKind,
+    FunctionArguments, GeneratedAs, IndexColumn, ObjectName, ObjectNamePart, Query,
     Statement, TableConstraint, UserDefinedTypeRepresentation,
 };
 
@@ -189,6 +189,11 @@ pub struct Catalog {
     pub unread: Vec<Vec<String>>,
     /// The row types the DDL declares (`RowTypes`): what a cast's target is asked against.
     pub row_types: RowTypes,
+    /// Why the DDL is not read at all, if it is not: its first statement that drops, renames or
+    /// moves something, or runs code (`unsupported_ddl`). The tables are still what `build` made
+    /// of the DDL, for a caller that only reports on it; a pair over such a catalog is refused
+    /// ([`Catalog::check_supported`]).
+    pub unsupported: Option<String>,
 }
 
 /// A function declared by the `declare ... function` DSL: its return type, and whether it is an
@@ -274,6 +279,15 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+
+    /// Refuse a pair over a DDL that is not read ([`Catalog::unsupported`]), whichever tables the
+    /// pair reads: what such a statement did to the others is not followed either.
+    pub fn check_supported(&self) -> Result<()> {
+        match &self.unsupported {
+            Some(why) => Err(unsupported(why.clone())),
+            None => Ok(()),
+        }
     }
 }
 
@@ -809,25 +823,28 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 ///   `SELECT … INTO name` among the statements makes.
 /// * A temporary relation (`TEMP`, or made under `pg_temp`, or a view over one) is found by its
 ///   bare name, as Postgres finds it before any other. Where it meets another relation of that
-///   name, neither is read, whatever a later statement drops or renames there.
+///   name, neither is read.
 /// * A column's declared type is kept with its domain resolved, which is what an assignment to it
 ///   converts to (`dml::Store`).
 /// * Two spellings of one key (a column's `UNIQUE` also named in a table constraint) are one key.
+///
+/// **A DDL that drops, renames or moves what it declared is not read** ([`unsupported_ddl`]), nor
+/// one with a statement that runs code or an `ALTER TABLE IF EXISTS`: the catalog has no table and
+/// says why ([`Catalog::unsupported`]), and a pair over it is refused. So what follows is read only
+/// of a DDL that declares and adds.
 ///
 /// **What follows a `CREATE TABLE` is read in order**, each statement finding its table as a query's
 /// reference does ([`Catalog::resolve`]), so that a later statement undoes an earlier one:
 ///
 /// * `ALTER TABLE` adds a `PRIMARY KEY` or a `UNIQUE` key, sets or drops a `NOT NULL` or a default,
-///   makes a column an identity column, drops a constraint, and renames a constraint or the table.
-///   Any other operation, one that changes the columns (`ADD`, `DROP` or `RENAME COLUMN`, `TYPE`)
-///   included, leaves the table unread. An `ALTER TABLE` whose table does not resolve (a bare name
-///   two schemas declare) leaves each table of that name unread, unless it only adds facts. Of a
-///   table that is already unread, a rename is still followed: it keeps its place under its name.
+///   and makes a column an identity column. Any other operation it reads, one that changes the
+///   columns (`ADD COLUMN`, `TYPE`) included, leaves the table unread. An `ALTER TABLE` whose table
+///   does not resolve (a bare name two schemas declare) leaves each table of that name unread,
+///   unless it only adds facts.
 /// * The key declarations of one `CREATE TABLE` over the same columns are one key, named as
 ///   Postgres names the one constraint it makes of them (`fold_declared_keys`).
 /// * `CREATE UNIQUE INDEX` adds a key over plain columns, unless it is partial or `IF NOT EXISTS`.
-/// * `DROP TABLE` drops a table or view, and `DROP INDEX` the key an index of that name gave. An
-///   index's rename is followed, by `ALTER INDEX` or by an `ALTER TABLE` of the index's name.
+///   An `ALTER INDEX` the parser rejects takes the key of the index it names away.
 /// * A table another inherits from keeps no key and no `NOT NULL`: a scan of it reads the other
 ///   table's rows, which neither binds. `ALTER TABLE … INHERIT` is read wherever it is written:
 ///   beside the statement's other operations, and on a table that does not resolve or is unread.
@@ -843,6 +860,11 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 /// Postgres would refuse, such as a second `PRIMARY KEY`, is read as if it had taken effect. A
 /// statement a `ROLLBACK` undid is not read at all (`in_effect`).
 pub fn build(ddl: &[Ddl]) -> Catalog {
+    // Asked of every statement, one a `ROLLBACK` undid included: the reader does not say which
+    // of them Postgres ran before it refuses the DDL for one.
+    if let Some(why) = ddl.iter().find_map(unsupported_ddl) {
+        return Catalog { tables: Vec::new(), unread: Vec::new(), row_types: Default::default(), unsupported: Some(why) };
+    }
     // A transaction statement, or one the parser rejected, is not one the reader follows whole.
     let modelled = ddl.iter().all(|d| matches!(d, Ddl::Parsed(st) if modelled(st)) && transaction(d).is_none());
     // Before anything is read, the order-free readers of domains, collations and row types
@@ -883,6 +905,8 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
         rows,
         clashed: Vec::new(),
         search_path: false,
+        search_path_at: 0,
+        unsupported: None,
         next_id: 0,
         next_key: 0,
         modelled,
@@ -897,7 +921,9 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     if unfollowed {
         b.unread_all();
     }
-    b.finish()
+    // Refused for what a statement met (`Builder::if_not_exists`).
+    let unsupported = b.unsupported.take();
+    Catalog { unsupported, ..b.finish() }
 }
 
 /// Whether `schema`, a path's part, is the session's temporary schema: `pg_temp`, or the
@@ -929,8 +955,8 @@ struct Rel {
     /// A temporary relation ([`created_at`]): Postgres keeps it beside a relation of its name
     /// that is not, and reads it in that one's place.
     temp: bool,
-    /// Never reused, so a reference to the relation survives a rename of it and a removal of
-    /// another (`rels` shifts when a relation is dropped).
+    /// Never reused, so a reference to the relation finds it wherever `rels` moves it: a name
+    /// read again replaces an unread relation of that name ([`Builder::create_table`]).
     id: usize,
 }
 
@@ -948,11 +974,8 @@ struct Building {
     /// every row of a statement ([`Domains::volatile_default`]).
     domain_default: Vec<bool>,
     keys: Vec<Key>,
-    /// The names of its `CHECK`, `FOREIGN KEY` and `EXCLUDE` constraints.
-    others: Vec<String>,
-    /// The `CHECK`s [`Table::checks`] keeps, with their names (`None` for an unnamed one, whose
-    /// name Postgres generates).
-    checks: Vec<(Option<String>, sqlparser::ast::Expr)>,
+    /// The `CHECK`s [`Table::checks`] keeps.
+    checks: Vec<sqlparser::ast::Expr>,
     /// The `FOREIGN KEY`s that may become [`Table::references`].
     references: Vec<PendingReference>,
     /// `PARTITION BY`: its rows are its partitions'.
@@ -977,7 +1000,6 @@ enum ColumnDefault {
 /// read when the statement that declares it is, as Postgres reads them; at the end, only whether
 /// the parent still has that key.
 struct PendingReference {
-    name: Option<String>,
     cols: Vec<usize>,
     parent: Parent,
     /// The parent's columns, as Postgres folds their names; empty for its primary key, until the
@@ -1004,7 +1026,8 @@ struct Key {
     /// is no key, and its columns are `NOT NULL` all the same.
     enforced: bool,
     /// A unique index's, rather than a constraint's. An unnamed one's name is the one Postgres
-    /// generated, which the reader does not work out, so any `DROP INDEX` may be of it.
+    /// generated, which the reader does not work out, so any `ALTER INDEX` the parser rejects may
+    /// be of it ([`Builder::drop_index`]).
     index: bool,
     /// The key among every key of the DDL ([`Builder::number_keys`]), so that a foreign key tied to
     /// it knows when it is gone. 0 until numbered.
@@ -1033,8 +1056,8 @@ struct Key {
 /// The first `column_level` of `keys` are column constraints and the rest table constraints,
 /// which the parser gives after every column wherever they were written. So where the name would
 /// be the first of several and they are of both kinds, which is first is not known, and the key
-/// is left unnamed. A `DROP CONSTRAINT` of either name then takes every key, as for any name the
-/// reader does not know ([`Building::drop_constraint`]).
+/// is left unnamed. The name matters only to a statement about the index of that name, and a
+/// DDL that drops or renames a constraint is not read at all ([`unsupported_ddl`]).
 fn fold_declared_keys(keys: Vec<Key>, column_level: usize) -> Vec<Key> {
     struct Folded {
         key: Key,
@@ -1083,14 +1106,19 @@ struct Builder {
     /// The paths at which two relations have met that Postgres keeps apart: a temporary one and
     /// one that is not, or two tables. Which of the two a later statement about the name is
     /// about, and which a query reads, is the session's to say (the temporary one, in the session
-    /// that made it). So nothing at such a path is read ([`Builder::finish`]), whatever a later
-    /// statement drops or renames there.
+    /// that made it). So nothing at such a path is read ([`Builder::finish`]).
     clashed: Vec<Vec<String>>,
     /// The DDL has set a search path (`Rejection::SearchPath`). Postgres then looks a bare name up
     /// along that path, which this reader does not follow: so from that statement on, a name that
     /// more than one relation answers to is no relation's ([`Builder::resolve`],
     /// [`Builder::finish`]). A name only one relation has is that relation, whatever the path.
     search_path: bool,
+    /// [`Builder::next_id`] when the DDL last set a search path, so that a relation with a later
+    /// [`Rel::id`] was created under the path that stands now.
+    search_path_at: usize,
+    /// Why the DDL is not read, where reading it showed so (`Catalog::unsupported`): a `CREATE
+    /// TABLE IF NOT EXISTS` whose outcome the reader cannot tell ([`Builder::if_not_exists`]).
+    unsupported: Option<String>,
     /// The next [`Rel::id`].
     next_id: usize,
     /// The last [`Key::seq`] given.
@@ -1168,16 +1196,6 @@ impl Builder {
             Statement::CreateIndex(ci) => self.create_index(ci),
             Statement::CreateTrigger(tr) => self.triggered(&tr.table_name),
             Statement::AlterTable(at) => self.alter_table(at),
-            Statement::Drop { object_type, names, .. } => match object_type {
-                ObjectType::Table | ObjectType::View | ObjectType::MaterializedView => {
-                    names.iter().for_each(|n| self.drop_relation(n))
-                }
-                ObjectType::Index => names.iter().for_each(|n| self.drop_index(n)),
-                _ => {}
-            },
-            Statement::AlterIndex { name, operation: AlterIndexOperation::RenameIndex { index_name } } => {
-                self.rename_index(name, index_name)
-            }
             // Any other statement is read as one the parser rejected is ([`Builder::read_as_rejected`]).
             other => self.read_as_rejected(other),
         }
@@ -1242,12 +1260,48 @@ impl Builder {
         }
     }
 
+    /// #369. A `CREATE TABLE IF NOT EXISTS` of a table at `path` makes nothing where a relation
+    /// stands at the place the table would go, and for a bare name that place is the search path's
+    /// to say. The reader compares names as they are written: `public.p` and `p` are two names to
+    /// it and one place to Postgres, and a bare `p` before and after `SET search_path` is one name
+    /// and may be two places. So where a relation of the same persistence has the table's last
+    /// name, the reader knows what Postgres did in two cases only: the same name with no search
+    /// path set since, which is the same place, and two names each written with a schema, which
+    /// are two. In any other the DDL is not read ([`Builder::unsupported`]): taking the statement
+    /// for skipped, or for run, would keep a key of the table Postgres does not have.
+    fn if_not_exists(&mut self, path: &[String], temp: bool) {
+        let unknown = self.rels.iter().find(|r| {
+            r.temp == temp
+                && r.path.last() == path.last()
+                && if r.path == path {
+                    path.len() == 1 && self.search_path && r.id <= self.search_path_at
+                } else {
+                    !(r.path.len() == path.len() && path.len() > 1)
+                }
+        });
+        if let Some(r) = unknown {
+            let (new, old) = (display_path(path), display_path(&r.path));
+            let which = if r.path == path {
+                format!("the {old} declared before the search path was set")
+            } else {
+                format!("the declared {old}")
+            };
+            self.unsupported.get_or_insert(format!(
+                "CREATE TABLE IF NOT EXISTS {new} in the DDL: whether Postgres finds {which} by that name, \
+                 and so makes no table, is not read"
+            ));
+        }
+    }
+
     fn create_table(&mut self, ct: &CreateTable) {
         let Some((path, temp)) = created_at(&ct.name, ct.temporary) else { return self.unread_all() };
         // `IF NOT EXISTS` makes nothing where a relation of the name is, and Postgres looks for one
         // where the new table would go: among the temporary relations, for a temporary table.
-        if ct.if_not_exists && self.rels.iter().any(|r| r.path == path && r.temp == temp) {
-            return;
+        if ct.if_not_exists {
+            self.if_not_exists(&path, temp);
+            if self.rels.iter().any(|r| r.path == path && r.temp == temp) {
+                return;
+            }
         }
         for parent in ct.inherits.iter().flatten() {
             self.inherited_from(parent);
@@ -1350,7 +1404,6 @@ impl Builder {
             defaults: Vec::new(),
             domain_default: Vec::new(),
             keys: Vec::new(),
-            others: Vec::new(),
             checks: Vec::new(),
             references: Vec::new(),
             partitioned: ct.partition_by.is_some(),
@@ -1403,22 +1456,13 @@ impl Builder {
                         prover: true,
                     }),
                     ColumnOption::NotNull => b.not_null[idx] = true,
-                    ColumnOption::Check(c) => {
-                        b.others.extend(name.clone());
-                        if c.enforced != Some(false) {
-                            b.checks.push((name, (*c.expr).clone()));
-                        }
-                    }
-                    ColumnOption::ForeignKey(f) => {
-                        b.others.extend(name.clone());
-                        if enforced_per_statement(f.characteristics.as_ref()) {
-                            b.references.push(PendingReference {
-                                name,
-                                cols: vec![idx],
-                                parent: Parent::Named(f.foreign_table.clone()),
-                                to: f.referred_columns.iter().map(crate::dml::fold_ident).collect(),
-                            });
-                        }
+                    ColumnOption::Check(c) if c.enforced != Some(false) => b.checks.push((*c.expr).clone()),
+                    ColumnOption::ForeignKey(f) if enforced_per_statement(f.characteristics.as_ref()) => {
+                        b.references.push(PendingReference {
+                            cols: vec![idx],
+                            parent: Parent::Named(f.foreign_table.clone()),
+                            to: f.referred_columns.iter().map(crate::dml::fold_ident).collect(),
+                        })
                     }
                     _ => {}
                 }
@@ -1472,26 +1516,6 @@ impl Builder {
         }
     }
 
-    /// The index `old` renamed to `new`: its key is followed under the new name. That is `ALTER
-    /// INDEX … RENAME TO`, and `ALTER TABLE … RENAME TO` too, which Postgres takes on an index's
-    /// name. A constraint's index is renamed with the constraint, and a key has the one name.
-    ///
-    /// An index's name is its schema's, and keys are matched on the bare name, so two schemas'
-    /// indexes can answer to one. Renaming both would leave the other's key under a name a later
-    /// `DROP INDEX` of it misses: so the rename is followed when one key has the name, and drops
-    /// every key that has it otherwise.
-    fn rename_index(&mut self, old: &ObjectName, new: &ObjectName) {
-        let (old, new) = (last_name(old), last_name(new));
-        let named = self.tables().flat_map(|t| t.keys.iter()).filter(|k| k.name == old).count();
-        for t in self.tables() {
-            if named == 1 {
-                t.keys.iter_mut().filter(|k| k.name == old).for_each(|k| k.name = new.clone());
-            } else {
-                t.drop_keys(|k| k.name == old);
-            }
-        }
-    }
-
     /// Every key named as `name`'s last part is gone: a statement the reader cannot follow may have
     /// been about the index of that name. Nothing for a name whose last part is not readable.
     fn drop_keys_named(&mut self, name: &ObjectName) {
@@ -1510,16 +1534,7 @@ impl Builder {
                 self.inherited_from(parent);
             }
         }
-        let renamed_to = |op: &'_ AlterTableOperation| match op {
-            Op::RenameTable { table_name: RenameTableNameKind::To(n) | RenameTableNameKind::As(n) } => Some(n.clone()),
-            _ => None,
-        };
         let Some(i) = self.resolve(&at.name) else {
-            // No relation of the name. `ALTER TABLE` takes an index's name as well, to rename the
-            // index: left under its old name, its key would outlive a `DROP INDEX` of the new one.
-            for new in at.operations.iter().filter_map(renamed_to) {
-                self.rename_index(&at.name, &new);
-            }
             // Not one the reader follows: it may have been about any relation of the name.
             self.modelled = false;
             if !at.operations.iter().all(only_adds_facts) {
@@ -1530,56 +1545,9 @@ impl Builder {
             }
             return;
         };
-        // A relation found by its bare name alone, under a schema the statement did not write, may
-        // not be the one Postgres renames: an index of that name, in a schema searched first, is.
-        // Its key is not followed under either name.
-        if at.operations.iter().any(|op| renamed_to(op).is_some()) && rel_path(&at.name).as_ref() != Some(&self.rels[i].path) {
-            self.drop_keys_named(&at.name);
-        }
         // Set by an operation with no arm below, which may have changed more than this table.
         let mut unmodeled = false;
         for op in &at.operations {
-            // A rename is of the relation, its columns read or not. One left under its old name
-            // would leave the new name to whichever other relation answers to it.
-            if let Op::RenameTable { table_name: RenameTableNameKind::To(n) | RenameTableNameKind::As(n) } = op {
-                // The new name is in the table's schema; a name already taken is one Postgres
-                // refuses. Folded as Postgres folds it, as a key's name is: `RENAME TO "U"` names
-                // `"U"`, which an unquoted `u` does not read. Only the last part is replaced, so
-                // the table stays in its schema.
-                let Some(new) = n.0.last().and_then(|p| p.as_ident()).map(crate::dml::fold_ident) else {
-                    self.unread(i);
-                    continue;
-                };
-                let old = self.rels[i].path.clone();
-                let mut renamed = old.clone();
-                if let Some(last) = renamed.last_mut() {
-                    *last = new;
-                }
-                // Where two relations met at the old name, which of them is renamed is not known:
-                // neither name is read from here on.
-                if self.is_clashed(&old) {
-                    let temp = self.rels[i].temp;
-                    self.unread(i);
-                    self.clash(&renamed);
-                    if !self.rels.iter().any(|r| r.path == renamed) {
-                        let id = self.new_id();
-                        self.rels.push(Rel { path: renamed, table: None, temp, id });
-                    }
-                    continue;
-                }
-                // A relation already at the new name is another one, which Postgres keeps beside
-                // this one where the two differ in persistence.
-                if self.rels.iter().enumerate().any(|(j, r)| j != i && r.path == renamed) {
-                    self.clash(&renamed);
-                }
-                let rel = &mut self.rels[i];
-                rel.path = renamed;
-                if let Some(t) = &mut rel.table {
-                    t.table.name = label(&rel.path);
-                    t.table.path = rel.path.clone();
-                }
-                continue;
-            }
             // Nothing else is read of a table whose columns are not: it has no fact left to lose.
             let Some(t) = self.table(i) else { continue };
             match op {
@@ -1620,26 +1588,6 @@ impl Builder {
                         }
                     }
                 }
-                Op::DropConstraint { name, .. } => t.drop_constraint(&key_name(name)),
-                Op::DropPrimaryKey { .. } => t.drop_keys(|k| k.primary),
-                Op::DropIndex { name } => {
-                    let name = Some(key_name(name));
-                    t.drop_keys(|k| k.name == name);
-                }
-                Op::RenameConstraint { old_name, new_name } => {
-                    let (old, new) = (key_name(old_name), key_name(new_name));
-                    for k in t.keys.iter_mut().filter(|k| k.name.as_deref() == Some(old.as_str())) {
-                        k.name = Some(new.clone());
-                    }
-                    for o in t.others.iter_mut().filter(|o| **o == old) {
-                        *o = new.clone();
-                    }
-                    for n in t.checks.iter_mut().map(|(n, _)| n).chain(t.references.iter_mut().map(|r| &mut r.name)) {
-                        if n.as_deref() == Some(old.as_str()) {
-                            *n = Some(new.clone());
-                        }
-                    }
-                }
                 op if changes_nothing_read(op) => {}
                 _ => {
                     self.unread(i);
@@ -1653,26 +1601,8 @@ impl Builder {
         self.resolve_references();
     }
 
-    /// `DROP TABLE` or `DROP VIEW` of `name`: gone, if it resolves; else each relation of that bare
-    /// name may be, and is left unread.
-    fn drop_relation(&mut self, name: &ObjectName) {
-        match self.resolve(name) {
-            // Where two relations met, which of them the statement drops is not known: the name
-            // stays, unread.
-            Some(i) if self.is_clashed(&self.rels[i].path) => self.unread(i),
-            Some(i) => {
-                self.rels.remove(i);
-            }
-            None => {
-                for i in self.targets(name) {
-                    self.unread(i);
-                }
-            }
-        }
-    }
-
-    /// `DROP INDEX` of `name`: the key of that name goes from whichever table has it, and so does
-    /// every unnamed index's, whose generated name it may be. An index's name is its schema's, so the
+    /// An `ALTER INDEX` of `name` the parser rejected: the key of that name goes from whichever table
+    /// has it, and so does every unnamed index's, whose generated name it may be. An index's name is its schema's, so the
     /// bare name is compared, which can only drop more keys than the database did.
     fn drop_index(&mut self, name: &ObjectName) {
         let name = last_name(name);
@@ -1716,7 +1646,6 @@ impl Builder {
                 }
             }
             Rejection::Inherited(n) => self.inherited_from(&n),
-            Rejection::Dropped(n) => self.drop_relation(&n),
             Rejection::Trigger(n) => self.triggered(&n),
             Rejection::AnyTrigger => self.tables().for_each(|t| t.table.has_trigger = true),
             Rejection::Index(n) => self.drop_index(&n),
@@ -1724,7 +1653,10 @@ impl Builder {
             // A constraint's index is dropped only with the constraint.
             Rejection::AnyIndex => self.tables().for_each(|t| t.drop_keys(|k| k.index)),
             Rejection::Domain(_) | Rejection::AnyDomain => {}
-            Rejection::SearchPath => self.search_path = true,
+            Rejection::SearchPath => {
+                self.search_path = true;
+                self.search_path_at = self.next_id;
+            }
         }
     }
 
@@ -1792,7 +1724,7 @@ impl Builder {
                 None => unread.push(r.path),
             }
         }
-        Catalog { tables, unread, row_types: self.rows }
+        Catalog { tables, unread, row_types: self.rows, unsupported: None }
     }
 }
 
@@ -1805,8 +1737,8 @@ struct ParentFacts {
 
 /// A [`PendingReference`] as a [`Reference`]: to a parent the DDL still has, read, that still has
 /// every key Postgres may have tied the reference to ([`Building::referenced`]), over as many of
-/// its columns as the reference has of its own. Postgres drops a reference with that key's index
-/// (`CASCADE`): dropped and made again, it is another index, and a reference Postgres no longer has.
+/// its columns as the reference has of its own. Postgres ties a reference to a key's index, so a
+/// key the reader stops reading (an `ALTER INDEX` the parser rejects) takes the reference with it.
 fn resolve_reference(p: &PendingReference, index: &HashMap<usize, usize>, parents: &HashMap<usize, ParentFacts>) -> Option<Reference> {
     let Parent::Rel { id, keys: ref tied } = p.parent else { return None };
     let table = *index.get(&id)?;
@@ -1837,8 +1769,7 @@ impl Building {
             TableConstraint::PrimaryKeyUsingIndex(c) | TableConstraint::UniqueUsingIndex(c) => {
                 let index = Some(key_name(&c.index_name));
                 let primary = matches!(con, TableConstraint::PrimaryKeyUsingIndex(_));
-                // An index the reader took no key from gives a constraint whose name the reader
-                // does not know, so dropping it takes every key ([`Building::drop_constraint`]).
+                // An index the reader took no key from gives no key here either.
                 if let Some(k) = self.keys.iter_mut().find(|k| k.index && k.name == index) {
                     k.name = lower(&c.name).or(index);
                     k.index = false;
@@ -1848,20 +1779,17 @@ impl Building {
                 return;
             }
             TableConstraint::Check(c) => {
-                self.others.extend(lower(&c.name));
                 if !not_valid && c.enforced != Some(false) {
-                    self.checks.push((lower(&c.name), (*c.expr).clone()));
+                    self.checks.push((*c.expr).clone());
                 }
                 return;
             }
             TableConstraint::ForeignKey(f) => {
-                self.others.extend(lower(&f.name));
                 let names: Vec<String> = f.columns.iter().map(crate::dml::fold_ident).collect();
                 let cols: Option<Vec<usize>> =
                     names.iter().map(|n| self.table.cols.iter().position(|(c, _)| c == n)).collect();
                 if let Some(cols) = cols.filter(|_| !not_valid && enforced_per_statement(f.characteristics.as_ref())) {
                     self.references.push(PendingReference {
-                        name: lower(&f.name),
                         cols,
                         parent: Parent::Named(f.foreign_table.clone()),
                         to: f.referred_columns.iter().map(crate::dml::fold_ident).collect(),
@@ -1869,31 +1797,10 @@ impl Building {
                 }
                 return;
             }
-            TableConstraint::Exclude(e) => return self.others.extend(lower(&e.name)),
             _ => return,
         };
         if let Some(cols) = key_columns(parts, &self.table.cols) {
             self.keys.push(Key { cols, name, primary, enforced, index: false, seq: 0, prover: true });
-        }
-    }
-
-    /// `DROP CONSTRAINT name`. A unique index is no constraint, so a `CREATE UNIQUE INDEX` of that
-    /// name is not the one dropped: a `CHECK` of the name is. A name the reader does not know may be
-    /// an unnamed key's, `CHECK`'s or `FOREIGN KEY`'s, which Postgres generated, or from Postgres 18 a
-    /// `NOT NULL`'s, so the table keeps no key, no `NOT NULL`, no `CHECK` and no reference.
-    fn drop_constraint(&mut self, name: &str) {
-        let named = |k: &Key| !k.index && k.name.as_deref() == Some(name);
-        if self.keys.iter().any(named) {
-            self.drop_keys(named);
-        } else if self.others.iter().any(|o| o == name) {
-            self.others.retain(|o| o != name);
-            self.checks.retain(|(n, _)| n.as_deref() != Some(name));
-            self.references.retain(|r| r.name.as_deref() != Some(name));
-        } else {
-            self.drop_keys(|_| true);
-            self.not_null.iter_mut().for_each(|n| *n = false);
-            self.checks.clear();
-            self.references.clear();
         }
     }
 
@@ -1942,7 +1849,7 @@ impl Building {
         keys.retain(|k| k.prover);
         // A table another inherits from is read with its children's rows, which a `NO INHERIT`
         // `CHECK` does not hold.
-        table.checks = if inherited { Vec::new() } else { checks.into_iter().map(|(_, e)| e).collect() };
+        table.checks = if inherited { Vec::new() } else { checks };
         let in_primary = |i: usize| keys.iter().any(|k| k.primary && k.cols.contains(&i));
         table.nullable = (0..table.cols.len()).map(|i| inherited || !(not_null[i] || in_primary(i))).collect();
         table.row_determined = defaults
@@ -1979,8 +1886,7 @@ impl Building {
 
 /// A constraint's or an index's name as Postgres compares it: an unquoted one folded to lower case, a
 /// quoted one as written, so `"Ix"` and `ix` are two indexes. Lower-casing both would make them one,
-/// and then renaming one renames both and dropping the other drops neither, leaving a key Postgres
-/// dropped.
+/// and an `ADD CONSTRAINT … USING INDEX "Ix"` could take `ix`'s key.
 fn key_name(id: &sqlparser::ast::Ident) -> String {
     crate::dml::fold_ident(id)
 }
@@ -1990,12 +1896,97 @@ fn last_name(n: &ObjectName) -> Option<String> {
     n.0.last().and_then(|p| p.as_ident()).map(key_name)
 }
 
+/// Why a DDL that holds the statement `d` is not read, if it is not ([`Catalog::unsupported`]).
+///
+/// The reader follows a DDL that declares and adds: `CREATE`, `ALTER TABLE … ADD CONSTRAINT`, the
+/// operations that set a fact or change nothing it reads. It does not follow one that takes back
+/// or moves what an earlier statement declared, and such a DDL is refused whole, whichever tables
+/// a pair reads:
+///
+/// * every `DROP`, of any kind of object, with or without `IF EXISTS` or `CASCADE`;
+/// * an `ALTER TABLE` that drops a constraint or a column, renames the table, a column or a
+///   constraint, or moves the table to another schema;
+/// * an `ALTER` of any other kind of object that renames it, moves it or drops a part of it;
+/// * an `ALTER TABLE IF EXISTS`, which Postgres runs or skips by a lookup the reader does not make
+///   (#368);
+/// * `DO` and `CALL`, which run code that may do any of these.
+///
+/// Following them is where the reader was wrong: a constraint name a cascade had dropped and a
+/// later statement reused (#374), an index's key renamed by a constraint's rename (#371), a
+/// schema dropped with its tables. Refusing costs the pairs over such a DDL and no other: a
+/// schema dump has none of these, unless it was asked to clean first (`pg_dump --clean`).
+///
+/// `ALTER TABLE … ALTER COLUMN … DROP NOT NULL` and `DROP DEFAULT` drop a fact and no object, and
+/// are read. A parsed `ALTER TABLE` is asked by its operations. Any other statement is asked by
+/// its words (`rejected_ddl::unsupported`), as one the parser rejected is, so that a statement
+/// the parser learns to read is not one this stops asking.
+pub fn unsupported_ddl(d: &Ddl) -> Option<String> {
+    use AlterTableOperation as Op;
+    // A name Postgres cuts may be another name to it (#370), whatever the statement does.
+    let text = match d {
+        Ddl::Rejected(sql) => sql.to_string(),
+        Ddl::Parsed(st) => st.to_string(),
+    };
+    if let Some(why) = crate::lower::long_identifier(&text) {
+        return Some(why);
+    }
+    match d {
+        Ddl::Rejected(sql) => crate::rejected_ddl::unsupported(sql),
+        // What a DDL is made of, and a pair file's own two statements.
+        Ddl::Parsed(
+            Statement::CreateTable(_)
+            | Statement::CreateIndex(_)
+            | Statement::CreateView(_)
+            | Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_),
+        ) => None,
+        Ddl::Parsed(Statement::AlterTable(at)) => {
+            let changes = at.operations.iter().find_map(|op| match op {
+                Op::DropConstraint { .. } => Some("DROP CONSTRAINT".to_string()),
+                Op::DropColumn { .. } => Some("DROP COLUMN".to_string()),
+                Op::DropPrimaryKey { .. } => Some("DROP PRIMARY KEY".to_string()),
+                Op::DropForeignKey { .. } => Some("DROP FOREIGN KEY".to_string()),
+                Op::DropIndex { .. } => Some("DROP INDEX".to_string()),
+                Op::RenameTable { .. } => Some("RENAME TO".to_string()),
+                Op::RenameColumn { .. } => Some("RENAME COLUMN".to_string()),
+                Op::RenameConstraint { .. } => Some("RENAME CONSTRAINT".to_string()),
+                // Any other operation by its first words, so that one the parser learns to read
+                // (`SET SCHEMA`, which it rejects today) is asked as the rejected statement was.
+                // `ALTER COLUMN … DROP NOT NULL` starts with `ALTER`.
+                other => {
+                    let text = other.to_string().to_ascii_uppercase();
+                    let mut words = text.split_whitespace();
+                    match (words.next(), words.next()) {
+                        (Some(w @ ("DROP" | "RENAME" | "SWAP" | "CHANGE")), _) => Some(w.to_string()),
+                        (Some("SET"), Some("SCHEMA")) => Some("SET SCHEMA".to_string()),
+                        _ => None,
+                    }
+                }
+            });
+            match changes {
+                Some(op) => Some(crate::rejected_ddl::changes_what_was_declared(&format!("ALTER TABLE ... {op}"))),
+                None if at.if_exists => {
+                    Some(crate::rejected_ddl::runs_only_where_its_table_exists("ALTER TABLE IF EXISTS"))
+                }
+                None => None,
+            }
+        }
+        Ddl::Parsed(other) => crate::rejected_ddl::unsupported(&other.to_string()),
+    }
+}
+
 /// Whether `st` is a statement whose whole effect on a table's `CHECK`s and `FOREIGN KEY`s
 /// [`build`] follows ([`Builder::modelled`]): a `CREATE TABLE` of a permanent table that lists its
-/// columns, with its column and table constraints; `CREATE INDEX`; an `ALTER TABLE` that adds,
-/// validates, drops or renames constraints, or renames the table or a column; `DROP TABLE`; and a
-/// query or a DML statement, which a pair file's two are. A statement of these that names no
-/// relation the reader has is caught where it is read.
+/// columns, with its column and table constraints; `CREATE INDEX`; an `ALTER TABLE` that adds or
+/// validates constraints; and a query or a DML statement, which a pair file's two are. A
+/// statement of these that names no relation the reader has is caught where it is read. A DDL
+/// with a statement that drops or renames is not read at all ([`unsupported_ddl`]).
+///
+/// The first three are followed whole only when what they run is known ([`calls_only_known`]):
+/// a `CHECK`, a `DEFAULT`, a generated column and an index expression run when a row is written,
+/// and a call there can do what a statement does (#375).
 ///
 /// ```sql
 /// CREATE TABLE customers (id INTEGER PRIMARY KEY);
@@ -2004,6 +1995,67 @@ fn last_name(n: &ObjectName) -> Option<String> {
 /// CREATE RULE keep AS ON DELETE TO orders WHERE old.id > 0 DO INSTEAD NOTHING;
 /// ```
 pub fn modelled(st: &Statement) -> bool {
+    let shape = modelled_shape(st);
+    shape && (!matches!(st, Statement::CreateTable(_) | Statement::CreateIndex(_) | Statement::AlterTable(_)) || calls_only_known(st))
+}
+
+/// The functions a `CHECK` may call and still be one a prover is given (`lib::immutable_check`):
+/// ones Postgres marks `IMMUTABLE`, whose value is the same on every call.
+pub(crate) const IMMUTABLE_FUNCTIONS: [&str; 24] = [
+    "abs", "length", "char_length", "character_length", "octet_length", "lower", "upper", "btrim", "ltrim", "rtrim",
+    "coalesce", "nullif", "greatest", "least", "round", "floor", "ceil", "ceiling", "mod", "sign", "position", "strpos",
+    "substr", "replace",
+];
+
+/// The other functions a statement the reader follows whole may call ([`calls_only_known`]): the
+/// built-ins a `DEFAULT` commonly calls, each of which changes no setting and writes no row. They
+/// read the clock, the session's user and schema, a sequence or a random source, which is why they
+/// are not [`IMMUTABLE_FUNCTIONS`], but whatever they return the constraints still hold of the row.
+const SETTING_FREE_FUNCTIONS: [&str; 38] = [
+    "now", "clock_timestamp", "statement_timestamp", "transaction_timestamp", "timeofday", "current_timestamp",
+    "current_date", "current_time", "localtime", "localtimestamp", "current_user", "session_user", "user",
+    "current_role", "current_schema", "current_catalog", "timezone", "date_part", "date_trunc", "age", "to_char",
+    "to_timestamp", "to_date", "make_date", "make_timestamp", "make_interval", "nextval", "currval", "random",
+    "gen_random_uuid", "uuid_generate_v1", "uuid_generate_v1mc", "uuid_generate_v4", "md5", "concat", "concat_ws",
+    "json_build_object", "jsonb_build_object",
+];
+
+/// Whether every expression of `st` runs only what the reader knows (#375): no call but of a
+/// function of [`IMMUTABLE_FUNCTIONS`] or [`SETTING_FREE_FUNCTIONS`], unqualified or in
+/// `pg_catalog`, its name compared as Postgres folds it (so a quoted `"LOWER"` is a function of
+/// the user's); no subquery; no operator of the user's. A call of `set_config` in a `CHECK` or a
+/// `DEFAULT` turns off the triggers that check a reference for the rest of the session, so the
+/// row it writes need not meet it.
+fn calls_only_known(st: &Statement) -> bool {
+    use sqlparser::ast::{BinaryOperator, InTarget};
+    use std::ops::ControlFlow;
+    visit_expressions(st, |e| match e {
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::In { target: InTarget::Subquery(_) | InTarget::Table { .. }, .. }
+        | Expr::BinaryOp { op: BinaryOperator::Custom(_) | BinaryOperator::PGCustomBinaryOperator(_), .. } => {
+            ControlFlow::Break(())
+        }
+        Expr::Function(f) if !known_function(&f.name) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_continue()
+}
+
+/// Whether `name` is a function of [`IMMUTABLE_FUNCTIONS`] or [`SETTING_FREE_FUNCTIONS`],
+/// unqualified or in `pg_catalog`, its parts folded as Postgres folds them.
+fn known_function(name: &ObjectName) -> bool {
+    let parts: Option<Vec<String>> = name.0.iter().map(|p| p.as_ident().map(crate::dml::fold_ident)).collect();
+    let known = |n: &str| IMMUTABLE_FUNCTIONS.contains(&n) || SETTING_FREE_FUNCTIONS.contains(&n);
+    match parts.as_deref() {
+        Some([n]) => known(n),
+        Some([s, n]) => s == "pg_catalog" && known(n),
+        _ => false,
+    }
+}
+
+/// [`modelled`], by the statement's kind and form alone.
+fn modelled_shape(st: &Statement) -> bool {
     use AlterTableOperation as Op;
     match st {
         Statement::CreateTable(ct) => {
@@ -2022,19 +2074,8 @@ pub fn modelled(st: &Statement) -> bool {
         Statement::CreateIndex(_) => true,
         Statement::AlterTable(at) => {
             !at.only
-                && at.operations.iter().all(|op| {
-                    matches!(
-                        op,
-                        Op::AddConstraint { .. }
-                            | Op::ValidateConstraint { .. }
-                            | Op::DropConstraint { .. }
-                            | Op::RenameConstraint { .. }
-                            | Op::RenameTable { .. }
-                            | Op::RenameColumn { .. }
-                    )
-                })
+                && at.operations.iter().all(|op| matches!(op, Op::AddConstraint { .. } | Op::ValidateConstraint { .. }))
         }
-        Statement::Drop { object_type: ObjectType::Table, .. } => true,
         // A pair file's two queries come with its DDL, and a row they write meets every constraint.
         Statement::Query(_) | Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => true,
         _ => false,
@@ -2223,6 +2264,63 @@ pub fn add_system_columns(cat: &mut Catalog, queries: &[Query]) {
     }
 }
 
+/// #373. Beside `--ddl` the schema is the schema file's, and the pair file holds the pair: its
+/// last two statements. A statement before them is one a database ran between the schema file and
+/// the pair, and the reader does not read it, so such a pair file is refused, where it used to be
+/// dropped without a word: `ALTER TABLE p DROP CONSTRAINT p_pkey` there left `p` its key. One kind
+/// is still passed over: a `CREATE TABLE` of a permanent table that lists its own columns, at a
+/// name the schema file declares (`schema`), which the schema file's declaration stands for. A
+/// query or a DML statement is left to the count of the pair's statements, which refuses a third
+/// ([`collect_queries`]).
+pub fn check_pair_file_beside_ddl(statements: &[Statement], schema: &Catalog) -> Result<()> {
+    let before = statements.len().saturating_sub(2);
+    for st in &statements[..before] {
+        let stood_for = match st {
+            Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+            | Statement::Merge(_) => true,
+            Statement::CreateTable(ct) => {
+                let like = ct.columns.iter().any(|c| c.name.quote_style.is_none() && c.name.value.eq_ignore_ascii_case("like"));
+                let permanent = created_at(&ct.name, ct.temporary).is_some_and(|(_, temp)| !temp);
+                let declared = rel_path(&ct.name).is_some_and(|p| schema.find(&p).is_some() || schema.unread.contains(&p));
+                permanent
+                    && declared
+                    && !like
+                    && !ct.columns.is_empty()
+                    && ct.query.is_none()
+                    && ct.like.is_none()
+                    && ct.clone.is_none()
+                    && ct.inherits.is_none()
+                    && ct.partition_of.is_none()
+            }
+            _ => false,
+        };
+        if !stood_for {
+            // The statement's kind: its first word, its modifiers, and the word after them
+            // (`CREATE TEMPORARY TABLE`, `ALTER TABLE`, `INSERT INTO`).
+            const MODIFIERS: [&str; 10] =
+                ["TEMP", "TEMPORARY", "UNIQUE", "UNLOGGED", "MATERIALIZED", "OR", "REPLACE", "GLOBAL", "LOCAL", "FOREIGN"];
+            let text = st.to_string().to_ascii_uppercase();
+            let mut words = text.split_whitespace();
+            let mut head: Vec<&str> = words.next().into_iter().collect();
+            for w in words {
+                head.push(w);
+                if !MODIFIERS.contains(&w) {
+                    break;
+                }
+            }
+            return Err(unsupported(format!(
+                "{} in the pair file beside --ddl: the schema is the schema file's, and a statement before \
+                 the pair's two is not read",
+                head.join(" ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Collect the (exactly two) queries the input is a pair of.
 ///
 /// Anything that is not a query is dropped here rather than refused by name: by the time this runs the
@@ -2262,6 +2360,27 @@ mod tests {
 
     fn path(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// An `ALTER TABLE` operation [`unsupported_ddl`] has no arm for is asked by its first words.
+    /// Postgres has no `SWAP WITH`, so no DDL reaches this today: it stands for an operation the
+    /// parser learns to read, as `SET SCHEMA` would be.
+    #[test]
+    fn an_alter_table_operation_with_no_arm_is_asked_by_its_first_words() {
+        let ask = |dialect: &dyn sqlparser::dialect::Dialect, sql: &str| {
+            let st = Parser::parse_sql(dialect, sql).unwrap().remove(0);
+            unsupported_ddl(&Ddl::Parsed(&st))
+        };
+        let why = ask(&sqlparser::dialect::SnowflakeDialect {}, "ALTER TABLE t SWAP WITH u").expect("a swap is a rename");
+        assert!(why.starts_with("ALTER TABLE ... SWAP in the DDL"), "{why}");
+        // What starts with another word is not a drop, whatever it names.
+        for kept in [
+            "ALTER TABLE t ALTER COLUMN a DROP NOT NULL",
+            "ALTER TABLE t ADD COLUMN rename integer",
+            "ALTER TABLE t OWNER TO drop_owner",
+        ] {
+            assert_eq!(ask(&crate::DIALECT, kept), None, "{kept}");
+        }
     }
 
     /// Each part folds as Postgres folds an identifier, and stays a part: the one-part `"s.t"` is not
@@ -2323,14 +2442,14 @@ mod tests {
         assert_eq!(c.tables[0].keys, vec![vec![0]]);
     }
 
-    /// `RENAME TO "U"` names `"U"`, which an unquoted `u` does not read, and keeps the schema.
+    /// A DDL with a rename is not read: its catalog has no table, and says why. A pair over it is
+    /// refused (`Catalog::check_supported`).
     #[test]
-    fn a_rename_keeps_the_new_name_as_folded() {
-        let c = cat(r#"create table s.t (a int); alter table s.t rename to "U";"#);
-        assert_eq!(c.tables[0].path, path(&["s", "U"]));
-        assert_eq!(c.tables[0].name, "s.u");
-        assert_eq!(c.find_name(&name(r#"s."U""#)), Some(0));
-        assert_eq!(c.find_name(&name("s.u")), None);
+    fn a_refused_ddl_has_no_table() {
+        let c = cat(r#"create table s.t (a int primary key); alter table s.t rename to "U";"#);
+        assert!(c.tables.is_empty() && c.unread.is_empty(), "{:?}", c.tables.iter().map(|t| &t.name).collect::<Vec<_>>());
+        assert!(c.unsupported.as_deref().is_some_and(|why| why.contains("RENAME TO")), "{:?}", c.unsupported);
+        assert!(c.check_supported().is_err());
     }
 
     /// Two tables whose labels are one are refused, though their paths are two.

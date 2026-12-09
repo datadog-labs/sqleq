@@ -76,7 +76,9 @@ it needs:
 `--features duckdb` adds `sqleq-fuzz`'s DuckDB engine, linked against the libduckdb that
 `DUCKDB_LIB_DIR` names, which must also be on the system's library path at run time. Without
 `DUCKDB_LIB_DIR` the build downloads a libduckdb into its own build directory, which
-`cargo install` deletes, and the installed `sqleq-fuzz` does not start. The Lean and
+`cargo install` deletes, and the installed `sqleq-fuzz` does not start. `--features mysql` adds
+its MySQL engine, which runs pairs as MySQL 8.4 reads them, on a server `SQLEQ_MYSQL_URL` names
+([docs/fuzz.md](docs/fuzz.md#the-mysql-engine)). The Lean and
 cvc5 axes build from a checkout only (see [Building](#building)), and the QED prover is a separate
 project.
 
@@ -223,6 +225,15 @@ What it does **not** support, it refuses by name — window functions, `LATERAL`
 aggregate query, and others — rather than lowering something it cannot lower faithfully. That trade
 is the whole soundness argument, and [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md) makes it.
 
+All of that is PostgreSQL. A pair can also be **written in MySQL** (`--dialect mysql`, or a
+`-- dialect: mysql` line at the top of its file), and is then read as MySQL 8.4 reads it. That
+reader is new and deliberately narrow: it lowers what the two dialects mean alike, states the few
+differences a plan can state (a `NULL` sorts first, a string in double quotes, a column named in
+any case), and refuses the rest by name, `/` and `||` and a string compared with a number among
+them, where MySQL computes something else than PostgreSQL does under the same spelling.
+[`docs/SOUNDNESS.md`](docs/SOUNDNESS.md#a-pair-written-in-mysql) has the list, and `sqleq-fuzz`
+judges such a pair on a MySQL server, never on Postgres.
+
 ## Parameters (`$N`)
 
 A pair with `$1, $2, …` in it lowers each `$N` to one shared symbol: the same value everywhere it
@@ -286,7 +297,7 @@ A single file containing, in order:
 
 `-- key: value` comment lines at the top of a file are optional; the pinned pairs in
 [`tests/pairs/`](tests/pairs/README.md) and in `examples/` use them to record what each axis
-answers.
+answers, and `-- dialect: mysql` there says the pair is written in MySQL.
 
 ## Building
 
@@ -300,7 +311,9 @@ needs no feature: it runs each backend as a subprocess.
   PostgreSQL 17 (~12 MB, digest-pinned) for Linux and macOS on x86_64 and arm64, which it runs pairs
   on. Its other engine, DuckDB (`--engine duckdb`), is the `duckdb` feature, off by default: that
   build downloads DuckDB's release library (~30 MB), or links the libduckdb `DUCKDB_LIB_DIR` names,
-  which the build script checks before it considers downloading anything. To run
+  which the build script checks before it considers downloading anything. A third, MySQL
+  (`--engine mysql`), is the `mysql` feature, off by default too: it compiles a MySQL client,
+  downloads nothing, and runs on a MySQL 8.4 server that is already up. To run
   pairs on a PostgreSQL 17 of your own, set `SQLEQ_PG_BIN` to its `bin` directory, and
   `SQLEQ_PG_DOWNLOAD=0` to skip the download. On Linux the fetched PostgreSQL uses the system's
   OpenSSL 3, libxml2, Kerberos, zstd and lz4 libraries; where one is missing it cannot start, and
@@ -352,6 +365,7 @@ and failing those the newest Nix-built `qed-prover` it can find.
 | [`docs/LEAN.md`](docs/LEAN.md) | the Lean axis: which `INSERT` pairs it proves, and under what rule |
 | [`docs/INTERNALS.md`](docs/INTERNALS.md) | module map, for reading or changing the code |
 | [`tests/pairs/README.md`](tests/pairs/README.md) | the pinned pairs: known truths, every axis's answer, and how to add one |
+| [`tests/pairs-mysql/README.md`](tests/pairs-mysql/README.md) | the pinned pairs written in MySQL, with truths about MySQL 8.4 |
 | [`docs/fuzz.md`](docs/fuzz.md) | the disproving axis, and its own soundness rules |
 | [`tools/README.md`](tools/README.md) | the scripts that are not part of the crate |
 | [`CHANGELOG.md`](CHANGELOG.md) | what each release changed |

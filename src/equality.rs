@@ -158,9 +158,19 @@ pub fn call_type(name: &str, operand: &[Value], ret: String) -> String {
         let typed: Vec<&Value> = operand.iter().filter(|v| !crate::types::is_bare_null(v)).collect();
         let voters: Vec<&Value> = typed.iter().copied().filter(|v| !crate::types::is_string_literal(v)).collect();
         let voters = if voters.is_empty() { typed } else { voters };
-        let considered: Vec<String> =
-            voters.into_iter().take(if name == "NULLIF" { 1 } else { usize::MAX }).map(ty_of).collect();
-        if !considered.is_empty() && considered.iter().all(|t| crate::types::is_builtin(t)) {
+        let voting: Vec<String> = voters.into_iter().map(ty_of).collect();
+        // A date, a timestamp and a timestamptz have one common type in Postgres too, the highest on
+        // its promotion chain ([`crate::types::on_temporal_chain`]), and `=` on each is identity. So
+        // a call whose every voter is one of the three has that type, and `coerce_select_args`
+        // converts each argument to it as a comparison would: `COALESCE(ts, tz)` is a timestamptz,
+        // and the timestamp is read in the session's zone. Typed opaque, with its arguments left as
+        // written, the call let a timestamp meet a timestamptz with no conversion between them, and
+        // hid its type from a call around it. A voter of any other type beside a temporal one (an
+        // opaque value, a `time`) leaves the call opaque: Postgres has no common type for most such
+        // calls, and the provers see two types.
+        let temporal = voting.iter().all(|t| crate::types::on_temporal_chain(t));
+        let considered: Vec<String> = voting.into_iter().take(if name == "NULLIF" { 1 } else { usize::MAX }).collect();
+        if !considered.is_empty() && (temporal || considered.iter().all(|t| crate::types::is_builtin(t))) {
             if let Some(t) = considered.into_iter().reduce(|a, b| crate::types::common_type(&a, &b)) {
                 return t;
             }
@@ -224,6 +234,12 @@ fn reads(op: &str, ty: &str, types: &[String]) -> Read {
         // operands' values, and so is a sum's. Over an interval, `sum` adds months, days and
         // microseconds apart, and `=` compares a linear combination of the three.
         "SUM" | "CASE" | "+" | "-" | "*" | "%" => Read::Through,
+        // MySQL's division (`crate::mysql::arith`). `%` is exact, and `DIV` is the quotient cut to
+        // an integer: `5.5 % 2` and `5.50 % 2` are equal, and `7.0 DIV 2` and `7.00 DIV 2` both 3.
+        // MySQL shows a quotient of a number of scale 0, the only one `crate::mysql` admits, to
+        // four digits whatever the divisor's scale: `1 / 3.0` and `1 / 3.00` are both `0.3333`.
+        "q_my_mod" | "q_my_div" => Read::Through,
+        "q_my_intdiv" => Read::Value,
         _ if PASS_THROUGH.contains(&op) || op.starts_with("q_subscript_") || op.starts_with("q_array_") => {
             Read::Through
         }

@@ -13,11 +13,13 @@
 //!   * `sqleq-fuzz file <pair.sql>` — test a self-contained file (CREATE and ALTER statements + exactly
 //!     two statements).
 //!
-//! Options: `--jobs N` (or `-j N`), `--trials N`, `--rows N`, `--seed N`, and `--engine duckdb|postgres`
-//! (default `$SQLEQ_FUZZ_ENGINE`, else `postgres`; see `sqleq::fuzz::pg`). Any verdict exits 0; an
-//! input that cannot be read, or a missing argument, exits 1; no mode, or an unknown one, prints the
-//! usage and exits 2. A panic while testing one pair is that pair's `ERROR:panic: …` verdict, and in
-//! `csv` mode the worker goes on to the next row.
+//! Options: `--jobs N` (or `-j N`), `--trials N`, `--rows N`, `--seed N`, and
+//! `--engine postgres|duckdb|mysql` (default `$SQLEQ_FUZZ_ENGINE`, else `postgres`; see
+//! `sqleq::fuzz::pg`, and `sqleq::fuzz::my` for MySQL, which reads the pair as MySQL does). Any
+//! verdict exits 0; an input that cannot be read, a missing argument, or an engine this build has
+//! not got, exits 1; no mode, an unknown one, or an unknown engine, prints the usage and exits 2. A
+//! panic while testing one pair is that pair's `ERROR:panic: …` verdict, and in `csv` mode the
+//! worker goes on to the next row.
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -26,10 +28,18 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use sqleq::fuzz::lex::split_statements;
+use sqleq::fuzz::lex::{split_statements, split_statements_mysql};
+#[cfg(feature = "mysql")]
+use sqleq::fuzz::my;
 #[cfg(feature = "duckdb")]
 use sqleq::fuzz::test_pair;
 use sqleq::fuzz::{pg, Config, Verdict};
+
+/// The engines `--engine` names, whether or not this build has them.
+const ENGINES: [&str; 3] = ["postgres", "duckdb", "mysql"];
+
+/// The stack of a `csv` worker's thread: 64 MiB, of which only what is touched is ever memory.
+const WORKER_STACK: usize = 64 << 20;
 
 const USAGE: &str = "\
 usage:
@@ -43,8 +53,10 @@ options:
   --rows N       rows per table per instance (default 5)
   --seed N       RNG seed (default 0)
   --engine E     where the statements run: postgres (default; $SQLEQ_FUZZ_ENGINE overrides), a
-                 private PostgreSQL 17 cluster from $SQLEQ_PG_BIN or PATH, or duckdb (a build
-                 with the `duckdb` feature)";
+                 private PostgreSQL 17 cluster from $SQLEQ_PG_BIN or PATH; duckdb (a build
+                 with the `duckdb` feature); or mysql (a build with the `mysql` feature), the
+                 MySQL 8.4 server $SQLEQ_MYSQL_URL names, which reads the pair as MySQL does
+                 and compares SELECT pairs only";
 
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -88,8 +100,8 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    if engine != "duckdb" && engine != "postgres" {
-        eprintln!("unknown engine {engine:?}: expected duckdb or postgres\n{USAGE}");
+    if !ENGINES.contains(&engine.as_str()) {
+        eprintln!("unknown engine {engine:?}: expected postgres, duckdb or mysql\n{USAGE}");
         return ExitCode::from(2);
     }
     let result = match pos.first().map(String::as_str) {
@@ -149,37 +161,55 @@ fn guarded(f: impl FnOnce() -> Verdict) -> Verdict {
     })
 }
 
-/// Where the pairs run: in-process DuckDB, or a private Postgres cluster with a database per worker.
+/// Where the pairs run: in-process DuckDB, a private Postgres cluster with a database per worker,
+/// or a MySQL server that is already up, with a connection per worker.
 enum Runner {
     /// DuckDB's version, as `SELECT version()` reports it.
     #[cfg(feature = "duckdb")]
     Duck(String),
     Pg(pg::Server),
+    #[cfg(feature = "mysql")]
+    My(my::Server),
 }
 
 impl Runner {
+    /// The engine named, or why there is none to run on. Each engine is named: one this build was
+    /// not given must not fall through to another, whose verdicts would be claims about the wrong
+    /// database.
     fn start(engine: &str, workers: usize) -> Result<Runner, String> {
         match engine {
             "postgres" => Ok(Runner::Pg(pg::Server::start(workers)?)),
             #[cfg(feature = "duckdb")]
-            _ => {
+            "duckdb" => {
                 let version = sqleq::fuzz::duck::open_db()
                     .and_then(|c| c.query_row("SELECT version()", [], |r| r.get::<_, String>(0)))
                     .map_err(|e| format!("cannot open DuckDB: {e}"))?;
                 Ok(Runner::Duck(version.trim_start_matches('v').to_string()))
             }
             #[cfg(not(feature = "duckdb"))]
-            _ => Err("the DuckDB engine is not in this build: build sqleq with `--features duckdb`".to_string()),
+            "duckdb" => {
+                Err("the DuckDB engine is not in this build: build sqleq with `--features duckdb`".to_string())
+            }
+            #[cfg(feature = "mysql")]
+            "mysql" => Ok(Runner::My(my::Server::connect()?)),
+            #[cfg(not(feature = "mysql"))]
+            "mysql" => {
+                Err("the MySQL engine is not in this build: build sqleq with `--features mysql`".to_string())
+            }
+            other => Err(format!("unknown engine {other:?}: expected postgres, duckdb or mysql")),
         }
     }
 
-    /// `postgres 17.11` or `duckdb 2.0.1`: the engine a verdict is a claim about. A DuckDB verdict is
-    /// about DuckDB's semantics, which is why it always says so.
+    /// `postgres 17.11`, `duckdb 2.0.1` or `mysql 8.4.13`: the engine a verdict is a claim about. A
+    /// DuckDB verdict is about DuckDB's semantics and a MySQL one about MySQL's, which is why it
+    /// always says so.
     fn engine(&self) -> String {
         match self {
             #[cfg(feature = "duckdb")]
             Runner::Duck(v) => format!("duckdb {v}"),
             Runner::Pg(s) => format!("postgres {}", s.version()),
+            #[cfg(feature = "mysql")]
+            Runner::My(s) => format!("mysql {}", s.version()),
         }
     }
 
@@ -188,6 +218,8 @@ impl Runner {
             #[cfg(feature = "duckdb")]
             Runner::Duck(_) => Ok(Worker::Duck),
             Runner::Pg(s) => Ok(Worker::Pg(Box::new(s.worker(i)?))),
+            #[cfg(feature = "mysql")]
+            Runner::My(s) => Ok(Worker::My(Box::new(s.session()?))),
         }
     }
 }
@@ -196,9 +228,22 @@ enum Worker {
     #[cfg(feature = "duckdb")]
     Duck,
     Pg(Box<postgres::Client>),
+    #[cfg(feature = "mysql")]
+    My(Box<my::Session>),
 }
 
 impl Worker {
+    /// Whether the worker has nothing left to run a pair on: a MySQL session whose connection
+    /// went and could not be opened again. The pair it was on has an `ERROR` that says so, which
+    /// is no verdict on the pair.
+    fn lost(&self) -> bool {
+        #[cfg(feature = "mysql")]
+        if let Worker::My(session) = self {
+            return session.lost();
+        }
+        false
+    }
+
     /// The pair's verdict, what it rests on beyond the DDL as written ([`pg::Timing::caveat`]), and
     /// how many trials it was given ([`pg::Timing::trials`]).
     fn test(&mut self, a: &str, b: &str, ddl: &str, cfg: Config) -> (Verdict, Option<String>, usize) {
@@ -217,6 +262,22 @@ impl Worker {
                 if v.label().starts_with("ERROR:panic") {
                     // A panic can leave the pair's transaction open.
                     let _ = client.batch_execute("ROLLBACK");
+                }
+                (v, caveat, trials)
+            }
+            #[cfg(feature = "mysql")]
+            Worker::My(session) => {
+                let mut caveat = None;
+                let mut trials = cfg.total_trials();
+                let v = guarded(|| {
+                    let o = my::test_pair_mysql(session, a, b, ddl, cfg);
+                    caveat = o.timing.caveat();
+                    trials = trials.max(o.timing.trials);
+                    o.verdict
+                });
+                if v.label().starts_with("ERROR:panic") {
+                    // A panic can leave the pair's transaction open and its database in place.
+                    session.recover();
                 }
                 (v, caveat, trials)
             }
@@ -263,6 +324,8 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
     type Row = (String, Option<(usize, String)>, u128, Option<String>);
     let results: Arc<Mutex<BTreeMap<String, Row>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let next = Arc::new(AtomicUsize::new(0));
+    // The workers that stopped for want of a server to run on ([`Worker::lost`]).
+    let stopped = Arc::new(AtomicUsize::new(0));
 
     let mut handles = Vec::new();
     for w in 0..jobs {
@@ -270,8 +333,11 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
         let work = Arc::clone(&work);
         let results = Arc::clone(&results);
         let next = Arc::clone(&next);
+        let stopped = Arc::clone(&stopped);
         let mut worker = runner.worker(w)?;
-        handles.push(std::thread::spawn(move || loop {
+        // A stack of its own size: what reads a pair recurses on its tree, which is as deep as
+        // the pair's author made it, up to the frontend's limit.
+        let spawned = std::thread::Builder::new().stack_size(WORKER_STACK).spawn(move || loop {
             let idx = next.fetch_add(1, Ordering::Relaxed);
             if idx >= work.len() {
                 break;
@@ -281,6 +347,13 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
             let (label, partial, caveat, trials) = match row.and_then(|r| corpus.get(r)) {
                 Some((a, b, ddl)) => {
                     let (v, caveat, trials) = worker.test(a, b, ddl, cfg);
+                    if worker.lost() {
+                        // Not a verdict on the pair, and none of the rows this worker would
+                        // have drawn next would get one: they are left out, and the run fails.
+                        eprintln!("{name}: {}", v.label());
+                        stopped.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                     let p = v.partial().map(|(ok, e)| (ok, e.to_string()));
                     (v.label(), p, caveat, trials)
                 }
@@ -297,7 +370,8 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(name.clone(), (label, partial, ms, caveat));
-        }));
+        });
+        handles.push(spawned.map_err(|e| format!("cannot start a worker: {e}"))?);
     }
     // A worker can only die now through a defect outside `test_pair`; its unfinished rows would be
     // missing from the output, so that is the run's failure rather than a quiet gap.
@@ -337,6 +411,14 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
             work.len()
         ));
     }
+    let stopped = stopped.load(Ordering::Relaxed);
+    if stopped > 0 {
+        return Err(format!(
+            "{stopped} worker(s) stopped with no connection to the server; {} of {} rows have no verdict",
+            work.len() - map.len(),
+            work.len()
+        ));
+    }
     Ok(())
 }
 
@@ -371,8 +453,10 @@ fn run_file(args: &[String], cfg: Config, engine: &str) -> Result<(), String> {
         .join("\n");
     let mut ddl_parts: Vec<String> = Vec::new();
     let mut queries: Vec<String> = Vec::new();
-    let stmts = split_statements(&cleaned)
-        .map_err(|e| format!("cannot cut {path} into statements: {e}"))?;
+    // A file for MySQL is cut where MySQL's lexer ends a statement: a backslash escapes in its
+    // strings, `"…"` is a string and `#` starts a comment.
+    let cut = if engine == "mysql" { split_statements_mysql(&cleaned) } else { split_statements(&cleaned) };
+    let stmts = cut.map_err(|e| format!("cannot cut {path} into statements: {e}"))?;
     for s in stmts {
         let upper = s.to_uppercase();
         if upper.starts_with("CREATE") || upper.starts_with("ALTER") || upper.starts_with("DROP") {

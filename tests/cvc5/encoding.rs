@@ -239,8 +239,9 @@ fn a_date_is_never_equal_to_a_number() {
 
 #[test]
 fn a_date_the_plan_types_varbinary_is_still_a_date() {
-    // The frontend types `COALESCE` and `NULLIF` VARBINARY, and the encoding gives them their
-    // operands' sort: over dates `Int`. `SELECT COALESCE(DATE '1970-01-02', DATE '1970-01-03') FROM
+    // A plan may type `COALESCE` and `NULLIF` VARBINARY (the frontend's did over dates before #378,
+    // and still do over times), and the encoding gives them their operands' sort: over dates
+    // `Int`. `SELECT COALESCE(DATE '1970-01-02', DATE '1970-01-03') FROM
     // t` against `SELECT 1 FROM t` is a date against an integer all the same, under both semantics,
     // and so is a NULLIF of dates against one of integers.
     let day = |text: &str| call("q_conv_varchar_date", "DATE", vec![lit(text, "VARCHAR")]);
@@ -272,7 +273,9 @@ fn a_date_the_plan_types_varbinary_is_still_a_date() {
     let none = project(filter(scan(0), lit("false", "BOOLEAN")), vec![col(0, "INTEGER")]);
     for r in both(s.clone(), a, none) {
         match r {
-            Err(Failure::Refused(Refusal::Unsupported(m))) => assert!(m.contains("TIMESTAMP and a DATE"), "{m}"),
+            Err(Failure::Refused(Refusal::Unsupported(m))) => {
+                assert!(m.contains("a TIMESTAMP the plan types VARBINARY and a DATE the plan types VARBINARY"), "{m}")
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -289,6 +292,57 @@ fn a_date_the_plan_types_varbinary_is_still_a_date() {
     for r in both(d, same, project(scan(0), vec![col(0, "DATE")])) {
         assert_eq!(r, Ok(Outcome::Equivalent));
     }
+}
+
+/// Issue #379. The test of the values' types is about what the encoder computes. Arithmetic is the
+/// operators and the frontend's functions over INTEGER and REAL, and a plan that states a day as a
+/// number some other way is refused.
+#[test]
+fn only_what_the_encoder_computes_is_arithmetic() {
+    let d = vec![table("d", &["DATE", "DATE", "INTEGER"], &[true; 3], &[])];
+    let holds = || lit("true", "BOOLEAN");
+    // `GREATEST(d, d2) - d` as the frontend wrote it before #378: an opaque call, and a difference
+    // named after its operand types and typed VARBINARY. That is a function the encoder does not
+    // interpret, not arithmetic over a hidden date, so the query against itself under a filter that
+    // holds is proved. It was refused.
+    let greatest = call("GREATEST", "VARBINARY", vec![col(0, "DATE"), col(1, "DATE")]);
+    let diff = call("q_arith_sub_varbinary_date", "VARBINARY", vec![greatest, col(0, "DATE")]);
+    let a = project(scan(0), vec![diff.clone()]);
+    let b = project(filter(scan(0), holds()), vec![diff]);
+    for r in both(d.clone(), a, b) {
+        assert_eq!(r, Ok(Outcome::Equivalent));
+    }
+    // Three shapes the frontend never writes. The encoder would read each as a day counted in
+    // another unit, and prove it equal to `1` or `1.0`.
+    let day = || call("q_conv_varchar_date", "DATE", vec![lit("1970-01-02", "VARCHAR")]);
+    let refused = |q: Value, other: Value, what: &str| match run(Semantics::Bags, d.clone(), q, other) {
+        Err(Failure::Refused(Refusal::Unsupported(m))) => assert!(m.contains(what), "{m}"),
+        other => panic!("{what}: {other:?}"),
+    };
+    let one = || project(scan(0), vec![lit("1", "INTEGER")]);
+    // A column reference that states INTEGER over a DATE column: the encoder reads the column.
+    refused(
+        project(scan(0), vec![col(0, "INTEGER")]),
+        project(scan(0), vec![col(2, "INTEGER")]),
+        "a column the plan states INTEGER where it is DATE",
+    );
+    // A CAST of a date to REAL, where the frontend writes a conversion it names.
+    refused(
+        project(scan(0), vec![call("CAST", "REAL", vec![day()])]),
+        project(scan(0), vec![lit("1.0", "REAL")]),
+        "`CAST` of a DATE to REAL",
+    );
+    // A unary `+` and a sum over a date, where the frontend writes `q_arith_add_date_integer`.
+    refused(project(scan(0), vec![call("+", "INTEGER", vec![day()])]), one(), "`+` over a DATE");
+    let sum = call("+", "INTEGER", vec![col(0, "DATE"), lit("1", "INTEGER")]);
+    refused(project(scan(0), vec![sum]), one(), "`+` over a DATE");
+    let named = call("q_arith_add_integer_integer", "INTEGER", vec![col(0, "DATE"), lit("1", "INTEGER")]);
+    refused(project(scan(0), vec![named]), one(), "`q_arith_add_integer_integer` over a DATE");
+    // What the frontend does write passes, as an uninterpreted function of a date and an integer.
+    let next = |source: Value| {
+        project(source, vec![call("q_arith_add_date_integer", "DATE", vec![col(0, "DATE"), lit("1", "INTEGER")])])
+    };
+    assert_eq!(run(Semantics::Bags, d.clone(), next(scan(0)), next(filter(scan(0), holds()))), Ok(Outcome::Equivalent));
 }
 
 #[test]

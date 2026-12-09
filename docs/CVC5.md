@@ -383,18 +383,39 @@ SELECT DATE '1970-01-02' FROM t;   -- (nullable.some 1)
 SELECT 1 FROM t;                   -- (nullable.some 1) too, but an integer: no-proof
 ```
 
-The type is the value's, not the plan's. The frontend types `COALESCE` and `NULLIF` `VARBINARY`,
-and the encoding gives them their operands' sort, so `COALESCE(DATE '1970-01-02')` is a date
-here too, and `COALESCE(d, d)` against `d` is proved. Where such a value meets another type inside
-a query, the pair is `unsupported`: the plan has no conversion between the two, and the encoding
-would read a day as a microsecond.
+The type is the value's, not the plan's. The frontend gives a `COALESCE`, a `NULLIF`, a
+`GREATEST` or a `LEAST` over dates and timestamps the type Postgres gives it, and converts each
+argument to it, so `COALESCE(d, ts)` is a timestamp and `COALESCE(d, d)` against `d` is proved.
+One with a temporal argument beside a value of another kind (a call nobody declared, say) it types
+`VARBINARY` with the arguments as written, and the encoding gives a `COALESCE` or a `NULLIF` its
+operands' sort. Where a temporal value hidden that way meets another type inside a query, the pair
+is `unsupported`: the plan has no conversion between the two, and the encoding would read a day as
+a microsecond.
 
 ```sql
-SELECT a FROM t WHERE COALESCE(ts) > COALESCE(DATE '1970-01-02');  -- unsupported
-SELECT COALESCE(d, ts) FROM t;                                      -- unsupported
+SELECT a FROM t WHERE COALESCE(ts, now()) > DATE '1970-01-02';  -- unsupported
 ```
 
-A column that is NULL in every row is left out, as it is the NULL of any type.
+The test is of values and the sorts that carry them, not of the types Postgres would name:
+
+* A `NULL` is the NULL of any type, whatever type the plan states for it, so in a call the plan
+  types `VARBINARY` it has no say in the call's type. The frontend types
+  `COALESCE(d, NULL::timestamp)` itself, a timestamp; in a plan from elsewhere that types it
+  `VARBINARY` it is the date beside the NULL. A column that is NULL in every row is left out of
+  the comparison of the two queries' columns for the same reason.
+* A temporal value hidden in a `VARBINARY` call is refused against any other value, one of its own
+  type included: the frontend converts that value to `VARBINARY`, and the conversion is a function
+  over the opaque sort. `COALESCE(tm, tm2) = TIME '10:00'` is `unsupported`.
+* What the encoding computes as arithmetic is `+`, `-`, `*`, `/`, `%` and the frontend's
+  `q_arith_<op>_<left>_<right>` over INTEGER and REAL. Any other `q_arith_*` (over a date, an
+  interval, an opaque value) is a function it does not interpret, of the type the plan states, and
+  no day is read as a number in it: `now() - ts` against itself is proved.
+
+Three shapes the frontend never writes are refused in a plan that has them, since the encoding
+would read each as a count in another unit: a column reference that states another type than its
+column has, where either is temporal; a `CAST` between a temporal type and another; and `+`, `-`,
+`*`, `/`, `%` or integer arithmetic by name over a temporal operand. The frontend writes the last
+two as functions it names (`q_conv_date_timestamp`, `q_arith_add_date_integer`).
 
 Any other text, and the conversion of a value that is not a literal, stays uninterpreted.
 

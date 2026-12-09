@@ -43,6 +43,25 @@ impl Catalog {
     }
 }
 
+/// The dialect a case is read in when its own header names none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Dialect {
+    /// PostgreSQL 17.
+    Postgres,
+    /// MySQL 8.4 under its default sql_mode, strings compared by identity (utf8mb4_0900_bin).
+    Mysql,
+}
+
+impl Dialect {
+    /// The dialect itself, as the frontend names it.
+    pub fn get(self) -> crate::Dialect {
+        match self {
+            Dialect::Postgres => crate::Dialect::Postgres,
+            Dialect::Mysql => crate::Dialect::MySql,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Expect {
     /// Nonzero exit unless every case is provable -- for validating known-equivalent rewrite pairs
@@ -120,6 +139,14 @@ pub struct Args {
     /// (default: declared).
     #[arg(long, value_enum)]
     pub catalog: Option<Catalog>,
+
+    /// The SQL every pair file is written in unless its own `-- dialect:` header names one
+    /// (default: postgres). A pair read as MySQL is lowered by MySQL's rules and fuzzed on a MySQL
+    /// server (SQLEQ_MYSQL_URL); the Lean axis and the JVM fork read PostgreSQL only, and answer
+    /// `unsupported`. Not with --expect pinned, where a pin's file names its own dialect, nor with
+    /// --corpus, whose rows have no MySQL reading.
+    #[arg(long, value_enum)]
+    pub dialect: Option<Dialect>,
 
     /// Write each case to FILE as one JSON line the moment its last asked axis has answered: the
     /// same object `--json` holds, written as the run goes, so an interrupted run keeps what it had.

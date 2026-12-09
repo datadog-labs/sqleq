@@ -46,12 +46,17 @@ mod collation;
 /// without going through the `.sql` intermediate format at all.
 pub mod corpus;
 mod depth;
+mod dialect;
 mod dml;
 mod equality;
 mod error;
 /// Selected on the shipping path by [`CatalogSource`], off by default.
 mod infer;
 mod lower;
+// Public for `mysql::RESERVED`, which `tests/fuzz/mysql_engine.rs` holds against a server's own
+// list. What the MySQL dialect reads and what it refuses is the module's own documentation; a doc
+// comment here would have rustdoc resolve that documentation's links from this file.
+pub mod mysql;
 mod normalize;
 /// Where the parameter assumption is checked: `$N` on one side is `$N` on the other.
 mod params;
@@ -128,6 +133,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use catalog::{parse_declare, FnDecl};
+pub use dialect::Dialect;
 pub use error::{FrontendError, Result};
 pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
 
@@ -221,6 +227,22 @@ pub fn lower_sql(src: &str) -> Result<Value> {
 
 /// Lower a two-query input, choosing where the schema comes from. See [`CatalogSource`].
 pub fn lower_with(src: &str, source: CatalogSource) -> Result<Value> {
+    lower_inner(src, None, source)
+}
+
+/// Lower a two-query input written in `dialect`. See [`Dialect`].
+///
+/// [`Dialect::Postgres`] is [`lower_with`]. [`Dialect::MySql`] reads the pair as MySQL 8.4 does, as
+/// far as [`mysql`] says, against the `CREATE TABLE`s the input states: there is no type inference
+/// for it, so any `source` but [`CatalogSource::Declared`] is refused. The plan it returns says
+/// `"dialect": "mysql"`.
+pub fn lower_with_dialect(src: &str, source: CatalogSource, dialect: Dialect) -> Result<Value> {
+    if dialect.is_mysql() && source != CatalogSource::Declared {
+        return Err(error::unsupported(
+            "type inference in the MySQL dialect: it reads the schema from the pair's CREATE TABLE statements",
+        ));
+    }
+    let _entered = dialect::enter(dialect);
     lower_inner(src, None, source)
 }
 
@@ -467,14 +489,12 @@ fn iso_text(v: &str, ty: &str) -> bool {
 /// `CHECK` that reads the clock, casts a date to text under the `DateStyle` of the day, or compares
 /// a `timetz` with a `time` under the `TimeZone` of the day can hold of a row then and not at the
 /// query: `CHECK (tz > TIME '10:00')` is stored as `tz > ('10:00'::time)::timetz`, a `STABLE` cast.
+/// Nor an unquoted `current_role`, `current_schema` or `system_user`, which the parser reads as a
+/// column and Postgres as the session's value ([`lower::SESSION_VALUE_KEYWORDS`]).
 fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
     use sqlparser::ast::{visit_expressions, BinaryOperator, Expr, InTarget};
     use std::ops::ControlFlow;
-    const IMMUTABLE: [&str; 24] = [
-        "abs", "length", "char_length", "character_length", "octet_length", "lower", "upper", "btrim", "ltrim",
-        "rtrim", "coalesce", "nullif", "greatest", "least", "round", "floor", "ceil", "ceiling", "mod", "sign",
-        "position", "strpos", "substr", "replace",
-    ];
+    const IMMUTABLE: [&str; 24] = catalog::IMMUTABLE_FUNCTIONS;
     // The type's name, without its modifiers: `INT` and not `INTERVAL` or `INT4RANGE`.
     let numeric_cast = |t: &sqlparser::ast::DataType| {
         let t = t.to_string().to_ascii_uppercase();
@@ -514,8 +534,8 @@ fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
         | Expr::In { target: InTarget::Subquery(_) | InTarget::Table { .. }, .. }
         | Expr::BinaryOp { op: BinaryOperator::StringConcat, .. } => ControlFlow::Break(()),
         Expr::Function(f) => {
-            let parts: Vec<String> =
-                f.name.0.iter().filter_map(|p| p.as_ident()).map(|i| i.value.to_ascii_lowercase()).collect();
+            // Folded as Postgres folds a name: a quoted `"LOWER"` is a function of the user's.
+            let parts: Vec<String> = f.name.0.iter().filter_map(|p| p.as_ident()).map(dml::fold_ident).collect();
             let known = match parts.as_slice() {
                 [n] => IMMUTABLE.contains(&n.as_str()),
                 [s, n] => s == "pg_catalog" && IMMUTABLE.contains(&n.as_str()),
@@ -532,6 +552,13 @@ fn immutable_check(check: &sqlparser::ast::Expr, t: &catalog::Table) -> bool {
         }
         Expr::TypedString(ts) if !(numeric_cast(&ts.data_type) || unzoned(&ts.data_type)) => ControlFlow::Break(()),
         Expr::Identifier(i) if zoned(&i.value) => ControlFlow::Break(()),
+        // An unquoted session keyword is the session's value, not a column of that name (#372).
+        Expr::Identifier(i)
+            if i.quote_style.is_none()
+                && lower::SESSION_VALUE_KEYWORDS.iter().any(|k| i.value.eq_ignore_ascii_case(k)) =>
+        {
+            ControlFlow::Break(())
+        }
         Expr::CompoundIdentifier(is) if is.last().is_some_and(|i| zoned(&i.value)) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
@@ -742,6 +769,11 @@ fn emit(
         input["identity_params"] = json!(identity);
     }
     types::rename_emitted_types(&mut input);
+    // Last, on the plan as the provers will read it: whether every operation in it is one MySQL
+    // computes as the plan says. See [`mysql`].
+    if dialect::current().is_mysql() {
+        mysql::check_plan(&mut input)?;
+    }
     Ok(input)
 }
 
@@ -1429,14 +1461,21 @@ fn parse_input(
     ddl_catalog: Option<catalog::Catalog>,
     resolve: bool,
 ) -> Result<ParsedInput> {
-    postgres_parses(src)?;
-    // Postgres parses the text, so if sqlparser does not, that is a gap in this frontend's parser.
-    let (mut fns, mut statements) = parse_statements(src).map_err(|e| match e {
-        FrontendError::Parse(m) => {
-            error::unsupported(format!("Postgres syntax the frontend's parser does not read: {m}"))
-        }
-        e => e,
-    })?;
+    // A pair in MySQL is read by its own reader, which admits and rewrites it ([`mysql::read`]); the
+    // passes below then see a tree Postgres reads the same way. It has no `declare` lines.
+    let mysql = dialect::current().is_mysql();
+    let (mut fns, mut statements) = if mysql {
+        (HashMap::new(), mysql::read(src)?)
+    } else {
+        postgres_parses(src)?;
+        // Postgres parses the text, so if sqlparser does not, that is a gap in this frontend's parser.
+        parse_statements(src).map_err(|e| match e {
+            FrontendError::Parse(m) => {
+                error::unsupported(format!("Postgres syntax the frontend's parser does not read: {m}"))
+            }
+            e => e,
+        })?
+    };
     // Before anything reads the tree: sqlparser mis-parses `IS [NOT] DISTINCT FROM`, and lowering
     // the mis-parse is a false-proof channel. See `normalize`.
     normalize::fix_precedence(&mut statements)?;
@@ -1448,6 +1487,8 @@ fn parse_input(
     // Also before any rewrite: the aliases the rewrites write begin with `__sqleq_`, and an
     // identifier of the input spelled so would be read as one of them.
     lower::refuse_reserved_identifiers(&statements)?;
+    // Before name resolution can take a session keyword the parser reads as a name for a column.
+    lower::refuse_session_value_keywords(&statements)?;
     // Before the shape check and the placeholder passes, which see a `$N` only in an expression
     // position, and a typed literal's `DATE $1` is not one.
     normalize::desugar_special_forms(&mut statements);
@@ -1458,7 +1499,15 @@ fn parse_input(
     params::check_shape(&statements)?;
     // The catalog next, because the DML reduction needs the target table's columns; and the reduction
     // before every rewrite below it, so that nothing downstream of here has to know DML exists.
+    // Beside `--ddl` the pair file holds the pair, and a statement before its two is refused
+    // rather than dropped (#373).
+    if let Some(schema) = &ddl_catalog {
+        catalog::check_pair_file_beside_ddl(&statements, schema)?;
+    }
     let mut catalog = ddl_catalog.unwrap_or_else(|| catalog::scan_ddl(&statements));
+    // First of the catalog's own refusals: a DDL that drops, renames or moves what it declared is
+    // not read, so nothing else the catalog says of it is asked.
+    catalog.check_supported()?;
     catalog.check_case_collisions()?;
     // A function declared to return a row type of the DDL's returns a row, which is refused where a
     // plan carries one (`types::RECORD`). Its declaration names the type, and only the catalog says
@@ -1532,7 +1581,12 @@ fn parse_input(
     if !collation::varies(&catalog) {
         normalize::strip_identical_pagination(&mut queries);
     }
-    normalize::strip_dead_order_by(&mut queries);
+    // Not in MySQL, which rejects a query over an `ORDER BY` key it does not take whether or not
+    // anything takes a slice of the rows (ERROR 1055, 3065): there the lowering reads every key
+    // before it drops an `ORDER BY` that orders nothing (`lower::apply_pagination`).
+    if !mysql {
+        normalize::strip_dead_order_by(&mut queries);
+    }
     // Against the declared catalog, where lowering reads one; the inferring catalog is built from the
     // queries' names, so there the qualifiers are only stripped.
     if resolve {
@@ -1541,7 +1595,10 @@ fn parse_input(
         normalize::strip_schema(&mut queries);
     }
     // Last, so it reads the trees lowering will actually see. After the DML reduction on purpose: an
-    // `UPDATE`'s projection is the declared table shape, not the widened one.
-    catalog::add_system_columns(&mut catalog, &queries);
+    // `UPDATE`'s projection is the declared table shape, not the widened one. They are Postgres's:
+    // to MySQL `ctid` is a column the table does not have.
+    if !mysql {
+        catalog::add_system_columns(&mut catalog, &queries);
+    }
     Ok((fns, catalog, queries, seen, stores, unread))
 }

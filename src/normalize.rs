@@ -2022,10 +2022,13 @@ pub(crate) fn safe_to_strip(names: &[ObjectName]) -> bool {
 /// The output column each `ORDER BY` key of this query sorts by, as a position in its select list,
 /// or `None` when some key is not one of the columns the query returns.
 ///
-/// A key is resolved as Postgres resolves it: an integer is a position; a bare name is the output
+/// A key is resolved as Postgres resolves it: an integer constant is a position, as the lowering
+/// reads one in the dialect, and another constant no column; a bare name is the output
 /// column of that name, and only when no output column has it, an expression over the input; and
 /// anything else is an expression over the input. An expression is a returned column only when the
-/// select list computes it, spelled the same way. Conservative by construction: it answers only for
+/// select list computes it, spelled the same way, and in the MySQL dialect holds no query, which
+/// MySQL matches with no item, and is spelled as no other item, which MySQL may sort by in its
+/// place. Conservative by construction: it answers only for
 /// keys it can match, so an ordering it cannot analyse blocks the strip rather than being assumed
 /// harmless.
 fn order_positions(q: &Query) -> Option<Vec<usize>> {
@@ -2061,13 +2064,18 @@ fn order_positions(q: &Query) -> Option<Vec<usize>> {
         });
     }
 
-    keys.iter()
-        .map(|key| {
-            // `ORDER BY 2` is the second output column.
-            if let Expr::Value(v) = &key.expr {
-                if let Value::Number(n, _) = &v.value {
-                    return n.parse::<usize>().ok().filter(|i| (1..=items.len()).contains(i)).map(|i| i - 1);
+    let position = |key: &sqlparser::ast::OrderByExpr| -> Option<usize> {
+        {
+            // `ORDER BY 2` is the second output column, and so is a position as the lowering reads
+            // one (`lower::key_position`): `ORDER BY (2)`, and in PostgreSQL `ORDER BY -(-2)`. A
+            // constant that is no position, and a key the lowering rejects or refuses, leave the
+            // clause to the lowering.
+            match crate::lower::key_position(&key.expr, "ORDER BY") {
+                Ok(Some(n)) => {
+                    return usize::try_from(n).ok().filter(|i| (1..=items.len()).contains(i)).map(|i| i - 1);
                 }
+                Ok(None) if !matches!(crate::casts::unwrap_nested(&key.expr), Expr::Value(_)) => {}
+                _ => return None,
             }
             if let Expr::Identifier(id) = &key.expr {
                 let name = crate::dml::fold_ident(id);
@@ -2083,10 +2091,49 @@ fn order_positions(q: &Query) -> Option<Vec<usize>> {
                     return None;
                 }
             }
+            // MySQL takes a key that holds a query for no select item written alike, and reads it on
+            // its own (`lower::holds_query`): it rejects `SELECT DISTINCT (SELECT …) AS m … ORDER BY
+            // (SELECT …) LIMIT 2` where the subquery reads a column the select list does not hold
+            // (ERROR 3065). Left in place, the clause is read by the lowering, which says so.
+            if crate::dialect::current().is_mysql() && crate::lower::holds_query(&key.expr) {
+                return None;
+            }
             let text = key.expr.to_string();
-            items.iter().position(|(_, e)| *e == text)
-        })
-        .collect()
+            let found = items.iter().position(|(_, e)| *e == text);
+            // MySQL sorts by the first select item it takes the key for (`Item::eq`), which may be
+            // another than the one written as the key, of another value: `CASE WHEN b THEN c ELSE a
+            // END` before `CASE a WHEN b THEN c END` (`lower::mysql_key_items_agree`). Where another
+            // item is spelled as the key, the clause is left to the lowering.
+            if found.is_some() && crate::dialect::current().is_mysql() {
+                let spelled = crate::lower::mysql_spelling(&key.expr);
+                let another = select.projection.iter().any(|item| match item {
+                    SelectItem::UnnamedExpr(x) | SelectItem::ExprWithAlias { expr: x, .. } => {
+                        x.to_string() != text && crate::lower::mysql_spelling(x) == spelled
+                    }
+                    _ => false,
+                });
+                if another {
+                    return None;
+                }
+            }
+            found
+        }
+    };
+    // MySQL keeps more digits of a quotient of `/` or `AVG` than it shows (`mysql::holds_quotient`),
+    // and a sort reads it. MySQL 8.4.13 sorted by the shown digits on every path probed, which
+    // nothing here proves it does on all, so a key whose item spells a quotient is no output
+    // column to the strip: left in place, the clause reaches the plan, where `mysql::check_plan`
+    // refuses a sort by one.
+    let quotient = |i: usize| {
+        crate::dialect::current().is_mysql()
+            && match select.projection.get(i) {
+                Some(SelectItem::UnnamedExpr(x) | SelectItem::ExprWithAlias { expr: x, .. }) => {
+                    crate::mysql::holds_quotient(x)
+                }
+                _ => true,
+            }
+    };
+    keys.iter().map(|key| position(key).filter(|&i| !quotient(i))).collect()
 }
 
 #[cfg(test)]
