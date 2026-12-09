@@ -1,0 +1,71 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the
+# Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-Present Datadog, Inc.
+
+# Which engine judges each suite: the one its queries were written for, where there is one here.
+#
+#   written_for  the SQL the suite's source wrote
+#   lexer        how a case file's text is cut into statements: postgres | mysql | sqlite
+#   engine       the reference engine: an answer about a pair of the suite is judged on it
+#   also         engines a counterexample is replayed on as well, to mark the pairs on which the
+#                engines agree; they decide nothing
+#
+# A suite written for an engine that is not here (Calcite, Spark SQL) is judged on PostgreSQL 17,
+# and that is a choice, not a fact about the suite: `also` is there to show where it matters.
+
+[literature]
+source = "VeriEQL"
+written_for = "no one engine"
+lexer = "postgres"
+engine = "postgres"
+also = ["mysql"]
+
+[calcite]
+source = "VeriEQL"
+written_for = "Calcite"
+lexer = "postgres"
+engine = "postgres"
+also = ["mysql"]
+
+[leetcode]
+source = "VeriEQL"
+written_for = "MySQL"
+lexer = "mysql"
+engine = "mysql"
+also = ["postgres"]
+
+[spider]
+source = "SQLution"
+written_for = "SQLite"
+lexer = "sqlite"
+engine = "sqlite"
+also = ["postgres"]
+
+[sparksql]
+source = "SQLution"
+written_for = "Spark SQL"
+lexer = "postgres"
+engine = "postgres"
+also = ["mysql"]
+
+[sparksql_eq]
+source = "SQLution"
+written_for = "Spark SQL"
+lexer = "postgres"
+engine = "postgres"
+also = ["mysql"]
+
+[pairs]
+source = "tests/pairs"
+written_for = "PostgreSQL"
+lexer = "postgres"
+engine = "postgres"
+also = []
+
+[pairs-mysql]
+source = "tests/pairs-mysql"
+written_for = "MySQL"
+lexer = "mysql"
+engine = "mysql"
+also = []

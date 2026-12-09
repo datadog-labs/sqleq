@@ -157,6 +157,15 @@ jobs:
           target/debug/sqleq-check --expect pinned --axes frontend \
             --frontend target/debug/sqleq-frontend tests/pairs tests/pairs-mysql examples/*.sql
 
+      # bench/compare is Python's standard library and nothing else, so its tests need no build.
+      # SQLite is the one engine a runner is sure to have: the PostgreSQL and MySQL tests skip
+      # where no engine is named, and say so.
+      - name: bench/compare
+        run: |
+          python3 -I bench/compare/tests/test_sqltext.py
+          python3 -I bench/compare/tests/test_engines.py
+          python3 -I bench/compare/tests/test_commands.py
+
       # No path from the machine something was developed on survives into the tree. On a GitHub
       # runner such a path cannot exist, which is exactly what makes the check worth running here.
       # The pattern is written as a character class rather than as a literal username so that this
