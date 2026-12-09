@@ -1,0 +1,828 @@
+SQLution on sqleq case files: bin/sqleq-sqlution
+
+For SQLution (https://github.com/haoran-ding/SQLution, Apache-2.0) at 504c0b8. Apply with
+`git apply` in the checkout's root, build with `cd sqlution && ./gradlew :api:sqleqLibs`.
+
+    echo /abs/path/00012.sql | sqlution/bin/sqleq-sqlution --timeout=10
+    READY
+    {"path":"/abs/path/00012.sql","verdict":"BOUNDED","k":3,"ms":10004,"cex":null,"note":""}
+
+* sqleq.SqlutionCli (new): reads a case file (the CREATE TABLEs, then two queries), and runs what
+  BoundedVerification.verify runs at bound 1, 2, ... until the time is up, with Z3's timeout set
+  to the time left. Answers NEQ with the counterexample as INSERTs, BOUNDED with the largest bound
+  finished, EQ only for SQLution's literal-equality shortcut, or UNSUPPORTED/UNKNOWN/TIMEOUT/ERROR.
+  The DDL goes to SQLution's MySQL reader with names in backticks, VARCHAR as TEXT, and no CHECK
+  (that reader fails on a table with one); to its PostgreSQL reader (the shortcut) as it is.
+* BoundedVerificationResult: getters for the counterexample's tables and rows, and Z3's
+  reason_unknown, which BoundedVerifier.smtSolve now records.
+* api: depends on z3 (to set its timeout); task sqleqLibs copies the runtime jars for bin/.
+* bin/sqleq-sqlution (new): the launcher.
+
+diff --git a/sqlution/api/build.gradle b/sqlution/api/build.gradle
+index d576d1d..3e9ef73 100644
+--- a/sqlution/api/build.gradle
++++ b/sqlution/api/build.gradle
+@@ -5,6 +5,7 @@ dependencies {
+     implementation project(":stmt")
+     implementation('org.apache.calcite:calcite-core:1.36.0')
+     implementation('com.opencsv:opencsv:5.12.0')
++    implementation(name: 'z3-4.15.4')   // sqleq.SqlutionCli sets Z3's timeout
+ }
+ 
+ task run(type: JavaExec) {
+@@ -13,4 +14,11 @@ task run(type: JavaExec) {
+     mainClass = 'sqlsolver.api.Entry'
+     modularity.inferModulePath = false
+     jvmArgs += ['--module-path', classpath.asPath]
+-}
+\ No newline at end of file
++}
++
++// sqleq: the jars bin/sqleq-sqlution runs on (this module's and every runtime dependency)
++task sqleqLibs(type: Copy) {
++    from jar
++    from configurations.runtimeClasspath
++    into layout.buildDirectory.dir('sqleq-libs')
++}
+diff --git a/sqlution/api/src/main/java/module-info.java b/sqlution/api/src/main/java/module-info.java
+index 81f62dd..2731b35 100644
+--- a/sqlution/api/src/main/java/module-info.java
++++ b/sqlution/api/src/main/java/module-info.java
+@@ -9,4 +9,5 @@ module sqlsolver.api {
+   requires jdk.xml.dom;
+   requires commons.math3;
+   requires com.opencsv;
++  requires z3;   // sqleq.SqlutionCli sets Z3's timeout
+ }
+\ No newline at end of file
+diff --git a/sqlution/superopt/src/main/java/sqlsolver/superopt/boundedverification/BoundedVerifier.java b/sqlution/superopt/src/main/java/sqlsolver/superopt/boundedverification/BoundedVerifier.java
+index d3c5716..d69b804 100644
+--- a/sqlution/superopt/src/main/java/sqlsolver/superopt/boundedverification/BoundedVerifier.java
++++ b/sqlution/superopt/src/main/java/sqlsolver/superopt/boundedverification/BoundedVerifier.java
+@@ -1772,7 +1772,9 @@ public class BoundedVerifier {
+                 return new BoundedVerificationResult(VerificationResult.EQ);
+             }
+             default -> {
+-                return new BoundedVerificationResult(VerificationResult.UNKNOWN);
++                BoundedVerificationResult result = new BoundedVerificationResult(VerificationResult.UNKNOWN);
++                result.setReasonUnknown(solver.getReasonUnknown());   // sqleq: a timeout, or Z3 giving up
++                return result;
+             }
+         }
+     }
+diff --git a/sqlution/superopt/src/main/java/sqlsolver/superopt/logic/BoundedVerificationResult.java b/sqlution/superopt/src/main/java/sqlsolver/superopt/logic/BoundedVerificationResult.java
+index 42af9d8..f517c33 100644
+--- a/sqlution/superopt/src/main/java/sqlsolver/superopt/logic/BoundedVerificationResult.java
++++ b/sqlution/superopt/src/main/java/sqlsolver/superopt/logic/BoundedVerificationResult.java
+@@ -21,6 +21,8 @@ public class BoundedVerificationResult {
+   private int bound = 0;
+   private long formulaAstCnt = 0;
+   private String formulaStore = "";
++  // sqleq: why Z3 answered unknown (its reason_unknown), when it did
++  private String reasonUnknown = null;
+ 
+   public BoundedVerificationResult() {
+     this.tableToAttrsValues = new HashMap<>();
+@@ -236,4 +238,25 @@ public class BoundedVerificationResult {
+   public long getFormulaAstCnt() {
+     return formulaAstCnt;
+   }
++
++  // sqleq: the counterexample as data, rather than toString()'s INSERT text
++  public Map<String, ArrayList<String>> getTableColumns() {
++    return tableToAttrsNames;
++  }
++
++  public Map<String, ArrayList<Tuple>> getTableTuples() {
++    return tableToAttrsValues;
++  }
++
++  public Schema getSchema() {
++    return schema;
++  }
++
++  public void setReasonUnknown(String reason) {
++    reasonUnknown = reason;
++  }
++
++  public String getReasonUnknown() {
++    return reasonUnknown;
++  }
+ }
+diff --git a/sqlution/api/src/main/java/sqleq/SqlutionCli.java b/sqlution/api/src/main/java/sqleq/SqlutionCli.java
+new file mode 100644
+index 0000000..77b478c
+--- /dev/null
++++ b/sqlution/api/src/main/java/sqleq/SqlutionCli.java
+@@ -0,0 +1,689 @@
++package sqleq;
++
++import java.io.BufferedReader;
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileDescriptor;
++import java.io.FileOutputStream;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.io.PrintStream;
++import java.math.BigInteger;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Paths;
++import java.time.LocalDate;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++import java.util.Locale;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++import com.microsoft.z3.Global;
++
++import sqlsolver.api.entry.VerificationImpl;
++import sqlsolver.api.query.QueryPair;
++import sqlsolver.common.config.GlobalConfig;
++import sqlsolver.sql.calcite.CalciteSupport;
++import sqlsolver.sql.plan.PlanSupport;
++import sqlsolver.sql.schema.Column;
++import sqlsolver.sql.schema.Schema;
++import sqlsolver.sql.schema.Table;
++import sqlsolver.superopt.boundedverification.BoundedOrderbyVerifier;
++import sqlsolver.superopt.logic.BoundedVerificationResult;
++import sqlsolver.superopt.logic.LogicSupport;
++import sqlsolver.superopt.logic.Tuple;
++
++/**
++ * SQLution's bounded verification on sqleq case files: bound 1, 2, 3, ... until the time is up.
++ *
++ * <pre>
++ *   echo /abs/cases/all/00012.sql | bin/sqleq-sqlution --timeout=10
++ *   READY
++ *   {"path":"/abs/cases/all/00012.sql","verdict":"NEQ","k":1,"ms":412,"cex":["INSERT INTO \"t\" (\"a\") VALUES (1);"],"note":""}
++ * </pre>
++ *
++ * <p>A case file is comments, the CREATE TABLEs, then the two queries, one statement each. Each bound
++ * runs what {@code BoundedVerification.verify} runs (Calcite plans, SQLution's literal-equality
++ * shortcut, {@code BoundedOrderbyVerifier}), with {@code GlobalConfig.SQLSOLVER_BOUND} set to the
++ * bound and Z3's timeout to the time left. Verdicts:
++ *
++ * <ul>
++ *   <li>{@code NEQ}: a counterexample, as INSERTs; {@code k} is the bound that found it.
++ *   <li>{@code BOUNDED}: no counterexample with up to {@code k} distinct rows a table (each row any
++ *       number of times), and no answer at bound k + 1 in time.
++ *   <li>{@code EQ}: the two plans are identical (SQLution's shortcut); SQLution claims nothing else
++ *       for all databases.
++ *   <li>{@code UNSUPPORTED}: a query Calcite or SQLution's encoder does not take; {@code UNKNOWN}:
++ *       Z3 gave up at bound 1 before the time was up; {@code TIMEOUT}: bound 1 did not finish;
++ *       {@code ERROR}: a crash.
++ * </ul>
++ *
++ * <p>With no PATH, paths are read from stdin, one a line, after {@code READY} is printed. The tool's
++ * own output goes to stderr. When a bound outlives the time limit by a second, the answer is
++ * printed and the JVM exits with status 3, since the bound cannot be stopped.
++ */
++public final class SqlutionCli {
++  static final String USAGE = "usage: sqleq.SqlutionCli [--timeout=SECONDS] [--max-bound=N] [--z3-lib=DIR] [PATH...]";
++  static final long GRACE_MS = 1000;   // for Z3 to honour its timeout before the bound is given up
++
++  public static void main(String[] args) throws Exception {
++    long timeoutMs = 10_000;
++    int maxBound = 40;
++    String z3Lib = System.getenv("SQLUTION_Z3_LIB");
++    List<String> paths = new ArrayList<>();
++    for (String a : args) {
++      if (a.startsWith("--timeout=")) {
++        timeoutMs = Math.round(Double.parseDouble(a.substring(10)) * 1000);
++      } else if (a.startsWith("--max-bound=")) {
++        maxBound = Integer.parseInt(a.substring(12));
++      } else if (a.startsWith("--z3-lib=")) {
++        z3Lib = a.substring(9);
++      } else if (a.startsWith("-")) {
++        System.err.println(USAGE);
++        System.exit(2);
++      } else {
++        paths.add(a);
++      }
++    }
++    loadZ3(z3Lib);
++    PrintStream out = new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
++    PrintStream tee = new PrintStream(CAPTURE, true, StandardCharsets.UTF_8);
++    System.setOut(tee);
++    System.setErr(tee);
++    // LogicSupport sets Z3's global options once loaded, which the authors' runs do on their
++    // warm-up; load it here so that every pair runs with the same options
++    LogicSupport.dumpLiaFormulas = false;
++    warmUp();
++    BufferedReader in = null;
++    if (paths.isEmpty()) {
++      in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
++      out.println("READY");
++    }
++    for (int i = 0; ; i++) {
++      String path = in == null ? (i < paths.size() ? paths.get(i) : null) : in.readLine();
++      if (path == null) {
++        break;
++      }
++      if (path.isBlank()) {
++        continue;
++      }
++      CAPTURE.next(path.trim());
++      try {
++        Answer a = check(path.trim(), timeoutMs, maxBound);
++        out.println(a.json(path.trim()));
++        if (a.stuck) {
++          System.exit(3);
++        }
++      } catch (Throwable e) {   // out of memory outside the bound's thread, say
++        Answer a = Answer.of("ERROR", 0, null, first(e));
++        a.stuck = true;
++        out.println(a.json(path.trim()));
++        System.exit(3);
++      }
++    }
++    System.exit(0);
++  }
++
++  // ---- one pair, under a deadline -----------------------------------------------------------
++
++  static final class Progress {
++    volatile int finished = 0;   // the largest bound done with no counterexample
++    volatile Answer answer = null;
++  }
++
++  static Answer check(String path, long timeoutMs, int maxBound) {
++    long t0 = System.nanoTime();
++    Case c;
++    try {
++      c = Case.read(path);
++    } catch (Exception e) {
++      return Answer.of("ERROR", 0, null, "case file: " + first(e)).took(t0);
++    }
++    long deadline = t0 + timeoutMs * 1_000_000;
++    Progress p = new Progress();
++    Thread w = new Thread(() -> {
++      try {
++        p.answer = solve(c, deadline, maxBound, p);
++      } catch (OutOfMemoryError e) {
++        Answer a = p.finished > 0 ? Answer.of("BOUNDED", p.finished, null, "out of memory at bound " + (p.finished + 1))
++            : Answer.of("ERROR", 0, null, "OutOfMemoryError");
++        a.stuck = true;   // a JVM that ran out of memory is not reused
++        p.answer = a;
++      } catch (Throwable e) {
++        p.answer = p.finished > 0 ? Answer.of("BOUNDED", p.finished, null, "bound " + (p.finished + 1) + ": " + first(e))
++            : Answer.of("ERROR", 0, null, first(e));
++      }
++    }, "sqlution");
++    w.setDaemon(true);
++    w.start();
++    try {
++      w.join(Math.max(1, (deadline - System.nanoTime()) / 1_000_000));
++      if (w.isAlive()) {
++        w.join(GRACE_MS);
++      }
++    } catch (InterruptedException e) {
++      Thread.currentThread().interrupt();
++    }
++    Answer a = p.answer;
++    if (w.isAlive() || a == null) {
++      int k = p.finished;
++      a = k > 0 ? Answer.of("BOUNDED", k, null, "bound " + (k + 1) + " unfinished at the time limit")
++          : Answer.of("TIMEOUT", 0, null, "");
++      a.stuck = true;
++    }
++    if (c.checks > 0) {
++      a.note = (a.note.isEmpty() ? "" : a.note + "; ") + c.checks + " CHECK dropped";
++    }
++    return a.took(t0);
++  }
++
++  /** Bound 1, 2, ... until a verdict, the time is up, or {@code maxBound} is done. */
++  static Answer solve(Case c, long deadline, int maxBound, Progress p) {
++    for (int b = 1; b <= maxBound; b++) {
++      long left = (deadline - System.nanoTime()) / 1_000_000;
++      if (left <= 0) {
++        break;
++      }
++      GlobalConfig.SQLSOLVER_BOUND = b;
++      Global.setParameter("timeout", Long.toString(left));
++      Once r = once(c);
++      switch (r.kind) {
++        case "EQ":
++          return Answer.of("EQ", 0, null, "identical plans (SQLution's literal-equality shortcut)");
++        case "NEQ":
++          return Answer.of("NEQ", b, r.cex, r.cex != null ? "" : r.note.isEmpty() ? "NEQ without a database" : r.note);
++        case "NONE":
++          p.finished = b;
++          continue;
++        case "GAVE_UP":   // Z3's unknown: the time is up, or it gave up early
++          boolean timeUp = System.nanoTime() >= deadline - 50_000_000L
++              || r.note.contains("timeout") || r.note.contains("canceled");
++          if (b == 1) {
++            return timeUp ? Answer.of("TIMEOUT", 0, null, "") : Answer.of("UNKNOWN", 0, null, r.note);
++          }
++          return Answer.of("BOUNDED", b - 1, null, timeUp ? "" : "bound " + b + ": " + r.note);
++        default:   // UNSUPPORTED, ERROR
++          if (b == 1) {
++            return Answer.of(r.kind, 0, null, r.note);
++          }
++          return Answer.of("BOUNDED", b - 1, null, "bound " + b + ": " + r.note);
++      }
++    }
++    int k = p.finished;
++    if (k == 0) {
++      return Answer.of("TIMEOUT", 0, null, "");
++    }
++    return Answer.of("BOUNDED", k, null, k == maxBound ? "the bound cap, " + maxBound : "");
++  }
++
++  static final class Once {
++    final String kind;   // EQ, NEQ, NONE (no counterexample at this bound), GAVE_UP, UNSUPPORTED, ERROR
++    final String note;
++    final List<String> cex;
++
++    Once(String kind, String note, List<String> cex) {
++      this.kind = kind;
++      this.note = note;
++      this.cex = cex;
++    }
++  }
++
++  /**
++   * One bound, as {@code BoundedVerificationImpl.verify(sql0, sql1, schema)} runs it, with its
++   * failures told apart (it answers UNKNOWN for all of them). One difference: a pair with a query
++   * Calcite does not plan is refused, where SQLution would still try literal equality and SQLSolver's
++   * prover on it.
++   */
++  static Once once(Case c) {
++    CAPTURE.reset();
++    Schema schema;
++    QueryPair pair;
++    try {
++      schema = CalciteSupport.getSchema(c.ddl);
++      pair = VerificationImpl.readPairs(Arrays.asList(c.q0, c.q1), schema).get(0);
++    } catch (Throwable e) {
++      rethrowIfFatal(e);
++      e.printStackTrace();
++      Once f = failure(first(e));
++      return new Once(f.kind, "front end: " + f.note, null);
++    }
++    if (pair.getPlan0() == null || pair.getPlan1() == null) {
++      String why = CAPTURE.firstLine();
++      why = why.replace("org.apache.calcite.runtime.CalciteContextException: ", "");
++      return new Once("UNSUPPORTED", "Calcite: " + (why.isEmpty() ? "no plan" : why), null);
++    }
++    if (PlanSupport.isLiteralEq(pair.getSql0(), pair.getSql1(), c.pgDdl)) {
++      return new Once("EQ", "", null);
++    }
++    BoundedVerificationResult r;
++    try {
++      r = new BoundedOrderbyVerifier(pair.getPlan0(), pair.getPlan1(), pair.getSchema()).prove();
++    } catch (Throwable e) {
++      rethrowIfFatal(e);
++      e.printStackTrace();
++      return failure(first(e));
++    }
++    switch (r.type) {
++      case NEQ:
++        List<String> rows = cex(r);
++        return new Once("NEQ", rows != null || r.getSchema() == null ? "" : rows(r) + " rows, not written", rows);
++      case EQ:
++        return new Once("NONE", "", null);
++      case TIMEOUT:
++        return new Once("GAVE_UP", "timeout", null);
++      case UNKNOWN:
++        if (r.getReasonUnknown() != null) {
++          return new Once("GAVE_UP", "z3: " + r.getReasonUnknown(), null);
++        }
++        String why = CAPTURE.firstLine();   // SQLution prints the exceptions it turns into UNKNOWN
++        return why.isEmpty() ? new Once("UNSUPPORTED", "SQLution: UNKNOWN (no encoding)", null) : failure(why);
++      default:
++        return new Once("UNSUPPORTED", "SQLution: " + r.type, null);
++    }
++  }
++
++  /** An exception SQLution throws for a feature it does not encode is a refusal; anything else a crash. */
++  static Once failure(String line) {
++    boolean refusal = line.startsWith("java.lang.IllegalArgumentException") || line.startsWith("IllegalArgumentException")
++        || line.startsWith("java.lang.UnsupportedOperationException") || line.startsWith("UnsupportedOperationException");
++    return new Once(refusal ? "UNSUPPORTED" : "ERROR", line, null);
++  }
++
++  static void rethrowIfFatal(Throwable e) {
++    if (e instanceof OutOfMemoryError) {
++      throw (OutOfMemoryError) e;
++    }
++  }
++
++  // ---- the counterexample, as INSERTs -------------------------------------------------------
++
++  static final long MAX_ROWS = 100_000;   // a model may give a row any multiplicity
++
++  /**
++   * One INSERT a row (a row of multiplicity m is m INSERTs), table by table, in name order; null
++   * past {@link #MAX_ROWS} rows.
++   */
++  static List<String> cex(BoundedVerificationResult r) {
++    Schema schema = r.getSchema();
++    if (schema == null || rows(r) > MAX_ROWS) {
++      return null;
++    }
++    List<String> out = new ArrayList<>();
++    List<String> tables = new ArrayList<>(r.getTableColumns().keySet());
++    Collections.sort(tables);
++    for (String t : tables) {
++      Table table = schema.table(t);
++      List<String> cols = r.getTableColumns().get(t);
++      List<String> types = new ArrayList<>();
++      for (Column col : table.columns()) {
++        types.add(col.rawDataType());
++      }
++      StringBuilder head = new StringBuilder("INSERT INTO ").append(dq(table.name())).append(" (");
++      for (int i = 0; i < cols.size(); i++) {
++        head.append(i == 0 ? "" : ", ").append(dq(cols.get(i)));
++      }
++      head.append(") VALUES (");
++      for (Tuple tu : r.getTableTuples().getOrDefault(t, new ArrayList<>())) {
++        StringBuilder row = new StringBuilder(head);
++        List<String> vals = tu.getValues();
++        for (int i = 0; i < vals.size(); i++) {
++          row.append(i == 0 ? "" : ", ").append(literal(vals.get(i), types.get(i)));
++        }
++        row.append(");");
++        for (int m = 0; m < tu.getMultiplicity(); m++) {
++          out.add(row.toString());
++        }
++      }
++    }
++    return out;
++  }
++
++  static long rows(BoundedVerificationResult r) {
++    long n = 0;
++    for (List<Tuple> ts : r.getTableTuples().values()) {
++      for (Tuple t : ts) {
++        n += t.getMultiplicity();
++      }
++    }
++    return n;
++  }
++
++  /**
++   * A model value as a PostgreSQL literal, by the column's type as SQLution reads it
++   * ({@code SchemaAnalyzer.unifyType}): strings are Z3 strings; everything else is a Z3 integer,
++   * a boolean 0 or not, a date the day number from 1970-01-01 (SQLution's dates are uninterpreted).
++   */
++  static String literal(String v, String rawType) {
++    if (v == null || v.equals("NULL")) {
++      return "NULL";
++    }
++    String t = rawType == null ? "" : rawType.toLowerCase(Locale.ROOT);
++    if (!t.contains("int") && (t.contains("char") || t.contains("text"))) {
++      return "'" + z3String(v).replace("'", "''") + "'";
++    }
++    BigInteger n = new BigInteger(v.replaceAll("[()\\s]", ""));
++    if (t.contains("int")) {
++      return n.toString();
++    }
++    if (t.contains("bool")) {
++      return n.signum() != 0 ? "true" : "false";
++    }
++    if (t.contains("date")) {
++      return "'" + LocalDate.ofEpochDay(n.longValueExact()) + "'";
++    }
++    return n.toString();
++  }
++
++  private static final Pattern Z3_ESCAPE = Pattern.compile("\\\\u\\{([0-9a-fA-F]+)\\}|\\\\u([0-9a-fA-F]{4})|\\\\x([0-9a-fA-F]{2})");
++
++  /** Z3's printed string: in double quotes, {@code ""} for a quote, \\u{..} for anything else unprintable. */
++  static String z3String(String v) {
++    String s = v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"") ? v.substring(1, v.length() - 1) : v;
++    s = s.replace("\"\"", "\"");
++    Matcher m = Z3_ESCAPE.matcher(s);
++    StringBuilder b = new StringBuilder();
++    while (m.find()) {
++      String hex = m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
++      m.appendReplacement(b, Matcher.quoteReplacement(new String(Character.toChars(Integer.parseInt(hex, 16)))));
++    }
++    m.appendTail(b);
++    return b.toString();
++  }
++
++  static String dq(String name) {
++    return "\"" + name.replace("\"", "\"\"") + "\"";
++  }
++
++  // ---- the case file ------------------------------------------------------------------------
++
++  static final class Case {
++    final String ddl;     // for SQLution's MySQL grammar: CalciteSupport.getSchema
++    final String pgDdl;   // the case file's, for its PostgreSQL grammar: the literal-equality shortcut
++    final String q0;
++    final String q1;
++    int checks = 0;       // CHECK constraints left out of ddl
++
++    Case(String ddl, String pgDdl, String q0, String q1) {
++      this.ddl = ddl;
++      this.pgDdl = pgDdl;
++      this.q0 = q0;
++      this.q1 = q1;
++    }
++
++    static Case read(String path) throws Exception {
++      String text = new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8);
++      StringBuilder ddl = new StringBuilder();
++      StringBuilder pgDdl = new StringBuilder();
++      List<String> queries = new ArrayList<>();
++      int checks = 0;
++      for (String s : statements(text)) {
++        if (s.regionMatches(true, 0, "create", 0, 6)) {
++          String m = mysql(s);
++          String kept = withoutChecks(m);
++          checks += m.equals(kept) ? 0 : CHECK.split(m, -1).length - 1;
++          ddl.append(kept).append(";\n");
++          pgDdl.append(s).append(";\n");
++        } else {
++          queries.add(s);
++        }
++      }
++      if (queries.size() != 2) {
++        throw new IllegalArgumentException("expected two queries after the CREATE TABLEs, found " + queries.size());
++      }
++      Case c = new Case(ddl.toString(), pgDdl.toString(), queries.get(0), queries.get(1));
++      c.checks = checks;
++      return c;
++    }
++  }
++
++  private static final Pattern QUOTED = Pattern.compile("\"((?:[^\"]|\"\")*)\"");
++
++  /**
++   * The DDL in MySQL's accent: {@code "x"} as {@code `x`} (in MySQL {@code "x"} is a string, and
++   * {@code order} a keyword), VARCHAR as TEXT (MySQL wants a length after VARCHAR).
++   */
++  static String mysql(String ddl) {
++    Matcher m = QUOTED.matcher(ddl);
++    StringBuilder b = new StringBuilder();
++    while (m.find()) {
++      m.appendReplacement(b, Matcher.quoteReplacement("`" + m.group(1).replace("\"\"", "\"").replace("`", "``") + "`"));
++    }
++    m.appendTail(b);
++    return VARCHAR.matcher(b).replaceAll("TEXT");
++  }
++
++  private static final Pattern CHECK = Pattern.compile("(?i),\\s*(?:CONSTRAINT\\s+`(?:[^`]|``)*`\\s+)?CHECK\\s*\\(");
++
++  /**
++   * The table's CHECK constraints left out: SQLution's MySQL reader fails on a table with one (the
++   * authors' own LeetCode schemas have none). Each is {@code , CHECK (...)}, names in backticks.
++   */
++  static String withoutChecks(String ddl) {
++    StringBuilder b = new StringBuilder();
++    Matcher m = CHECK.matcher(ddl);
++    int at = 0;
++    while (m.find(at)) {
++      b.append(ddl, at, m.start());
++      int depth = 1;
++      int i = m.end();
++      for (; i < ddl.length() && depth > 0; i++) {
++        char ch = ddl.charAt(i);
++        if (ch == '\'') {
++          i = ddl.indexOf('\'', i + 1);   // a string in the condition ('' is two strings, same effect)
++          if (i < 0) {
++            i = ddl.length() - 1;
++          }
++        } else if (ch == '(') {
++          depth++;
++        } else if (ch == ')') {
++          depth--;
++        }
++      }
++      at = i;
++    }
++    return b.append(ddl.substring(at)).toString();
++  }
++
++  private static final Pattern VARCHAR = Pattern.compile("(?i)\\bVARCHAR\\b(?!\\s*\\()");
++
++  /** The statements of a script, cut at the semicolons outside quotes, with the comments left out. */
++  static List<String> statements(String text) {
++    List<String> out = new ArrayList<>();
++    StringBuilder cur = new StringBuilder();
++    int n = text.length();
++    for (int i = 0; i < n; i++) {
++      char ch = text.charAt(i);
++      if (ch == '-' && i + 1 < n && text.charAt(i + 1) == '-') {
++        while (i < n && text.charAt(i) != '\n') {
++          i++;
++        }
++        cur.append('\n');
++      } else if (ch == '/' && i + 1 < n && text.charAt(i + 1) == '*') {
++        int end = text.indexOf("*/", i + 2);
++        i = end < 0 ? n : end + 1;
++        cur.append(' ');
++      } else if (ch == '\'' || ch == '"' || ch == '`') {
++        int j = i + 1;
++        while (j < n) {
++          char d = text.charAt(j);
++          if (d == '\\' && ch == '\'') {
++            j += 2;
++            continue;
++          }
++          if (d == ch) {
++            if (j + 1 < n && text.charAt(j + 1) == ch) {
++              j += 2;
++              continue;
++            }
++            break;
++          }
++          j++;
++        }
++        cur.append(text, i, Math.min(j + 1, n));
++        i = j;
++      } else if (ch == ';') {
++        add(out, cur);
++      } else {
++        cur.append(ch);
++      }
++    }
++    add(out, cur);
++    return out;
++  }
++
++  private static void add(List<String> out, StringBuilder cur) {
++    String s = cur.toString().trim();
++    if (!s.isEmpty()) {
++      out.add(s);
++    }
++    cur.setLength(0);
++  }
++
++  // ---- plumbing -----------------------------------------------------------------------------
++
++  static final class Answer {
++    final String verdict;
++    final int k;
++    final List<String> cex;
++    String note;
++    long ms;
++    boolean stuck;
++
++    private Answer(String verdict, int k, List<String> cex, String note) {
++      this.verdict = verdict;
++      this.k = k;
++      this.cex = cex;
++      this.note = note == null ? "" : note;
++    }
++
++    static Answer of(String verdict, int k, List<String> cex, String note) {
++      return new Answer(verdict, k, cex, note);
++    }
++
++    Answer took(long t0) {
++      ms = (System.nanoTime() - t0) / 1_000_000;
++      return this;
++    }
++
++    String json(String path) {
++      StringBuilder b = new StringBuilder("{\"path\":").append(js(path)).append(",\"verdict\":").append(js(verdict))
++          .append(",\"k\":").append(k).append(",\"ms\":").append(ms).append(",\"cex\":");
++      if (cex == null) {
++        b.append("null");
++      } else {
++        b.append('[');
++        for (int i = 0; i < cex.size(); i++) {
++          b.append(i == 0 ? "" : ",").append(js(cex.get(i)));
++        }
++        b.append(']');
++      }
++      b.append(",\"note\":").append(js(note));
++      if (stuck) {
++        b.append(",\"exit\":true");   // this JVM exits now: the bound still running cannot be stopped
++      }
++      return b.append('}').toString();
++    }
++  }
++
++  static String js(String s) {
++    StringBuilder b = new StringBuilder("\"");
++    for (int i = 0; i < s.length(); i++) {
++      char ch = s.charAt(i);
++      if (ch == '"' || ch == '\\') {
++        b.append('\\').append(ch);
++      } else if (ch < 0x20) {
++        b.append(String.format("\\u%04x", (int) ch));
++      } else {
++        b.append(ch);
++      }
++    }
++    return b.append('"').toString();
++  }
++
++  /** The first line of an exception: its class and message. */
++  static String first(Throwable e) {
++    String s = e.toString();
++    int nl = s.indexOf('\n');
++    return nl < 0 ? s : s.substring(0, nl);
++  }
++
++  /**
++   * What the tool prints: the first 16 KB a pair to the real stderr, under a line naming the pair,
++   * and the first 4 KB a bound to a buffer, for the note.
++   */
++  static final class Capture extends OutputStream {
++    static final int LOG = 16384;
++    private final PrintStream err = new PrintStream(new FileOutputStream(FileDescriptor.err), true, StandardCharsets.UTF_8);
++    private final ByteArrayOutputStream buf = new ByteArrayOutputStream();
++    private int logged = 0;
++
++    synchronized void next(String path) {
++      err.println("== " + path);
++      logged = 0;
++    }
++
++    @Override
++    public synchronized void write(int b) {
++      write(new byte[] {(byte) b}, 0, 1);
++    }
++
++    @Override
++    public synchronized void write(byte[] b, int off, int len) {
++      int n = Math.max(0, Math.min(len, LOG - logged));
++      err.write(b, off, n);
++      logged += n;
++      buf.write(b, off, Math.max(0, Math.min(len, 4096 - buf.size())));
++    }
++
++    synchronized void reset() {
++      buf.reset();
++    }
++
++    /** The first line that is not a "Failed to load" note of GlobalConfig. */
++    synchronized String firstLine() {
++      for (String l : buf.toString(StandardCharsets.UTF_8).split("\n")) {
++        l = l.trim();
++        if (!l.isEmpty() && !l.startsWith("Failed to load") && !l.startsWith("sqlsolver.properties")) {
++          return l.length() > 300 ? l.substring(0, 300) : l;
++        }
++      }
++      return "";
++    }
++  }
++
++  static final Capture CAPTURE = new Capture();
++
++  /** Class loading, Calcite and the JIT, before anything is timed, on a made-up pair. */
++  static void warmUp() {
++    String ddl = "CREATE TABLE t (a INT NOT NULL, b VARCHAR(10), PRIMARY KEY (a));\n";
++    Case c = new Case(ddl, ddl,
++        "SELECT a FROM t WHERE b = 'x'", "SELECT a FROM t WHERE b = 'x' OR a > 1");
++    for (int i = 0; i < 3; i++) {
++      try {
++        solve(c, System.nanoTime() + 30_000_000_000L, 2, new Progress());
++      } catch (Throwable ignored) {
++        // the real runs report it
++      }
++    }
++  }
++
++  /**
++   * Loads z3 by absolute path: Apple's {@code /usr/bin/java} stub strips {@code DYLD_LIBRARY_PATH},
++   * so {@code java.library.path} alone does not find {@code libz3} next to {@code libz3java}.
++   */
++  static void loadZ3(String dir) {
++    if (dir == null) {
++      return;
++    }
++    String ext = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("mac") ? ".dylib" : ".so";
++    for (String n : new String[] {"libz3", "libz3java"}) {
++      File f = new File(dir, n + ext);
++      if (f.exists()) {
++        System.load(f.getAbsolutePath());
++      }
++    }
++  }
++}
+diff --git a/sqlution/bin/sqleq-sqlution b/sqlution/bin/sqleq-sqlution
+new file mode 100755
+index 0000000..ca4f447
+--- /dev/null
++++ b/sqlution/bin/sqleq-sqlution
+@@ -0,0 +1,16 @@
++#!/bin/sh
++# SQLution's bounded verification on sqleq case files: bound 1, 2, ... until the time is up.
++#   bin/sqleq-sqlution [--timeout=SECONDS] [--max-bound=N] [--z3-lib=DIR] [PATH...]
++# With no PATH, it prints READY and reads one case path a line from stdin; one JSON line a case.
++# Needs ./gradlew :api:sqleqLibs, and z3 4.15.4's native libraries in lib/ (or $SQLUTION_Z3_LIB).
++# $SQLUTION_JVM_OPTS replaces the default heap, -Xmx4g.
++HERE=$(cd "$(dirname "$0")/.." && pwd)
++LIBS=$HERE/api/build/sqleq-libs
++if [ ! -d "$LIBS" ]; then
++  echo "no $LIBS; run ./gradlew :api:sqleqLibs first" >&2
++  exit 2
++fi
++Z3=${SQLUTION_Z3_LIB:-$HERE/lib}
++if [ -n "${JAVA_HOME:-}" ]; then JAVA="$JAVA_HOME/bin/java"; else JAVA=java; fi
++exec "$JAVA" -Djava.library.path="$Z3" --enable-native-access=ALL-UNNAMED -Xss64m ${SQLUTION_JVM_OPTS:--Xmx4g} \
++  -cp "$LIBS/*" sqleq.SqlutionCli --z3-lib="$Z3" "$@"
