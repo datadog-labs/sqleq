@@ -18,7 +18,8 @@
 //!
 //! * `read`, before the lowering, takes the text apart with sqlparser's MySQL grammar and admits
 //!   a statement only if every token and every node of it is on the list: `CREATE TABLE` over a
-//!   few column types, and `SELECT` over joins, `WHERE`, `GROUP BY`, `HAVING`, set
+//!   few column types, with its keys and the `CHECK`s that read as a condition of a `WHERE` does
+//!   (`checks`), and `SELECT` over joins, `WHERE`, `GROUP BY`, `HAVING`, set
 //!   operations, `ORDER BY` with `LIMIT`, subqueries, the comparisons, `+`, `-`, `*`, `/`, `DIV`,
 //!   `%`, `CASE`, `COALESCE`, `LIKE` and the aggregates `COUNT`, `SUM`, `MIN`, `MAX` and `AVG`.
 //!   What it admits it
@@ -236,12 +237,12 @@ use std::collections::BTreeSet;
 use serde_json::{json, Value};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    visit_expressions, BinaryOperator, CaseWhen, CharacterLength, ColumnDef, ColumnOption, ColumnOptionDef,
-    CreateTable, Cte, DataType, DateTimeField, Distinct, DuplicateTreatment, ExactNumberInfo, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn,
-    IndexConstraint, Interval, Join, JoinConstraint, JoinOperator, KeyOrIndexDisplay, LimitClause, NullsDistinctOption,
-    ObjectName, ObjectNamePart,
-    Offset, OffsetRows, OrderBy, OrderByExpr, OrderByKind, OrderByOptions, OrderBySort, PrimaryKeyConstraint, Query,
+    visit_expressions, visit_expressions_mut, BinaryOperator, CaseWhen, CharacterLength, CheckConstraint, ColumnDef,
+    ColumnOption, ColumnOptionDef, CreateTable, Cte, DataType, DateTimeField, Distinct, DuplicateTreatment,
+    ExactNumberInfo, Expr, ForeignKeyConstraint, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn, IndexConstraint, Interval, Join, JoinConstraint,
+    JoinOperator, KeyOrIndexDisplay, LimitClause, NullsDistinctOption, ObjectName, ObjectNamePart, Offset, OffsetRows,
+    OrderBy, OrderByExpr, OrderByKind, OrderByOptions, OrderBySort, PrimaryKeyConstraint, Query, ReferentialAction,
     Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
     Statement, TableAlias, TableConstraint, TableFactor, TableWithJoins, TimezoneInfo, TypedString, UnaryOperator,
     UniqueConstraint, Value as SqlValue, WildcardAdditionalOptions, With,
@@ -303,6 +304,36 @@ fn ordinary(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+thread_local! {
+    /// Whether the text the lowering reads is this module's own, written in PostgreSQL's spelling
+    /// ([`own_text`]).
+    static OWN_TEXT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What [`own_text`] hands back: the state to restore when it is dropped.
+pub(crate) struct OwnText(bool);
+
+impl Drop for OwnText {
+    fn drop(&mut self) {
+        OWN_TEXT.with(|o| o.set(self.0));
+    }
+}
+
+/// Until the value returned is dropped, the text the lowering reads is one [`read`] wrote, in
+/// PostgreSQL's spelling, and is parsed as such and not read again: the violation of a `CHECK`
+/// ([`checks`]), whose condition was admitted with its `CREATE TABLE`. The dialect stays MySQL, so
+/// the lowering and [`check_plan`] read it as they read a query of the pair, against the
+/// declarations [`read`] took from that pair's `CREATE TABLE`s.
+#[must_use = "the text is read as the pair's again when this is dropped"]
+pub(crate) fn own_text() -> OwnText {
+    OwnText(OWN_TEXT.with(|o| o.replace(true)))
+}
+
+/// Whether [`own_text`] is in force.
+pub(crate) fn is_own_text() -> bool {
+    OWN_TEXT.with(Cell::get)
+}
+
 /// The statements of `src`, a pair written in MySQL: each one admitted, and rewritten into the
 /// spelling the lowering reads as MySQL means it (see the module docs). `Err` names the first thing
 /// in the text that is not on the list.
@@ -317,10 +348,12 @@ pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
     // Before the walk below, which recurses on the tree.
     crate::depth::check(&mut statements)?;
     let mut tables = BTreeSet::new();
+    // The names of the pair's CHECK constraints, in lower case: MySQL takes one name once in a database.
+    let mut checks = BTreeSet::new();
     let mut out = Vec::with_capacity(statements.len());
     for statement in statements {
         out.push(match statement {
-            Statement::CreateTable(table) => create_table(&table, &mut tables)?,
+            Statement::CreateTable(table) => create_table(&table, &mut tables, &mut checks)?,
             Statement::Query(mut q) => {
                 Admit { tables: &tables }.query(&mut q)?;
                 Statement::Query(q)
@@ -579,12 +612,17 @@ fn not_read(token: &Token) -> &'static str {
 }
 
 /// `CREATE TABLE` as the catalog reads it, in PostgreSQL's spelling: the table's name as written, its
-/// columns in lower case under the types MySQL's stand for, and the keys MySQL enforces.
+/// columns in lower case under the types MySQL's stand for, the keys MySQL enforces, and the
+/// `CHECK`s it enforces that read as a condition of a query does ([`checks`]).
 ///
 /// The statement is built from what is read, never edited: a clause that is not read cannot reach
-/// the catalog. A foreign key and a `CHECK` are left out, which costs what a prover could have
-/// made of them; an index that is not unique says nothing about the rows.
-fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<Statement> {
+/// the catalog. A foreign key is left out, and so is a `CHECK` that is not read, which costs what
+/// a prover could have made of them; an index that is not unique says nothing about the rows.
+fn create_table(
+    table: &CreateTable,
+    tables: &mut BTreeSet<String>,
+    check_names: &mut BTreeSet<String>,
+) -> Result<Statement> {
     let mut name = match table.name.0.as_slice() {
         [ObjectNamePart::Identifier(id)] => id.clone(),
         _ => return Err(unsupported(format!("CREATE TABLE {}: a table named with its database", table.name))),
@@ -597,6 +635,9 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
     // The columns that say `NULL`.
     let mut nullable: BTreeSet<String> = BTreeSet::new();
     let mut keys: Vec<(bool, Vec<String>)> = Vec::new();
+    // The table's `CHECK`s in MySQL's order, a column's first: its name, if it has one, and the
+    // column it is written on.
+    let mut found: Vec<(Option<&Ident>, &CheckConstraint, Option<String>)> = Vec::new();
     for ColumnDef { name: column, data_type, options } in &table.columns {
         let mut column = column.clone();
         column_name(&mut column)?;
@@ -607,6 +648,10 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
         let mut not_null = false;
         let mut null = false;
         for ColumnOptionDef { name: constraint, option } in options {
+            if let ColumnOption::Check(check) = option {
+                found.push((constraint.as_ref().or(check.name.as_ref()), check, Some(column.value.clone())));
+                continue;
+            }
             if constraint.is_some() {
                 return Err(unsupported("a named column constraint"));
             }
@@ -641,8 +686,8 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
                 }
                 other => {
                     return Err(unsupported(format!(
-                        "the column option {other}: the MySQL dialect reads NULL, NOT NULL, DEFAULT, PRIMARY KEY \
-                         and UNIQUE"
+                        "the column option {other}: the MySQL dialect reads NULL, NOT NULL, DEFAULT, PRIMARY KEY, \
+                         UNIQUE and CHECK"
                     )))
                 }
             }
@@ -686,7 +731,11 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
             // same: MySQL reads an expression of a query that is the expression of a key
             // (`KEY ((x + 0))`) off the key, as the column it is not to the plan check.
             TableConstraint::Index(IndexConstraint { columns: key, .. }) => (None, key),
-            TableConstraint::ForeignKey(_) | TableConstraint::Check(_) => continue,
+            TableConstraint::Check(check) => {
+                found.push((check.name.as_ref(), check, None));
+                continue;
+            }
+            TableConstraint::ForeignKey(_) => continue,
             other => return Err(unsupported(format!("the table constraint {other}"))),
         };
         let mut names = Vec::with_capacity(key.len());
@@ -740,6 +789,22 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
         let key: Vec<String> = key.iter().map(|c| quoted(c)).collect();
         parts.push(format!("{} ({})", if *primary { "PRIMARY KEY" } else { "UNIQUE" }, key.join(", ")));
     }
+    let names: Vec<&str> = columns.iter().map(|(c, ..)| c.as_str()).collect();
+    // The columns a foreign key's action writes: MySQL rejects a `CHECK` over one (error 3823).
+    let mut written = BTreeSet::new();
+    for constraint in &table.constraints {
+        if let TableConstraint::ForeignKey(ForeignKeyConstraint { columns, on_delete, on_update, .. }) = constraint {
+            use ReferentialAction::{Cascade, SetDefault, SetNull};
+            if matches!(on_update, Some(Cascade | SetNull | SetDefault))
+                || matches!(on_delete, Some(SetNull | SetDefault))
+            {
+                written.extend(columns.iter().map(|c| c.value.to_ascii_lowercase()));
+            }
+        }
+    }
+    for check in checks(&name.value, &names, &written, &found, tables, check_names)? {
+        parts.push(format!("CHECK ({check})"));
+    }
     let text = format!("CREATE TABLE {} ({})", quoted(&name.value), parts.join(", "));
     let read = Parser::parse_sql(&PostgreSqlDialect {}, &text)
         .map_err(|e| unsupported(format!("internal: the table as read does not parse: {e}")))?;
@@ -761,6 +826,199 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>) -> Result<St
         )));
     }
     Ok(Statement::CreateTable(read.clone()))
+}
+
+/// A `CHECK` of [`create_table`]: its name if it has one, the constraint, and the column it is
+/// written on if it is a column's.
+type FoundCheck<'a> = (Option<&'a Ident>, &'a CheckConstraint, Option<String>);
+
+/// The `CHECK`s of the table `table` that reach the catalog, each admitted and rewritten as a
+/// condition of a `WHERE` is ([`Admit::condition`]), in PostgreSQL's spelling. `found` holds them
+/// in the order MySQL numbers them, a column's before the table's.
+///
+/// MySQL 8.4 checks a `CHECK` of every row written: a row on which it is false is refused (error
+/// 3819), and one on which it is NULL is kept, as PostgreSQL has it. On a row that is the condition
+/// a `WHERE` reads over the table, so the lowering reads the `CHECK` as such a `WHERE`, and the
+/// plan it is lowered to passes the walk a query's plan passes ([`check_plan`]) or is left out.
+///
+/// What MySQL refuses to create, the statement failing, is not read, as other DDL MySQL rejects:
+///
+/// | in the `CHECK` | to MySQL |
+/// |---|---|
+/// | a name another `CHECK` of the pair has, in any case, counting the name MySQL gives one with none, `<table>_chk_<n>` | 3822 |
+/// | a name longer than 64 characters, that one included | 1059 |
+/// | a value where it takes a condition: `CHECK (a)`, `CHECK (1)`, `CHECK (NULL)`, `CHECK (IF(…))`, `CHECK (COALESCE(…))`, `CHECK (CASE … END)` | 3812 |
+/// | a subquery, `EXISTS` or `IN (SELECT …)`; `COUNT`, `SUM`, `MIN`, `MAX` or `AVG`; a window | 3815, 1111, 3593 |
+/// | a column the table does not have; a column other than its own in a column's `CHECK` | 3820, 3813 |
+/// | a column a `FOREIGN KEY` writes: `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` on either | 3823 |
+/// | `NO INHERIT`, which is PostgreSQL's | 1064 |
+///
+/// Left out, the pair read without it, which only widens the databases a proof is about:
+/// a `CHECK ... NOT ENFORCED`, which MySQL keeps and does not check; one the walk does not admit
+/// as a condition of a `WHERE`, with what it would refuse there; and one at the top of which stands
+/// something else than a comparison, `AND`, `OR`, `NOT`, `IS`, `IN`, `BETWEEN`, `LIKE`, `TRUE`,
+/// `FALSE` or `ISNULL`: whether MySQL takes it as a condition is not followed here.
+fn checks(
+    table: &str,
+    columns: &[&str],
+    written: &BTreeSet<String>,
+    found: &[FoundCheck],
+    tables: &BTreeSet<String>,
+    names: &mut BTreeSet<String>,
+) -> Result<Vec<Expr>> {
+    let mut unnamed = 0;
+    let mut carried = Vec::new();
+    for (name, check, column) in found {
+        let name = match name {
+            Some(id) => id.value.clone(),
+            None => {
+                unnamed += 1;
+                format!("{table}_chk_{unnamed}")
+            }
+        };
+        if name.chars().count() > NAME_LENGTH {
+            return Err(unsupported(format!(
+                "CREATE TABLE {table}: the CHECK constraint {name}, a name longer than the {NAME_LENGTH} characters \
+                 MySQL takes"
+            )));
+        }
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err(unsupported(format!(
+                "CREATE TABLE {table}: a second CHECK constraint named {name}, which MySQL rejects: a name is taken \
+                 once in a database, in any case"
+            )));
+        }
+        // `NO INHERIT` is PostgreSQL's: a syntax error to MySQL.
+        if check.no_inherit {
+            return Err(unsupported(format!("CREATE TABLE {table}: CHECK ... NO INHERIT, which MySQL does not have")));
+        }
+        rejected(table, columns, written, &check.expr, column.as_deref())?;
+        // Kept by MySQL, and not checked.
+        if check.enforced == Some(false) {
+            continue;
+        }
+        let mut condition = (*check.expr).clone();
+        if a_condition(&condition) && (Admit { tables }).condition(&mut condition).is_ok() && reads_back(&condition) {
+            carried.push(condition);
+        }
+    }
+    Ok(carried)
+}
+
+/// Whether PostgreSQL's grammar reads the text of `e` back as `e`, parentheses aside. The catalog
+/// reads a `CHECK` from the text of the table, and the violation from the text of a query
+/// (`attach_constraints`); the walk builds trees that no text was parsed into, and sqlparser prints
+/// a node without the parentheses its place may need, so a tree whose text reads back as another is
+/// left out.
+fn reads_back(e: &Expr) -> bool {
+    let text = e.to_string();
+    let Ok(mut parser) = Parser::new(&PostgreSqlDialect {}).try_with_sql(&text) else { return false };
+    let Ok(read) = parser.parse_expr() else { return false };
+    parser.peek_token().token == Token::EOF && unparenthesized(&read) == unparenthesized(e)
+}
+
+/// `e` with every parenthesis taken out of the tree.
+fn unparenthesized(e: &Expr) -> Expr {
+    let mut e = e.clone();
+    let _ = visit_expressions_mut(&mut e, |x| {
+        while let Expr::Nested(inner) = x {
+            *x = std::mem::replace(inner.as_mut(), Expr::Value(SqlValue::Null.into()));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    e
+}
+
+/// `Err` where MySQL rejects `check`, a `CHECK` of `table` (on `column`, for a column's): see
+/// [`checks`].
+fn rejected(
+    table: &str,
+    columns: &[&str],
+    written: &BTreeSet<String>,
+    check: &Expr,
+    column: Option<&str>,
+) -> Result<()> {
+    if a_value(check) {
+        return Err(unsupported(format!(
+            "CREATE TABLE {table}: CHECK ({check}), a value where MySQL takes a condition, which it rejects"
+        )));
+    }
+    let found = visit_expressions(check, |e| {
+        let refused = match e {
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::In { target: InTarget::Subquery(_), .. } => {
+                Some("a subquery".to_string())
+            }
+            Expr::Function(f) if f.over.is_some() => Some(format!("the window function {}", f.name)),
+            Expr::Function(f) if ["COUNT", "SUM", "MIN", "MAX", "AVG"].contains(&function_name(f).as_str()) => {
+                Some(format!("the aggregate {}", f.name))
+            }
+            Expr::Identifier(id) => named(columns, written, &id.value, column),
+            Expr::CompoundIdentifier(parts) => parts.last().and_then(|id| named(columns, written, &id.value, column)),
+            _ => None,
+        };
+        match refused {
+            Some(what) => ControlFlow::Break(what),
+            None => ControlFlow::Continue(()),
+        }
+    });
+    match found {
+        ControlFlow::Break(what) => Err(unsupported(format!(
+            "CREATE TABLE {table}: CHECK ({check}) over {what}, which MySQL rejects in a CHECK"
+        ))),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// What MySQL rejects of the column `name` in a `CHECK` of a table of `columns`, written on `column`
+/// if it is a column's: a column it does not have, one a foreign key's action writes (`written`), or
+/// another one than `column`. MySQL matches a column's name in any case, and reads the column of the
+/// table whatever table names it.
+fn named(columns: &[&str], written: &BTreeSet<String>, name: &str, column: Option<&str>) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    if !columns.contains(&name.as_str()) {
+        return Some(format!("{name}, a column the table does not have"));
+    }
+    if written.contains(&name) {
+        return Some(format!("{name}, a column a FOREIGN KEY sets by its ON UPDATE or ON DELETE"));
+    }
+    column.filter(|c| *c != name).map(|c| format!("{name}, another column than {c}, whose CHECK it is"))
+}
+
+/// The name of a call, in upper case, or nothing for a name in quotes or with a schema.
+fn function_name(f: &Function) -> String {
+    match f.name.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] if id.quote_style.is_none() => id.value.to_ascii_uppercase(),
+        _ => String::new(),
+    }
+}
+
+/// Whether `e` is one of the values MySQL rejects as a whole `CHECK`, which it takes to be a condition
+/// (error 3812): a literal other than `TRUE` and `FALSE`, a column, arithmetic, a `CASE`, and a call of
+/// the functions the dialect reads that return a value.
+fn a_value(e: &Expr) -> bool {
+    use BinaryOperator::*;
+    match e {
+        Expr::Nested(x) => a_value(x),
+        Expr::Value(v) => !matches!(v.value, SqlValue::Boolean(_)),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Case { .. } | Expr::TypedString(_) => true,
+        Expr::BinaryOp { op, .. } => matches!(op, Plus | Minus | Multiply | Divide | Modulo | MyIntegerDivide),
+        Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, .. } => true,
+        Expr::Function(f) => [
+            "COUNT", "SUM", "MIN", "MAX", "AVG", "MOD", "COALESCE", "IFNULL", "IF", "CONCAT", "DATEDIFF", "DATE",
+            "DATE_ADD", "DATE_SUB", "ADDDATE", "SUBDATE",
+        ]
+        .contains(&function_name(f).as_str()),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a condition to MySQL as a whole `CHECK`: what [`is_condition`] says, and `ISNULL`.
+fn a_condition(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(x) => a_condition(x),
+        Expr::Function(f) => function_name(f) == "ISNULL",
+        _ => is_condition(e),
+    }
 }
 
 /// The PostgreSQL type a MySQL column type stands for, and its modifier.

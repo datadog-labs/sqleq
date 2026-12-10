@@ -1259,7 +1259,8 @@ where the two dialects give the text one meaning. That is decided by two lists o
    right after it (`1e` is one name to MySQL, and a number and its alias to the parser). Then the
    statement is parsed with sqlparser's MySQL grammar and admitted node by node: `CREATE TABLE` over the
    integer types, `VARCHAR(n)`, `TEXT`, `DATE`, `DATETIME` and `DECIMAL`, with `NOT NULL`,
-   `PRIMARY KEY`, `UNIQUE` and indexes over columns; and `SELECT` over joins, `WHERE`,
+   `PRIMARY KEY`, `UNIQUE`, indexes over columns and `CHECK` ([below](#check-in-mysql)); and
+   `SELECT` over joins, `WHERE`,
    `GROUP BY`, `HAVING`, `UNION`, `INTERSECT` and `EXCEPT`, `ORDER BY` with `LIMIT`, `WITH`,
    subqueries, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN`, `EXISTS`, `LIKE`,
    `CASE`, `COALESCE`, `+`, `-`, `*`, `/`, `DIV`, `%` and `MOD`, the typed literals `DATE '…'`
@@ -1530,10 +1531,35 @@ return the same rows wherever both return any. Nor does the frontend check every
 checks before it runs a query. A derived table with two columns of one
 name is read while nothing names them, and MySQL rejects it outright. Nor is every table MySQL
 rejects refused: a default the column does not hold, a key over one column twice, a `VARCHAR` or a
-key longer than MySQL takes, a foreign key to a table that is not there and a `CHECK` over a
-column that is not there are read past. Such a pair can be proved, and returns rows on no
+key longer than MySQL takes and a foreign key to a table that is not there are read past. Such a pair can be proved, and returns rows on no
 database. The MySQL engine says `error` of it, so a run with the fuzz axis
 shows which proofs are of that kind.
+
+### `CHECK` in MySQL
+
+MySQL 8.4 checks a `CHECK` of every row written, and refuses one on which it is false (error 3819);
+one on which it is NULL is kept, as in PostgreSQL. On a row, that is the condition a `WHERE` reads
+over the table. So the reader admits a `CHECK`'s condition as it admits a `WHERE` (the first list),
+the lowering writes the rows it refuses as the condition of `SELECT … FROM t WHERE NOT (c)`, and
+that plan passes the second list or the `CHECK` is left out. What is carried is what PostgreSQL's
+reading of the same constraint carries ([above](#check-and-foreign-key-constraints)), and only
+`sqleq-cvc5` reads it.
+
+| `CHECK` | here |
+|---|---|
+| `CHECK (a > 0)`, on the table or on a column, named or not, under any table's name for its column (`t.a`) | carried |
+| `CHECK (s <> "x" AND s LIKE 'a%')`, `IFNULL`, `ISNULL`, `<=>`, `IN`, `BETWEEN`, `NOT a` (`a <> 0`, as MySQL reads it), a date written out against a date | carried, as the condition a `WHERE` of them is |
+| `… NOT ENFORCED` | left out: MySQL keeps it and checks no row |
+| what a `WHERE` is refused for: `a / 2 = 1`, `s = 1`, `a > 2.5` over an `INT`, a function the dialect does not read | left out |
+| `CHECK (u.a > 0)` in `t` (MySQL reads `t.a`) | left out: the lowering reads `u.a` |
+| a whole `CHECK` that is a value: `CHECK (a)`, `CHECK (1)`, `CHECK (NULL)`, `IF`, `COALESCE`, `CASE` | refused: MySQL rejects it (3812) |
+| a subquery, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` or a window in it | refused: MySQL rejects it (3815, 1111, 3593) |
+| a column the table does not have, or, in a column's `CHECK`, another column | refused: MySQL rejects it (3820, 3813) |
+| a column a `FOREIGN KEY` of the table writes (`ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` on either); `NO INHERIT` | refused: MySQL rejects it (3823, 1064) |
+| a name another `CHECK` of the pair has, in any case, the name MySQL gives one with none included (`t_chk_1`), or longer than 64 characters | refused: MySQL rejects it (3822, 1059) |
+
+MySQL rejects those whether or not they are `NOT ENFORCED`. A `FOREIGN KEY` is still left out in
+this dialect (#408): no reference reaches the plan, and a cvc5 model may break one.
 
 The two lists are the frontend's. A plan handed over as a `.json` file is read as it is, in this
 dialect as in the other, and one that says `"dialect": "mysql"` without having come through them

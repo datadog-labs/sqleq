@@ -2411,6 +2411,128 @@ fn a_table_is_read_from_a_few_types_and_its_keys() {
     }
 }
 
+/// `CHECK`: one MySQL enforces is read as the condition of a `WHERE` over its table is, and the plan
+/// holds what no row of the table meets (`violations`, which sqleq-cvc5 asserts) as PostgreSQL's
+/// reading of the same constraint has it. One MySQL keeps and does not check, or computes otherwise
+/// than the plan, is left out, and the pair is read without it. One MySQL rejects is not read.
+#[test]
+fn a_check_mysql_enforces_is_read_as_a_condition_over_its_table() {
+    let q = ("SELECT * FROM t", "SELECT * FROM t WHERE TRUE");
+    let violations = |plan: &Value| -> Vec<Value> {
+        plan["schemas"].as_array().unwrap().iter().map(|s| s["violations"].clone()).collect()
+    };
+    let mysql_plan =
+        |ddl: &str| mysql_over(&format!("{ddl};"), q.0, q.1).unwrap_or_else(|e| panic!("{ddl}\n  refused: {e}"));
+    let postgres_plan = |ddl: &str| {
+        lower_with(&format!("{ddl};\n{};\n{};\n", q.0, q.1), CatalogSource::Declared)
+            .unwrap_or_else(|e| panic!("{ddl}\n  refused: {e}"))
+    };
+    for (my, pg) in [
+        ("CREATE TABLE t (a INT NOT NULL, CHECK (a > 0))", r#"CREATE TABLE "t" ("a" INT NOT NULL, CHECK ("a" > 0))"#),
+        // A column's CHECK is the table's, after the columns; a name changes nothing; a column is
+        // matched in any case, and under any table's name.
+        (
+            "CREATE TABLE t (a INT CHECK (a > 0), b INT, CONSTRAINT c CHECK (A < t.B))",
+            r#"CREATE TABLE "t" ("a" INT, "b" INT, CHECK ("a" > 0), CHECK ("a" < "b"))"#,
+        ),
+        ("CREATE TABLE t (a INT CONSTRAINT y CHECK (a <=> 1))", r#"CREATE TABLE "t" ("a" INT, CHECK ("a" IS NOT DISTINCT FROM 1))"#),
+        // A string in double quotes, and strings compared and matched as they are.
+        (
+            r#"CREATE TABLE t (s VARCHAR(5), CHECK (s <> "x" AND s LIKE 'a%'))"#,
+            r#"CREATE TABLE "t" ("s" VARCHAR(5), CHECK ("s" <> 'x' AND "s" LIKE 'a%'))"#,
+        ),
+        (
+            "CREATE TABLE t (a INT, CHECK (IFNULL(a, 1) > 0 AND a IN (1, 2) AND ISNULL(a) IS NOT TRUE))",
+            r#"CREATE TABLE "t" ("a" INT, CHECK (COALESCE("a", 1) > 0 AND "a" IN (1, 2) AND ("a" IS NULL) IS NOT TRUE))"#,
+        ),
+        // A number as a condition is the test MySQL makes of it.
+        ("CREATE TABLE t (a INT, CHECK (NOT a))", r#"CREATE TABLE "t" ("a" INT, CHECK (NOT ("a" <> 0)))"#),
+        (
+            "CREATE TABLE t (d DATE, x DECIMAL(5,2), CHECK (d > DATE '2020-01-01' AND x >= 0))",
+            r#"CREATE TABLE "t" ("d" DATE, "x" NUMERIC(5,2), CHECK ("d" > DATE '2020-01-01' AND "x" >= 0))"#,
+        ),
+    ] {
+        let read = violations(&mysql_plan(my));
+        assert!(read.iter().all(|v| !v.is_null()), "{my}: no CHECK reached the plan");
+        assert_eq!(read, violations(&postgres_plan(pg)), "{my}");
+    }
+    // Left out: the pair is read, and the plan holds no CHECK.
+    for ddl in [
+        // MySQL keeps it, and checks no row against it.
+        "CREATE TABLE t (a INT, CHECK (a > 0) NOT ENFORCED)",
+        "CREATE TABLE t (a INT CHECK (a > 0) NOT ENFORCED)",
+        // What the walk of a query refuses: MySQL's `/`, a string compared as a number, a constant
+        // an INT column does not hold.
+        "CREATE TABLE t (a INT, CHECK (a / 2 = 1))",
+        "CREATE TABLE t (s VARCHAR(5), CHECK (s = 1))",
+        "CREATE TABLE t (a INT, CHECK (a > 2.5))",
+        // MySQL reads t's column under another table's name; the lowering does not.
+        "CREATE TABLE t (a INT, CHECK (u.a > 0))",
+        // A call the dialect does not read, at the top or under a condition.
+        "CREATE TABLE t (s VARCHAR(5), CHECK (REGEXP_LIKE(s, 'a')))",
+        "CREATE TABLE t (s VARCHAR(5), CHECK (LENGTH(s) > 0))",
+    ] {
+        assert!(violations(&mysql_plan(ddl)).iter().all(Value::is_null), "{ddl}: a CHECK reached the plan");
+    }
+    // A foreign key whose action writes no column, beside a CHECK over that column.
+    let plan = mysql_plan(
+        "CREATE TABLE p (id INT PRIMARY KEY); \
+         CREATE TABLE t (a INT, CHECK (a > 0), FOREIGN KEY (a) REFERENCES p (id) ON DELETE CASCADE ON UPDATE RESTRICT)",
+    );
+    assert!(violations(&plan)[1].is_array(), "{plan}");
+    // Two tables, each with its own.
+    let plan = mysql_over(
+        "CREATE TABLE u (b INT, CHECK (b < 0)); CREATE TABLE t (a INT, CHECK (a > 0));",
+        "SELECT a FROM t JOIN u ON a = b",
+        "SELECT a FROM t, u WHERE a = b",
+    )
+    .unwrap();
+    assert!(violations(&plan).iter().all(|v| v.as_array().is_some_and(|v| v.len() == 1)), "{plan}");
+    // What MySQL rejects, NOT ENFORCED or not.
+    for (ddl, fragment) in [
+        ("CREATE TABLE t (a INT, CHECK (a))", "a value where MySQL takes a condition"),
+        ("CREATE TABLE t (a INT, CHECK (1))", "a value where MySQL takes a condition"),
+        ("CREATE TABLE t (a INT, CHECK (NULL))", "a value where MySQL takes a condition"),
+        ("CREATE TABLE t (a INT, CHECK (a) NOT ENFORCED)", "a value where MySQL takes a condition"),
+        ("CREATE TABLE t (a INT, CHECK (IF(a > 0, TRUE, FALSE)))", "a value where MySQL takes a condition"),
+        ("CREATE TABLE t (a INT, CHECK (COALESCE(a > 0, FALSE)))", "a value where MySQL takes a condition"),
+        ("CREATE TABLE t (a INT, CHECK (CASE WHEN a > 0 THEN TRUE END))", "a value where MySQL takes a condition"),
+        ("CREATE TABLE t (a INT, CHECK (a IN (SELECT 1)))", "a subquery"),
+        ("CREATE TABLE t (a INT, CHECK (EXISTS (SELECT 1)) NOT ENFORCED)", "a subquery"),
+        ("CREATE TABLE t (a INT, CHECK (MAX(a) > 0))", "the aggregate MAX"),
+        ("CREATE TABLE t (a INT CHECK (b > 0), b INT)", "another column than a"),
+        ("CREATE TABLE t (a INT, CHECK (z > 0))", "a column the table does not have"),
+        // A column a foreign key's action writes; ON DELETE CASCADE writes none.
+        (
+            "CREATE TABLE p (id INT PRIMARY KEY); \
+             CREATE TABLE t (a INT, CHECK (a > 0), FOREIGN KEY (a) REFERENCES p (id) ON UPDATE CASCADE)",
+            "a FOREIGN KEY sets",
+        ),
+        (
+            "CREATE TABLE p (id INT PRIMARY KEY); \
+             CREATE TABLE t (a INT, CHECK (A > 0), FOREIGN KEY (a) REFERENCES p (id) ON DELETE SET NULL)",
+            "a FOREIGN KEY sets",
+        ),
+        ("CREATE TABLE t (a INT, CHECK (a > 0) NO INHERIT)", "NO INHERIT"),
+        ("CREATE TABLE t (a INT, CONSTRAINT t_chk_1 CHECK (a > 0), CHECK (a < 9))", "a second CHECK constraint"),
+        ("CREATE TABLE t (a INT, CONSTRAINT k CHECK (a > 0)); CREATE TABLE u (a INT, CONSTRAINT K CHECK (a > 0))", "a second CHECK constraint"),
+        ("CREATE TABLE t (a INT, CONSTRAINT k CHECK (a > 0) NOT ENFORCED, CONSTRAINT k CHECK (a < 9))", "a second CHECK constraint"),
+        ("CREATE TABLE B (a INT, CHECK (a > 0)); CREATE TABLE b (a INT, CHECK (a > 0))", "a second CHECK constraint named b_chk_1"),
+        (
+            "CREATE TABLE abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghi (a INT, CHECK (a > 0))",
+            "longer than the 64 characters",
+        ),
+    ] {
+        match mysql_over(&format!("{ddl};"), q.0, q.1) {
+            Ok(_) => panic!("lowered, and should have been refused: {ddl}"),
+            Err(FrontendError::Unsupported(why)) => {
+                assert!(why.contains(fragment), "{ddl}\n  refused for: {why}\n  expected to say: {fragment}")
+            }
+            Err(e) => panic!("{ddl}\n  refused as another kind than unsupported: {e}"),
+        }
+    }
+}
+
 /// Only `CREATE TABLE` and two `SELECT`s: no DML, no other statement, and no catalog but the one the
 /// pair declares.
 #[test]
