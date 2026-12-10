@@ -114,6 +114,20 @@ the command line, the IR or the library's API.
   same plan; its model is an alarm against a proof, and decides nothing alone. A pin of it carries
   its bound on a `-- cvc5-bound: N` line, which `--bless` writes and `--expect pinned` asks the pair
   at. See `docs/CVC5.md`.
+- **A `CHECK` of a pair written in MySQL reaches the cvc5 axes** (#408), as one written in
+  PostgreSQL does: the reader admits its condition as it admits a `WHERE`, and the plan of the rows
+  it refuses passes the same walk a query's does. A `CHECK` MySQL computes otherwise than the plan,
+  and one `NOT ENFORCED`, is left out; one MySQL rejects (a value, a subquery, an aggregate, a
+  column not there or one a foreign key's action writes, a name taken twice) is refused with its
+  table. See `docs/SOUNDNESS.md#check-in-mysql`.
+- **A `FOREIGN KEY` of a pair written in MySQL reaches the cvc5 axes** (#408), as one written in
+  PostgreSQL does, where InnoDB compares the values the plan compares: to a `PRIMARY KEY` or
+  `UNIQUE` key of a table created before it, between columns of one type. One between columns
+  InnoDB compares by other bytes (two `DECIMAL`s of other scales, a `DATE` and a `MEDIUMINT`) is
+  left out, and so is a `REFERENCES` on a column, which MySQL 8.4 ignores and which the reader
+  used to refuse; one MySQL rejects (a table created later, a key's columns out of order, an `INT`
+  against a `BIGINT`, a name taken twice) is refused with its table. See
+  `docs/SOUNDNESS.md#foreign-key-in-mysql`.
 - **The cvc5 axes assert a table's `CHECK` and `FOREIGN KEY` constraints.** The plan carries
   them as two optional fields of a table's schema, `violations` and `references`, which only
   `sqleq-cvc5` reads, ordinary and bounded tables alike. Only what Postgres holds every row the
