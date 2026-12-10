@@ -2533,6 +2533,141 @@ fn a_check_mysql_enforces_is_read_as_a_condition_over_its_table() {
     }
 }
 
+/// `FOREIGN KEY`: one MySQL enforces between columns it compares by their values reaches the plan
+/// (`references`, which sqleq-cvc5 asserts) as PostgreSQL's reading of the same constraint has it,
+/// `MATCH SIMPLE` whatever `MATCH` says. One between columns InnoDB compares by their stored bytes
+/// is left out, and so is a `REFERENCES` on a column, which MySQL ignores; the pair is read without
+/// them. One MySQL rejects is not read.
+#[test]
+fn a_foreign_key_mysql_enforces_reaches_the_plan() {
+    let q = ("SELECT COUNT(*) FROM c, p", "SELECT COUNT(*) FROM c, p WHERE TRUE");
+    let references = |plan: &Value| -> Vec<Value> {
+        plan["schemas"].as_array().unwrap().iter().map(|s| s["references"].clone()).collect()
+    };
+    let mysql_plan =
+        |ddl: &str| mysql_over(&format!("{ddl};"), q.0, q.1).unwrap_or_else(|e| panic!("{ddl}\n  refused: {e}"));
+    let postgres_plan = |ddl: &str| {
+        lower_with(&format!("{ddl};\n{};\n{};\n", q.0, q.1), CatalogSource::Declared)
+            .unwrap_or_else(|e| panic!("{ddl}\n  refused: {e}"))
+    };
+    for (my, pg) in [
+        (
+            "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (id))",
+            r#"CREATE TABLE "p" ("id" INT PRIMARY KEY); CREATE TABLE "c" ("x" INT, FOREIGN KEY ("x") REFERENCES "p" ("id"))"#,
+        ),
+        // Two columns, one a DATE, to a primary key in its order; columns matched in any case.
+        (
+            "CREATE TABLE p (a INT, d DATE, PRIMARY KEY (a, d)); \
+             CREATE TABLE c (x INT, y DATE, FOREIGN KEY (X, y) REFERENCES p (A, d))",
+            r#"CREATE TABLE "p" ("a" INT, "d" DATE, PRIMARY KEY ("a", "d"));
+               CREATE TABLE "c" ("x" INT, "y" DATE, FOREIGN KEY ("x", "y") REFERENCES "p" ("a", "d"))"#,
+        ),
+        // A UNIQUE key over a column that may be NULL; a name, an index name, MATCH FULL (which MySQL
+        // does not read), actions that write no column of the key's NOT NULL.
+        (
+            "CREATE TABLE p (u INT, UNIQUE (u)); CREATE TABLE c (x INT, \
+             CONSTRAINT k FOREIGN KEY i (x) REFERENCES p (u) MATCH FULL ON DELETE CASCADE ON UPDATE SET NULL)",
+            r#"CREATE TABLE "p" ("u" INT, UNIQUE ("u")); CREATE TABLE "c" ("x" INT, FOREIGN KEY ("x") REFERENCES "p" ("u"))"#,
+        ),
+        // Two VARCHARs of two lengths, compared as values; the same widths of integer, and DATETIMEs
+        // that keep the same digits.
+        (
+            "CREATE TABLE p (s VARCHAR(5) PRIMARY KEY); CREATE TABLE c (x VARCHAR(9), FOREIGN KEY (x) REFERENCES p (s))",
+            r#"CREATE TABLE "p" ("s" VARCHAR(5) PRIMARY KEY); CREATE TABLE "c" ("x" VARCHAR(9), FOREIGN KEY ("x") REFERENCES "p" ("s"))"#,
+        ),
+        (
+            "CREATE TABLE p (id BIGINT PRIMARY KEY); CREATE TABLE c (x BIGINT, FOREIGN KEY (x) REFERENCES p (id))",
+            r#"CREATE TABLE "p" ("id" INT PRIMARY KEY); CREATE TABLE "c" ("x" INT, FOREIGN KEY ("x") REFERENCES "p" ("id"))"#,
+        ),
+        (
+            "CREATE TABLE p (id INT(11) PRIMARY KEY); CREATE TABLE c (x INTEGER, FOREIGN KEY (x) REFERENCES p (id))",
+            r#"CREATE TABLE "p" ("id" INT PRIMARY KEY); CREATE TABLE "c" ("x" INT, FOREIGN KEY ("x") REFERENCES "p" ("id"))"#,
+        ),
+        (
+            "CREATE TABLE p (t DATETIME(3) PRIMARY KEY); CREATE TABLE c (x DATETIME(3), FOREIGN KEY (x) REFERENCES p (t))",
+            r#"CREATE TABLE "p" ("t" TIMESTAMP PRIMARY KEY); CREATE TABLE "c" ("x" TIMESTAMP, FOREIGN KEY ("x") REFERENCES "p" ("t"))"#,
+        ),
+        // A table that references itself, by other columns than the key's.
+        (
+            "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES c (id))",
+            r#"CREATE TABLE "p" ("id" INT PRIMARY KEY); CREATE TABLE "c" ("id" INT PRIMARY KEY, "up" INT, FOREIGN KEY ("up") REFERENCES "c" ("id"))"#,
+        ),
+    ] {
+        let read = references(&mysql_plan(my));
+        assert!(read.iter().any(|r| !r.is_null()), "{my}: no FOREIGN KEY reached the plan");
+        assert_eq!(read, references(&postgres_plan(pg)), "{my}");
+    }
+    // Left out: the pair is read, and the plan holds no reference.
+    for ddl in [
+        // InnoDB compares the stored bytes, which are not the values: an equal value matches nothing.
+        "CREATE TABLE p (t DATETIME PRIMARY KEY); CREATE TABLE c (x DATETIME(3), FOREIGN KEY (x) REFERENCES p (t))",
+        "CREATE TABLE p (d DECIMAL(10,2) PRIMARY KEY); CREATE TABLE c (x DECIMAL(10,3), FOREIGN KEY (x) REFERENCES p (d))",
+        "CREATE TABLE p (d DATE PRIMARY KEY); CREATE TABLE c (x MEDIUMINT, FOREIGN KEY (x) REFERENCES p (d))",
+        "CREATE TABLE p (t DATETIME PRIMARY KEY); CREATE TABLE c (x DECIMAL(10,2), FOREIGN KEY (x) REFERENCES p (t))",
+        // A reference over DECIMALs, which the plan carries in neither dialect.
+        "CREATE TABLE p (d DECIMAL(10,2) PRIMARY KEY); CREATE TABLE c (x DECIMAL(10,2), FOREIGN KEY (x) REFERENCES p (d))",
+        // MySQL ignores a REFERENCES on a column, even to a table that is not there.
+        "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (x INT REFERENCES p (id))",
+        "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (x INT REFERENCES nowhere (id))",
+    ] {
+        assert!(references(&mysql_plan(ddl)).iter().all(Value::is_null), "{ddl}: a FOREIGN KEY reached the plan");
+    }
+    // What MySQL rejects.
+    let p = "CREATE TABLE p (id INT PRIMARY KEY, k INT, KEY (k)); CREATE TABLE r (a INT, b INT, PRIMARY KEY (a, b));";
+    for (ddl, fragment) in [
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES q (id)); CREATE TABLE q (id INT PRIMARY KEY)", "not created before it"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES P (id))", "not created before it"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES other.p (id))", "a table named with its database"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (id) NOT ENFORCED)", "... NOT ENFORCED"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (id) ENFORCED)", "... ENFORCED"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (id) DEFERRABLE)", "... DEFERRABLE"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (z) REFERENCES p (id))", "a column the table does not have"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x, X) REFERENCES r (a, b))", "the column x twice"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (nope))", "a column that table does not have"),
+        ("CREATE TABLE c (x INT, y INT, FOREIGN KEY (x, y) REFERENCES p (id))", "over 2 columns, referencing 1"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (k))", "not the columns of one of its PRIMARY KEY and UNIQUE keys"),
+        ("CREATE TABLE c (x INT, y INT, FOREIGN KEY (x, y) REFERENCES r (b, a))", "not the columns of one of its"),
+        ("CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES r (a))", "not the columns of one of its"),
+        ("CREATE TABLE c (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES c (id))", "references its own columns"),
+        ("CREATE TABLE c (x BIGINT, FOREIGN KEY (x) REFERENCES p (id))", "(3780)"),
+        ("CREATE TABLE c (x VARCHAR(9), FOREIGN KEY (x) REFERENCES p (id))", "(3780)"),
+        ("CREATE TABLE q (d DATE PRIMARY KEY); CREATE TABLE c (x DATETIME, FOREIGN KEY (x) REFERENCES q (d))", "(3780)"),
+        ("CREATE TABLE q (s VARCHAR(9) PRIMARY KEY); CREATE TABLE c (x TEXT, FOREIGN KEY (x) REFERENCES q (s))", "(1170)"),
+        ("CREATE TABLE c (x INT NOT NULL, FOREIGN KEY (x) REFERENCES p (id) ON DELETE SET NULL)", "sets NULL in a NOT NULL column"),
+        ("CREATE TABLE c (x INT PRIMARY KEY, FOREIGN KEY (x) REFERENCES p (id) ON UPDATE SET NULL)", "sets NULL in a NOT NULL column"),
+        (
+            "CREATE TABLE c (x INT, CONSTRAINT k FOREIGN KEY (x) REFERENCES p (id)); \
+             CREATE TABLE d (x INT, CONSTRAINT K FOREIGN KEY (x) REFERENCES p (id))",
+            "a second FOREIGN KEY named K",
+        ),
+        // MySQL numbers the keys it names, one with none, from 1 in each table.
+        (
+            "CREATE TABLE c (x INT, y INT, CONSTRAINT c_ibfk_2 FOREIGN KEY (x) REFERENCES p (id), \
+             FOREIGN KEY (y) REFERENCES p (id), FOREIGN KEY (y) REFERENCES p (id))",
+            "a second FOREIGN KEY named c_ibfk_2",
+        ),
+        (
+            "CREATE TABLE c (x INT, CONSTRAINT abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcde \
+             FOREIGN KEY (x) REFERENCES p (id))",
+            "a name longer than 64 characters",
+        ),
+    ] {
+        match mysql_over(&format!("{p} {ddl};"), q.0, q.1) {
+            Ok(_) => panic!("lowered, and should have been refused: {ddl}"),
+            Err(FrontendError::Unsupported(why)) => {
+                assert!(why.contains(fragment), "{ddl}\n  refused for: {why}\n  expected to say: {fragment}")
+            }
+            Err(e) => panic!("{ddl}\n  refused as another kind than unsupported: {e}"),
+        }
+    }
+    // Two keys named apart, and the keys MySQL names, in each table.
+    let plan = mysql_plan(
+        "CREATE TABLE p (id INT PRIMARY KEY); \
+         CREATE TABLE c (x INT, y INT, CONSTRAINT c_ibfk_5 FOREIGN KEY (x) REFERENCES p (id), FOREIGN KEY (y) REFERENCES p (id))",
+    );
+    assert!(references(&plan).iter().any(|r| r.as_array().is_some_and(|r| r.len() == 2)), "{plan}");
+}
+
 /// Only `CREATE TABLE` and two `SELECT`s: no DML, no other statement, and no catalog but the one the
 /// pair declares.
 #[test]

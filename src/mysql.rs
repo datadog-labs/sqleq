@@ -18,8 +18,9 @@
 //!
 //! * `read`, before the lowering, takes the text apart with sqlparser's MySQL grammar and admits
 //!   a statement only if every token and every node of it is on the list: `CREATE TABLE` over a
-//!   few column types, with its keys and the `CHECK`s that read as a condition of a `WHERE` does
-//!   (`checks`), and `SELECT` over joins, `WHERE`, `GROUP BY`, `HAVING`, set
+//!   few column types, with its keys, the `FOREIGN KEY`s that compare values (`references`) and
+//!   the `CHECK`s that read as a condition of a `WHERE` does (`checks`), and `SELECT` over joins,
+//!   `WHERE`, `GROUP BY`, `HAVING`, set
 //!   operations, `ORDER BY` with `LIMIT`, subqueries, the comparisons, `+`, `-`, `*`, `/`, `DIV`,
 //!   `%`, `CASE`, `COALESCE`, `LIKE` and the aggregates `COUNT`, `SUM`, `MIN`, `MAX` and `AVG`.
 //!   What it admits it
@@ -232,7 +233,7 @@
 
 use core::ops::ControlFlow;
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -348,12 +349,12 @@ pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
     // Before the walk below, which recurses on the tree.
     crate::depth::check(&mut statements)?;
     let mut tables = BTreeSet::new();
-    // The names of the pair's CHECK constraints, in lower case: MySQL takes one name once in a database.
-    let mut checks = BTreeSet::new();
+    // What the tables so far declare, which a later table's constraints are read against.
+    let mut created = Created::default();
     let mut out = Vec::with_capacity(statements.len());
     for statement in statements {
         out.push(match statement {
-            Statement::CreateTable(table) => create_table(&table, &mut tables, &mut checks)?,
+            Statement::CreateTable(table) => create_table(&table, &mut tables, &mut created)?,
             Statement::Query(mut q) => {
                 Admit { tables: &tables }.query(&mut q)?;
                 Statement::Query(q)
@@ -612,17 +613,14 @@ fn not_read(token: &Token) -> &'static str {
 }
 
 /// `CREATE TABLE` as the catalog reads it, in PostgreSQL's spelling: the table's name as written, its
-/// columns in lower case under the types MySQL's stand for, the keys MySQL enforces, and the
+/// columns in lower case under the types MySQL's stand for, the keys MySQL enforces, the
+/// `FOREIGN KEY`s it enforces that compare the values the plan has ([`references`]), and the
 /// `CHECK`s it enforces that read as a condition of a query does ([`checks`]).
 ///
 /// The statement is built from what is read, never edited: a clause that is not read cannot reach
-/// the catalog. A foreign key is left out, and so is a `CHECK` that is not read, which costs what
-/// a prover could have made of them; an index that is not unique says nothing about the rows.
-fn create_table(
-    table: &CreateTable,
-    tables: &mut BTreeSet<String>,
-    check_names: &mut BTreeSet<String>,
-) -> Result<Statement> {
+/// the catalog. A constraint that is not read is left out, which costs what a prover could have
+/// made of it; an index that is not unique says nothing about the rows.
+fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>, created: &mut Created) -> Result<Statement> {
     let mut name = match table.name.0.as_slice() {
         [ObjectNamePart::Identifier(id)] => id.clone(),
         _ => return Err(unsupported(format!("CREATE TABLE {}: a table named with its database", table.name))),
@@ -638,6 +636,9 @@ fn create_table(
     // The table's `CHECK`s in MySQL's order, a column's first: its name, if it has one, and the
     // column it is written on.
     let mut found: Vec<(Option<&Ident>, &CheckConstraint, Option<String>)> = Vec::new();
+    // The table's `FOREIGN KEY`s, in the order written, and its columns' types as InnoDB stores them.
+    let mut foreign: Vec<&ForeignKeyConstraint> = Vec::new();
+    let mut kinds: Vec<Option<Stored>> = Vec::new();
     for ColumnDef { name: column, data_type, options } in &table.columns {
         let mut column = column.clone();
         column_name(&mut column)?;
@@ -645,6 +646,7 @@ fn create_table(
             return Err(unsupported(format!("CREATE TABLE {}: two columns named {}", name.value, column.value)));
         }
         let (ty, modifier) = column_type(data_type)?;
+        kinds.push(stored_as(data_type));
         let mut not_null = false;
         let mut null = false;
         for ColumnOptionDef { name: constraint, option } in options {
@@ -684,10 +686,13 @@ fn create_table(
                 }) if key.is_empty() && include.is_empty() && index_options.is_empty() => {
                     keys.push((false, vec![column.value.clone()]));
                 }
+                // MySQL 8.4 parses a `REFERENCES` written on a column and ignores it, whatever table
+                // it names (error or not): the column holds any value.
+                ColumnOption::ForeignKey(_) => {}
                 other => {
                     return Err(unsupported(format!(
                         "the column option {other}: the MySQL dialect reads NULL, NOT NULL, DEFAULT, PRIMARY KEY, \
-                         UNIQUE and CHECK"
+                         UNIQUE, CHECK and REFERENCES"
                     )))
                 }
             }
@@ -735,7 +740,10 @@ fn create_table(
                 found.push((check.name.as_ref(), check, None));
                 continue;
             }
-            TableConstraint::ForeignKey(_) => continue,
+            TableConstraint::ForeignKey(fk) => {
+                foreign.push(fk);
+                continue;
+            }
             other => return Err(unsupported(format!("the table constraint {other}"))),
         };
         let mut names = Vec::with_capacity(key.len());
@@ -789,6 +797,12 @@ fn create_table(
         let key: Vec<String> = key.iter().map(|c| quoted(c)).collect();
         parts.push(format!("{} ({})", if *primary { "PRIMARY KEY" } else { "UNIQUE" }, key.join(", ")));
     }
+    let own = Parent {
+        columns: columns.iter().map(|(c, ..)| c.clone()).zip(kinds).collect(),
+        keys: keys.iter().map(|(_, key)| key.clone()).collect(),
+    };
+    let not_null: BTreeSet<&str> = columns.iter().filter(|(.., nn)| *nn).map(|(c, ..)| c.as_str()).collect();
+    parts.extend(references(&name.value, &own, &not_null, &foreign, created)?);
     let names: Vec<&str> = columns.iter().map(|(c, ..)| c.as_str()).collect();
     // The columns a foreign key's action writes: MySQL rejects a `CHECK` over one (error 3823).
     let mut written = BTreeSet::new();
@@ -802,7 +816,7 @@ fn create_table(
             }
         }
     }
-    for check in checks(&name.value, &names, &written, &found, tables, check_names)? {
+    for check in checks(&name.value, &names, &written, &found, tables, &mut created.checks)? {
         parts.push(format!("CHECK ({check})"));
     }
     let text = format!("CREATE TABLE {} ({})", quoted(&name.value), parts.join(", "));
@@ -825,6 +839,7 @@ fn create_table(
             name.value
         )));
     }
+    created.tables.insert(name.value.clone(), own);
     Ok(Statement::CreateTable(read.clone()))
 }
 
@@ -1019,6 +1034,225 @@ fn a_condition(e: &Expr) -> bool {
         Expr::Function(f) => function_name(f) == "ISNULL",
         _ => is_condition(e),
     }
+}
+
+/// What the pair's `CREATE TABLE`s have declared so far, which the constraints of a later one are
+/// read against: MySQL takes a constraint's name once in a database, and a `FOREIGN KEY` only to a
+/// table that is already there.
+#[derive(Default)]
+struct Created {
+    /// The names of the `CHECK` constraints, in lower case.
+    checks: BTreeSet<String>,
+    /// The names of the `FOREIGN KEY` constraints, in lower case: to MySQL, apart from the `CHECK`s'.
+    foreign_keys: BTreeSet<String>,
+    /// Each table by its name as written, which is how MySQL finds the table a key references here
+    /// (`lower_case_table_names = 0`).
+    tables: BTreeMap<String, Parent>,
+}
+
+/// A table as a `FOREIGN KEY` that references it is read: its columns, each with its type as InnoDB
+/// stores it, and the columns of each of its `PRIMARY KEY` and `UNIQUE` keys, in order.
+struct Parent {
+    columns: Vec<(String, Option<Stored>)>,
+    keys: Vec<Vec<String>>,
+}
+
+/// A column's type as InnoDB stores it, which is what it compares a reference by: an integer type by
+/// its width in bytes, a `DATETIME` with the digits of a second it keeps, a `DECIMAL` with its
+/// precision and scale. Two `VARCHAR`s are one type, of any lengths.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stored {
+    Int(u8),
+    Varchar,
+    Text,
+    Date,
+    Datetime(u64),
+    Decimal(u64, u64),
+}
+
+/// The [`Stored`] type of a column, for the types [`column_type`] reads.
+fn stored_as(ty: &DataType) -> Option<Stored> {
+    Some(match ty {
+        DataType::TinyInt(_) => Stored::Int(1),
+        DataType::SmallInt(_) => Stored::Int(2),
+        DataType::MediumInt(_) => Stored::Int(3),
+        DataType::Int(_) | DataType::Integer(_) => Stored::Int(4),
+        DataType::BigInt(_) => Stored::Int(8),
+        DataType::Varchar(_) => Stored::Varchar,
+        DataType::Text => Stored::Text,
+        DataType::Date => Stored::Date,
+        DataType::Datetime(fraction) => Stored::Datetime(fraction.unwrap_or(0)),
+        DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => match *info {
+            ExactNumberInfo::None => Stored::Decimal(10, 0),
+            ExactNumberInfo::Precision(p) => Stored::Decimal(p, 0),
+            ExactNumberInfo::PrecisionAndScale(p, s) => Stored::Decimal(p, u64::try_from(s).ok()?),
+        },
+        _ => return None,
+    })
+}
+
+/// How MySQL 8.4 takes a `FOREIGN KEY` from a column of one type to a column of another, as 8.4.13
+/// answers for every pair of the types the dialect reads.
+#[derive(Debug, PartialEq, Eq)]
+enum Takes {
+    /// By their values: the same type, or two `VARCHAR`s of any lengths, which compare under the one
+    /// collation the pair's columns have.
+    Values,
+    /// By the bytes InnoDB stores, which are not the values: two `DECIMAL`s, or two `DATETIME`s,
+    /// that keep other digits, a `DATE` and a `MEDIUMINT`, a `DATETIME` and a `DECIMAL`. MySQL takes
+    /// the key, and an equal value matches nothing (`1.230` in a `DECIMAL(10,3)` against `1.23` in a
+    /// `DECIMAL(10,2)`, error 1452).
+    Bytes,
+    /// Not at all: error 3780, or 1170 for a `TEXT`, which MySQL keys only by a prefix.
+    Rejected(u32),
+}
+
+/// [`Takes`] for a key from a column stored as `child` to one stored as `parent`.
+fn takes(child: Option<Stored>, parent: Option<Stored>) -> Takes {
+    use Stored::*;
+    let (Some(child), Some(parent)) = (child, parent) else { return Takes::Bytes };
+    match (child, parent) {
+        (Text, _) | (_, Text) => Takes::Rejected(1170),
+        (Varchar, Varchar) => Takes::Values,
+        (c, p) if c == p => Takes::Values,
+        (Decimal(..), Decimal(..)) | (Datetime(_), Datetime(_)) => Takes::Bytes,
+        (Date, Int(3)) | (Int(3), Date) | (Datetime(_), Decimal(..)) | (Decimal(..), Datetime(_)) => Takes::Bytes,
+        _ => Takes::Rejected(3780),
+    }
+}
+
+/// The `FOREIGN KEY`s of the table `table` that reach the catalog, in PostgreSQL's spelling. `own` is
+/// the table itself, `not_null` its `NOT NULL` columns, and `found` its keys in the order written.
+///
+/// InnoDB holds a row whose key columns are all non-NULL to a row of the referenced table with the
+/// same values in the key's columns, and lets one with a NULL there be, whatever `MATCH` says,
+/// which MySQL parses and does not read. That is `MATCH SIMPLE`, as PostgreSQL reads the constraint
+/// ([`crate::catalog::Reference`]), for the rows written with `foreign_key_checks` on, as the
+/// session `sqleq-fuzz --engine mysql` pins has it. So a key is carried where it compares values
+/// ([`Takes::Values`]), and left out where InnoDB compares stored bytes that are not those values
+/// ([`Takes::Bytes`]). A `REFERENCES` on a column MySQL ignores ([`create_table`]).
+///
+/// What MySQL refuses to create is not read, as with a `CHECK`:
+///
+/// | in the `FOREIGN KEY` | to MySQL |
+/// |---|---|
+/// | `DEFERRABLE`, `ENFORCED`, `NOT ENFORCED` | 1064 |
+/// | a column the table does not have; a column named twice | 1072, 1060 |
+/// | a table not created before it (names match in their case), or named with its database | 1824 |
+/// | a referenced column the table does not have; no column list, or another number of columns | 3734, 1239 |
+/// | columns that are not, in that order, all the columns of a `PRIMARY KEY` or `UNIQUE` key of the referenced table; that key's own columns, in a table that references itself | 6125 |
+/// | two columns of other types: `INT` and `BIGINT`, a number and a string, a `TEXT` ([`takes`]) | 3780, 1170 |
+/// | `SET NULL` on a `NOT NULL` column | 1830 |
+/// | a name another `FOREIGN KEY` of the pair has, in any case, counting the name MySQL gives one with none, `<table>_ibfk_<n>`; one longer than 64 characters | 1826, 1059 |
+fn references(
+    table: &str,
+    own: &Parent,
+    not_null: &BTreeSet<&str>,
+    found: &[&ForeignKeyConstraint],
+    created: &mut Created,
+) -> Result<Vec<String>> {
+    let rejected = |what: String| -> Result<Vec<String>> {
+        Err(unsupported(format!("CREATE TABLE {table}: {what}, which MySQL rejects")))
+    };
+    let mut unnamed = 0;
+    let mut carried = Vec::new();
+    for fk in found {
+        let name = match &fk.name {
+            Some(id) => id.value.clone(),
+            None => {
+                unnamed += 1;
+                format!("{table}_ibfk_{unnamed}")
+            }
+        };
+        if name.chars().count() > NAME_LENGTH {
+            return rejected(format!("the FOREIGN KEY {name}, a name longer than {NAME_LENGTH} characters"));
+        }
+        if !created.foreign_keys.insert(name.to_ascii_lowercase()) {
+            return rejected(format!("a second FOREIGN KEY named {name} in the pair, in any case"));
+        }
+        // `DEFERRABLE`, `INITIALLY …`, `ENFORCED` and `NOT ENFORCED` are syntax errors there to MySQL.
+        if let Some(said) = &fk.characteristics {
+            return rejected(format!("FOREIGN KEY {name} ... {said}"));
+        }
+        let mut cols: Vec<String> = Vec::with_capacity(fk.columns.len());
+        for id in &fk.columns {
+            let mut id = id.clone();
+            column_name(&mut id)?;
+            if !own.columns.iter().any(|(c, _)| *c == id.value) {
+                return rejected(format!("FOREIGN KEY {name} over {}, a column the table does not have", id.value));
+            }
+            if cols.contains(&id.value) {
+                return rejected(format!("FOREIGN KEY {name} over the column {} twice", id.value));
+            }
+            cols.push(id.value);
+        }
+        let mut target = match fk.foreign_table.0.as_slice() {
+            [ObjectNamePart::Identifier(id)] => id.clone(),
+            _ => {
+                return Err(unsupported(format!(
+                    "FOREIGN KEY {name} references {}, a table named with its database",
+                    fk.foreign_table
+                )))
+            }
+        };
+        table_name(&mut target)?;
+        let parent = if target.value == table {
+            own
+        } else if let Some(parent) = created.tables.get(&target.value) {
+            parent
+        } else {
+            return rejected(format!("FOREIGN KEY {name} references {}, a table not created before it", target.value));
+        };
+        let mut to: Vec<String> = Vec::with_capacity(fk.referred_columns.len());
+        for id in &fk.referred_columns {
+            let mut id = id.clone();
+            column_name(&mut id)?;
+            if !parent.columns.iter().any(|(c, _)| *c == id.value) {
+                return rejected(format!(
+                    "FOREIGN KEY {name} references {}.{}, a column that table does not have",
+                    target.value, id.value
+                ));
+            }
+            to.push(id.value);
+        }
+        if to.len() != cols.len() {
+            return rejected(format!("FOREIGN KEY {name} over {} columns, referencing {}", cols.len(), to.len()));
+        }
+        if !parent.keys.contains(&to) {
+            return rejected(format!(
+                "FOREIGN KEY {name} references ({}) of {}, not the columns of one of its PRIMARY KEY and UNIQUE \
+                 keys in their order",
+                to.join(", "),
+                target.value
+            ));
+        }
+        if target.value == table && cols == to {
+            return rejected(format!("FOREIGN KEY {name} references its own columns ({})", to.join(", ")));
+        }
+        let set_null = |a: &Option<ReferentialAction>| matches!(a, Some(ReferentialAction::SetNull));
+        if (set_null(&fk.on_delete) || set_null(&fk.on_update)) && cols.iter().any(|c| not_null.contains(c.as_str())) {
+            return rejected(format!("FOREIGN KEY {name} sets NULL in a NOT NULL column"));
+        }
+        let kind = |p: &Parent, c: &str| p.columns.iter().find(|(n, _)| n == c).and_then(|(_, k)| *k);
+        let mut values = true;
+        for (c, t) in cols.iter().zip(&to) {
+            match takes(kind(own, c), kind(parent, t)) {
+                Takes::Values => {}
+                Takes::Bytes => values = false,
+                Takes::Rejected(code) => {
+                    return rejected(format!(
+                        "FOREIGN KEY {name} from {c} to {}.{t}, columns of types MySQL does not compare ({code})",
+                        target.value
+                    ))
+                }
+            }
+        }
+        if values {
+            let list = |names: &[String]| names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+            carried.push(format!("FOREIGN KEY ({}) REFERENCES \"{}\" ({})", list(&cols), target.value, list(&to)));
+        }
+    }
+    Ok(carried)
 }
 
 /// The PostgreSQL type a MySQL column type stands for, and its modifier.

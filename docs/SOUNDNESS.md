@@ -1259,7 +1259,8 @@ where the two dialects give the text one meaning. That is decided by two lists o
    right after it (`1e` is one name to MySQL, and a number and its alias to the parser). Then the
    statement is parsed with sqlparser's MySQL grammar and admitted node by node: `CREATE TABLE` over the
    integer types, `VARCHAR(n)`, `TEXT`, `DATE`, `DATETIME` and `DECIMAL`, with `NOT NULL`,
-   `PRIMARY KEY`, `UNIQUE`, indexes over columns and `CHECK` ([below](#check-in-mysql)); and
+   `PRIMARY KEY`, `UNIQUE`, indexes over columns, `CHECK` ([below](#check-in-mysql)) and
+   `FOREIGN KEY` ([below](#foreign-key-in-mysql)); and
    `SELECT` over joins, `WHERE`,
    `GROUP BY`, `HAVING`, `UNION`, `INTERSECT` and `EXCEPT`, `ORDER BY` with `LIMIT`, `WITH`,
    subqueries, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN`, `EXISTS`, `LIKE`,
@@ -1530,8 +1531,8 @@ plan's integers are unbounded, as PostgreSQL does past its own bound; a proof sa
 return the same rows wherever both return any. Nor does the frontend check everything MySQL
 checks before it runs a query. A derived table with two columns of one
 name is read while nothing names them, and MySQL rejects it outright. Nor is every table MySQL
-rejects refused: a default the column does not hold, a key over one column twice, a `VARCHAR` or a
-key longer than MySQL takes and a foreign key to a table that is not there are read past. Such a pair can be proved, and returns rows on no
+rejects refused: a default the column does not hold, a key over one column twice, and a `VARCHAR`
+or a key longer than MySQL takes are read past. Such a pair can be proved, and returns rows on no
 database. The MySQL engine says `error` of it, so a run with the fuzz axis
 shows which proofs are of that kind.
 
@@ -1558,8 +1559,35 @@ reading of the same constraint carries ([above](#check-and-foreign-key-constrain
 | a column a `FOREIGN KEY` of the table writes (`ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` on either); `NO INHERIT` | refused: MySQL rejects it (3823, 1064) |
 | a name another `CHECK` of the pair has, in any case, the name MySQL gives one with none included (`t_chk_1`), or longer than 64 characters | refused: MySQL rejects it (3822, 1059) |
 
-MySQL rejects those whether or not they are `NOT ENFORCED`. A `FOREIGN KEY` is still left out in
-this dialect (#408): no reference reaches the plan, and a cvc5 model may break one.
+MySQL rejects those whether or not they are `NOT ENFORCED`.
+
+### `FOREIGN KEY` in MySQL
+
+InnoDB holds a row whose key columns are all non-NULL to a row of the referenced table with the
+same values, and lets a row with a NULL there be, whatever `MATCH` says: `MATCH SIMPLE`, as
+PostgreSQL reads the constraint ([above](#check-and-foreign-key-constraints)). It does so for the
+rows written while `foreign_key_checks` is on, as the session `sqleq-fuzz --engine mysql` pins
+has it; a database loaded with the checks off may break a reference, and is not one this reading
+is about. So a `FOREIGN KEY` is carried where InnoDB compares the values the plan compares, and
+the plan holds it as a reference, which only `sqleq-cvc5` reads.
+
+InnoDB compares the bytes it stores. For two columns of one type those are the values; for two
+`DECIMAL`s that keep other digits they are not, and MySQL still takes the key: `1.230` in a
+`DECIMAL(10,3)` then matches no `1.23` of a `DECIMAL(10,2)` (error 1452). Every pair of the
+types the dialect reads was tried on MySQL 8.4.13:
+
+| `FOREIGN KEY` | here |
+|---|---|
+| a table's, to the columns of a `PRIMARY KEY` or `UNIQUE` key of a table created before it, in the key's order, between columns of one type: the same width of integer, two `VARCHAR`s of any lengths, a `DATE`, a `DATETIME` that keeps the same digits; named or not, `MATCH` and actions or not; to its own table | carried |
+| two `DECIMAL`s, or two `DATETIME`s, that keep other digits; a `DATE` and a `MEDIUMINT`; a `DATETIME` and a `DECIMAL` | left out: MySQL takes it and compares bytes that are not the values |
+| between `DECIMAL`s that keep the same digits | left out, as in PostgreSQL's reading: no reference over `NUMERIC` reaches the plan |
+| `REFERENCES` written on a column | left out: MySQL 8.4 ignores it, even to a table that is not there |
+| a table not created before it (names match in their case), or named with its database | refused: MySQL rejects it (1824) |
+| a column the table does not have, or one named twice; a referenced column its table does not have; another number of columns, or none | refused: MySQL rejects it (1072, 1060, 3734, 1239) |
+| referenced columns that are not, in that order, all the columns of a `PRIMARY KEY` or `UNIQUE` key; in a table that references itself, the key's own columns | refused: MySQL rejects it (6125) |
+| columns of other types: `INT` and `BIGINT`, a number and a string, a `DATE` and a `DATETIME`, a `TEXT` | refused: MySQL rejects it (3780, 1170) |
+| `SET NULL` on a `NOT NULL` column; `DEFERRABLE`, `ENFORCED`, `NOT ENFORCED` | refused: MySQL rejects it (1830, 1064) |
+| a name another `FOREIGN KEY` of the pair has, in any case, the name MySQL gives one with none included (`t_ibfk_1`), or longer than 64 characters | refused: MySQL rejects it (1826, 1059) |
 
 The two lists are the frontend's. A plan handed over as a `.json` file is read as it is, in this
 dialect as in the other, and one that says `"dialect": "mysql"` without having come through them
