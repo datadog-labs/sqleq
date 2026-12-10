@@ -251,9 +251,17 @@ def reject_reason(r):
     """Why sqleq's frontend refused a pair, in a few kinds."""
     m = str(r.get("message") or "")
     for test, kind in [
+            # sqleq's MySQL mode names what it does not read
+            (lambda: m.startswith("unsupported: the function") and "the MySQL dialect reads" in m,
+             "a function its MySQL mode does not read (ROUND, ABS, …)"),
+            (lambda: "the column type" in m and "the MySQL dialect reads" in m, "a column type its MySQL mode does not read (TIME, …)"),
+            (lambda: "a quotient of" in m, "a MySQL quotient that is read before it is shown"),
+            (lambda: "a row of several values" in m, "a row of several values"),
+            (lambda: "reserved word of MySQL" in m, "a reserved word of MySQL used as a name"),
+            (lambda: "a join that is not" in m, "a NATURAL join or JOIN … USING it cannot merge"),
             (lambda: "GROUP BY position" in m, "GROUP BY a column position (GROUP BY 1)"),
             (lambda: "not functionally dependent on GROUP BY" in m, "a column outside GROUP BY that GROUP BY does not determine (MySQL allows it)"),
-            (lambda: "PARSE ERROR" in m or r.get("refuse_kind") == "parse", "SQL its parser does not read (MySQL syntax)"),
+            (lambda: "PARSE ERROR" in m or r.get("refuse_kind") == "parse", "SQL its parser does not read"),
             (lambda: "of type numeric read by" in m, "numeric division, AVG or another numeric function, whose rounding is not known to agree"),
             (lambda: "window function" in m, "a window function (OVER)"),
             (lambda: "a type the frontend does not know" in m or "sort Opaque" in m, "a value of a type it does not know"),
