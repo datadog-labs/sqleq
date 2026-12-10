@@ -697,7 +697,7 @@ jobs:
           rc=0
           target/debug/sqleq-check --expect pinned --axes cvc5 --timeout 60 --no-retry \
             --frontend target/debug/sqleq-frontend --cvc5-bin target/debug/sqleq-cvc5 \
-            --json "$report" tests/pairs examples/*.sql || rc=$?
+            --json "$report" tests/pairs tests/pairs-mysql/constraints examples/*.sql || rc=$?
           # 0: every case holds. 1: something did not, which the report names. Anything else is
           # sqleq-check failing to run.
           if [ "$rc" -gt 1 ]; then
@@ -715,8 +715,10 @@ jobs:
             echo "::error::the pinned pairs do not hold on cvc5: see the table above for what moved"
             exit 1
           fi
-          # What the command above names: tests/pairs all the way down, and examples/*.sql.
-          files=$(( $(find tests/pairs -name '*.sql' | wc -l) + $(find examples -maxdepth 1 -name '*.sql' | wc -l) ))
+          # What the command above names: tests/pairs all the way down, the MySQL pairs that carry
+          # cvc5 pins, and examples/*.sql.
+          files=$(( $(find tests/pairs tests/pairs-mysql/constraints -name '*.sql' | wc -l) \
+            + $(find examples -maxdepth 1 -name '*.sql' | wc -l) ))
           judged=$(jq '.meta.pinned.total' "$report")
           if [ "$judged" -ne "$files" ]; then
             echo "::error::the run judged $judged cases and there are $files pair files"

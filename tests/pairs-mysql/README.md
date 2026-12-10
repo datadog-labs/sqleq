@@ -13,6 +13,7 @@ MySQL and what it refuses. These pairs are that section, held in place:
 |---|---|---|
 | `shared/` | the subset the two dialects read alike: joins, `IN`, `EXISTS`, aggregates, `GROUP BY` positions, `CASE`, `COALESCE`, set operations, typed date literals, decimals | the MySQL reader lost, or changed, something the Postgres one has |
 | `dialect/` | what MySQL reads otherwise and the plan states: a `NULL` sorts first, a string in double quotes, a column named in any case, strings equal only when identical, a condition as the integer 1 or 0 and a number as a condition, a date written out compared with a date, and moved by days, MySQL's dates moved by days and counted (`DATE_ADD`, `DATE_SUB`, `± INTERVAL n DAY`, `DATEDIFF`, `DATE`), a column one value in each group by a `UNIQUE` key of `NOT NULL` columns or by an equality, a select alias named in `HAVING`, MySQL's `DIV`, `%` and `MOD`, and its `/` and `AVG` (as `SUM` over `COUNT`) shown as a select item; and what only MySQL spells and both dialects have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT` over strings, `JOIN` without `ON`, `LIMIT a, b` | the plan states PostgreSQL's reading of one of them, or another operation than the spelling means to MySQL |
+| `constraints/` | a `CHECK` MySQL enforces, carried to the cvc5 axes as the rows it refuses, and one it does not, or that MySQL computes otherwise than the plan, left out. Only these pairs carry `cvc5` and `cvc5-bounded` pins, and CI's `cvc5` job runs them | a `CHECK` lost on its way to cvc5, or one carried that MySQL does not hold every row to |
 | `refusals/` | one pair for each construct MySQL gives another meaning than the plan's operator of that name, or than the parser gives the text, most of them **equivalent as PostgreSQL reads them and not as MySQL does** | the frontend started lowering one. A proof there is a false one; a pair of that directory which is equivalent to MySQL is there so that the day its construct is read, its pin moves and the reading is reviewed. |
 
 ## Running them
@@ -27,6 +28,8 @@ SQLEQ_MYSQL_URL=mysql://root:…@127.0.0.1:3306 \
   sqleq-check --expect pinned --axes frontend,fuzz,sqleq-solver tests/pairs-mysql
 # QED reads the plan, where every name MySQL reads otherwise is refused or renamed:
 sqleq-check --expect pinned --axes qed tests/pairs-mysql
+# The cvc5 axes, on the pairs that carry their pins (tools/build_cvc5.sh builds sqleq-cvc5):
+sqleq-check --expect pinned --axes frontend,cvc5,cvc5-bounded tests/pairs-mysql/constraints
 ```
 
 `sqleq-check` names the engine to `sqleq-fuzz` from the pair's dialect and from nothing else: a
@@ -57,3 +60,5 @@ The steps of [`tests/pairs`](../pairs/README.md#adding-a-pair), and three more:
 * **frontend**, **sqleq-solver** — this tree, the solver on Z3 5.1.0.
 * **fuzz** — `sqleq-fuzz --engine mysql` of this tree on MySQL 8.4.13, the version CI's `mysql`
   job pins.
+* **cvc5**, **cvc5-bounded** (`constraints/` only) — `sqleq-cvc5` of this tree on the cvc5
+  `tools/build_cvc5.sh` pins.
