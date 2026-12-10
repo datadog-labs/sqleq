@@ -7,12 +7,19 @@
 # run_sqleq.sh SET AXIS: one sqleq solver on one set, into $RUNS/SET/AXIS.jsonl (resumes).
 #   AXIS = sqleq-solver | qed | cvc5 | cvc5-bounded | fuzz
 #   CASES=DIR overrides the set's cases (a sample's copy).
+# A set that MySQL judges is read in MySQL's spelling, DIR's sibling cases-mysql: its files say
+# `-- dialect: mysql`, so sqleq reads the pair as MySQL does, and sqleq-fuzz runs it on MySQL.
 #
 #   sh run_sqleq.sh literature cvc5
 set -eu
 BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
 SET=$1 AXIS=$2
 CASES=${CASES:-$CASES_ROOT/$SET/cases}
+REND=$(rendering_of "$SET")
+[ "$REND" = cases ] || CASES=$(dirname "$CASES")/$REND
+if [ "$AXIS" = fuzz ] && [ "$(engine_of "$SET")" = mysql ] && [ -z "$SQLEQ_MYSQL_URL" ]; then
+  echo "run_sqleq.sh: MySQL judges $SET: set SQLEQ_MYSQL_URL to a MySQL 8.4 server (config.sh)" >&2; exit 2
+fi
 R=$RUNS/$SET
 mkdir -p "$R"
 TT=$T
@@ -20,8 +27,8 @@ case $AXIS in
   # sqleq-check sets cvc5's own limit a margin (a tenth of the budget) short of the budget, twice,
   # and --cvc5-timeout would cap the budget, margins included. So no cap: at -t 1.25 T, cvc5's own
   # limit is 1.25 T - 2 x 0.125 T = T, as every other solver has, and the kill comes at 1.25 T.
-  cvc5) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5"; TT=$(echo "$T*1.25" | bc) ;;
-  cvc5-bounded) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5 --cvc5-bound $CVC5_BOUND"; TT=$(echo "$T*1.25" | bc) ;;
+  cvc5) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5"; TT=$(awk "BEGIN { print $T * 1.25 }") ;;
+  cvc5-bounded) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5 --cvc5-bound $CVC5_BOUND"; TT=$(awk "BEGIN { print $T * 1.25 }") ;;
   # sqleq-check runs one sqleq-solver driver unless told otherwise: with $J of them, this solver
   # works under the load every other one has, $J pairs at once
   sqleq-solver) extra="--sqleq-solver-bin $SQLEQ_BIN/sqleq-solver --sqleq-solver-jobs $J" ;;

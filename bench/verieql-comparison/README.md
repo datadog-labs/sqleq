@@ -4,14 +4,16 @@ Eleven solvers on VeriEQL's three benchmark sets and, when named, three of SQLut
 page with an answer table per set (proved, refuted, no counterexample up to k rows, gave up, timeout,
 unsupported, error, wrong proofs) and cactus plots, unsat and sat apart.
 
-> **PostgreSQL 17 judges every set, and the results are preliminary.** LeetCode's queries are
-> written for MySQL and Spider's for SQLite. On those sets a pair PostgreSQL rejects, a
-> counterexample it cannot confirm or finds wrong, and a proof it cannot check say what PostgreSQL
-> makes of another engine's SQL, not what a tool got wrong: a pair can differ on one engine and not
-> on the other. The solvers also do not yet run under the same limits, or from the same
-> constraints (see [What the tables cannot yet say](#what-the-tables-cannot-yet-say)). So the
-> tables are not a ranking, and no figure from them should be quoted as one. The work that
-> changes this is tracked in [#405](https://github.com/datadog-labs/sqleq/issues/405).
+> **Each set is judged on one engine, and the results are preliminary.** MySQL 8.4 judges
+> LeetCode, whose queries are written for it, and PostgreSQL 17 the other sets
+> ([The engines](#the-engines)). Spider's queries are written for SQLite and PostgreSQL still
+> judges them: there a pair PostgreSQL rejects, a counterexample it cannot confirm or finds wrong,
+> and a proof it cannot check say what PostgreSQL makes of another engine's SQL, not what a tool
+> got wrong, since a pair can differ on one engine and not on the other. The solvers also do not
+> yet run under the same limits, or from the same constraints (see
+> [What the tables cannot yet say](#what-the-tables-cannot-yet-say)). So the tables are not a
+> ranking, and no figure from them should be quoted as one. The work that changes this is tracked
+> in [#405](https://github.com/datadog-labs/sqleq/issues/405).
 
 ```sh
 sh bench/verieql-comparison/setup.sh              # once: every tool at its pin, under target/verieql-comparison/tools
@@ -95,7 +97,9 @@ tools with that layer, not the tools as their authors ship them.
 
 The page states these among its caveats; the tables do not carry them.
 
-- **One engine judges every dialect**, as the note at the top says.
+- **Spider is judged on another engine than it is written for**, as the note at the top says,
+  and on LeetCode only sqleq reads the pairs as MySQL does; the other solvers read the same text
+  as their own front ends take it.
 - **The limits differ by tool.** Start-up is outside the limit for the JVM tools and inside it for
   the Python ones. A pair is killed at `T` + 2 s to `T` + 20 s, depending on the runner, and a
   claim past `T` is turned into a timeout afterwards from each tool's own clock. `qed_original`
@@ -117,42 +121,70 @@ The page states these among its caveats; the tables do not carry them.
   not in the tables, is one source of the counterexamples and gets 20 s where the solvers get `T`.
 - **LeetCode's 23,994 pairs come from 56 problems.** A count of pairs overstates the sample.
 
+## The engines
+
+An answer about a pair is judged on one database engine, the one
+[`bench/compare/suites.toml`](../compare/suites.toml) names for its set: MySQL 8.4 for LeetCode,
+PostgreSQL 17 for Calcite, literature and the Spark SQL sets. `suite_engine.py SET` says which.
+
+- **Spider is the exception.** `suites.toml` names SQLite, the engine Spider is written for, but
+  its case files are written for PostgreSQL only, so `ENGINE_OVERRIDES=spider=postgres` in
+  `config.sh` keeps PostgreSQL its judge until they are written for SQLite too.
+- **A set MySQL judges is written twice.** `cases/` is in PostgreSQL's spelling, as for every set,
+  and every runner but sqleq's reads it. `cases-mysql/` holds the same pairs under the same paths
+  in MySQL's spelling, with `-- dialect: mysql` on top: `run_sqleq.sh` reads it, so sqleq lowers
+  the pair as MySQL reads it and sqleq-fuzz runs it on MySQL, and so does the replay.
+  `digests.json` has a SHA-256 over each.
+- **MySQL is a server that is already up**, as sqleq-fuzz's MySQL engine wants it
+  ([docs/fuzz.md](../../docs/fuzz.md#the-mysql-engine)): `SQLEQ_MYSQL_URL` names it, and
+  `BENCH_MYSQL_CLIENT` the client for the replay where none is on `PATH`. Point it at a server
+  that is yours to lose. PostgreSQL is a cluster the replay starts and throws away.
+- **sqleq's MySQL mode was developed against these LeetCode problems**, so its answers there are
+  not on unseen pairs.
+
 ## What `run.sh` does
 
 1. `make_cases.py SET`: downloads VeriEQL's published results for the set (pinned commit, checked
-   digest) and writes each pair as a case file, `cases/<problem>/<index>.sql`. For SQLution's sets,
-   `make_cases_sqlution.py SET` reads SQLution's checkout (checked digests) and writes
-   `cases/all/<id>.sql`, and the same pairs as VeriEQL's JSON lines for VeriEQL and Polygon.
+   digest) and writes each pair as a case file, `cases/<problem>/<index>.sql`, and for LeetCode
+   `cases-mysql/<problem>/<index>.sql` too. For SQLution's sets, `make_cases_sqlution.py SET` reads
+   SQLution's checkout (checked digests) and writes `cases/all/<id>.sql`, and the same pairs as
+   VeriEQL's JSON lines for VeriEQL and Polygon.
 2. `make_sample.py leetcode N SEED`, if `SAMPLE=N`.
-3. `run_sqleq.sh SET fuzz`: sqleq-fuzz's counterexamples, for the truth.
+3. `run_sqleq.sh SET fuzz`: sqleq-fuzz's counterexamples on the set's engine, for the truth.
 4. The solvers: `run_sqleq.sh SET <axis>`, `run_sqlsolver.sh`, `qed_original.py`, `verieql_run.sh`,
    `run_polygon.sh`, `run_sqlution.sh`, `run_sqlwitness.sh`, `run_parseval.sh`.
-5. `replay_cex.py`: every counterexample (VeriEQL's, this run's and, on VeriEQL's sets, its published
-   600 s run's; cvc5's; the four tools') runs on PostgreSQL 17 under the pair's schema, keys and
-   constraints, as the case file states them. Foreign keys are checked once every row is in, so rows
-   may come in any order. Postgres compares the two results itself, as bags (`EXCEPT ALL` both ways),
-   so `2.0` and `2.00` are one value:
+5. The replay. `witnesses.py` writes every counterexample (VeriEQL's, this run's and, on VeriEQL's
+   sets, its published 600 s run's; cvc5's; the four tools') as rows in the engine's spelling, and
+   [`bench/compare/validate.py`](../compare/README.md) loads them on the set's engine under the
+   pair's schema, keys and constraints, as the case file states them. The engine compares the two
+   results itself, as bags, so `2.0` and `2.00` are one value:
 
    | the two results | replay says |
    |---|---|
    | one bag | `equal` |
    | two bags, or different numbers of columns | `differ` |
-   | columns Postgres cannot compare (an `integer` against a `text`) | `incomparable`: confirms nothing |
+   | one bag, in two orders that both queries' sorts decide | `differ-in-order`: no difference of bags |
+   | columns the engine cannot compare (on PostgreSQL an `integer` against a `text`) | `incomparable`: confirms nothing |
+   | a result that changes with the order the rows are stored in | `nondeterministic`: confirms nothing |
 
-   A reference whose parent table neither query reads is left out, unless that parent has a CHECK
-   or a reference of its own, which the parent row a child needs could break.
-   `pg_accepts.py`: the pairs with a query Postgres rejects even on empty tables. Nothing here can
-   refute those, so their proofs count as unchecked.
+   The rows are stored twice, in the order given and in reverse, which is what tells the last
+   line from a difference. A reference is counted by a query once every row is in, so rows may
+   come in any order; one whose parent table neither query reads is not counted, unless that
+   parent has a CHECK or a reference of its own, which the parent row a child needs could break.
+   `bench/compare/engine_accepts.py`: the pairs with a query the engine rejects even on empty
+   tables, and the files that are not two single queries. Nothing here can refute those, so a
+   proof of one is unconfirmed and the pair is never known equivalent.
 6. `compare.py`, then `gen_report.py`: every set the WORK has results for, not only this run's.
 
 Every step resumes but SQLSolver's, which writes its results once all its pairs are done and so
 starts over: run `run.sh` again after an interruption.
 
-`test_converters.py` checks the two converters on made-up input, with no download; CI runs it.
+`test_converters.py` checks the converters on made-up input, with no download and no engine; CI
+runs it.
 
-Truth, as PostgreSQL 17 sees it: a pair differs if sqleq-fuzz or a replayed counterexample shows
-it. It is equivalent if some solver proves it and nothing shows it differs. A proof of a pair that
-differs is a wrong proof.
+Truth, as the set's engine sees it: a pair differs if sqleq-fuzz or a replayed counterexample
+shows it. It is equivalent if some solver proves it, the engine takes both queries, and nothing
+shows it differs. A proof of a pair that differs is a wrong proof.
 
 ## Settings
 
@@ -167,19 +199,22 @@ A `WORK` holds one LeetCode run: the full set, or one sample. `run.sh` stops rat
 them, so a new sample, or the full set after a sample, needs another `WORK`. SQLution's sets can
 join a `WORK` that has VeriEQL's: the page then shows all six.
 
-Tools built somewhere else go in `config.local.sh` (not committed), for example:
+Tools built somewhere else, and the MySQL server, go in `config.local.sh` (not committed), for
+example:
 
 ```sh
 VERIEQL_DIR=$HOME/VeriEQL
 QED_PROVER=$HOME/qed/target/release/qed-prover
+SQLEQ_MYSQL_URL=mysql://root:secret@127.0.0.1:3306      # a MySQL 8.4 that is yours to lose
+BENCH_MYSQL_CLIENT='docker exec -i -e MYSQL_PWD=secret a-container mysql -uroot'   # if no mysql is on PATH
 ```
 
 ## Outputs, under `$WORK` (default `target/verieql-comparison`)
 
 | path | what |
 |---|---|
-| `verieql/SET/` | the case files, `manifest.jsonl`, VeriEQL's published `SET.out`; for SQLution's sets, `SET.out` is the pairs in VeriEQL's format, and `left_out.json` the ids left out |
-| `runs/SET/` | one file per solver (`cvc5.jsonl`, `sqlsolver_original.csv`, `verieql.jsonl`, …) and the replays |
+| `verieql/SET/` | the case files (`cases/`, and `cases-mysql/` where MySQL judges the set), `digests.json`, `manifest.jsonl`, VeriEQL's published `SET.out`; for SQLution's sets, `SET.out` is the pairs in VeriEQL's format, and `left_out.json` the ids left out |
+| `runs/SET/` | one file per solver (`cvc5.jsonl`, `sqlsolver_original.csv`, `verieql.jsonl`, …); per source of counterexamples, `witnesses-NAME.jsonl` and its replay `replay-NAME.jsonl`; `engine-accepts.jsonl`; beside the last two, `.meta.json` with the engine's version and settings |
 | `data/summary.txt` | the tables as text; `summary.json` and `cactus.json` as data |
 | `report/index.html` | the page, with `report/cactus.json` |
 

@@ -65,8 +65,8 @@ How SQLution's DDL is written:
 VeriEQL reads a reference as an equality, false on NULL, and has no key but `primary` (distinct and
 NOT NULL). So SET.out is stronger than the case file in two ways: a FOREIGN KEY's child, and a
 UNIQUE's columns, may be NULL here, to VeriEQL and Polygon never. Their counterexamples therefore
-keep every constraint of the case file. replay_cex.py replays under the case file's schema
-(read_case below), never SET.out's.
+keep every constraint of the case file. The replay (bench/compare/validate.py) is under the case
+file's schema, never SET.out's.
 """
 
 import argparse
@@ -430,7 +430,7 @@ def table_item(s, t, item):
 
 
 def read_case(path):
-    """A case file this script wrote, as (Schema, [q1, q2]): what replay_cex.py replays under."""
+    """A case file this script wrote, as (Schema, [q1, q2]): witnesses.py types a cvc5 model's values by it."""
     body = [l for l in open(path).read().split("\n") if l.strip() and not l.startswith("--")]
     return read_ddl("\n".join(body[:-2])), [q.rstrip(";") for q in body[-2:]]
 

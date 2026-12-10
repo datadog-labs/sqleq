@@ -64,12 +64,24 @@ def _sets_text():
     return " and on ".join(out)
 
 
+def _engines_text():
+    """ "LeetCode on MySQL 8.4.13, and Calcite and literature on PostgreSQL 17.11" """
+    name = dict(ALL_SETS, literature="literature")
+    by = {}
+    for k, _ in ALL_SETS:
+        if k in S["sets"]:
+            by.setdefault(S["sets"][k].get("engine_label", "PostgreSQL"), []).append(name[k])
+    return _and([f"{_and(sets)} on {e}" for e, sets in by.items()]) if by else "no set"
+
+
 _fill = {s: _size(s) for s, _ in ALL_SETS}
+_fill["engines"] = _engines_text()
 _fill.update(seed=os.environ.get("SEED", ""), t=os.environ.get("T", "10"), sqleq=_sqleq_commit(), sets=_sets_text())
 _left = S["sets"].get("spider", {}).get("left_out", {}).get("same_text")
 _fill.update(spider_left_out=f"{_left['n']:,}" if _left else "none")
 _sampled = any(ss.get("pairs_in_set", ss["pairs"]) != ss["pairs"] for ss in S["sets"].values())
 META["lede"] = META["lede"].format(**_fill)
+META["judged"] = META["judged"].format(**_fill)
 META["truth"] = META["truth"].format(**_fill)
 for _s in META["solvers"].values():
     _s["build"] = _s["build"].format(**_fill)
@@ -172,21 +184,21 @@ def key_swatch(slot, dashed):
 
 
 COLS = [("unsat", "Proved", "a proof of a pair not known to differ"),
-        ("sat", "Refuted", "a counterexample Postgres confirms; one Postgres cannot run, of a pair known to differ"),
+        ("sat", "Refuted", "a counterexample the set's engine confirms; one it cannot run, of a pair known to differ"),
         ("sat_unconfirmed", "Refuted, unconfirmed", "a counterexample that breaks a constraint or shows no difference, or of a pair not known to differ"),
         ("bounded", "No cex ≤ k", "no counterexample with at most k rows a table: no proof"),
         ("unknown", "Gave up", "no proof found, not provable, or a candidate model"),
         ("timeout", "Timeout", f"no answer within {T:g} s"),
         ("unsupported", "Unsupported", "the tool or its front end refuses the pair"),
         ("error", "Error", "a crash or an internal error"),
-        ("wrong", "Wrong proofs", "a proof of a pair Postgres shows to differ")]
+        ("wrong", "Wrong proofs", "a proof of a pair the set's engine shows to differ")]
 
 
 # every pair, once per solver: what came of it (compare.py's OUTCOMES), in stacking order
 OUTS = [("proved", "Proved", "a proof of a pair not known to differ", ""),
-        ("refuted", "Refuted", "a counterexample Postgres confirms", ""),
+        ("refuted", "Refuted", "a counterexample the set's engine confirms", ""),
         ("wrong", "Wrong", "a proof of a pair known to differ, or a counterexample that breaks a constraint or shows no difference", "✕"),
-        ("unconfirmed", "Unconfirmed", "an answer nothing here can check: a counterexample Postgres cannot run, or a proof of a pair only VeriEQL refutes", "?"),
+        ("unconfirmed", "Unconfirmed", "an answer nothing here can check: a counterexample the engine cannot run, a proof of a pair the engine rejects, or a proof of a pair only VeriEQL refutes", "?"),
         ("unsolved", "Unsolved", "read, but no answer: a timeout, gave up, no counterexample up to k rows, or an error", ""),
         ("rejected", "Rejected", "the tool or its front end refuses the pair", "")]
 MAIN = ["sqlsolver_original", "sqleq_sqlsolver", "qed_original", "sqleq_qed", "sqleq_cvc5", "sqleq_cvc5_bounded", "verieql"]
@@ -252,8 +264,8 @@ def outcome_table(set_):
             x = oc[o]
             cls = "num" + (" bad" if o == "wrong" and x else "") + (" zero" if not x else "")
             sub = ""
-            if o == "proved" and not grp and ss["solvers"][k].get("unchecked_proofs"):
-                sub = f'<span class="sub">{n(ss["solvers"][k]["unchecked_proofs"])} unchecked</span>'
+            if o == "unconfirmed" and not grp and ss["solvers"][k].get("unchecked_proofs"):
+                sub = f'<span class="sub">{n(ss["solvers"][k]["unchecked_proofs"])} proofs the engine cannot check</span>'
             cells += f'<td class="{cls}">{n(x) if x else "–"}{sub}</td>'
         if grp:
             groups.append(f'<tr><th scope="row">{esc(lbl)}</th>{cells}</tr>')
@@ -399,7 +411,7 @@ def about_html(set_, ss):
         return out
     word = {"NEQ": "not equivalent", "EQ": "equivalent"}
     are = lambda x: f'{n(x)} {"is" if x == 1 else "are"}'
-    truth = " ".join(f'Of the {n(L["counts"][l])} pairs labelled {word.get(l, l)}, Postgres shows {n(t["differ"])} to differ, '
+    truth = " ".join(f'Of the {n(L["counts"][l])} pairs labelled {word.get(l, l)}, {esc(ss.get("engine_label", "the engine"))} shows {n(t["differ"])} to differ, '
                      f'{are(t["unsat"])} known equivalent and {are(t["open"])} open.' for l, t in L["truth"].items())
     label = dict((k, lbl) for k, lbl, *_ in SOLVERS)
     rows, cases = [], []
@@ -429,28 +441,30 @@ def set_panel(set_, label):
             shown = ", ".join(f"<code>{esc(x)}</code>" for x in w[:12])
             more = f" and {len(w) - 12} more" if len(w) > 12 else ""
             wrong.append(f"<li><strong>{esc(lbl)}</strong> ({len(w)}): {shown}{more}</li>")
-    wrong_html = (f'<h3>Wrong proofs</h3><p class="note">Pairs a solver proves equivalent although Postgres '
+    eng = esc(ss.get("engine_label", "the engine"))
+    wrong_html = (f'<h3>Wrong proofs</h3><p class="note">Pairs a solver proves equivalent although {eng} '
                   f'runs the two queries to different results on a database that keeps every constraint. '
                   f'Named by case file.'
                   + (f' On a sample, a wrong proof is a rare event: the counts here are a rough guide to the full set, not a scaled copy of it.' if ss.get("pairs_in_set", ss["pairs"]) != ss["pairs"] else '')
                   + f'</p><ul class="cases">{"".join(wrong)}</ul>') if wrong else \
-        '<p class="note">No solver proves a pair that Postgres shows to differ.</p>'
+        f'<p class="note">No solver proves a pair that {eng} shows to differ.</p>'
     unchecked = [(lbl, ss["solvers"].get(k, {}).get("unchecked_proofs", 0)) for k, lbl, *_ in SOLVERS]
     unchecked = [(l, c) for l, c in unchecked if c]
     if unchecked:
-        r = ss["pg_rejects"]
-        wrong_html += (f'<h3>Unchecked proofs</h3><p class="note">{n(r)} pair{"s" if r != 1 else ""} that sqleq\'s frontend '
-                       f'read{"s" if r == 1 else ""} {"have" if r != 1 else "has"} a query PostgreSQL 17 rejects, even on empty tables. Most use MySQL functions '
-                       f'that sqleq reads on purpose (IF, IFNULL, SUM of a boolean, COUNT of several columns, …). '
-                       f'sqleq-fuzz runs on Postgres too, so nothing here can refute these pairs, and their proofs are '
-                       f'unchecked: ' + ", ".join(f"{esc(l)} {n(c)}" for l, c in unchecked) + '.</p>')
+        r, nc = ss["engine_rejects"], ss.get("not_cases", 0)
+        wrong_html += (f'<h3>Proofs the engine cannot check</h3><p class="note">{n(r)} pair{"s" if r != 1 else ""} '
+                       f'{"have" if r != 1 else "has"} a query {eng} rejects, even on empty tables'
+                       + (f', or {"are" if nc != 1 else "is"} not two single queries ({n(nc)}: a <code>;</code> inside a query, a pair of UPDATEs)' if nc else '')
+                       + f'. sqleq-fuzz runs on {eng} too, so nothing here can refute these pairs: a proof of one is '
+                       f'unconfirmed, and the pair is never counted as known equivalent. Such proofs: '
+                       + ", ".join(f"{esc(l)} {n(c)}" for l, c in unchecked) + '.</p>')
     return f'''
 <section class="set" id="set-{set_}" data-set="{set_}">
-  <h2>{label} <span class="count">{pairs_label(ss)}</span></h2>
+  <h2>{label} <span class="count">{pairs_label(ss)}, judged on {eng}</span></h2>
   {about_html(set_, ss)}<p class="status">Status known for {n(ss["unsat"] + ss["sat"])} pairs:
     <strong>{n(ss["unsat"])}</strong> equivalent (proved by some solver, never refuted) and
-    <strong>{n(ss["sat"])}</strong> different (a counterexample that Postgres confirms).
-    {f'VeriEQL alone refutes {n(ss["vonly"])} more, with queries Postgres cannot run.' if ss["vonly"] else ""}</p>
+    <strong>{n(ss["sat"])}</strong> different (a counterexample that {eng} confirms).
+    {f'VeriEQL alone refutes {n(ss["vonly"])} more, with counterexamples {eng} cannot confirm.' if ss["vonly"] else ""}</p>
   <h3>Every pair, by outcome</h3>
   {outcome_note(ss)}
   <figure class="obox">
@@ -623,7 +637,7 @@ dl.truth dt {{ font-weight: 600; }} dl.truth dd {{ margin: 0; color: var(--fg2);
 
 <section aria-labelledby="h-solved">
   <h2 id="h-solved">Solved, every set</h2>
-  <p class="note">Only correct answers count. A proof counts if no counterexample is known; a refutation counts if Postgres confirms that the two queries differ. Bold is the most in a column.</p>
+  <p class="note">Only correct answers count. A proof counts if no counterexample is known; a refutation counts if the engine that judges the set confirms that the two queries differ. Bold is the most in a column.</p>
   <div class="two">
     <div><h3>Proved equivalent (unsat)</h3><div class="scroll">{summary_table("unsat")}</div></div>
     <div><h3>Shown different (sat)</h3><div class="scroll">{summary_table("sat")}</div></div>
