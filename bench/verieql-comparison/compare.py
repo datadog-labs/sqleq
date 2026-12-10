@@ -20,21 +20,27 @@ Answers (each tool's own words mapped onto these):
   unsupported the tool, or its front end, refuses the pair
   error       a crash or an internal error
 
-Truth, as Postgres 17 sees it (sqleq's reference semantics):
-  differ      a sqleq-fuzz counterexample, or a counterexample of VeriEQL or a cvc5 model that,
-              replayed under the pair's schema (CHECKs, keys and FKs included), gives different
-              results for the two queries
-  vonly       VeriEQL answered NEQ but its counterexample cannot be checked on Postgres (a query
-              Postgres rejects, two results it cannot compare, a value it has not got): different
-              per VeriEQL alone
+Truth, as the engine that judges the set sees it (suite_engine.py: MySQL 8.4 for LeetCode,
+PostgreSQL 17 for the others; bench/compare replays every counterexample there):
+  differ      a sqleq-fuzz counterexample, or a counterexample of any solver that, replayed under
+              the pair's schema (CHECKs, keys and FKs included), gives two results the engine finds
+              to be different bags
+  vonly       VeriEQL answered NEQ but its counterexample confirms nothing on the engine (a query
+              the engine rejects, two results it cannot compare, rows it cannot load, a result
+              that changes with the order the rows are stored in): different per VeriEQL alone
+  rejects     a pair with a query the engine rejects even on empty tables, or whose file is not
+              two single queries: nothing can refute it there, so a proof of it is unconfirmed
   A proof of a `differ` pair is wrong. A pair counts as unsat when some tool proves it and it is
-  neither `differ` nor `vonly`.
+  none of `differ`, `vonly` and `rejects`.
 
 Labels: SQLution's sets carry their source's claim, EQ or NEQ (manifest.jsonl). It is checked against
 the answers apart, as `labels`, and never enters the truth.
 """
 import csv, json, os, sys
 from collections import Counter
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import suite_engine   # noqa: E402
 
 T = float(sys.argv[1]) if len(sys.argv) > 1 else 10.0
 RUNS = os.environ["RUNS"]            # set by config.sh
@@ -67,8 +73,27 @@ TOOL_ANSWER = {"EQ": "proved", "NEQ": "refuted", "BOUNDED": "bounded", "UNKNOWN"
                "UNSUPPORTED": "unsupported", "ERROR": "error"}
 
 
+# bench/compare's outcomes of a replay (lib/engines/base.py), in the words the tables below use
+REPLAY = {"differ": "differ", "equal": "equal", "differ-in-order": "order-only",
+          "breaks-constraint": "breaks-schema", "query-fails": "query-fails", "incomparable": "incomparable",
+          "nondeterministic": "nondeterministic", "not-loadable": "not-replayable", "schema-fails": "not-replayable",
+          "no-case": "not-replayable", "harness-error": "not-replayable",
+          # the words of replay files written before bench/compare replayed them
+          "breaks-schema": "breaks-schema", "not-replayable": "not-replayable"}
+# a replay that confirms nothing either way
+UNCHECKED = {"query-fails", "incomparable", "not-replayable", "nondeterministic"}
+
+
 def jl(p):
     return [json.loads(l) for l in open(p) if l.strip()] if os.path.exists(p) else []
+
+
+def engine(set_):
+    """(name, label) of the engine that judges the set: the label has the version it ran at, if it ran."""
+    name = suite_engine.engine_of(set_)
+    meta = f"{RUNS}/{set_}/engine-accepts.jsonl.meta.json"
+    version = json.load(open(meta)).get("version") if os.path.exists(meta) else None
+    return name, suite_engine.NAMES[name] + (f" {version}" if version else "")
 
 
 def key(set_, name):
@@ -201,11 +226,11 @@ def truth(set_, names):
     fuzz = {key(set_, r["name"]) for r in jl(fz) if r.get("f_verdict") == "counterexample"}
     rep = {}
     for f in ("verieql", "verieql-600", "cvc5", "cvc5-bounded", "cvc5-nocons", "cvc5-bounded-nocons", *TOOLS):
-        rep[f] = {r["case"]: r["outcome"] for r in jl(f"{RUNS}/{set_}/replay-{f}.jsonl")}
+        rep[f] = {r["case"]: REPLAY.get(r["outcome"], "not-replayable") for r in jl(f"{RUNS}/{set_}/replay-{f}.jsonl")}
     differ = fuzz | {n for f in rep.values() for n, o in f.items() if o == "differ"}
     vneq = set(rep["verieql"]) | set(rep["verieql-600"])
     vonly = {n for n in vneq - differ
-             if {rep["verieql"].get(n), rep["verieql-600"].get(n)} - {None} <= {"query-fails", "incomparable", "not-replayable"}}
+             if {rep["verieql"].get(n), rep["verieql-600"].get(n)} - {None} <= UNCHECKED}
     differ &= set(names)
     return differ, vonly & set(names), fuzz, rep
 
@@ -277,8 +302,8 @@ def why_bounded(set_, names, A, differ, rep):
     def v_answer(n):
         st = vstate.get(n)
         d = vrep.get(n) or {}
-        if st == "NEQ" and d.get("outcome") == "breaks-schema" and "of type time" in d.get("detail", ""):
-            return "a counterexample whose TIME values are integers, which Postgres cannot read"
+        if st == "NEQ" and d.get("outcome") in ("breaks-schema", "not-loadable") and "of type time" in d.get("detail", ""):
+            return "a counterexample whose TIME values are integers, which the engine cannot read"
         return {"NIE": "VeriEQL does not support the pair", "NSE": "VeriEQL does not support the pair",
                 "SYN": "VeriEQL does not support the pair", "unsupported": "VeriEQL does not support the pair",
                 "TMO": "no counterexample up to the size it reached", "NEQ": "a counterexample that does not hold"}.get(st, st or "missing")
@@ -334,27 +359,31 @@ def main():
         A = load(set_)
         differ, vonly, fuzz, rep = truth(set_, names)
         proved_any = {n for s in A for n, (a, _, _) in A[s].items() if a == "proved"} & set(names)
-        unsat = proved_any - differ - vonly
-        # pairs with a query Postgres rejects even on empty tables (pg_accepts.py): no replay and no
-        # sqleq-fuzz run can refute them, so a proof of one is unchecked
-        pj = f"{RUNS}/{set_}/pg-rejects.jsonl"
-        pg_rej = {key(set_, r["case"]) for r in jl(pj)} & set(names) if os.path.exists(pj) else set()
+        # pairs with a query the engine rejects even on empty tables, or that are not two single
+        # queries (bench/compare/engine_accepts.py): no replay and no sqleq-fuzz run can refute
+        # them there, so a proof of one is unconfirmed, and the pair is never known equivalent
+        acc = jl(f"{RUNS}/{set_}/engine-accepts.jsonl")
+        rejects = {key(set_, r["case"]) for r in acc if r.get("accepts") is not True} & set(names)
+        not_cases = {key(set_, r["case"]) for r in acc if r.get("outcome") == "no-case"} & set(names)
+        unsat = proved_any - differ - vonly - rejects
+        eng, eng_label = engine(set_)
         S = {"pairs": len(names), "pairs_in_set": full, "sat": len(differ), "unsat": len(unsat), "vonly": len(vonly),
-             "sat_by_fuzz": len(fuzz & set(names)), "pg_rejects": len(pg_rej), "solvers": {}}
+             "sat_by_fuzz": len(fuzz & set(names)), "engine": eng, "engine_label": eng_label,
+             "engine_rejects": len(rejects), "not_cases": len(not_cases), "solvers": {}}
         OUT = {}   # solver -> {case: outcome}
         for s in [s for s in SOLVERS if s in A]:   # the solvers this run has
             ans = A[s]
             c = Counter(ans.get(n, ("missing", None, None))[0] for n in names)
             pr = {n for n in names if ans.get(n, ("",))[0] == "proved"}
             rf = {n for n in names if ans.get(n, ("",))[0] == "refuted"}
-            # a counterexample Postgres rejects (it breaks a constraint) or on which the two queries
-            # agree is a wrong answer, even for a pair that differs; one Postgres cannot run counts
+            # a counterexample the engine rejects (it breaks a constraint) or on which the two queries
+            # agree is a wrong answer, even for a pair that differs; one the engine cannot run counts
             # when another source shows the pair differs
             own = rep.get(OWN_REPLAY.get(s), {})
             bad = {n for n in rf if own.get(n) in ("breaks-schema", "equal")}
             good = (rf & differ) - bad
             # a counterexample that breaks a constraint or shows no difference is wrong; one whose TIME
-            # values Postgres cannot read (VeriEQL writes them as integers) is unconfirmed instead
+            # values the engine cannot read (VeriEQL writes them as integers) is unconfirmed instead
             det = {r["case"]: r.get("detail", "") for r in jl(f"{RUNS}/{set_}/replay-{OWN_REPLAY[s]}.jsonl")} if s in OWN_REPLAY else {}
             wrong_cex = {n for n in bad if "of type time" not in det.get(n, "")}
             out = {}
@@ -372,7 +401,7 @@ def main():
             v = {"counts": {k: c.get(k, 0) for k in CLASSES},
                  "unsat": len(pr & unsat), "sat": len(good), "sat_unconfirmed": len(rf - good),
                  "wrong_proofs": sorted(pr & differ), "vs_verieql_only": sorted(pr & vonly),
-                 "unchecked_proofs": len(pr & unsat & pg_rej),
+                 "unchecked_proofs": len((pr & rejects) - differ),
                  "outcomes": {o: oc.get(o, 0) for o in OUTCOMES},
                  "bounded_k_median": ks[len(ks) // 2] if ks else None,
                  "bounded_k_hist": dict(sorted(Counter(min(k, 10) for k in ks).items()))}
@@ -424,7 +453,8 @@ def main():
         if left:   # pairs make_cases_sqlution.py left out: how many, and why
             S["left_out"] = left
         summary["sets"][set_] = S
-        print(f"== {set_}: {len(names)} of {full} pairs; sat (Postgres) {len(differ)}, unsat {len(unsat)}, VeriEQL-only NEQ {len(vonly)}")
+        print(f"== {set_}: {len(names)} of {full} pairs, judged on {eng_label}; sat {len(differ)}, unsat {len(unsat)}, "
+              f"VeriEQL-only NEQ {len(vonly)}, the engine rejects {len(rejects)} ({len(not_cases)} not two queries)")
         for s in S["solvers"]:
             v = S["solvers"][s]
             c = v["counts"]

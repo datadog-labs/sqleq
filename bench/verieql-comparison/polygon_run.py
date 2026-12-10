@@ -16,7 +16,7 @@ a fresh process of its own session, killed with its z3s at T + 3 s. bound and k 
 runners': literature 3 and 4 (evaluation/literature/run.py), calcite 2 and 16 (calcite/online.py),
 LeetCode 2 (3 to 5 for six problems) and 4, order by 2 (leetcode/online.py). On SQLution's sets, 2
 and 16, as SQLution's own Polygon runner for Spark SQL (benchmarks/sparksql/run_polygon.py). Polygon's MySQL check
-of a counterexample is skipped: replay_cex.py replays it on PostgreSQL. A worker runs with
+of a counterexample is skipped: bench/compare replays it on the set's engine. A worker runs with
 PYTHONHASHSEED=0 (Polygon encodes a string as its Python hash), so -P -s instead of -I, which
 would ignore that variable; both keep the script's and the current directory out of sys.path.
 

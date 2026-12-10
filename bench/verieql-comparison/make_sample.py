@@ -12,7 +12,8 @@ Writes, in the order drawn (runners go in this order, so a run cut short is stil
   $RUNS/SET/sample.txt         case paths, as in target/verieql/SET/manifest.jsonl
   $RUNS/SET/sample.positions   their line numbers in manifest.jsonl (= in VeriEQL's benchmark file)
   $RUNS/SET/sample.seed        SEED, which run.sh checks against the one asked for
-  $CASES_ROOT/SET-sample/cases/   a copy of those case files, for sqleq-check
+  $CASES_ROOT/SET-sample/cases/   a copy of those case files, for sqleq-check; and of cases-mysql/,
+                                  where the set has that rendering
 """
 import json, os, random, shutil, sys
 
@@ -29,9 +30,13 @@ with open(f"{RUNS}/{SET}/sample.positions", "w") as f:
     f.writelines(f"{p}\n" for p in pos)
 with open(f"{RUNS}/{SET}/sample.seed", "w") as f:
     f.write(f"{SEED}\n")
+for rendering in ("cases", "cases-mysql"):
+    if not os.path.isdir(f"{ROOT}/{SET}/{rendering}"):
+        continue
+    dst = f"{ROOT}/{SET}-sample/{rendering}"
+    shutil.rmtree(dst, ignore_errors=True)
+    for p in pos:
+        os.makedirs(os.path.dirname(f"{dst}/{cases[p]}"), exist_ok=True)
+        shutil.copyfile(f"{ROOT}/{SET}/{rendering}/{cases[p]}", f"{dst}/{cases[p]}")
 dst = f"{ROOT}/{SET}-sample/cases"
-shutil.rmtree(dst, ignore_errors=True)
-for p in pos:
-    os.makedirs(os.path.dirname(f"{dst}/{cases[p]}"), exist_ok=True)
-    shutil.copyfile(f"{ROOT}/{SET}/cases/{cases[p]}", f"{dst}/{cases[p]}")
 print(f"{SET}: {N} of {len(cases)} pairs, seed {SEED}, into {RUNS}/{SET}/sample.txt and {dst}")

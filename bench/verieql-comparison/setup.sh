@@ -11,7 +11,8 @@
 #
 # Needs: git, curl, unzip, cmake, a C++17 compiler and libclang (cvc5 and the z3 bindings), rustup
 # (stable, plus the nightly QED pins below), a JDK 21 for QED's parser ($QED_JAVA_HOME, or JAVA_HOME),
-# a JDK 17+ for SQLSolver, Maven, python3, bc. macOS arm64 or Linux x86_64.
+# a JDK 17+ for SQLSolver, Maven, python3 (3.11 or later). macOS arm64 or Linux x86_64. A MySQL 8.4
+# server for the sets MySQL judges is not set up here: name one that is up in config.local.sh.
 # Written from the steps that built the original run's tools on macOS arm64; Linux URLs are untested.
 set -eu
 BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
@@ -55,7 +56,8 @@ cd "$SQLEQ"
 [ -x target/release/sqleq-cvc5 ] || sh tools/build_cvc5.sh          # cvc5 c445480c + sqleq-cvc5
 cargo build --release --bin sqleq-frontend --bin sqleq-check            # default features: solver, fuzz
 cargo build --release --no-default-features --features solver --bin sqleq-solver
-cargo build --release --no-default-features --features duckdb --bin sqleq-fuzz
+# sqleq-fuzz with its MySQL engine too: MySQL judges LeetCode, on a server SQLEQ_MYSQL_URL names (config.sh)
+cargo build --release --no-default-features --features duckdb,mysql --bin sqleq-fuzz
 cd - >/dev/null
 
 # ---- VeriEQL: Python 3.11 (its z3py files need z3-solver 4.12.1), the authors' patched z3 bindings

@@ -61,7 +61,9 @@ for set in $SETS; do
     C=$CASES_ROOT/$set-sample/cases; export REPLAY_CASES=$RUNS/$set/sample.txt
   fi
   export CASES=$C
-  # 3. the truth's counterexamples: sqleq-fuzz on Postgres
+  # the engine that judges the set, and the case files in its spelling
+  E=$(engine_of "$set"); CE=$(dirname "$C")/$(rendering_of "$set")
+  # 3. the truth's counterexamples: sqleq-fuzz, on that engine
   stamp "fuzz $set"; sh "$BENCH/run_sqleq.sh" "$set" fuzz
   # 4. the solvers
   for ax in sqleq-solver qed cvc5 cvc5-bounded; do stamp "$ax $set"; sh "$BENCH/run_sqleq.sh" "$set" "$ax"; done
@@ -69,19 +71,21 @@ for set in $SETS; do
   stamp "qed_original $set"; python3 -I "$BENCH/qed_original.py" "$set" "$T" "$J" > "$RUNS/$set/qed_original.log" 2>&1
   stamp "verieql $set"; sh "$BENCH/verieql_run.sh" "$set"
   for t in $NEW_TOOLS; do stamp "$t $set"; sh "$BENCH/run_$t.sh" "$set"; done
-  # 5. every counterexample replayed on Postgres under the pair's schema and constraints
+  # 5. every counterexample replayed on the set's engine, under the pair's schema and constraints
+  replay() {   # replay KIND SOURCE NAME: witnesses.py writes the rows, bench/compare replays them
+    python3 -I "$BENCH/witnesses.py" "$set" "$1" "$2" "$RUNS/$set/witnesses-$3.jsonl"
+    python3 -I "$COMPARE/validate.py" --engine "$E" --lexer "$E" --cases "$CE" -j "$J" \
+      "$RUNS/$set/witnesses-$3.jsonl" "$RUNS/$set/replay-$3.jsonl"
+  }
   P=$CASES_ROOT/$set/$set.out   # VeriEQL's published run, 600 s a pair (VeriEQL's sets only)
-  python3 -I "$BENCH/replay_cex.py" "$set" verieql "$RUNS/$set/verieql.out" "$RUNS/$set/replay-verieql.jsonl"
-  if verieql_set "$set"; then
-    python3 -I "$BENCH/replay_cex.py" "$set" verieql "$P" "$RUNS/$set/replay-verieql-600.jsonl"
-  fi
-  python3 -I "$BENCH/replay_cex.py" "$set" c "$RUNS/$set/cvc5.jsonl" "$RUNS/$set/replay-cvc5.jsonl"
-  python3 -I "$BENCH/replay_cex.py" "$set" b "$RUNS/$set/cvc5-bounded.jsonl" "$RUNS/$set/replay-cvc5-bounded.jsonl"
-  for t in $NEW_TOOLS; do
-    python3 -I "$BENCH/replay_cex.py" "$set" tool "$RUNS/$set/$t.jsonl" "$RUNS/$set/replay-$t.jsonl"
-  done
-  # the pairs no replay can check: a query Postgres rejects even on empty tables
-  python3 -I "$BENCH/pg_accepts.py" "$set" "$RUNS/$set/cvc5.jsonl" "$RUNS/$set/pg-rejects.jsonl"
+  replay verieql "$RUNS/$set/verieql.out" verieql
+  if verieql_set "$set"; then replay verieql "$P" verieql-600; fi
+  replay c "$RUNS/$set/cvc5.jsonl" cvc5
+  replay b "$RUNS/$set/cvc5-bounded.jsonl" cvc5-bounded
+  for t in $NEW_TOOLS; do replay tool "$RUNS/$set/$t.jsonl" "$t"; done
+  # the pairs no replay can check: a query the engine rejects even on empty tables
+  python3 -I "$COMPARE/engine_accepts.py" --engine "$E" --lexer "$E" --cases "$CE" -j "$J" \
+    "$RUNS/$set/engine-accepts.jsonl"
 done
 unset CASES REPLAY_CASES
 

@@ -151,7 +151,7 @@ def one(case, deadline, url, tag):
 
 
 def cluster():
-    """A throwaway PostgreSQL 17 on a unix socket, as replay_cex.py starts one; its SQLAlchemy URL."""
+    """A throwaway PostgreSQL 17 on a unix socket, as bench/compare's PostgreSQL engine starts one; its SQLAlchemy URL."""
     pg = os.environ["PG_BIN"]
     tmp = tempfile.mkdtemp(prefix="parseval-")
     data, sock = os.path.join(tmp, "data"), os.path.join(tmp, "s")

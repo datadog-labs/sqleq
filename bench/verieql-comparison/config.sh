@@ -34,6 +34,20 @@ REPORT=${REPORT:-$WORK/report}            # index.html, cactus.json
 
 # sqleq (this checkout, built by setup.sh)
 SQLEQ_BIN=${SQLEQ_BIN:-$SQLEQ/target/release}
+
+# the engines that judge the answers (bench/compare): each set on the one suites.toml names, but
+# for the sets named here. Spider is written for SQLite, and its case files are still written for
+# PostgreSQL only, so PostgreSQL judges it until they are written for SQLite too.
+COMPARE=${COMPARE:-$SQLEQ/bench/compare}
+ENGINE_OVERRIDES=${ENGINE_OVERRIDES:-spider=postgres}
+engine_of() { python3 -I "$BENCH/suite_engine.py" "$1"; }            # postgres | mysql | sqlite
+rendering_of() { python3 -I "$BENCH/suite_engine.py" "$1" cases; }   # cases | cases-mysql
+# MySQL 8.4, for the sets it judges (LeetCode): a server that is already up, as sqleq-fuzz's MySQL
+# engine wants it (docs/fuzz.md). SQLEQ_MYSQL_URL=mysql://user:password@host:port names it for
+# sqleq-fuzz and for the replay. Where no mysql client is on PATH, BENCH_MYSQL_CLIENT is the
+# replay's client instead, as a whole command line (docker exec -i ... mysql -uroot).
+SQLEQ_MYSQL_URL=${SQLEQ_MYSQL_URL:-}
+BENCH_MYSQL_CLIENT=${BENCH_MYSQL_CLIENT:-}
 PG_BIN=${PG_BIN:-$(ls -d "$SQLEQ_BIN"/postgresql/postgresql-17*/bin 2>/dev/null | head -1)}
 
 # VeriEQL
@@ -69,7 +83,10 @@ SQLUTION_JAVA_HOME=${SQLUTION_JAVA_HOME:-${JAVA_HOME:-}}       # a JDK 17 to 21 
 SQLUTION_Z3_LIB=${SQLUTION_Z3_LIB:-$TOOLS/z3-4.15.4/bin}       # z3 4.15.4's libz3 and libz3java
 SQLUTION_BOUND=${SQLUTION_BOUND:-$CVC5_BOUND}                 # the bound's cap, as cvc5-bounded's
 
+[ -n "$SQLEQ_MYSQL_URL" ] && export SQLEQ_MYSQL_URL
+[ -n "$BENCH_MYSQL_CLIENT" ] && export BENCH_MYSQL_CLIENT
 export SQLEQ WORK TOOLS T J SETS SAMPLE SEED CVC5_BOUND FUZZ_T CASES_ROOT RUNS DATA REPORT SQLEQ_BIN PG_BIN \
+  COMPARE ENGINE_OVERRIDES \
   VERIEQL_COMMIT VERIEQL_DIR VERIEQL_PY QED_PROVER QED_PARSER_JAR QED_DRIVER QED_JAVA QED_SOLVERS \
   SQLSOLVER_DIR SQLSOLVER_JAVA_HOME SQLSOLVER_Z3_LIB SQLSOLVER_Z3_JAR \
   PYTHON POLYGON_DIR POLYGON_PY SQLWITNESS_DIR SQLWITNESS_PY PARSEVAL_DIR PARSEVAL_PY \

@@ -4,13 +4,14 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2026-Present Datadog, Inc.
 
-"""The two converters on made-up input, with no download and no tool: CI runs it.
+"""The converters on made-up input, with no download, no tool and no engine: CI runs it.
 
     python3 -I bench/verieql-comparison/test_converters.py
 """
 
 import importlib.util
 import os
+import sys
 import tempfile
 import unittest
 
@@ -112,6 +113,70 @@ class VeriEQL(unittest.TestCase):
         body, _ = mc.convert(line)
         self.assertIn('"a" BOOLEAN,\n  "b" INTEGER NOT NULL\n', body)
         self.assertTrue(body.startswith("-- VeriEQL pair 7, made-up/1999.csv.\n"))
+
+
+class Engines(unittest.TestCase):
+    """The set's engine, the case files in its spelling, and counterexamples in that spelling too."""
+
+    def test_the_engine_is_the_suite_tables_unless_overridden(self):
+        se = load("suite_engine")
+        old = os.environ.pop("ENGINE_OVERRIDES", None)
+        try:
+            self.assertEqual([se.engine_of(s) for s in ("leetcode", "calcite", "spider")], ["mysql", "postgres", "postgres"])
+            os.environ["ENGINE_OVERRIDES"] = "calcite=mysql"
+            self.assertEqual([se.engine_of(s) for s in ("calcite", "spider")], ["mysql", "sqlite"])
+        finally:
+            os.environ.pop("ENGINE_OVERRIDES", None)
+            if old is not None:
+                os.environ["ENGINE_OVERRIDES"] = old
+        self.assertEqual([se.rendering(e) for e in ("mysql", "postgres", "sqlite")], ["cases-mysql", "cases", "cases"])
+
+    def test_a_line_is_written_in_mysqls_spelling_too(self):
+        mc = load("make_cases")
+        mc.choose("leetcode")
+        body, entry = mc.convert(LINE, "mysql")
+        self.assertTrue(body.startswith("-- dialect: mysql\n-- VeriEQL LeetCode pair 7, problem 1999.\n"))
+        for line in ("create table `SHOPS` (", "  `CITY` VARCHAR(255) NOT NULL,", "  `AMOUNT` INT NOT NULL,",
+                     "  FOREIGN KEY (`SHOPID`) REFERENCES `SHOPS` (`ID`),", "  CHECK (`AMOUNT` > 0)"):
+            self.assertIn(line + "\n", body)
+        self.assertNotIn('"', body.split("create table", 1)[1])
+        # the same pair, the same constraints stated and dropped
+        self.assertEqual(body.split("\n")[-3:], CASE.split("\n")[-3:])
+        self.assertEqual(entry, mc.convert(LINE)[1])
+        # and bench/compare reads it as a MySQL case
+        sys.path.insert(0, load("suite_engine").COMPARE)
+        from lib import casefile
+        case = casefile.parse(body)
+        self.assertEqual((case.dialect, len(case.schema)), ("mysql", 2))
+
+    def test_a_tools_insert_is_respelled_for_mysql(self):
+        w = load("witnesses")
+        self.assertEqual(w.mysql_names('INSERT INTO "shops" ("id", "city") VALUES (1, \'a "b" c\')'),
+                         "INSERT INTO `SHOPS` (`ID`, `CITY`) VALUES (1, 'a \"b\" c')")
+        self.assertEqual(w.mysql_names("INSERT INTO t VALUES ('open"), "INSERT INTO t VALUES ('open")
+
+    def test_verieqls_integers_in_a_boolean_column_are_booleans_to_postgres(self):
+        w = load("witnesses")
+        cols = {"EMP": {"ID": "INTEGER", "SLACKER": "BOOLEAN", "NAME": "VARCHAR"}, "DEPT": {"ID": "INTEGER"}}
+        self.assertEqual(w.verieql_booleans("INSERT INTO EMP VALUES (1, 0, 'a, (b)')", cols),
+                         "INSERT INTO EMP VALUES (1, FALSE, 'a, (b)')")
+        self.assertEqual(w.verieql_booleans("INSERT INTO emp VALUES (0, 1, NULL)", cols), "INSERT INTO emp VALUES (0, TRUE, NULL)")
+        for same in ("INSERT INTO DEPT VALUES (1)", "INSERT INTO EMP VALUES (1, 0)", "INSERT INTO NOSUCH VALUES (1, 0, 'a')",
+                     "INSERT INTO EMP (ID) VALUES (1)", "INSERT INTO EMP VALUES (1, 0, 'open)"):
+            self.assertEqual(w.verieql_booleans(same, cols), same)
+
+    def test_a_cvc5_model_becomes_inserts_in_either_spelling(self):
+        w = load("witnesses")
+        cols = {"SALES": {"ID": "INTEGER", "SOLD": "DATE", "AT": "TIME", "NOTE": "VARCHAR", "PRICE": "NUMERIC", "N": None}}
+        model = [{"name": "sales", "rows": [[["1", "3", "60", "x'y", "1/3", None], "2"]]}]
+        self.assertEqual(w.model_inserts(model, cols, False),
+                         ["""INSERT INTO "sales" VALUES (1, (DATE '1970-01-01' + 3), (TIME '00:00:00' + 60 * INTERVAL """
+                          """'1 second'), 'x''y', (1::numeric / 3), NULL)"""] * 2)
+        self.assertEqual(w.model_inserts(model, cols, True),
+                         ["""INSERT INTO `SALES` VALUES (1, DATE_ADD('1970-01-01', INTERVAL 3 DAY), SEC_TO_TIME(60), """
+                          """'x''y', (1 / 3), NULL)"""] * 2)
+        with self.assertRaises(ValueError):
+            w.model_inserts([{"name": "sales", "rows": [[["1", "soon", "0", "", "1", None], "1"]]}], cols, False)
 
 
 class SQLution(unittest.TestCase):

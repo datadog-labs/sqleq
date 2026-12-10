@@ -103,8 +103,10 @@ engines agree.
 
 ## What is not here yet
 
-- **The tools.** The eleven solvers of `bench/verieql-comparison/` are not run from here yet, and
-  its replay and tables do not yet take a suite's engine from `suites.toml`.
+- **The tools.** The eleven solvers of [`bench/verieql-comparison/`](../verieql-comparison/README.md)
+  are not run from here. Its replay and its tables do go through `validate.py` and
+  `engine_accepts.py`, on the engine `suites.toml` names for each set, Spider excepted: its case
+  files are not yet written for SQLite.
 - **Floats.** A `FLOAT` or `DOUBLE` result is compared exactly, by the engine. `sqleq-fuzz` compares
   them to a tolerance, because a sum's last digits depend on the order it is added in.
 - **Constraints a `CREATE TABLE` cannot state.** A counterexample is checked against the schema as
