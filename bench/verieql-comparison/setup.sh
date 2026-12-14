@@ -13,7 +13,9 @@
 # (stable, plus the nightly QED pins below), a JDK 21 for QED's parser ($QED_JAVA_HOME, or JAVA_HOME),
 # a JDK 17+ for SQLSolver, Maven, python3 (3.11 or later). macOS arm64 or Linux x86_64. A MySQL 8.4
 # server for the sets MySQL judges is not set up here: name one that is up in config.local.sh.
-# Written from the steps that built the original run's tools on macOS arm64; Linux URLs are untested.
+# Written from the steps that built the original run's tools on macOS arm64. On Linux x86_64 it has run
+# as it stands on a clean Ubuntu 26.04, in an hour on 16 CPUs; what that machine needed first is in the
+# README (On Linux).
 set -eu
 BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
 mkdir -p "$TOOLS"
@@ -173,6 +175,6 @@ if [ "$(uname -s)" = Darwin ] && [ ! -d "$SQLUTION_Z3_LIB" ]; then
     8bb3439772cafd75240d61abf255e89122850bab93563d1283b048359ab4e88f
   Z=$(dirname "$SQLUTION_Z3_LIB")
   rm -rf "$Z" && mkdir -p "$Z" && unzip -q "$TOOLS/dl/z3-4.15.4.zip" -d "$Z" && mv "$Z"/z3-4.15.4-*/* "$Z"/
-fi   # on Linux: SQLUTION_Z3_LIB=$SQLUTION_DIR/sqlution/lib (untested)
+fi   # on Linux config.sh names the libz3 and libz3java that SQLution ships (sqlution/lib)
 
 step "done; now: SAMPLE=2000 sh $BENCH/run.sh"

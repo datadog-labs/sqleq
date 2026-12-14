@@ -48,7 +48,11 @@ rendering_of() { python3 -I "$BENCH/suite_engine.py" "$1" cases; }   # cases | c
 # replay's client instead, as a whole command line (docker exec -i ... mysql -uroot).
 SQLEQ_MYSQL_URL=${SQLEQ_MYSQL_URL:-}
 BENCH_MYSQL_CLIENT=${BENCH_MYSQL_CLIENT:-}
-PG_BIN=${PG_BIN:-$(ls -d "$SQLEQ_BIN"/postgresql/postgresql-17*/bin 2>/dev/null | head -1)}
+# PostgreSQL 17: the one sqleq's build fetched, unless SQLEQ_PG_BIN (sqleq-fuzz's own variable) names
+# another. The fetched one needs libxml2.so.2, which newer systems (Ubuntu 26.04) no longer have: there,
+# install a PostgreSQL 17 and name its bin directory in config.local.sh.
+SQLEQ_PG_BIN=${SQLEQ_PG_BIN:-}
+PG_BIN=${PG_BIN:-${SQLEQ_PG_BIN:-$(ls -d "$SQLEQ_BIN"/postgresql/postgresql-17*/bin 2>/dev/null | head -1)}}
 
 # VeriEQL
 VERIEQL_COMMIT=${VERIEQL_COMMIT:-493cbb81000205e33b0623cfd1c39106fa035fae}
@@ -80,10 +84,15 @@ PARSEVAL_DIR=${PARSEVAL_DIR:-$TOOLS/ParSEval}
 PARSEVAL_PY=${PARSEVAL_PY:-$TOOLS/parseval-venv/bin/python}
 SQLUTION_DIR=${SQLUTION_DIR:-$TOOLS/SQLution}                 # with patches/sqlution-sqleq-input.patch applied
 SQLUTION_JAVA_HOME=${SQLUTION_JAVA_HOME:-${JAVA_HOME:-}}       # a JDK 17 to 21 (its Gradle 8.14 builds on no later)
-SQLUTION_Z3_LIB=${SQLUTION_Z3_LIB:-$TOOLS/z3-4.15.4/bin}       # z3 4.15.4's libz3 and libz3java
+# z3 4.15.4's libz3 and libz3java: SQLution ships them for Linux x86_64; setup.sh downloads macOS's
+case "$(uname -s)" in
+  Darwin) SQLUTION_Z3_LIB=${SQLUTION_Z3_LIB:-$TOOLS/z3-4.15.4/bin} ;;
+  *) SQLUTION_Z3_LIB=${SQLUTION_Z3_LIB:-$SQLUTION_DIR/sqlution/lib} ;;
+esac
 SQLUTION_BOUND=${SQLUTION_BOUND:-$CVC5_BOUND}                 # the bound's cap, as cvc5-bounded's
 
 [ -n "$SQLEQ_MYSQL_URL" ] && export SQLEQ_MYSQL_URL
+[ -n "$SQLEQ_PG_BIN" ] && export SQLEQ_PG_BIN
 [ -n "$BENCH_MYSQL_CLIENT" ] && export BENCH_MYSQL_CLIENT
 export SQLEQ WORK TOOLS T J SETS SAMPLE SEED CVC5_BOUND FUZZ_T CASES_ROOT RUNS DATA REPORT SQLEQ_BIN PG_BIN \
   COMPARE ENGINE_OVERRIDES \

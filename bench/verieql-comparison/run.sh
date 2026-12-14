@@ -23,6 +23,15 @@ BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
 stamp() { echo "$(date '+%H:%M:%S') $*"; }
 NEW_TOOLS="polygon sqlution sqlwitness parseval"   # each with its run_TOOL.sh
 mkdir -p "$RUNS" "$DATA"
+# more pairs at once than cores: a pair then takes longer than alone, and an answer past $T is a timeout
+cores=$(case "$(uname -s)" in
+  Darwin) sysctl -n hw.physicalcpu 2>/dev/null ;;
+  *) lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l | tr -d ' ' ;;
+esac) || cores=
+case "$cores" in
+  ''|0) ;;
+  *) [ "$J" -le "$cores" ] || echo "run.sh: J=$J pairs at once on $cores cores: answers will be lost to the load (README, Settings)" >&2 ;;
+esac
 
 # 1. the pairs as sqleq case files: VeriEQL's published ones (downloaded), SQLution's (from its
 #    checkout); never committed

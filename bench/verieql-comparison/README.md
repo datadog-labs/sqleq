@@ -37,8 +37,9 @@ not a pair; BIRD's predictions come from a source SQLution does not name.
 Without `SAMPLE`, all 23,994 LeetCode pairs: ~14 h (ParSEval 2.7 h, VeriEQL 2.5 h, sqleq-fuzz ~3 h,
 SQLSolver 1.5 h, SQLution 1 h, each cvc5 axis 1 h, the rest minutes).
 
-`setup.sh` repeats the steps that built the original run's tools on macOS arm64. It has not yet
-run on a clean machine, and its Linux downloads are untested. Tools you already have go in
+`setup.sh` repeats the steps that built the original run's tools on macOS arm64. It has also run
+as it stands on a clean Linux x86_64 machine, Ubuntu 26.04, in an hour on 16 CPUs
+([On Linux](#on-linux) has what that machine needed first). Tools you already have go in
 `config.local.sh` (below): setup builds nothing that is there, and leaves their checkouts as they are.
 Each download is checked against its SHA-256, each clone is at a full commit, and each Python tool's
 packages come from its `*-requirements.txt`, with hashes: the versions the original run's venvs held.
@@ -195,6 +196,12 @@ SETS=literature T=5 J=8 sh run.sh             # a quick look
 WORK=/data/cmp SAMPLE=500 SEED=7 sh run.sh   # elsewhere, another sample
 ```
 
+Keep `J` at or below the number of cores, counting a core with two hyperthreads once. Every limit
+is wall clock, and with more pairs at once than cores a pair takes longer than it does alone,
+several times longer for the solvers that start a JVM a pair. An answer that comes after `T` is
+counted as a timeout, so a tool's row then says how loaded the machine was. `run.sh` warns when
+`J` is above the cores it counts.
+
 A `WORK` holds one LeetCode run: the full set, or one sample. `run.sh` stops rather than mix
 them, so a new sample, or the full set after a sample, needs another `WORK`. SQLution's sets can
 join a `WORK` that has VeriEQL's: the page then shows all six.
@@ -208,6 +215,37 @@ QED_PROVER=$HOME/qed/target/release/qed-prover
 SQLEQ_MYSQL_URL=mysql://root:secret@127.0.0.1:3306      # a MySQL 8.4 that is yours to lose
 BENCH_MYSQL_CLIENT='docker exec -i -e MYSQL_PWD=secret a-container mysql -uroot'   # if no mysql is on PATH
 ```
+
+### On Linux
+
+What a clean Ubuntu 26.04 x86_64 machine needed before `setup.sh`, beyond git, curl, unzip, cmake,
+a C++ compiler, libclang and Python 3.11 or later:
+
+```sh
+sudo apt-get install openjdk-21-jdk-headless maven postgresql-17 mysql-client
+curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+docker run -d --name mysql84 -e MYSQL_ROOT_PASSWORD=secret -p 127.0.0.1:3306:3306 mysql:8.4
+```
+
+and in `config.local.sh`:
+
+```sh
+PATH=$HOME/.cargo/bin:$PATH; export PATH
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64; export JAVA_HOME     # QED's parser, SQLSolver and SQLution all build on 21
+QED_JAVA_HOME=$JAVA_HOME
+SQLEQ_PG_BIN=/usr/lib/postgresql/17/bin                            # see below
+SQLEQ_MYSQL_URL=mysql://root:secret@127.0.0.1:3306
+J=7                                                                # 8 cores, 16 hyperthreads
+```
+
+- **PostgreSQL.** The PostgreSQL 17 that sqleq's build fetches needs `libxml2.so.2`, which Ubuntu
+  26.04 no longer has. The build says so in a warning and goes on, and nothing that starts a
+  PostgreSQL works until `SQLEQ_PG_BIN` names another 17: sqleq-fuzz, the replay, SQLWitness and
+  ParSEval all take it from there. `postgresql-17` comes from apt.postgresql.org; to keep its
+  install from starting a server of its own, put `create_main_cluster = false` in a file under
+  `/etc/postgresql-common/createcluster.d/` first. The page names the version that judged.
+- **SQLution's z3.** On Linux `config.sh` takes the `libz3` and `libz3java` that SQLution ships
+  in `sqlution/lib`; `setup.sh` downloads them only for macOS.
 
 ## Outputs, under `$WORK` (default `target/verieql-comparison`)
 
