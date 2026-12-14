@@ -7,6 +7,8 @@
 // one per line, in one JVM, and prints one JSON line per path:
 //   {"path": ..., "ok": <the parser wrote path's .json>, "seconds": ..., "error": <its stderr>}
 // The parser itself is unchanged; this only times it and captures what it prints.
+// qed_original.py gives each JVM one path: the parser's answer for a file depends on the files the
+// same JVM parsed before it (see parse_one there).
 // Usage: java --enable-preview -cp qed-parser-...-jar-with-dependencies.jar:driver TimedParse LIMIT_SECONDS
 
 import com.fasterxml.jackson.databind.ObjectMapper;

@@ -49,7 +49,7 @@ packages come from its `*-requirements.txt`, with hashes: the versions the origi
 |---|---|
 | `sqlsolver_original` | SQLSolver (Java), its own Calcite front end, behind the input layer of `patches/sqlsolver-sqleq-input.patch`: not SQLSolver as shipped ([below](#what-the-patches-change)) |
 | `sqleq_sqlsolver` | `sqleq-solver`, sqleq's rewrite of SQLSolver's prover, on sqleq's frontend |
-| `qed_original` | QED's prover with its own parser |
+| `qed_original` | QED's prover with its own parser, which reads each pair in a JVM of its own |
 | `sqleq_qed` | the same QED prover (`$QED_PROVER`) on sqleq's frontend |
 | `sqleq_cvc5` | cvc5 (pinned by `tools/build_cvc5.sh`), a proof over tables of any size |
 | `sqleq_cvc5_bounded` | cvc5 looking for a counterexample of at most k rows a table, k = 0, 1, 2, … until the time is up |
@@ -103,7 +103,9 @@ The page states these among its caveats; the tables do not carry them.
 - **The limits differ by tool.** Start-up is outside the limit for the JVM tools and inside it for
   the Python ones. A pair is killed at `T` + 2 s to `T` + 20 s, depending on the runner, and a
   claim past `T` is turned into a timeout afterwards from each tool's own clock. `qed_original`
-  has `T` to parse and then `T` to prove. `sqleq_qed` leaves QED's limit per SMT call at its
+  has `T` to parse and then `T` to prove. Its parser starts anew for every pair, since in a JVM
+  that has parsed other pairs its answer depends on which they were; the classes it loads for
+  the parse are then inside its time, as SQLSolver's are. `sqleq_qed` leaves QED's limit per SMT call at its
   default 10 s, where `qed_original` sets it to `T`. cvc5's own limit is `T` only up to `T` = 16 s.
   SQLWitness and ParSEval each run all their workers on one PostgreSQL server. Only SQLution's JVM
   has a memory limit, and nothing records CPU time.

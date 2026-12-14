@@ -10,8 +10,8 @@
 
 Reads $CASES_ROOT/SET/cases/**.sql (create table DDL, then the two queries). Each case
 is copied into cache/SET/ with its FOREIGN KEY clauses removed (the parser has none; --keep-fk
-keeps them, into cache/SET.keep-fk/ and out/SET.keep-fk.jsonl) and parsed there by QED's parser (one JVM per job, driver/TimedParse
-times each file); a case the parser rejects is "unsupported". Each parsed case's JSON goes to
+keeps them, into cache/SET.keep-fk/ and out/SET.keep-fk.jsonl) and parsed there by QED's parser, in a JVM of its own
+(driver/TimedParse times the parse, not the JVM's start); a case the parser rejects is "unsupported". Each parsed case's JSON goes to
 qed-prover alone under a wall-clock limit of TIMEOUT_SECONDS (QED_SMT_TIMEOUT is the same limit in
 ms), with the authors' solvers on PATH ($QED_SOLVERS: z3 4.12.2 and cvc5 1.0.8, as their Nix build has). One line per case
 goes to $RUNS/SET/qed_original.jsonl:
@@ -95,6 +95,38 @@ def drop_fk(text):
     return new, new != text
 
 
+JVM_START = 60   # seconds a parser JVM gets on top of the parse limit, to start and to exit
+
+
+def parse_one(path, limit):
+    """QED's parser on one file, in a JVM that parses nothing else: TimedParse's record, or one that
+    says the JVM gave none.
+
+    A JVM per file because the parser's answer for a file depends on the files the same JVM parsed
+    before it. Calcite, which the parser is built on, keeps the types it has made for as long as the
+    JVM lives (RelDataTypeFactoryImpl's caches), and the parser can fail on one of them ("charset is
+    null for VARCHAR"). After such a failure, files that parse alone fail too, and after other files
+    one that fails alone can parse. With one JVM a job, as this ran before, the cases refused
+    changed with the number of jobs."""
+    p = subprocess.Popen(
+        [str(JAVA), "--enable-preview", "-Xss64m", "-cp", f"{JAR}:{DRIVER}", "TimedParse", str(limit)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        out, _ = p.communicate(str(path) + "\n", timeout=limit + JVM_START)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        return {"ok": False, "seconds": None, "error": f"parser JVM gave no answer in {limit + JVM_START:g} s"}
+    for line in out.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and "ok" in d and "seconds" in d:
+            return {"ok": bool(d["ok"]), "seconds": d["seconds"], "error": d.get("error", "")}
+    return {"ok": False, "seconds": None, "error": "parser JVM died"}
+
+
 def parse_phase(root, cases, limit, jobs, cache, keep_fk):
     """Parse every case not yet parsed; return {case: record}."""
     log = cache / "parse.jsonl"
@@ -112,45 +144,26 @@ def parse_phase(root, cases, limit, jobs, cache, keep_fk):
             if changed:
                 dropped.add(c)
         dst.write_text(text)
-    chunks = [todo[i::jobs] for i in range(jobs)]
     lock = threading.Lock()
     fh = log.open("a")
 
-    def worker(chunk):
-        if not chunk:
-            return
-        p = subprocess.Popen(
-            [str(JAVA), "--enable-preview", "-Xss64m", "-cp", f"{JAR}:{DRIVER}", "TimedParse", str(limit)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-        )
-        feeder = threading.Thread(
-            target=lambda: (p.stdin.write("".join(str(cache / c) + "\n" for c in chunk)), p.stdin.close()))
-        feeder.start()
-        for line in p.stdout:
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            case = str(Path(d["path"]).relative_to(cache))
-            rec = {"case": case, "ok": d["ok"], "parse_seconds": round(d["seconds"], 4),
-                   "error": "" if d["ok"] else first_reason(d["error"]), "fk_dropped": case in dropped}
-            with lock:
-                done[case] = rec
-                fh.write(json.dumps(rec) + "\n")
-                fh.flush()
-        p.wait()
-        feeder.join()
+    def worker(case):
+        d = parse_one(cache / case, limit)
+        secs = None if d["seconds"] is None else round(d["seconds"], 4)
+        rec = {"case": case, "ok": d["ok"], "parse_seconds": secs,
+               "error": "" if d["ok"] else first_reason(d["error"]), "fk_dropped": case in dropped}
+        with lock:
+            done[case] = rec
+            fh.write(json.dumps(rec) + "\n")
+            fh.flush()
 
     t0 = time.time()
     with ThreadPoolExecutor(jobs) as ex:
-        list(ex.map(worker, chunks))
+        list(ex.map(worker, todo))
     fh.close()
-    missing = [c for c in todo if c not in done]
-    print(f"parsed {len(todo) - len(missing)} cases in {time.time() - t0:.0f}s"
-          + (f"; {len(missing)} lost (JVM died)" if missing else ""), file=sys.stderr)
-    for c in missing:  # a JVM that died on a case: record it so the run can go on
-        done[c] = {"case": c, "ok": False, "parse_seconds": None, "error": "parser JVM died",
-                   "fk_dropped": c in dropped}
+    died = sum(1 for c in todo if done[c]["parse_seconds"] is None)
+    print(f"parsed {len(todo)} cases in {time.time() - t0:.0f}s"
+          + (f"; {died} with no answer from the JVM" if died else ""), file=sys.stderr)
     return done
 
 
