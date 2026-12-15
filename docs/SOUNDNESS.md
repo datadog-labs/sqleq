@@ -1531,8 +1531,9 @@ plan's integers are unbounded, as PostgreSQL does past its own bound; a proof sa
 return the same rows wherever both return any. Nor does the frontend check everything MySQL
 checks before it runs a query. A derived table with two columns of one
 name is read while nothing names them, and MySQL rejects it outright. Nor is every table MySQL
-rejects refused: a default the column does not hold, a key over one column twice, and a `VARCHAR`
-or a key longer than MySQL takes are read past. Such a pair can be proved, and returns rows on no
+rejects refused: a default the column does not hold, a key over one column twice, a `VARCHAR`
+or a key longer than MySQL takes, and a `CHECK` over a function MySQL does not take there
+(`CURDATE()`, 3814) are read past. Such a pair can be proved, and returns rows on no
 database. The MySQL engine says `error` of it, so a run with the fuzz axis
 shows which proofs are of that kind.
 
@@ -1540,18 +1541,32 @@ shows which proofs are of that kind.
 
 MySQL 8.4 checks a `CHECK` of every row written, and refuses one on which it is false (error 3819);
 one on which it is NULL is kept, as in PostgreSQL. On a row, that is the condition a `WHERE` reads
-over the table. So the reader admits a `CHECK`'s condition as it admits a `WHERE` (the first list),
-the lowering writes the rows it refuses as the condition of `SELECT … FROM t WHERE NOT (c)`, and
-that plan passes the second list or the `CHECK` is left out. What is carried is what PostgreSQL's
-reading of the same constraint carries ([above](#check-and-foreign-key-constraints)), and only
-`sqleq-cvc5` reads it.
+over the table, with two exceptions:
+
+- **Strings.** MySQL stores a `CHECK`'s literals as `_utf8mb4'…'`, with no collation, so they
+  take `utf8mb4_0900_ai_ci` whatever the session's collation is; a string column's collation wins
+  over theirs. So `CHECK ('a' = 'A' OR a > 0)` takes the row `a = -1`, where a `WHERE` of the
+  session `sqleq-fuzz` pins reads `'a' = 'A'` as false.
+- **Division by zero.** `CHECK (10 % a = 0)` refuses the row `a = 0` (3819), where a `WHERE`
+  reads NULL and keeps it.
+
+So the reader admits a `CHECK`'s condition as it admits a `WHERE` (the first list), and the
+lowering writes the rows it refuses as the condition of `SELECT … FROM t WHERE NOT (c)`. That plan
+passes the second list, and compares no two strings without a string column among them, or the
+`CHECK` is left out. What is carried is what PostgreSQL's reading of the same constraint carries
+([above](#check-and-foreign-key-constraints)), and only `sqleq-cvc5` reads it.
 
 | `CHECK` | here |
 |---|---|
 | `CHECK (a > 0)`, on the table or on a column, named or not, under any table's name for its column (`t.a`) | carried |
 | `CHECK (s <> "x" AND s LIKE 'a%')`, `IFNULL`, `ISNULL`, `<=>`, `IN`, `BETWEEN`, `NOT a` (`a <> 0`, as MySQL reads it), a date written out against a date | carried, as the condition a `WHERE` of them is |
+| strings compared through `IFNULL`, `COALESCE`, `CASE` or `IF` with a string column among the results: `IFNULL(s, 'x') <> 'X'` | carried: they take the column's collation |
+| strings compared, matched or listed with no string column among the operands: `'a' = 'A' OR a > 0`, `'abc' LIKE 'A%'`, `'a' IN ('A', 'B')`, `IF(a > 0, 'pos', 'neg') = 'POS'` | left out: MySQL compares them without case |
+| `'a' IN ('A', s)`, which reaches the plan as `'a' = 'A' OR 'a' = s` | left out, though MySQL compares it under `s`'s collation |
+| `CHECK (10 % a = 0)` | carried: MySQL refuses `a = 0` and the plan keeps it, which only widens the databases a proof is about |
 | `… NOT ENFORCED` | left out: MySQL keeps it and checks no row |
 | what a `WHERE` is refused for: `a / 2 = 1`, `s = 1`, `a > 2.5` over an `INT`, a function the dialect does not read | left out |
+| a function MySQL does not take in a `CHECK`: `CURDATE()`, `NOW()` (3814) | left out, as a function the dialect does not read: the table is read past, and the fuzz axis says `error` of it |
 | `CHECK (u.a > 0)` in `t` (MySQL reads `t.a`) | left out: the lowering reads `u.a` |
 | a whole `CHECK` that is a value: `CHECK (a)`, `CHECK (1)`, `CHECK (NULL)`, `IF`, `COALESCE`, `CASE` | refused: MySQL rejects it (3812) |
 | a subquery, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` or a window in it | refused: MySQL rejects it (3815, 1111, 3593) |

@@ -2451,6 +2451,12 @@ fn a_check_mysql_enforces_is_read_as_a_condition_over_its_table() {
             "CREATE TABLE t (d DATE, x DECIMAL(5,2), CHECK (d > DATE '2020-01-01' AND x >= 0))",
             r#"CREATE TABLE "t" ("d" DATE, "x" NUMERIC(5,2), CHECK ("d" > DATE '2020-01-01' AND "x" >= 0))"#,
         ),
+        // A literal compared with a string column takes the column's collation, through IFNULL,
+        // COALESCE, CASE and IF too.
+        (
+            "CREATE TABLE t (a INT, s VARCHAR(5), CHECK (IFNULL(s, 'x') <> 'X' AND IF(a > 0, s, 'y') <> 'Y'))",
+            r#"CREATE TABLE "t" ("a" INT, "s" VARCHAR(5), CHECK (COALESCE("s", 'x') <> 'X' AND CASE WHEN "a" > 0 THEN "s" ELSE 'y' END <> 'Y'))"#,
+        ),
     ] {
         let read = violations(&mysql_plan(my));
         assert!(read.iter().all(|v| !v.is_null()), "{my}: no CHECK reached the plan");
@@ -2471,9 +2477,21 @@ fn a_check_mysql_enforces_is_read_as_a_condition_over_its_table() {
         // A call the dialect does not read, at the top or under a condition.
         "CREATE TABLE t (s VARCHAR(5), CHECK (REGEXP_LIKE(s, 'a')))",
         "CREATE TABLE t (s VARCHAR(5), CHECK (LENGTH(s) > 0))",
+        // Strings compared with no string column among them: MySQL compares a CHECK's literals
+        // under utf8mb4_0900_ai_ci, so 'a' = 'A' there.
+        "CREATE TABLE t (a INT, CHECK ('a' = 'A' OR a > 0))",
+        "CREATE TABLE t (a INT, CHECK ('abc' LIKE 'A%' OR a > 0))",
+        "CREATE TABLE t (a INT, CHECK ('a' IN ('A', 'B') OR a > 0))",
+        "CREATE TABLE t (a INT, CHECK ('a' BETWEEN 'A' AND 'B' OR a > 0))",
+        "CREATE TABLE t (a INT, CHECK (COALESCE(NULL, 'a') = 'A' OR a > 0))",
+        "CREATE TABLE t (a INT, CHECK (CASE WHEN a > 0 THEN 'pos' ELSE 'neg' END = 'POS'))",
+        "CREATE TABLE t (a INT, CHECK (IF(a > 0, 'pos', 'neg') = 'POS'))",
+        "CREATE TABLE t (s VARCHAR(5), CHECK (s = 'a' OR 'b' = 'B'))",
     ] {
         assert!(violations(&mysql_plan(ddl)).iter().all(Value::is_null), "{ddl}: a CHECK reached the plan");
     }
+    // In a query the same comparison is the session's, under utf8mb4_0900_bin, and is read.
+    mysql_over("CREATE TABLE t (a INT);", "SELECT a FROM t WHERE 'a' = 'A'", "SELECT a FROM t").unwrap();
     // A foreign key whose action writes no column, beside a CHECK over that column.
     let plan = mysql_plan(
         "CREATE TABLE p (id INT PRIMARY KEY); \

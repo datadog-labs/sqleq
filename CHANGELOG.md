@@ -117,9 +117,11 @@ the command line, the IR or the library's API.
 - **A `CHECK` of a pair written in MySQL reaches the cvc5 axes** (#408), as one written in
   PostgreSQL does: the reader admits its condition as it admits a `WHERE`, and the plan of the rows
   it refuses passes the same walk a query's does. A `CHECK` MySQL computes otherwise than the plan,
-  and one `NOT ENFORCED`, is left out; one MySQL rejects (a value, a subquery, an aggregate, a
-  column not there or one a foreign key's action writes, a name taken twice) is refused with its
-  table. See `docs/SOUNDNESS.md#check-in-mysql`.
+  such as one that compares strings with no string column among them (MySQL compares those
+  without case), and one `NOT ENFORCED`, is left out. One MySQL rejects for a value, a subquery,
+  an aggregate, a column not there or one a foreign key's action writes, or a name taken twice is
+  refused with its table. One over a function MySQL does not take there (`CURDATE()`, 3814) is
+  left out, as every function the dialect does not read. See `docs/SOUNDNESS.md#check-in-mysql`.
 - **A `FOREIGN KEY` of a pair written in MySQL reaches the cvc5 axes** (#408), as one written in
   PostgreSQL does, where InnoDB compares the values the plan compares: to a `PRIMARY KEY` or
   `UNIQUE` key of a table created before it, between columns of one type. One between columns

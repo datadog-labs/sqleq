@@ -855,6 +855,8 @@ type FoundCheck<'a> = (Option<&'a Ident>, &'a CheckConstraint, Option<String>);
 /// 3819), and one on which it is NULL is kept, as PostgreSQL has it. On a row that is the condition
 /// a `WHERE` reads over the table, so the lowering reads the `CHECK` as such a `WHERE`, and the
 /// plan it is lowered to passes the walk a query's plan passes ([`check_plan`]) or is left out.
+/// Its strings are the exception: MySQL compares a `CHECK`'s literals without case where no
+/// string column takes part, so the walk refuses such a comparison in a `CHECK` ([`collated`]).
 ///
 /// What MySQL refuses to create, the statement failing, is not read, as other DDL MySQL rejects:
 ///
@@ -870,7 +872,8 @@ type FoundCheck<'a> = (Option<&'a Ident>, &'a CheckConstraint, Option<String>);
 ///
 /// Left out, the pair read without it, which only widens the databases a proof is about:
 /// a `CHECK ... NOT ENFORCED`, which MySQL keeps and does not check; one the walk does not admit
-/// as a condition of a `WHERE`, with what it would refuse there; and one at the top of which stands
+/// as a condition of a `WHERE`, with what it would refuse there, a function MySQL does not take in
+/// a `CHECK` (`CURDATE()`, 3814) among them; and one at the top of which stands
 /// something else than a comparison, `AND`, `OR`, `NOT`, `IS`, `IN`, `BETWEEN`, `LIKE`, `TRUE`,
 /// `FALSE` or `ISNULL`: whether MySQL takes it as a condition is not followed here.
 fn checks(
@@ -3669,9 +3672,73 @@ pub(crate) fn check_plan(input: &mut Value) -> Result<()> {
         check.kinds(q)?;
         check.shown(q, &[])?;
     }
+    // A `CHECK`'s violation: its strings are compared under the collation MySQL stored it with.
+    if is_own_text() {
+        collated(&input["queries"])?;
+    }
     unmark(input);
     input["dialect"] = json!(crate::Dialect::MySql.name());
     Ok(())
+}
+
+/// The operations of a plan that compare two strings, or match one against a pattern, under the
+/// collation of their operands. `IN` over a list and `BETWEEN` reach the plan as `=` and
+/// `q_str_le`.
+const COMPARES: &[&str] =
+    &["=", "<>", "<", "<=", ">", ">=", "IS NOT DISTINCT FROM", "IS DISTINCT FROM", "q_str_lt", "q_str_le", "LIKE"];
+
+/// `Err` where `v`, the queries of a `CHECK`'s violation ([`checks`]), compare two strings with no
+/// operand that takes its collation from a column ([`follows_a_column`]).
+///
+/// MySQL stores a `CHECK`'s string literals with their character set and no collation
+/// (`_utf8mb4'a'`), so a literal there has the set's default collation, `utf8mb4_0900_ai_ci`,
+/// whatever the session's. A string column's collation wins over it, and that is
+/// `utf8mb4_0900_bin`, the plan's. With no column, MySQL compares without case, and the plan does
+/// not. On 8.4.13, in the session `sqleq-fuzz --engine mysql` pins:
+///
+/// ```sql
+/// CREATE TABLE t (a INT, CHECK ('a' = 'A' OR a > 0));
+/// INSERT INTO t VALUES (-1);                               -- accepted
+/// SELECT COUNT(*) FROM t WHERE NOT ('a' = 'A' OR a > 0);   -- 1
+/// ```
+fn collated(v: &Value) -> Result<()> {
+    match v {
+        Value::Object(o) => {
+            let operand: &[Value] = o.get("operand").and_then(Value::as_array).map_or(&[], Vec::as_slice);
+            let compares = o.get("operator").and_then(Value::as_str).is_some_and(|op| COMPARES.contains(&op));
+            let text = |x: &Value| x.get("type").and_then(Value::as_str) == Some("VARCHAR");
+            if compares && operand.iter().any(text) && !operand.iter().any(follows_a_column) {
+                return refuse(
+                    "a CHECK that compares strings with no string column among the operands: MySQL compares \
+                     its literals there under utf8mb4_0900_ai_ci, without case",
+                );
+            }
+            o.values().try_for_each(collated)
+        }
+        Value::Array(items) => items.iter().try_for_each(collated),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `v`, a value of a plan, takes its collation from a string column: it is one, or it is a
+/// `COALESCE` (`IFNULL`) or a `CASE` (`IF`) with one among its results. Those four follow the
+/// column on 8.4.13. Anything else, `CONCAT` included, is not followed here.
+fn follows_a_column(v: &Value) -> bool {
+    if v.get("type").and_then(Value::as_str) != Some("VARCHAR") {
+        return false;
+    }
+    if v.get("column").is_some() {
+        return true;
+    }
+    let operand: &[Value] = v.get("operand").and_then(Value::as_array).map_or(&[], Vec::as_slice);
+    match v.get("operator").and_then(Value::as_str) {
+        Some("COALESCE") => operand.iter().any(follows_a_column),
+        // `[when, then, …, else]`: the results are the `then`s and the `else`.
+        Some("CASE") if operand.len() % 2 == 1 => {
+            operand.iter().enumerate().any(|(i, x)| (i % 2 == 1 || i + 1 == operand.len()) && follows_a_column(x))
+        }
+        _ => false,
+    }
 }
 
 /// The mark [`date_call`] puts on `DATE` of a date, which the provers read as the date.
