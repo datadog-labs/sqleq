@@ -1,0 +1,27 @@
+-- Unless explicitly stated otherwise all files in this repository are licensed under the
+-- Apache License Version 2.0.
+-- This product includes software developed at Datadog (https://www.datadoghq.com/).
+-- Copyright 2026-Present Datadog, Inc.
+
+-- dialect: mysql
+-- truth: equivalent
+-- expect frontend: emit
+-- expect fuzz: no-counterexample
+-- expect sqleq-solver: no-proof
+-- expect cvc5: proved
+-- expect cvc5-bounded: no-model
+-- cvc5-bound: 3
+-- origin: a CHECK whose string is in double quotes, a string to MySQL
+-- argument: MySQL refuses a row whose name is x, and no name is NULL
+
+CREATE TABLE team (id INT PRIMARY KEY, title VARCHAR(40) NOT NULL);
+CREATE TABLE staff (
+  id INT PRIMARY KEY,
+  name VARCHAR(40) NOT NULL,
+  team INT,
+  pay DECIMAL(10,2),
+  joined DATE,
+  CHECK (name <> "x")
+);
+SELECT id FROM staff WHERE name <> 'x';
+SELECT id FROM staff;

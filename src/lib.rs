@@ -402,6 +402,8 @@ fn check_violation(
 ) -> Option<Value> {
     let table = t.path.iter().map(|p| format!("\"{}\"", p.replace('"', "\"\""))).collect::<Vec<_>>().join(".");
     let sql = format!("SELECT 1 FROM {table} WHERE NOT ({check});\nSELECT 2 FROM {table} WHERE NOT ({check});\n");
+    // In MySQL the `CHECK` was admitted with its table, and written in PostgreSQL's spelling.
+    let _own = dialect::current().is_mysql().then(mysql::own_text);
     let (ir, _) = lower_pair(&sql, Some(declared.clone()), source).ok()?;
     let filter = ir["queries"][0].get("project")?.get("source")?.get("filter")?;
     let scan = usize::try_from(filter.get("source")?.get("scan")?.as_u64()?).ok()?;
@@ -1462,9 +1464,10 @@ fn parse_input(
     resolve: bool,
 ) -> Result<ParsedInput> {
     // A pair in MySQL is read by its own reader, which admits and rewrites it ([`mysql::read`]); the
-    // passes below then see a tree Postgres reads the same way. It has no `declare` lines.
+    // passes below then see a tree Postgres reads the same way. It has no `declare` lines. A text
+    // that reader wrote, a `CHECK`'s violation, is parsed as it is spelled ([`mysql::own_text`]).
     let mysql = dialect::current().is_mysql();
-    let (mut fns, mut statements) = if mysql {
+    let (mut fns, mut statements) = if mysql && !mysql::is_own_text() {
         (HashMap::new(), mysql::read(src)?)
     } else {
         postgres_parses(src)?;
