@@ -182,6 +182,38 @@ class SliceAndMerge(unittest.TestCase):
             slots.slice_set(self.root, self.run, "leetcode", 5, self.names)
 
 
+class SqlutionStart(unittest.TestCase):
+    """sqlution_run.py's JVM, played by a script: what a JVM says before READY is not a failed start."""
+
+    def start(self, script):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(f"{tmp}/sqlution/bin/sqleq-sqlution", "#!/bin/sh\n" + script)
+            os.chmod(f"{tmp}/sqlution/bin/sqleq-sqlution", 0o755)
+            os.environ.update(CASES_ROOT=tmp, RUNS=tmp, T="10", J="1", SQLUTION_DIR=tmp, SQLUTION_BOUND="2")
+            argv, sys.argv = sys.argv, [sys.argv[0], "toy"]
+            try:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("sqlution_run", os.path.join(HERE, "sqlution_run.py"))
+                run = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(run)
+            finally:
+                sys.argv = argv
+            run.START = 5
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                jvm = run.Jvm()
+                jvm.kill()
+            return said.getvalue()
+
+    def test_a_warning_before_ready(self):
+        said = self.start("echo '[0.001s][warning][perf,memops] Cannot use file /tmp/hsperfdata_x/1 because it is locked'\n"
+                          "echo READY\nsleep 30\n")
+        self.assertIn("before READY: [0.001s][warning]", said)
+
+    def test_no_ready_at_all(self):
+        with self.assertRaises(RuntimeError):
+            self.start("echo oops\n")
+
+
 class Stability(unittest.TestCase):
     def test_changes_between_passes(self):
         a = {"toy": {"x": {"p1": ["proved", 2.0], "p2": ["proved", 9.0], "p3": ["unknown", 1.0], "p4": ["refuted", 1.0]}}}

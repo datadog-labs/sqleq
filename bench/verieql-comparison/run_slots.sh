@@ -137,7 +137,7 @@ launch() {   # launch SLOT CPUS SET STEP: one slot's share of a step, on the slo
   PIDS="$PIDS $!"
 }
 
-run_step() {   # run_step SET STEP: in every slot that has pairs of SET and has not finished the step
+try_step() {   # try_step SET STEP: in every slot that has pairs of SET and has not finished the step; 1 if a slot failed
   set=$1 step=$2 PIDS='' launched='' n=0
   while IFS="$TAB" read -r s cpus node; do
     [ "$s" = reserved ] && continue
@@ -174,16 +174,17 @@ run_step() {   # run_step SET STEP: in every slot that has pairs of SET and has 
   # shellcheck disable=SC2086
   wait $PIDS || true                    # these alone: the sampler below runs on
   bad=0 longest=0
-  while IFS="$TAB" read -r s cpus node; do
-    [ "$s" = reserved ] && continue
-    [ -s "$PASS/$s/runs/$set/sample.positions" ] || continue
+  for s in $launched; do
     m=$PASS/steps/$set.$step.$s
     if [ ! -s "$m" ]; then log "$set $step $s: no marker (killed?)"; bad=1; continue; fi
     read -r rc secs < "$m"
     [ "$secs" -le "$longest" ] || longest=$secs
     f=$PASS/$s/runs/$set/$(out_of "$step")
     rows=0; [ -e "$f" ] && rows=$(wc -l < "$f" | tr -d ' ')
+    [ "$step" != sqlsolver_original ] || [ "$rows" = 0 ] || rows=$((rows - 1))   # its CSV has a header
     want=$(wc -l < "$PASS/$s/runs/$set/sample.positions" | tr -d ' ')
+    # a runner can end well and leave pairs without a row (a worker of its own that died)
+    if [ "$rc" = 0 ] && [ "$rows" -lt "$want" ]; then rc=9; echo "9 $secs" > "$m"; fi
     peak=- oom=- cpu=-
     if [ "$SLOT_PIN" = cgroup ]; then
       peak=$(cat "$CG/$s/memory.peak" 2>/dev/null || echo -)
@@ -191,16 +192,24 @@ run_step() {   # run_step SET STEP: in every slot that has pairs of SET and has 
       cpu=$(awk '$1 == "usage_usec" { print $2 }' "$CG/$s/cpu.stat" 2>/dev/null || echo -)
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$set" "$step" "$s" "$rc" "$secs" "$rows" "$want" "$peak" "$oom" "$cpu" >> "$PASS/stats.tsv"
-    [ "$rc" = 0 ] || { log "$set $step $s: exit $rc, see logs/$set.$step.$s.log"; bad=1; }
+    [ "$rc" = 0 ] || { log "$set $step $s: exit $rc, $rows rows for $want pairs, see logs/$set.$step.$s.log"; bad=1; }
     rm -rf "${SLOT_TMPROOT:?}/$s"       # tmpfs counts as the slot's memory: nothing is left for the next step
-  done < "$PASS/slots.tsv"
+  done
   if [ -n "$spoiled" ]; then
     touch "$PASS/steps/$set.$step.SPOILED"
     log "$set $step: the machine paused during it; its timings are spoiled. Rerun with REDO=\"$set.$step\""
     exit 3
   fi
-  [ "$bad" = 0 ] || { log "$set $step: a slot failed; rerun to try the failed slots again"; exit 4; }
+  [ "$bad" = 0 ] || return 1
   log "$set $step: $n slots, ${longest}s"
+}
+
+run_step() {   # a slot that failed is tried once more, alone: its neighbours are idle then, and stats.tsv has both tries
+  try_step "$1" "$2" && return 0
+  log "$1 $2: the failed slots once more"
+  try_step "$1" "$2" && return 0
+  log "$1 $2: a slot failed twice; rerun to try again"
+  exit 4
 }
 
 if stage run; then

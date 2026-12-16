@@ -10,8 +10,8 @@
 
 The machine (CPU, cores, memory, kernel), the slots and their limits, the settings (T, the deal's
 seed, the sets), sqleq's commit and each tool's, the versions of the JDK, Python, PostgreSQL and
-MySQL, and for every step its seconds and each slot's exit code, rows, peak memory, OOM kills and
-CPU time (PASS/stats.tsv). No password: the MySQL server is asked for its version, its URL is not
+MySQL, and for every step its seconds and each slot's exit code, rows, peak memory, OOM kills, CPU
+time and tries (PASS/stats.tsv). No password: the MySQL server is asked for its version, its URL is not
 written.
 """
 import json, os, platform, re, subprocess, sys, urllib.parse
@@ -49,15 +49,17 @@ def mysql_version(url):
 def steps(pass_dir):
     """PASS/stats.tsv by set and step: the last line of each slot (a rerun writes another)."""
     cols = ["set", "step", "slot", "exit", "seconds", "rows", "pairs", "memory_peak", "oom_kills", "cpu_usec"]
-    last, out = {}, {}
+    last, tries, out = {}, {}, {}
     p = f"{pass_dir}/stats.tsv"
     for l in (open(p) if os.path.exists(p) else []):
         r = dict(zip(cols, l.rstrip("\n").split("\t")))
-        last[(r["set"], r["step"], r["slot"])] = r
+        k = (r["set"], r["step"], r["slot"])
+        last[k], tries[k] = r, tries.get(k, 0) + 1
     for (set_, step, slot), r in last.items():
         s = out.setdefault(set_, {}).setdefault(step, {"seconds": 0, "slots": {}})
         num = {k: (int(r[k]) if re.fullmatch(r"-?\d+", r[k] or "") else None) for k in cols[3:]}
         s["seconds"] = max(s["seconds"], num["seconds"] or 0)
+        num["tries"] = tries[(set_, step, slot)]   # above one: the slot failed and ran the step again, alone
         s["slots"][slot] = num
     return out
 
