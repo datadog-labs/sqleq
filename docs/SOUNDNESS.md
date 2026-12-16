@@ -892,7 +892,17 @@ what it is or refused:
   reads `s.t`. Any other qualifier is dropped so that `s.t` meets the DDL's `t`, but only when every
   reference in the pair to one bare name has the same qualifier. `s1.t` against `s2.t`, `t` against
   `s.t`, or `"S".t` against `s.t`, keeps its qualifiers, so the two sides read two tables, and a DDL
-  that declares only `s.t` declares neither `"S".t` nor the bare `t` of the first. A bare name resolves to
+  that declares only `s.t` declares neither `"S".t` nor the bare `t` of the first. One `t` against
+  `s.t` is one table: where the DDL declares `t` with no schema, declares no other relation of
+  that name, itself names that table `s.t`, in an index (`CREATE INDEX … ON s.t`), an `ALTER
+  TABLE s.t` or a `REFERENCES s.t`, names it by no second schema, and sets no search path (#91).
+  Such a DDL runs only where a bare name lands in `s`, and there a query's bare `t` is `s.t` too.
+  That is the reading
+  `sqleq-fuzz` already loads such a DDL under ([fuzz.md](fuzz.md)), and the shape of DDL captured
+  with the schema dropped from its tables and kept on its indexes. A qualifier only the queries
+  write says nothing of where a bare name lands, so there `t` against `s.t` stays refused, and so
+  does `t` against a second schema's `s2.t`. An index the parser does not read (`ON ONLY`) names
+  its table all the same, and still gives no key. A bare name resolves to
   the table declared bare, else to `public`'s, else to the one table of that name the DDL declares
   under any schema; that last step takes the input's DDL as the tables its queries read, which
   assumes the session's search path finds that table. A bare name two schemas declare, with no bare
