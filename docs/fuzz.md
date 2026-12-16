@@ -20,7 +20,9 @@ For a query pair `(A, B)` under a schema, it repeatedly:
 2. binds `$N` parameters to random typed values, **consistently across A and B**, biasing each param
    toward a value that actually occurs in the column it is compared against (so equality filters
    match rows) — but only where that consistency is something the row supports, see
-   [Parameter binding](#parameter-binding-is-an-assumption-not-a-given) below;
+   [Parameter binding](#parameter-binding-is-an-assumption-not-a-given) below; and, on the
+   Postgres engine, binds one parameter at a time to NULL in a last block of trials
+   ([A parameter may be NULL](#a-parameter-may-be-null));
 3. sets the clock (`now()`, `current_*`) to one instant per trial and skips truly nondeterministic
    functions;
 4. runs both statements on **PostgreSQL 17**, in a private cluster it starts for the run (see
@@ -384,6 +386,64 @@ diagonal. `WHERE a = $1` against `WHERE a = $2` shares no index, and drawing `1`
 landed (pinned by `disjoint_parameter_sets_are_misaligned_too`). So the condition here is *any* index
 in one query and not the other. It exists for the argument, not for any measured yield.
 
+### A parameter may be NULL
+
+Two statements are equivalent when they agree under every binding of their parameters, and NULL
+is a binding: it is what a driver sends for a `None`, a `nil` or an optional argument left out.
+So a rewrite that holds for every value and not for NULL is not an equivalence. These four differ
+when `$1` is NULL and under no other binding:
+
+```sql
+-- the optional filter
+SELECT id FROM t WHERE a = $1;
+SELECT id FROM t WHERE ($1::int IS NULL OR a = $1);
+
+-- a comparison that reads NULL as a value
+SELECT id FROM t WHERE a = $1;
+SELECT id FROM t WHERE a IS NOT DISTINCT FROM $1;
+
+-- a count of the parameter
+SELECT COUNT($1::int) FROM t;
+SELECT COUNT(*) FROM t;
+
+-- a guard on the parameter
+UPDATE t SET note = $1 WHERE id = $2;
+UPDATE t SET note = $1 WHERE id = $2 AND $1 IS NOT NULL;
+```
+
+The provers read a parameter the same way: none of them assumes it is not NULL, and none proves
+these (`tests/pairs/params/` pins the four). Every draw for a parameter is of a value, though, so
+before #382 no trial bound one to NULL and such a pair had neither a proof nor a counterexample.
+
+On the Postgres engine a last `--trials / 4` trials, from a stream of their own after every
+other block, the extended trials included, each bind **one** parameter to NULL, the parameters
+in turn. The rows and the other parameters are drawn as in a literal trial (the pair's literals
+half the time, where it compares a column with one), since what the NULL changes is seen on the
+rows the rest of the statement selects.
+
+- **The NULL is written with the parameter's type**, `CAST(NULL AS integer)`, which is how a
+  parameter of that type bound to NULL is read. A bare `NULL` is of no type, and Postgres picks
+  an operator or a function for it otherwise than for a typed parameter. So a parameter takes
+  part only where each side that uses it has a type for it (see
+  [how `$N` is typed](#engines)).
+- **An array parameter is NULL as a whole**: `a = ANY($1)` is then NULL, and
+  `unnest($1)` no row. An array with a NULL element is not drawn here.
+- **A parameter that counts rows keeps its count** (`LIMIT $1`, `OFFSET $1`). It is not drawn
+  as a value in any trial (the cut rules above bind it), and `LIMIT NULL`, which is no limit, is
+  not tried either.
+- **Not under the gather rule**, where a parameter is a cell of a stored row and the rule reads
+  NULL cells itself, **nor for a pair whose parameters do not line up**.
+
+Like the row and the extended trials, these are not counted among the trials that ran, in the
+pair's verdict or in the trials and rows the run reports: a pair can only gain a counterexample.
+One in which a statement raises is skipped and not reported (a key bound to NULL is refused by
+both statements, which says nothing of the pair), and one in which a statement does not finish
+in time ends them. They are not run once a special, a row or an extended trial has run out of
+time, nor where no trial before them ran both statements. A pair with no such parameter runs
+exactly the trials it ran without.
+
+The DuckDB and the MySQL engines bind no NULL yet: on them a parameter is always a value.
+
 ### The gather rule
 
 One shape of pair is bound another way: an `INSERT … VALUES` against an
@@ -677,6 +737,9 @@ run under the gather rule, nor for a pair whose parameters do not line up; nor o
 row trial has run out of time; nor where no trial before them ran both statements, since that
 pair's verdict is the error those raised. A pair with no such column or parameter runs exactly the
 trials it ran without. The DuckDB engine draws none.
+
+The last block of all gives a parameter the one binding no domain holds, NULL:
+[A parameter may be NULL](#a-parameter-may-be-null).
 
 ## Validation
 

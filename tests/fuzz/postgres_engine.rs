@@ -1396,7 +1396,7 @@ fn an_extended_value_refutes_nothing_equivalent() {
         assert!(o.verdict.partial().is_none(), "{:?}", o.verdict.partial());
         // The pair was given extended trials, and every trial it was given ran.
         assert_eq!(o.timing.extended_trials, CFG.trials / 4, "\n  A: {a}\n  B: {b}");
-        let given = o.timing.trials + o.timing.row_trials + o.timing.extended_trials;
+        let given = o.timing.trials + o.timing.row_trials + o.timing.extended_trials + o.timing.null_trials;
         assert_eq!(o.timing.trial_ms.len(), given, "\n  A: {a}\n  B: {b}");
     }
 }
@@ -1454,6 +1454,109 @@ fn a_pair_with_no_extended_value_runs_the_trials_it_ran_without() {
         assert_eq!(o.timing.extended_trials, CFG.trials / 4);
         assert_eq!(o.timing.trials, CFG.total_trials() + CFG.trials / 4);
         assert_eq!(o.timing.trial_ms.len(), o.timing.trials + o.timing.extended_trials);
+    }
+}
+
+// -- A parameter bound to NULL ------------------------------------------------------------------
+
+/// Issue #382. Each pair differs when `$1` is NULL and under no other binding, and no trial bound
+/// a parameter to NULL: every draw for one was of a value. A last block of trials now binds one
+/// parameter to NULL, the parameters in turn.
+#[test]
+fn a_pair_that_differs_only_under_a_null_parameter_is_refuted() {
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
+    for (a, b) in [
+        // The optional filter.
+        ("SELECT id FROM t WHERE a = $1", "SELECT id FROM t WHERE ($1::int IS NULL OR a = $1)"),
+        // A comparison that reads NULL as a value.
+        ("SELECT id FROM t WHERE a = $1", "SELECT id FROM t WHERE a IS NOT DISTINCT FROM $1"),
+        // A count of the parameter.
+        ("SELECT COUNT($1::int) FROM t", "SELECT COUNT(*) FROM t"),
+        // An array parameter is NULL as a whole: `= ANY` of it is NULL, and its `unnest` no row.
+        (
+            "SELECT id FROM t WHERE NOT (a = ANY($1::int[]))",
+            "SELECT id FROM t WHERE a NOT IN (SELECT unnest($1::int[]))",
+        ),
+    ] {
+        let Some(o) = outcome(a, b, ddl) else { return };
+        assert_eq!(o.timing.null_trials, CFG.trials / 4, "\n  A: {a}\n  B: {b}");
+        match o.verdict {
+            Verdict::NotEquivalent(w) => assert!(w.contains("$1=NULL"), "{w}\n  A: {a}\n  B: {b}"),
+            v => panic!("{}\n  A: {a}\n  B: {b}", v.label()),
+        }
+    }
+    // A guard on the parameter, in a statement that writes. One parameter is NULL at a time: the
+    // row is found by a `$2` that holds a value.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, note TEXT)";
+    let (a, b) = ("UPDATE t SET note = $1 WHERE id = $2", "UPDATE t SET note = $1 WHERE id = $2 AND $1 IS NOT NULL");
+    if let Some(o) = outcome(a, b, ddl) {
+        match o.verdict {
+            Verdict::NotEquivalent(w) => assert!(w.contains("$1=NULL") && !w.contains("$2=NULL"), "{w}"),
+            v => panic!("{}", v.label()),
+        }
+    }
+}
+
+#[test]
+fn a_pair_that_agrees_under_a_null_parameter_is_given_the_trials_and_not_refuted() {
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
+    for (a, b) in [
+        ("SELECT id FROM t WHERE a = $1", "SELECT id FROM t WHERE $1 = a"),
+        ("SELECT id FROM t WHERE a = $1 OR a = $2", "SELECT id FROM t WHERE a IN ($1, $2)"),
+        // The optional filter, written two ways.
+        (
+            "SELECT id FROM t WHERE ($1::int IS NULL OR a = $1)",
+            "SELECT id FROM t WHERE CASE WHEN $1::int IS NULL THEN true ELSE a = $1 END",
+        ),
+        // In a filter, NULL and FALSE select alike: `= ANY` of a NULL array, and `IN` of no row.
+        ("SELECT id FROM t WHERE a = ANY($1::int[])", "SELECT id FROM t WHERE a IN (SELECT unnest($1::int[]))"),
+    ] {
+        let Some(o) = outcome(a, b, ddl) else { return };
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}\n  A: {a}\n  B: {b}", o.verdict);
+        assert!(o.verdict.partial().is_none(), "{:?}", o.verdict.partial());
+        assert_eq!(o.timing.null_trials, CFG.trials / 4, "\n  A: {a}\n  B: {b}");
+        // Every trial the pair was given ran or was skipped with its time taken, and the NULL
+        // trials are none of the ones it is said to agree on.
+        let given = o.timing.trials + o.timing.row_trials + o.timing.extended_trials + o.timing.null_trials;
+        assert_eq!(o.timing.trial_ms.len(), given, "\n  A: {a}\n  B: {b}");
+    }
+    // A key bound to NULL is refused by both statements. A NULL trial that raises says nothing of
+    // the pair, and what it raises is not the error the run reports: that is still the one an
+    // ordinary trial raised, over as many trials as ran before.
+    let (a, b) = ("INSERT INTO t (id, a) VALUES ($1, 1)", "INSERT INTO t (id, a) VALUES ($1, 2 - 1)");
+    if let Some(o) = outcome(a, b, ddl) {
+        assert_eq!(o.timing.null_trials, CFG.trials / 4);
+        match o.verdict.partial() {
+            Some((ok, err)) => {
+                assert!(err.contains("duplicate key") && !err.contains("null value"), "{err}");
+                assert!(ok <= o.timing.trials, "{ok}");
+            }
+            None => panic!("{:?}", o.verdict),
+        }
+    }
+}
+
+#[test]
+fn a_parameter_is_bound_to_null_only_where_the_null_can_be_typed_and_is_no_count() {
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
+    // No parameter: the trials the pair ran before there were any of these.
+    if let Some(o) = outcome("SELECT id FROM t WHERE a > 0", "SELECT id FROM t WHERE a >= 1", ddl) {
+        assert_eq!(o.timing.null_trials, 0);
+    }
+    // A parameter that counts rows keeps its count.
+    if let Some(o) = outcome("SELECT id FROM t ORDER BY id LIMIT $1", "SELECT id FROM t ORDER BY id LIMIT $1 OFFSET 0", ddl)
+    {
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}", o.verdict);
+        assert_eq!(o.timing.null_trials, 0);
+    }
+    // The gather rule reads a NULL cell itself.
+    let s = r#"CREATE TABLE "s" ("id" INTEGER PRIMARY KEY, "name" TEXT)"#;
+    if let Some(o) = outcome(
+        r#"INSERT INTO "s" ("id", "name") VALUES ($1, $2), ($3, $4)"#,
+        r#"INSERT INTO "s" ("id", "name") SELECT * FROM unnest($1::int[], $2::text[])"#,
+        s,
+    ) {
+        assert_eq!(o.timing.null_trials, 0, "{:?}", o.verdict);
     }
 }
 

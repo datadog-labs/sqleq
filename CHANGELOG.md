@@ -169,6 +169,17 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **`sqleq-fuzz` binds a parameter to NULL** (#382). An equivalence is claimed for every binding
+  of the parameters, and NULL is one, which is how the provers read a parameter already. Every
+  draw for a parameter was of a value, so a rewrite that holds for every value and not for NULL
+  had no proof and no counterexample: `a = $1` against `a IS NOT DISTINCT FROM $1`, or against
+  the optional filter `$1 IS NULL OR a = $1`. On the PostgreSQL engine a last `--trials / 4`
+  trials now each bind one parameter to NULL, the parameters in turn, written with the
+  parameter's type (`CAST(NULL AS integer)`). They count toward nothing, as the row and the
+  extended trials do not, so a pair can only gain a counterexample: one answered
+  `NO-COUNTEREXAMPLE` before may now be `NOT-EQUIVALENT`, with `$N=NULL` in its witness. Not
+  under the gather rule, not for a parameter that counts rows (`LIMIT $1`), and not on the
+  DuckDB and MySQL engines. See "A parameter may be NULL" in `docs/fuzz.md`.
 - **Building `sqleq-solver` needs cmake 3.26 or newer** (was 3.16): the vendored Z3 is 5.4.1 since
   `z3` 0.22 (#262, #283). Ubuntu 22.04 ships cmake 3.22, on which 0.1.0 built and this does not.
   `CMAKE` chooses the cmake the build runs.

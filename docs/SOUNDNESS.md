@@ -1181,7 +1181,9 @@ it **assumes**, and the one where the fact it needs is not in the input at all.
 A parameterized pair arrives as two SQL strings with `$1, $2, …` in them, and a schema. The frontend
 lowers `$N` to a single shared symbol `qpN` — one value per execution, the same value everywhere it
 appears and the same on both sides — so the question the prover is handed is **index binding**: *for
-every value of `qp1, qp2, …`, do the two queries agree?*
+every value of `qp1, qp2, …`, do the two queries agree?* NULL is one of those values: a parameter
+may be bound to NULL, no prover assumes it is not, and `sqleq-fuzz` binds one
+([`docs/fuzz.md`](fuzz.md#a-parameter-may-be-null)).
 
 What the caller means is **intended binding**: `$1` on the left is whichever placeholder on the
 right the application fills from the same value. The two coincide exactly when both sides were

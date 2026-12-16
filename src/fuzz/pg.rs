@@ -64,6 +64,8 @@ const WIDE_STREAM: u64 = 0x71de_11e7_5eed_0a0a;
 const ROW_STREAM: u64 = 0x20b0_c0de_5eed_0c0c;
 /// The stream of the trials that draw the extended values, apart from every other as well.
 const EXTENDED_STREAM: u64 = 0xe87e_4ded_5eed_0e0e;
+/// The stream of the trials that bind a parameter to NULL, apart from every other as well.
+const NULL_STREAM: u64 = 0x0b1a_4c0d_5eed_0d0d;
 
 /// The block of trials a trial is in. Each block after the ordinary one is appended to the ones
 /// before it and draws from a stream of its own, so adding one changes no earlier trial.
@@ -76,11 +78,20 @@ enum Block {
     Wide,
     Row,
     Extended,
+    Null,
 }
 
 /// The block of trial `i`, given how many trials each block before the last has. Whatever is past
-/// them is an extended trial.
-fn trial_block(i: usize, ordinary: usize, literal: usize, special: usize, wide: usize, row: usize) -> Block {
+/// them is a NULL trial.
+fn trial_block(
+    i: usize,
+    ordinary: usize,
+    literal: usize,
+    special: usize,
+    wide: usize,
+    row: usize,
+    extended: usize,
+) -> Block {
     if i < ordinary {
         Block::Ordinary
     } else if i < ordinary + literal {
@@ -91,8 +102,10 @@ fn trial_block(i: usize, ordinary: usize, literal: usize, special: usize, wide: 
         Block::Wide
     } else if i < ordinary + literal + special + wide + row {
         Block::Row
-    } else {
+    } else if i < ordinary + literal + special + wide + row + extended {
         Block::Extended
+    } else {
+        Block::Null
     }
 }
 use crate::fuzz::patterns as pat;
@@ -624,6 +637,10 @@ pub struct Timing {
     /// type that has extended values ([`gen::extended`]). Apart from `trials` as the row trials
     /// are, and for the same reason.
     pub extended_trials: usize,
+    /// The NULL trials the pair was given after those, where a parameter can be bound to NULL
+    /// with its type written out. Apart from `trials` as the row trials are, and for the same
+    /// reason.
+    pub null_trials: usize,
     pub rows_tried: usize,
     pub rows_kept: usize,
     /// Per table: the rows drawn for it over every trial, and the ones Postgres accepted.
@@ -2879,9 +2896,41 @@ fn run_pair(
         });
     }
     let extended_trials = if extended_pools.is_empty() && !extended_params { 0 } else { cfg.trials / 4 };
+
+    // A parameter bound to NULL (#382). Two statements are equivalent when they agree under every
+    // binding, and NULL is one: `a = $1` selects no row under it, and `a IS NOT DISTINCT FROM $1`
+    // the rows where `a` is NULL. No trial above binds one, since every draw for a parameter is
+    // of a value. So a last `--trials / 4` trials, after every other and from a stream of their
+    // own, each bind one parameter to NULL, the parameters in turn, and draw the rows and the
+    // other parameters as a literal trial does.
+    //
+    // A parameter takes part where every side that uses it has a type for it, so that the NULL
+    // is written as a parameter of that type bound to NULL is read (`CAST(NULL AS integer)`): a
+    // bare `NULL` is of no type, and Postgres resolves it otherwise than a typed parameter where
+    // an operator or a function is chosen by it. An array parameter is NULL as a whole. A
+    // parameter that counts rows keeps its count: `LIMIT NULL` is no limit, which is a question
+    // of how many rows come back and not of which.
+    //
+    // These trials count toward nothing, as the row and the extended trials do not, so a pair can
+    // only gain a counterexample. Not under the gather rule, where a NULL parameter is a NULL
+    // cell and the rule reads those itself, nor for a pair whose parameters do not line up.
+    let null_params: Vec<u32> = if gathered.is_none() && misaligned.is_none() {
+        let typed = |n: u32, ph: &[pat::Placeholder], types: &BTreeMap<u32, String>| {
+            !ph.iter().any(|p| p.n == n) || types.contains_key(&n)
+        };
+        pnums
+            .iter()
+            .copied()
+            .filter(|n| !neutral.contains_key(n) && typed(*n, &ph_a, &types_a) && typed(*n, &ph_b, &types_b))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let null_trials = if null_params.is_empty() { 0 } else { cfg.trials / 4 };
     timing.trials = cfg.total_trials() + literal_trials + special_trials + wide_trials;
     timing.row_trials = row_trials;
     timing.extended_trials = extended_trials;
+    timing.null_trials = null_trials;
 
     let mut full_rng = StdRng::seed_from_u64(cfg.seed);
     let mut small_rng = StdRng::seed_from_u64(cfg.seed ^ SMALL_STREAM);
@@ -2890,11 +2939,13 @@ fn run_pair(
     let mut wide_rng = StdRng::seed_from_u64(cfg.seed ^ WIDE_STREAM);
     let mut row_rng = StdRng::seed_from_u64(cfg.seed ^ ROW_STREAM);
     let mut extended_rng = StdRng::seed_from_u64(cfg.seed ^ EXTENDED_STREAM);
+    let mut null_rng = StdRng::seed_from_u64(cfg.seed ^ NULL_STREAM);
     // Set once a special trial has run into the statement timeout: the rest of them are skipped.
-    // And the same for the row trials, and for the extended trials.
+    // And the same for the row trials, for the extended trials and for the NULL trials.
     let mut special_over = false;
     let mut row_over = false;
     let mut extended_over = false;
+    let mut null_over = false;
     let small_trials = cfg.trials / 4;
     let mut last_err: Option<String> = None;
     let mut ok_trials = 0usize;
@@ -2907,17 +2958,26 @@ fn run_pair(
         return Verdict::Error(e);
     }
 
-    // What the trials before the row and the extended trials found, which those leave as it is.
+    // What the trials before the row, the extended and the NULL trials found, which those leave
+    // as it is.
     let mut before_rows: Option<(Option<String>, usize)> = None;
-    for i in 0..timing.trials + row_trials + extended_trials {
-        let block =
-            trial_block(i, cfg.total_trials(), literal_trials, special_trials, wide_trials, row_trials);
+    for i in 0..timing.trials + row_trials + extended_trials + null_trials {
+        let block = trial_block(
+            i,
+            cfg.total_trials(),
+            literal_trials,
+            special_trials,
+            wide_trials,
+            row_trials,
+            extended_trials,
+        );
         let (literal, special, wide, row) =
             (block == Block::Literal, block == Block::Special, block == Block::Wide, block == Block::Row);
         let extended = block == Block::Extended;
-        // A row trial and an extended trial count toward nothing the verdict rests on: neither is
-        // one of the trials that ran, and what one raises is not reported.
-        let uncounted = row || extended;
+        let null = block == Block::Null;
+        // A row trial, an extended trial and a NULL trial count toward nothing the verdict rests
+        // on: none is one of the trials that ran, and what one raises is not reported.
+        let uncounted = row || extended || null;
         if (special && special_over) || (row && row_over) {
             continue;
         }
@@ -2927,6 +2987,10 @@ fn run_pair(
         // ran both sides: the pair's verdict is then the error those raised, which is no verdict
         // to turn into a counterexample.
         if extended && (special_over || row_over || extended_over || ok_trials == 0) {
+            continue;
+        }
+        // And the NULL trials by the same rule.
+        if null && (special_over || row_over || extended_over || null_over || ok_trials == 0) {
             continue;
         }
         if uncounted && before_rows.is_none() {
@@ -2957,7 +3021,9 @@ fn run_pair(
             .chain(zone.map(|z| format!("TimeZone: {z}")))
             .collect();
         let small = block == Block::Ordinary && i % 5 == 4 && i / 5 < small_trials;
-        let rng: &mut StdRng = if extended {
+        let rng: &mut StdRng = if null {
+            &mut null_rng
+        } else if extended {
             &mut extended_rng
         } else if row {
             &mut row_rng
@@ -2988,7 +3054,9 @@ fn run_pair(
             } else if special {
                 special_pools.get(t)
             } else {
-                literal_pools.get(t).filter(|_| literal)
+                // A NULL trial draws the pair's literals too: what a parameter's NULL changes is
+                // seen on the rows the rest of the statement selects.
+                literal_pools.get(t).filter(|_| literal || null)
             };
             // An extended trial draws each column its own way (`randval_extended`), and from no
             // other pool.
@@ -3165,6 +3233,11 @@ fn run_pair(
                 pick(rng)
             };
             binds.insert(n, v);
+        }
+        // A NULL trial: one parameter is NULL, the one whose turn it is.
+        if null {
+            let k = i - (timing.trials + row_trials + extended_trials);
+            binds.insert(null_params[k % null_params.len()], Val::Null);
         }
 
         // The gather rule: on every other trial each parameter takes a value of its own, out of the
@@ -3406,6 +3479,13 @@ fn run_pair(
                         timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
                         continue;
                     }
+                    // And a NULL trial's a count that is no number (`generate_series(1, NULL)` ends
+                    // at once; a recursion that stops at `n = $1` never does).
+                    if null {
+                        null_over = true;
+                        timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
+                        continue;
+                    }
                     return Verdict::Error(e.msg);
                 }
                 // The gather rule's one outcome beside two result sets: one side raises and the other
@@ -3484,8 +3564,8 @@ fn run_pair(
         }
         // A row trial is not counted among the trials that ran. Where every earlier trial raised,
         // the pair's verdict is that error, and a trial added here can only turn a verdict into a
-        // counterexample. An extended trial is not counted either, and none runs where every
-        // earlier trial raised.
+        // counterexample. An extended trial is not counted either, nor a NULL trial, and none of
+        // either runs where every earlier trial raised.
         if !uncounted {
             ok_trials += 1;
         }
@@ -3563,11 +3643,11 @@ fn run_pair(
         }
     }
     timing.typed_params = typed.len();
-    // A row trial adds a counterexample or nothing, and so does an extended trial: what the
-    // earlier trials found stands.
+    // A row trial adds a counterexample or nothing, and so do an extended trial and a NULL trial:
+    // what the earlier trials found stands.
     debug_assert!(
         before_rows.as_ref().is_none_or(|(err, ok)| *err == last_err && *ok == ok_trials),
-        "a row or an extended trial changed what the trials before it found"
+        "a row, an extended or a NULL trial changed what the trials before it found"
     );
 
     if let Some(why) = &probe {
@@ -3949,10 +4029,10 @@ create table "s"."t" ("a" INTEGER);"#;
         {
             let earlier = total + literal + special + wide;
             for i in 0..earlier {
-                assert_eq!(trial_block(i, total, literal, special, wide, 40), before(i, total, literal, special), "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0), before(i, total, literal, special), "{i}");
             }
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide, 40), Block::Row, "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0), Block::Row, "{i}");
             }
         }
     }
@@ -3984,11 +4064,53 @@ create table "s"."t" ("a" INTEGER);"#;
         ] {
             let earlier = total + literal + special + wide + row;
             for i in 0..earlier {
-                assert_eq!(trial_block(i, total, literal, special, wide, row), before(i, total, literal, special, wide), "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, row, 40), before(i, total, literal, special, wide), "{i}");
             }
-            // Whatever is past them is an extended trial, with row trials before it or without.
+            // What is past them is an extended trial, with row trials before it or without.
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide, row), Block::Extended, "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, row, 40), Block::Extended, "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_null_trials_change_the_block_of_no_earlier_trial() {
+        // The classification as it was before there were NULL trials, written out: whatever was
+        // past the row trials was an extended trial.
+        let before = |i: usize, total: usize, literal: usize, special: usize, wide: usize, row: usize| {
+            if i < total {
+                Block::Ordinary
+            } else if i < total + literal {
+                Block::Literal
+            } else if i < total + literal + special {
+                Block::Special
+            } else if i < total + literal + special + wide {
+                Block::Wide
+            } else if i < total + literal + special + wide + row {
+                Block::Row
+            } else {
+                Block::Extended
+            }
+        };
+        for (total, literal, special, wide, row, extended) in [
+            (150, 30, 30, 30, 30, 30),
+            (150, 0, 30, 0, 30, 0),
+            (150, 30, 0, 30, 0, 30),
+            (150, 0, 0, 0, 0, 30),
+            (150, 0, 0, 0, 0, 0),
+            (5, 1, 1, 1, 1, 1),
+        ] {
+            let earlier = total + literal + special + wide + row + extended;
+            for i in 0..earlier {
+                assert_eq!(
+                    trial_block(i, total, literal, special, wide, row, extended),
+                    before(i, total, literal, special, wide, row),
+                    "{i}"
+                );
+            }
+            // Whatever is past them is a NULL trial, with extended trials before it or without.
+            for i in earlier..earlier + 40 {
+                assert_eq!(trial_block(i, total, literal, special, wide, row, extended), Block::Null, "{i}");
             }
         }
     }
