@@ -193,6 +193,10 @@ that lowered alike — comes with that pair under [`tests/pairs/`](tests/pairs/R
 4. Read the diff against `truth`, and show the pair fails on a build from before the fix.
 5. In the pull request, say why every pin that moved, moved.
 
+A pull request that changes what a user sees (an answer, the command line, the IR, what a build
+needs) adds its line to `[Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md) itself. A dependency bump
+that raises a build requirement needs that line added by hand: Dependabot's pull requests carry none.
+
 ## Reporting a soundness bug
 
 A pair where a prover claims equivalence and the queries are not equivalent is the most serious bug

@@ -169,6 +169,9 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **Building `sqleq-solver` needs cmake 3.26 or newer** (was 3.16): the vendored Z3 is 5.4.1 since
+  `z3` 0.22 (#262, #283). Ubuntu 22.04 ships cmake 3.22, on which 0.1.0 built and this does not.
+  `CMAKE` chooses the cmake the build runs.
 - **`catalog::build` reads nothing of a DDL it refuses.** A DDL that drops, renames or moves what
   it declared, runs code, or has an `ALTER TABLE IF EXISTS` is not read (#368, #371, #374, #377),
   and its catalog now has no table and says why (`Catalog::unsupported`), where it held the
