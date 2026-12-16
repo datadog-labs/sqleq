@@ -106,8 +106,8 @@ pin_up() {
   sudo sh -c "echo $RESERVED > $CG/driver/cpuset.cpus"
   while IFS="$TAB" read -r s cpus node; do
     [ "$s" = reserved ] && continue
-    sudo mkdir -p "$CG/$s"
-    sudo sh -c "echo $cpus > $CG/$s/cpuset.cpus && echo $node > $CG/$s/cpuset.mems && echo $SLOT_MEM > $CG/$s/memory.max && echo 0 > $CG/$s/memory.swap.max"
+    sudo mkdir -p "$CG/$s" < /dev/null
+    sudo sh -c "echo $cpus > $CG/$s/cpuset.cpus && echo $node > $CG/$s/cpuset.mems && echo $SLOT_MEM > $CG/$s/memory.max && echo 0 > $CG/$s/memory.swap.max" < /dev/null
   done < "$PASS/slots.tsv"
   sudo chown -R "$(id -u):$(id -g)" "$CG"   # so that this script can move what it starts into a slot
   # everything else keeps to the reserved cores while the slots are measured; pin_down lifts it
@@ -130,7 +130,7 @@ launch() {   # launch SLOT CPUS SET STEP: one slot's share of a step, on the slo
                 env SLOT_TMP="$SLOT_TMPROOT/$l_s" sh "$BENCH/slot_step.sh" "$PASS/$l_s" "$l_set" "$l_step" ;;
       taskset) env SLOT_TMP="$SLOT_TMPROOT/$l_s" taskset -c "$l_cpus" sh "$BENCH/slot_step.sh" "$PASS/$l_s" "$l_set" "$l_step" ;;
       *) env SLOT_TMP="$SLOT_TMPROOT/$l_s" sh "$BENCH/slot_step.sh" "$PASS/$l_s" "$l_set" "$l_step" ;;
-    esac > "$PASS/logs/$l_set.$l_step.$l_s.log" 2>&1 || rc=$?
+    esac < /dev/null > "$PASS/logs/$l_set.$l_step.$l_s.log" 2>&1 || rc=$?
     echo "$rc $(( $(date +%s) - t0 ))" > "$PASS/steps/$l_set.$l_step.$l_s.part"
     mv "$PASS/steps/$l_set.$l_step.$l_s.part" "$PASS/steps/$l_set.$l_step.$l_s"
   ) &
