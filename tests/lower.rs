@@ -1302,18 +1302,64 @@ fn unnest_in_over_an_array_literal_takes_the_expanding_arm() {
 }
 
 #[test]
-fn unnest_in_outside_a_positive_filter_is_still_refused() {
+fn unnest_in_outside_a_positive_filter_is_over_the_rows_not_the_argument() {
     // The guard's whole point. `x = ANY(NULL::int[])` is NULL and `x IN (SELECT unnest(NULL::int[]))`
-    // is FALSE, so anywhere the difference is observable the rewrite must not fire -- and then the
-    // original refusal stands, which is the safe outcome.
-    // Spelled with `$1` rather than a column so the refusal reported is the `unnest` one: a
-    // FROM-less `SELECT unnest("c")` is *correlated*, and its own separate guard fires first.
+    // is FALSE, so anywhere the difference is observable the comparison is not written over the
+    // argument. It is written over the rows `unnest` returns, read as one array that is never NULL
+    // (#315): a symbol of its own, which no `= ANY` over the argument can unify with.
+    for (q, quantified) in [
+        (r#"SELECT "a" IN (SELECT unnest("c")) FROM "t""#, "= ANY"),
+        (r#"SELECT "a" FROM "t" WHERE NOT ("a" IN (SELECT unnest("c")))"#, "= ANY"),
+        (r#"SELECT "a" FROM "t" WHERE ("a" IN (SELECT unnest("c"))) IS NULL"#, "= ANY"),
+        (r#"SELECT "a" FROM "t" WHERE "a" NOT IN (SELECT unnest("c"))"#, "= ANY"),
+        (r#"SELECT "a" FROM "t" WHERE "a" <> ALL (SELECT unnest("c"))"#, "= ANY"),
+        (r#"SELECT "a" FROM "t" WHERE NOT ("a" IN (SELECT unnest(ARRAY[1, 2])))"#, "= ANY"),
+    ] {
+        let v = ok(&same(q));
+        let node = find_op(&v, quantified).unwrap_or_else(|| panic!("no `{quantified}` in {q}"));
+        assert_eq!(node["operand"][1]["operator"], "Q_OP_SRF_UNNEST", "{q}");
+    }
+    // The negative spellings are one plan: `NOT IN` is `NOT (.. = ANY ..)`, and `<> ALL` its value.
+    for other in [
+        r#"SELECT "a" FROM "t" WHERE NOT "a" IN (SELECT DISTINCT unnest("c"))"#,
+        r#"SELECT "a" FROM "t" WHERE NOT ("a" = ANY (SELECT unnest("c")))"#,
+        r#"SELECT "a" FROM "t" WHERE "a" <> ALL (SELECT unnest("c"))"#,
+    ] {
+        let v = ok(&pair(r#"SELECT "a" FROM "t" WHERE "a" NOT IN (SELECT unnest("c"))"#, other));
+        assert_eq!(v["queries"][0], v["queries"][1], "{other}");
+        assert!(find_op(&v, "<> ALL").is_none());
+    }
+    // The spelling over the argument is another plan in each of those positions.
+    for (rows, argument) in [
+        (
+            r#"SELECT "a" IN (SELECT unnest("c")) FROM "t""#,
+            r#"SELECT "a" = ANY ("c") FROM "t""#,
+        ),
+        (
+            r#"SELECT "a" FROM "t" WHERE "a" NOT IN (SELECT unnest("c"))"#,
+            r#"SELECT "a" FROM "t" WHERE "a" <> ALL ("c")"#,
+        ),
+        (
+            r#"SELECT "a" FROM "t" WHERE NOT ("a" IN (SELECT unnest("c")))"#,
+            r#"SELECT "a" FROM "t" WHERE NOT ("a" = ANY ("c"))"#,
+        ),
+    ] {
+        let v = ok(&pair(rows, argument));
+        assert_ne!(v["queries"][0], v["queries"][1], "{rows}");
+        assert!(find_op(&v["queries"][1], "Q_OP_SRF_UNNEST").is_none());
+    }
+}
+
+#[test]
+fn a_set_returning_subquery_that_is_not_one_element_function_is_still_refused() {
+    // What the reading of #315 does not cover keeps the refusal it had: a subquery with a FROM, an
+    // `EXISTS` (which reads whether there is a row, and a function of no row is not a NULL), a
+    // function that is not one of the element functions, and a call under another function.
     for q in [
-        r#"SELECT "a" IN (SELECT unnest($1)) FROM "t""#,
-        r#"SELECT "a" FROM "t" WHERE NOT ("a" IN (SELECT unnest($1)))"#,
-        r#"SELECT "a" FROM "t" WHERE ("a" IN (SELECT unnest($1))) IS NULL"#,
-        r#"SELECT "a" FROM "t" WHERE "a" NOT IN (SELECT unnest($1))"#,
-        r#"SELECT "a" FROM "t" WHERE NOT ("a" IN (SELECT unnest(ARRAY[1, 2])))"#,
+        r#"SELECT "a" FROM "t" WHERE "a" NOT IN (SELECT unnest("c") FROM "t")"#,
+        r#"SELECT "a" FROM "t" WHERE NOT EXISTS (SELECT unnest("c"))"#,
+        r#"SELECT "a" FROM "t" WHERE "a" NOT IN (SELECT generate_series(1, "a"))"#,
+        r#"SELECT "a" FROM "t" WHERE "a" NOT IN (SELECT abs(unnest("c")))"#,
     ] {
         refused(&same(q), "set-returning function");
     }

@@ -1276,7 +1276,7 @@ fn normalized_pair(
         normalize::strip_in_exists_distinct(&mut statements);
     }
     if rewrites.has(Rewrites::UNNEST_IN_TO_ANY) {
-        normalize::unnest_in_to_any(&mut statements);
+        normalize::unnest_in_to_any(&mut statements, &fns);
     }
     if rewrites.has(Rewrites::DISTRIBUTE_ARRAY_CAST) {
         normalize::distribute_array_casts(&mut statements);
@@ -1539,7 +1539,7 @@ fn parse_input(
     // After the `DISTINCT` strip above, so the subquery it matches has already been simplified, and
     // on statements rather than queries so it reaches a reduced `DELETE`'s `WHERE` (which `dml`
     // turns into a plain `SELECT ... WHERE`).
-    normalize::unnest_in_to_any(&mut statements);
+    normalize::unnest_in_to_any(&mut statements, &fns);
     // After `unnest_in_to_any`, which is what produces the `= ANY(ARRAY[..]::t[])` several of
     // the rows this reaches are written as `IN (SELECT unnest(..))`. Before `infer`, so the
     // element cast it leaves behind types the placeholder under it.

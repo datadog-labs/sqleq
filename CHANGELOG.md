@@ -193,6 +193,22 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **A quantified comparison over the rows of a set-returning function is read** (#315). A
+  set-returning function in an expression was refused wherever it stood (`set-returning function …
+  in scalar position`), also where only the set of its rows is asked: `x IN (SELECT
+  jsonb_array_elements(j) ->> $1)` against the same with a `DISTINCT`, or `x NOT IN (SELECT
+  unnest($1::text[]))` against `x <> ALL (SELECT unnest($1::text[]))`. `IN`, `= ANY`, `NOT IN` and
+  `<> ALL` over a subquery that is nothing but such a call (and a `DISTINCT`) are now lowered as
+  `= ANY` over the array of its rows, an uninterpreted function of the call's argument that is
+  never NULL; the two negative spellings are that under a `NOT`, so `x NOT IN (..)`, `NOT x IN
+  (..)` and `x <> ALL (..)` are one plan. The functions: `unnest` of one array, `jsonb_array_elements`,
+  `jsonb_array_elements_text` and the two `json_` ones, alone or under one `->` or `->>`. `x = ANY
+  (SELECT unnest(A))` in a filter is `x = ANY(A)`, as `x IN (SELECT unnest(A))` already was; outside
+  a filter the two stay two terms, since they differ over a NULL `A`. Still refused: a subquery
+  with a `FROM`, `EXISTS`, a row on the left, any other function or expression over the call, and
+  a `jsonb` argument where the two sides are not one plan. PostgreSQL only. See
+  `docs/SOUNDNESS.md`.
+
 - **The same locked subquery in two places is the same lock** (#211). A pair was refused
   (`row-locking clause … not identical on both sides`) whenever a lock clause sat on another query
   node on each side, though both sides locked the same subquery: `DELETE … WHERE id IN (SELECT …
@@ -293,6 +309,15 @@ the command line, the IR or the library's API.
   `unsupported`.
 
 ### Fixed
+
+- **`IN (SELECT unnest(A))` is no longer `= ANY(A)` where `A` holds an aggregate** (#434). The
+  rewrite of that subquery in a filter kept `A` and dropped the subquery around it, and with it
+  the query an aggregate in `A` is computed in: `HAVING g IN (SELECT unnest(ARRAY[count(*)]))`
+  compares `g` with 1, the one row of a `SELECT` with no `FROM`, and was read as `HAVING g = ANY
+  (ARRAY[count(*)])`, the count of the group. The pair of the two was answered `reflexive`, one
+  query written twice, though PostgreSQL 17 returns different rows. An `A` that holds an aggregate
+  (a built-in one, one the input declares, a call with `FILTER` or `WITHIN GROUP`) or a window
+  function now stays in its subquery, and the pair keeps its refusal.
 
 - **`sqleq-lean` refuses a target with a rule on it, and a target column of a row type** (#431).
   Two pairs were proved whose sides PostgreSQL 17 tells apart. A rule on the target

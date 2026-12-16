@@ -94,7 +94,8 @@ use sqlparser::ast::{
 };
 
 use crate::error::{unsupported, FrontendError, Result};
-use crate::lower::{drops_subquery_order, sees_row_order};
+use crate::catalog::FnDecl;
+use crate::lower::{drops_subquery_order, reads_a_query_level, sees_row_order};
 
 /// Refuse, anywhere in `statements`, the precedence shapes listed in the module documentation.
 pub fn fix_precedence(statements: &mut [Statement]) -> Result<()> {
@@ -941,39 +942,182 @@ impl VisitorMut for Strip {
 /// the subquery. `Distinct::Distinct` is accepted here anyway so the two passes are order-independent
 /// -- de-duplicating a bag before `IN` is invisible, and the only case the earlier pass declines is a
 /// subquery with a row slice, which this one rejects outright.
-pub fn unnest_in_to_any(statements: &mut [Statement]) {
-    let mut v = UnnestInToAny;
+///
+/// `x = ANY (SELECT unnest(A))` is `x IN (SELECT unnest(A))` under another spelling, and is rewritten
+/// in the same positions by the same argument.
+///
+/// # Everywhere else: the rows as one array (#315)
+///
+/// What the filter rewrite leaves, and every quantified comparison over the other element functions
+/// ([`ELEMENT_FUNCTIONS`]), is read exactly, in any position:
+///
+/// ```text
+/// x IN (SELECT jsonb_array_elements(j) ->> $1)       x = ANY(q_op_srf_jsonb_array_elements_jsonx_text(j, $1))
+/// x NOT IN (SELECT unnest(a))                        NOT x = ANY(q_op_srf_unnest(a))
+/// x <> ALL (SELECT unnest(a))                        NOT x = ANY(q_op_srf_unnest(a))
+/// x = ANY (SELECT jsonb_array_elements_text(j))      x = ANY(q_op_srf_jsonb_array_elements_text(j))
+/// ```
+///
+/// The symbol stands for `ARRAY(SELECT ..)` of the same subquery, and the two are one predicate, all
+/// three truth values included: `IN (subquery)` is `= ANY (subquery)`, and quantifying over the rows
+/// of a one-column subquery is quantifying over the elements of the array `ARRAY(subquery)`
+/// collects them into. The two negative spellings are that comparison under a `NOT`: Postgres reads
+/// `x NOT IN (..)` as `NOT (x = ANY (..))`, and `x <> ALL (..)`, true where every `x <> e` is, is
+/// the same value, `<>` being the negation of `=`. Written as one term, `x NOT IN (..)`,
+/// `NOT x IN (..)` and `x <> ALL (..)` over one subquery are one plan.
+///
+/// That array is never NULL (no rows give `{}`), so no polarity is involved, and its elements are
+/// scalars, so `ANY` ranges over them and not over the leaves of something nested.
+///
+/// `ARRAY(SELECT f(A))` is a function of `A`: the subquery has no `FROM`, so it reads nothing else,
+/// and every function on the list is immutable. The operator a projection applies to the call
+/// (`->`, `->>`, as [`demote_operators`] has named it by now) is part of the symbol's name, and its
+/// other operand a second argument, so two spellings share a symbol exactly where they are one
+/// expression. The symbol is uninterpreted: the provers take it for any function of its arguments,
+/// the real one among them. It is not `= ANY(A)`'s operand, so `x IN (SELECT unnest(A))` outside a
+/// filter and `x = ANY(A)` stay two terms, as they are two values over a NULL `A`.
+///
+/// Not read: a subquery with a `FROM` (the function runs once per row of it), `EXISTS`, which asks
+/// whether the function returned a row and not what it returned, and a projection that is anything
+/// but the call or one `->`/`->>` over it.
+///
+/// # What leaves the subquery must be the same expression outside it
+///
+/// Both readings discard the subquery and keep `A` (and the operand of `->`/`->>`), which from then
+/// on stands in the query around it. A column, a parameter and a subquery read the same there. An
+/// aggregate and a window function do not: with no column of an enclosing query in its arguments,
+/// Postgres computes one over the rows of the query it is written in, and here that is the one row
+/// of a `SELECT` with no `FROM`. An `A` that holds either is left where it is, and the pair keeps
+/// its refusal ([`stays_what_it_is_outside`]). `fns` is the input's declared functions, for the
+/// aggregates among them.
+pub fn unnest_in_to_any(statements: &mut [Statement], fns: &HashMap<String, FnDecl>) {
+    let mut v = UnnestInToAny { fns };
     for st in statements {
         let _ = st.visit(&mut v);
     }
 }
 
-struct UnnestInToAny;
+/// The functions the input declared: [`stays_what_it_is_outside`] asks which are aggregates.
+struct UnnestInToAny<'a> {
+    fns: &'a HashMap<String, FnDecl>,
+}
 
-impl VisitorMut for UnnestInToAny {
+impl VisitorMut for UnnestInToAny<'_> {
     type Break = ();
 
     /// The visitor is used only to *reach* every [`Query`] in the tree, including those nested in
     /// expressions. The descent into filter positions is hand-written below, because the derived
     /// walk visits every expression regardless of the polarity it sits in.
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<Self::Break> {
-        rewrite_filters(&mut q.body);
+        rewrite_filters(&mut q.body, self.fns);
+        ControlFlow::Continue(())
+    }
+
+    /// The exact reading, wherever the expression stands. A query's filters were rewritten when the
+    /// walk entered it, before it reached any expression of that query, so what arrives here is
+    /// what that rewrite left.
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        rewrite_quantified_srf(e, self.fns);
         ControlFlow::Continue(())
     }
 }
 
+/// The set-returning functions whose rows are the elements of their one argument, in order: what
+/// [`rewrite_quantified_srf`] reads as an array. All five are immutable.
+const ELEMENT_FUNCTIONS: [&str; 5] =
+    ["unnest", "jsonb_array_elements", "jsonb_array_elements_text", "json_array_elements", "json_array_elements_text"];
+
+/// `x IN (SELECT f(A))` and `x = ANY (SELECT f(A))` as `= ANY` over the array of the subquery's
+/// rows, and their negations `NOT IN` and `<> ALL` as that under a `NOT`. See [`unnest_in_to_any`].
+fn rewrite_quantified_srf(e: &mut Expr, fns: &HashMap<String, FnDecl>) {
+    let (left, subquery, negated) = match e {
+        Expr::In { expr, target: InTarget::Subquery(q), negated, global: false } => (expr, &**q, *negated),
+        Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => match subquery_operand(right) {
+            Some(q) => (left, q, false),
+            None => return,
+        },
+        Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } => match subquery_operand(right) {
+            Some(q) => (left, q, true),
+            None => return,
+        },
+        _ => return,
+    };
+    // One column on the right, so one value on the left.
+    if matches!(unnested(left), Expr::Tuple(_)) {
+        return;
+    }
+    let Some(array) = srf_array(subquery, fns) else { return };
+    let (left, right) = (left.clone(), Box::new(array));
+    let any = Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, is_some: false };
+    *e = if negated { Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(any) } } else { any };
+}
+
+/// `e` without the parentheses around it.
+fn unnested(e: &Expr) -> &Expr {
+    let mut e = e;
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
+    e
+}
+
+/// The subquery a quantified comparison ranges over, if its operand is one.
+fn subquery_operand(e: &Expr) -> Option<&Query> {
+    match unnested(e) {
+        Expr::Subquery(q) => Some(q),
+        _ => None,
+    }
+}
+
+/// The array of the rows of a subquery that is exactly `SELECT [DISTINCT] f(A)`, or one `->` or
+/// `->>` over `f(A)`, for `f` one of the [`ELEMENT_FUNCTIONS`]: a call of a symbol named after `f`
+/// and the operator, over `A` and the operator's other operand.
+fn srf_array(q: &Query, fns: &HashMap<String, FnDecl>) -> Option<Expr> {
+    let element = |e: &Expr| -> Option<(String, Expr)> {
+        let Expr::Function(f) = unnested(e) else { return None };
+        let name = f.name.0.last()?.as_ident()?.value.to_lowercase();
+        if !ELEMENT_FUNCTIONS.contains(&name.as_str()) {
+            return None;
+        }
+        let arg = sole_plain_arg(f)?;
+        stays_what_it_is_outside(arg, fns).then(|| (name, arg.clone()))
+    };
+    let proj = unnested(sole_projection(q)?);
+    if let Some((name, arg)) = element(proj) {
+        return Some(calln(&format!("q_op_srf_{name}"), vec![arg]));
+    }
+    // `f(A) -> k` and `f(A) ->> k`, which `demote_operators` has spelled as calls.
+    let Expr::Function(w) = proj else { return None };
+    let op = match w.name.to_string().as_str() {
+        "q_op_jsonx" => "jsonx",
+        "q_str_jsonx" => "jsonx_text",
+        _ => return None,
+    };
+    let FunctionArguments::List(list) = &w.args else { return None };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(of)), FunctionArg::Unnamed(FunctionArgExpr::Expr(key))] =
+        list.args.as_slice()
+    else {
+        return None;
+    };
+    let (name, arg) = element(of)?;
+    if !stays_what_it_is_outside(key, fns) {
+        return None;
+    }
+    Some(calln(&format!("q_op_srf_{name}_{op}"), vec![arg, key.clone()]))
+}
+
 /// Apply the rewrite to every filter this set expression owns directly.
-fn rewrite_filters(body: &mut SetExpr) {
+fn rewrite_filters(body: &mut SetExpr, fns: &HashMap<String, FnDecl>) {
     match body {
         SetExpr::Select(select) => {
             for e in [select.selection.as_mut(), select.having.as_mut()].into_iter().flatten() {
-                rewrite_in_filter(e);
+                rewrite_in_filter(e, fns);
             }
-            select.from.iter_mut().for_each(rewrite_join_filters);
+            select.from.iter_mut().for_each(|twj| rewrite_join_filters(twj, fns));
         }
         SetExpr::SetOperation { left, right, .. } => {
-            rewrite_filters(left);
-            rewrite_filters(right);
+            rewrite_filters(left, fns);
+            rewrite_filters(right, fns);
         }
         // `SetExpr::Query` is a `Query` and is reached by `pre_visit_query` in its own right, so
         // descending here would process it twice. Everything else owns no filter of its own.
@@ -982,16 +1126,16 @@ fn rewrite_filters(body: &mut SetExpr) {
 }
 
 /// The `ON` conditions of one FROM item, those of its parenthesized joins included.
-fn rewrite_join_filters(twj: &mut TableWithJoins) {
+fn rewrite_join_filters(twj: &mut TableWithJoins, fns: &HashMap<String, FnDecl>) {
     if let TableFactor::NestedJoin { table_with_joins, .. } = &mut twj.relation {
-        rewrite_join_filters(table_with_joins);
+        rewrite_join_filters(table_with_joins, fns);
     }
     for join in &mut twj.joins {
         if let TableFactor::NestedJoin { table_with_joins, .. } = &mut join.relation {
-            rewrite_join_filters(table_with_joins);
+            rewrite_join_filters(table_with_joins, fns);
         }
         if let Some(e) = join_on_mut(&mut join.join_operator) {
-            rewrite_in_filter(e);
+            rewrite_in_filter(e, fns);
         }
     }
 }
@@ -1014,21 +1158,27 @@ fn join_on_mut(op: &mut JoinOperator) -> Option<&mut Expr> {
 }
 
 /// Descend a filter through the connectives that preserve "is this TRUE", rewriting what matches.
-fn rewrite_in_filter(e: &mut Expr) {
+fn rewrite_in_filter(e: &mut Expr, fns: &HashMap<String, FnDecl>) {
     match e {
         Expr::BinaryOp { op: BinaryOperator::And | BinaryOperator::Or, left, right } => {
-            rewrite_in_filter(left);
-            rewrite_in_filter(right);
+            rewrite_in_filter(left, fns);
+            rewrite_in_filter(right, fns);
         }
-        Expr::Nested(inner) => rewrite_in_filter(inner),
+        Expr::Nested(inner) => rewrite_in_filter(inner, fns),
         Expr::In { expr, target: InTarget::Subquery(subquery), negated: false, global: false } => {
-            if let Some(arg) = sole_unnest_arg(subquery) {
+            if let Some(arg) = sole_unnest_arg(subquery, fns) {
                 *e = Expr::AnyOp {
                     left: expr.clone(),
                     compare_op: BinaryOperator::Eq,
                     right: Box::new(arg.clone()),
                     is_some: false,
                 };
+            }
+        }
+        // `x = ANY (SELECT unnest(A))` is the same predicate as the `IN` above.
+        Expr::AnyOp { compare_op: BinaryOperator::Eq, right, .. } => {
+            if let Some(arg) = subquery_operand(right).and_then(|q| sole_unnest_arg(q, fns)) {
+                **right = arg.clone();
             }
         }
         // Anything else either breaks the induction above or cannot contain a filter.
@@ -1042,7 +1192,54 @@ fn rewrite_in_filter(e: &mut Expr) {
 /// query and keeps only this one expression, so any clause left unexamined is a clause silently
 /// dropped. A `FROM` is the clearest case -- `IN (SELECT unnest(a) FROM t)` unnests once per row of
 /// `t` -- but `WHERE`, `LIMIT`, `GROUP BY` and a set operation are each just as observable.
-fn sole_unnest_arg(q: &Query) -> Option<&Expr> {
+///
+/// And the expression kept must be the same expression outside the subquery
+/// ([`stays_what_it_is_outside`]).
+fn sole_unnest_arg<'a>(q: &'a Query, fns: &HashMap<String, FnDecl>) -> Option<&'a Expr> {
+    let Expr::Function(f) = sole_projection(q)? else { return None };
+    // The *bare* name, as `lower`'s `SET_RETURNING_FUNCTIONS` check does it: `pg_catalog.unnest(x)`
+    // is still unnest, and the refusal this replaces was keyed the same way.
+    if !f.name.0.last()?.as_ident()?.value.eq_ignore_ascii_case("unnest") {
+        return None;
+    }
+    sole_plain_arg(f).filter(|arg| stays_what_it_is_outside(arg, fns))
+}
+
+/// Whether `e`, written in a subquery with no `FROM`, is the same expression in the query around
+/// that subquery: it holds no aggregate and no window function
+/// ([`reads_a_query_level`][crate::lower]).
+///
+/// A column it names is one of an enclosing query either way, the subquery having no table of its
+/// own, and so is a subquery it holds. An aggregate is not: Postgres computes one whose arguments
+/// name no enclosing column over the rows of the query it is written in, which here is the
+/// subquery's one row.
+///
+/// ```text
+/// SELECT g FROM t GROUP BY g HAVING g IN (SELECT unnest(ARRAY[count(*)]))   -- g IN (1)
+/// SELECT g FROM t GROUP BY g HAVING g = ANY (ARRAY[count(*)])               -- g = the group's count
+/// ```
+///
+/// One whose arguments do name an enclosing column belongs to that query already and would move
+/// unchanged; telling the two apart needs name resolution, which this pass has not, and nothing
+/// asks for it. A call anywhere in `e` counts, one inside a subquery of its own included, where it
+/// could only block more.
+fn stays_what_it_is_outside(e: &Expr, fns: &HashMap<String, FnDecl>) -> bool {
+    struct FindsLevelCall<'a>(&'a HashMap<String, FnDecl>);
+    impl Visitor for FindsLevelCall<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<Self::Break> {
+            match e {
+                Expr::Function(f) if reads_a_query_level(self.0, f) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    e.visit(&mut FindsLevelCall(fns)).is_continue()
+}
+
+/// The one expression a subquery projects, if the subquery is *exactly* `SELECT [DISTINCT] e`: no
+/// `FROM`, no filter, no slice, nothing else. See [`sole_unnest_arg`] for why every clause is asked.
+fn sole_projection(q: &Query) -> Option<&Expr> {
     if q.with.is_some()
         || q.order_by.is_some()
         || q.limit_clause.is_some()
@@ -1090,12 +1287,11 @@ fn sole_unnest_arg(q: &Query) -> Option<&Expr> {
     else {
         return None;
     };
-    let Expr::Function(f) = proj else { return None };
-    // The *bare* name, as `lower`'s `SET_RETURNING_FUNCTIONS` check does it: `pg_catalog.unnest(x)`
-    // is still unnest, and the refusal this replaces was keyed the same way.
-    if !f.name.0.last()?.as_ident()?.value.eq_ignore_ascii_case("unnest") {
-        return None;
-    }
+    Some(proj)
+}
+
+/// The argument of a call that is nothing but a function applied to one positional argument.
+fn sole_plain_arg(f: &Function) -> Option<&Expr> {
     if f.uses_odbc_syntax
         || f.filter.is_some()
         || f.over.is_some()
@@ -3066,7 +3262,7 @@ mod tests {
     /// Round-trip one statement through the `IN (SELECT unnest(A))` -> `= ANY(A)` rewrite.
     fn anyed(sql: &str) -> String {
         let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
-        unnest_in_to_any(&mut st);
+        unnest_in_to_any(&mut st, &HashMap::new());
         st[0].to_string()
     }
 
@@ -3097,6 +3293,139 @@ mod tests {
         );
     }
 
+    /// `= ANY (SELECT unnest(A))` is the `IN`, so it is rewritten where the `IN` is.
+    #[test]
+    fn any_over_an_unnest_subquery_is_rewritten_as_the_in_is() {
+        assert_eq!(anyed("SELECT x FROM a WHERE x = ANY (SELECT unnest($1))"), "SELECT x FROM a WHERE x = ANY($1)");
+        assert_eq!(
+            anyed("SELECT x FROM a WHERE y > 0 AND (x = ANY ((SELECT DISTINCT UNNEST($1::int[]))))"),
+            "SELECT x FROM a WHERE y > 0 AND (x = ANY($1::INT[]))"
+        );
+        // Not under a NOT, where NULL and FALSE part ways: there it is read as an array of its own.
+        assert_eq!(
+            anyed("SELECT x FROM a WHERE NOT (x = ANY (SELECT unnest($1)))"),
+            "SELECT x FROM a WHERE NOT (x = ANY(q_op_srf_unnest($1)))"
+        );
+    }
+
+    /// The pipeline's order: the operators are calls by the time the pass runs.
+    fn arrayed(sql: &str) -> String {
+        let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+        demote_operators(&mut st);
+        unnest_in_to_any(&mut st, &HashMap::new());
+        st[0].to_string()
+    }
+
+    #[test]
+    fn a_quantified_comparison_over_an_element_function_reads_its_rows_as_an_array() {
+        for (sql, want) in [
+            // `->>` and `->` over the call are part of the symbol, their other operand an argument.
+            (
+                "SELECT x FROM a WHERE x IN (SELECT jsonb_array_elements(j) ->> $1)",
+                "SELECT x FROM a WHERE x = ANY(q_op_srf_jsonb_array_elements_jsonx_text(j, $1))",
+            ),
+            (
+                "SELECT x FROM a WHERE x IN (SELECT DISTINCT (jsonb_array_elements(a.j)) -> 'k' AS e)",
+                "SELECT x FROM a WHERE x = ANY(q_op_srf_jsonb_array_elements_jsonx(a.j, 'k'))",
+            ),
+            // The call alone, under each of the four spellings.
+            (
+                "SELECT x FROM a WHERE x = ANY (SELECT jsonb_array_elements_text(j -> $1))",
+                "SELECT x FROM a WHERE x = ANY(q_op_srf_jsonb_array_elements_text(q_op_jsonx(j, $1)))",
+            ),
+            (
+                "SELECT x FROM a WHERE x = SOME (SELECT json_array_elements_text(j))",
+                "SELECT x FROM a WHERE x = ANY(q_op_srf_json_array_elements_text(j))",
+            ),
+            (
+                "SELECT x FROM a WHERE x <> ALL (SELECT jsonb_array_elements_text(j))",
+                "SELECT x FROM a WHERE NOT x = ANY(q_op_srf_jsonb_array_elements_text(j))",
+            ),
+            (
+                "SELECT x FROM a WHERE x NOT IN (SELECT pg_catalog.unnest(tags))",
+                "SELECT x FROM a WHERE NOT x = ANY(q_op_srf_unnest(tags))",
+            ),
+            // `NOT x IN (..)` is the tree `x NOT IN (..)` becomes.
+            (
+                "SELECT x FROM a WHERE NOT x IN (SELECT DISTINCT unnest(tags))",
+                "SELECT x FROM a WHERE NOT x = ANY(q_op_srf_unnest(tags))",
+            ),
+            // In any position: the reading is exact, so it needs no filter around it.
+            (
+                "SELECT x IN (SELECT unnest(tags)) FROM a",
+                "SELECT x = ANY(q_op_srf_unnest(tags)) FROM a",
+            ),
+            (
+                "SELECT x FROM a WHERE (x IN (SELECT json_array_elements(j) ->> 'k')) IS NOT TRUE",
+                "SELECT x FROM a WHERE (x = ANY(q_op_srf_json_array_elements_jsonx_text(j, 'k'))) IS NOT TRUE",
+            ),
+            // In a filter, `unnest` keeps the reading it had, which `= ANY(A)` on the other side meets.
+            ("SELECT x FROM a WHERE x IN (SELECT unnest(tags))", "SELECT x FROM a WHERE x = ANY(tags)"),
+        ] {
+            assert_eq!(arrayed(sql), want);
+        }
+    }
+
+    #[test]
+    fn what_is_not_the_rows_of_one_element_function_is_left_alone() {
+        for sql in [
+            // A FROM: the function runs once for each of its rows.
+            "SELECT x FROM a WHERE x IN (SELECT jsonb_array_elements(t.j) FROM t)",
+            "SELECT x FROM a WHERE x = ANY(SELECT unnest(t.tags) FROM t WHERE t.k = $1)",
+            // EXISTS asks whether there is a row, not what it holds.
+            "SELECT x FROM a WHERE EXISTS (SELECT jsonb_array_elements(j))",
+            // A slice, a second column, a row on the left.
+            "SELECT x FROM a WHERE x IN (SELECT jsonb_array_elements_text(j) LIMIT 1)",
+            "SELECT x FROM a WHERE (x, y) IN (SELECT unnest(p), unnest(q))",
+            "SELECT x FROM a WHERE (x, y) NOT IN (SELECT jsonb_array_elements(j))",
+            // A projection that is more than the call or one `->`/`->>` over it.
+            "SELECT x FROM a WHERE x NOT IN (SELECT jsonb_array_elements_text(j)::INT)",
+            "SELECT x FROM a WHERE x NOT IN (SELECT lower(jsonb_array_elements_text(j)))",
+            "SELECT x FROM a WHERE x NOT IN (SELECT q_str_jsonx(j, jsonb_array_elements_text(k)))",
+            // Not an element function, and not one argument.
+            "SELECT x FROM a WHERE x NOT IN (SELECT generate_series(1, 3))",
+            "SELECT x FROM a WHERE x NOT IN (SELECT unnest(p, q))",
+            "SELECT x FROM a WHERE x NOT IN (SELECT jsonb_array_elements(j) WITHIN GROUP (ORDER BY 1))",
+            // Another comparison.
+            "SELECT x FROM a WHERE x < ANY(SELECT unnest(tags))",
+            "SELECT x FROM a WHERE x = ALL(SELECT unnest(tags))",
+        ] {
+            assert_eq!(arrayed(sql), sql, "should not be rewritten");
+        }
+    }
+
+    /// `count(*)` in `(SELECT unnest(ARRAY[count(*)]))` counts the one row of that subquery; out of
+    /// it, the rows of a group of the query around it. So neither reading takes it out.
+    #[test]
+    fn an_aggregate_or_a_window_function_in_the_argument_stays_in_its_subquery() {
+        for sql in [
+            "SELECT g FROM t GROUP BY g HAVING g IN (SELECT unnest(ARRAY[count(*)]))",
+            "SELECT g FROM t GROUP BY g HAVING g = ANY(SELECT unnest(ARRAY[count(*)]))",
+            "SELECT g FROM t GROUP BY g HAVING g NOT IN (SELECT unnest(ARRAY[sum(1)]))",
+            "SELECT g, g IN (SELECT unnest(ARRAY[count(*)])) FROM t",
+            "SELECT g, g IN (SELECT unnest(ARRAY[row_number() OVER ()])) FROM t",
+            "SELECT g FROM t WHERE g IN (SELECT unnest(array_agg(1)))",
+            "SELECT g FROM t WHERE g IN (SELECT unnest(ARRAY[(SELECT count(*))]))",
+            "SELECT g FROM t WHERE g IN (SELECT unnest(ARRAY[pg_catalog.count(*)]))",
+            "SELECT g FROM t WHERE g IN (SELECT unnest(ARRAY[f(1) FILTER (WHERE true)]))",
+            // The operand of `->>` leaves the subquery with the call.
+            "SELECT g FROM t GROUP BY g HAVING g IN (SELECT q_str_jsonx(jsonb_array_elements($1), count(*)))",
+            "SELECT g FROM t GROUP BY g HAVING g <> ALL(SELECT q_str_jsonx(jsonb_array_elements(max(j)), $1))",
+        ] {
+            assert_eq!(arrayed(sql), sql, "should not be rewritten");
+        }
+        // An aggregate the input declared is one too, and a scalar of the same shape is not.
+        let declared = |aggregate| {
+            let fns = HashMap::from([("TOTAL".to_string(), FnDecl { ret: "INTEGER".into(), aggregate })]);
+            let sql = "SELECT g FROM t WHERE g IN (SELECT unnest(ARRAY[total(1)]))";
+            let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+            unnest_in_to_any(&mut st, &fns);
+            st[0].to_string()
+        };
+        assert_eq!(declared(true), "SELECT g FROM t WHERE g IN (SELECT unnest(ARRAY[total(1)]))");
+        assert_eq!(declared(false), "SELECT g FROM t WHERE g = ANY(ARRAY[total(1)])");
+    }
+
     /// The connectives the induction covers, and only those.
     #[test]
     fn rewrites_inside_a_parenthesized_join() {
@@ -3115,24 +3444,44 @@ mod tests {
     }
 
     /// Every context where NULL and FALSE are told apart. Each of these would be a false proof
-    /// against the `= ANY` spelling if the rewrite fired: `x = ANY(NULL::int[])` is NULL while
-    /// `x IN (SELECT unnest(NULL::int[]))` is FALSE.
+    /// against the `= ANY` spelling if it became `= ANY($1)`: `x = ANY(NULL::int[])` is NULL while
+    /// `x IN (SELECT unnest(NULL::int[]))` is FALSE. So there the subquery's rows are an array of
+    /// their own, `q_op_srf_unnest($1)`, which is `{}` over a NULL `$1`, and never `$1` itself.
     #[test]
-    fn refuses_outside_a_positive_filter() {
-        not_anyed("SELECT x FROM a WHERE NOT (x IN (SELECT unnest($1)))");
-        not_anyed("SELECT x FROM a WHERE (x IN (SELECT unnest($1))) IS NULL");
-        not_anyed("SELECT x FROM a WHERE (x IN (SELECT unnest($1))) IS NOT NULL");
-        not_anyed("SELECT x IN (SELECT unnest($1)) FROM a");
-        not_anyed("SELECT x FROM a WHERE CASE WHEN x IN (SELECT unnest($1)) THEN 1 ELSE 2 END = 1");
-        not_anyed("SELECT x FROM a WHERE coalesce(x IN (SELECT unnest($1)), false)");
-        not_anyed("SELECT bool_and(x IN (SELECT unnest($1))) FROM a");
+    fn outside_a_positive_filter_the_rows_are_an_array_of_their_own() {
+        for (sql, want) in [
+            ("SELECT x FROM a WHERE NOT (x IN (SELECT unnest($1)))", "SELECT x FROM a WHERE NOT (x = ANY(q_op_srf_unnest($1)))"),
+            (
+                "SELECT x FROM a WHERE (x IN (SELECT unnest($1))) IS NULL",
+                "SELECT x FROM a WHERE (x = ANY(q_op_srf_unnest($1))) IS NULL",
+            ),
+            (
+                "SELECT x FROM a WHERE (x IN (SELECT unnest($1))) IS NOT NULL",
+                "SELECT x FROM a WHERE (x = ANY(q_op_srf_unnest($1))) IS NOT NULL",
+            ),
+            ("SELECT x IN (SELECT unnest($1)) FROM a", "SELECT x = ANY(q_op_srf_unnest($1)) FROM a"),
+            (
+                "SELECT x FROM a WHERE CASE WHEN x IN (SELECT unnest($1)) THEN 1 ELSE 2 END = 1",
+                "SELECT x FROM a WHERE CASE WHEN x = ANY(q_op_srf_unnest($1)) THEN 1 ELSE 2 END = 1",
+            ),
+            (
+                "SELECT x FROM a WHERE coalesce(x IN (SELECT unnest($1)), false)",
+                "SELECT x FROM a WHERE coalesce(x = ANY(q_op_srf_unnest($1)), false)",
+            ),
+            ("SELECT bool_and(x IN (SELECT unnest($1))) FROM a", "SELECT bool_and(x = ANY(q_op_srf_unnest($1))) FROM a"),
+        ] {
+            assert_eq!(anyed(sql), want);
+        }
     }
 
-    /// `NOT IN` is the negation and inverts which of NULL/FALSE passes the filter. No corpus row
-    /// spells it, so the guard is free.
+    /// `NOT IN` is the negation and inverts which of NULL/FALSE passes the filter, so it is never
+    /// `<> ALL($1)`: it is the negation of `= ANY` over the array of the subquery's rows.
     #[test]
-    fn refuses_not_in() {
-        not_anyed("SELECT x FROM a WHERE x NOT IN (SELECT unnest($1))");
+    fn not_in_is_the_negation_over_the_array_of_the_rows() {
+        assert_eq!(
+            anyed("SELECT x FROM a WHERE x NOT IN (SELECT unnest($1))"),
+            "SELECT x FROM a WHERE NOT x = ANY(q_op_srf_unnest($1))"
+        );
     }
 
     /// The subquery has to be *exactly* `SELECT [DISTINCT] unnest(X)`. The rewrite discards the

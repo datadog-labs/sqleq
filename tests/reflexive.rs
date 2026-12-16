@@ -68,6 +68,23 @@ fn it_reaches_a_pair_the_frontend_refuses_to_lower() {
     assert!(reflexive(&src));
 }
 
+/// `IN (SELECT unnest(A))` is `= ANY(A)` in a filter, but not when `A` holds an aggregate: the
+/// `count(*)` of the subquery is 1, the one row of a `SELECT` with no `FROM`, and that of the
+/// `HAVING` is the group's. Over `t = {(2), (2)}` the first query returns nothing and the second
+/// returns 2. The rewrite moved the aggregate, and the pair was called one query.
+#[test]
+fn an_aggregate_under_unnest_is_not_the_aggregate_of_the_query_around_it() {
+    assert!(!reflexive(&pair(
+        "SELECT g FROM t GROUP BY g HAVING g IN (SELECT unnest(ARRAY[count(*)]))",
+        "SELECT g FROM t GROUP BY g HAVING g = ANY (ARRAY[count(*)])",
+    )));
+    // The control: with no aggregate in the argument the two are still one query.
+    assert!(reflexive(&pair(
+        "SELECT g FROM t GROUP BY g HAVING g IN (SELECT unnest(ARRAY[1, 2]))",
+        "SELECT g FROM t GROUP BY g HAVING g = ANY (ARRAY[1, 2])",
+    )));
+}
+
 /// The strip's own guard: `LIMIT` applies *after* `DISTINCT`, so removing the `DISTINCT` changes
 /// which rows survive the slice. The guard has to hold here for the same reason it holds there.
 #[test]
