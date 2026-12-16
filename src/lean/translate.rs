@@ -929,10 +929,10 @@ fn lower(a: &Parts, b: &Parts, schema: &Schema) -> Result<Lowered, Refusal> {
         }
         // Nor is a row: `unnest` in FROM returns one column for each field of a composite element,
         // so the `unnest` side has more columns than the target list and never prepares (#431).
-        if schema.row_type(ty) {
+        if schema.row_type(&table.columns[i]) {
             return Err(unsupported(format!(
                 "column {c} has a row type ({}): unnest in FROM returns one column for each of its fields",
-                ty.name
+                table.columns[i].raw_type
             )));
         }
         tys.push(interner.ty(ty));
@@ -1553,8 +1553,11 @@ mod tests {
         for (ddl, ty) in [
             // A composite type, a table's row type, a view's, and a domain over a domain over one.
             ("CREATE TYPE pair AS (a int, b int); CREATE TABLE t (id int PRIMARY KEY, p pair);", "pair"),
-            ("CREATE TABLE point (x int, y int); CREATE TABLE t (id int PRIMARY KEY, p point);", "point"),
+            ("CREATE TABLE coords (x int, y int); CREATE TABLE t (id int PRIMARY KEY, p coords);", "coords"),
             ("CREATE VIEW v AS SELECT 1 AS x, 2 AS y; CREATE TABLE t (id int PRIMARY KEY, p v);", "v"),
+            ("SELECT 1 AS x, 2 AS y INTO made; CREATE TABLE t (id int PRIMARY KEY, p made);", "made"),
+            // A table named as a type Postgres predefines, where the column names the table's schema.
+            ("CREATE TABLE point (x int, y int); CREATE TABLE t (id int PRIMARY KEY, p public.point);", "public.point"),
             ("CREATE TABLE t (id int PRIMARY KEY, p dd); CREATE DOMAIN dd AS d; CREATE DOMAIN d AS pair; \
               CREATE TYPE pair AS (a int, b int);", "dd"),
             // However the name is written, and through a schema.
@@ -1568,8 +1571,10 @@ mod tests {
         ] {
             assert!(crefused_in(ddl, a, &pair_of(ty)).contains("has a row type"), "{ddl}");
         }
-        // An enum, a range and a domain over a scalar are one column each.
+        // An enum, a range and a domain over a scalar are one column each, and so is `point` beside
+        // a table of that name: Postgres finds its own type first.
         for (ddl, ty) in [
+            ("CREATE TABLE point (x int, y int); CREATE TABLE t (id int PRIMARY KEY, p point);", "point"),
             ("CREATE TYPE e AS ENUM ('x', 'y'); CREATE TABLE t (id int PRIMARY KEY, p e);", "e"),
             ("CREATE TYPE r AS RANGE (subtype = int); CREATE TABLE t (id int PRIMARY KEY, p r);", "r"),
             ("CREATE DOMAIN d AS int; CREATE TABLE t (id int PRIMARY KEY, p d);", "d"),

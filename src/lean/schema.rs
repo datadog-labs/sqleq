@@ -549,7 +549,8 @@ pub struct Schema {
     /// written), a domain (a cast to it runs its `CHECK`), a view, a rule or a policy.
     pub other_ddl: Option<&'static str>,
     /// The types the DDL declares whose values are rows, by [`bare_lower`] name: a composite type
-    /// (`CREATE TYPE … AS (…)`), the row type every table and view has, and a domain over one.
+    /// (`CREATE TYPE … AS (…)`), the row type every table and view has (a table `SELECT … INTO`
+    /// creates included), and a domain over one.
     row_types: HashSet<String>,
 }
 
@@ -591,18 +592,30 @@ impl Schema {
         }
     }
 
-    /// Whether a value of type `ty` is a row: a composite type, a table's or a view's row type,
-    /// or a domain over one, as far as the DDL declares it, and the row type of a system catalog.
+    /// Whether a value `col` holds is a row: its type is a composite type, a table's or a view's
+    /// row type, or a domain over one, as far as the DDL declares it, or a system catalog's.
     ///
     /// `unnest` in `FROM` returns one column for each field of such an element, not one column
     /// holding the row, so `SELECT * FROM unnest($1::int[], $2::pair[])` is three columns wide.
-    pub fn row_type(&self, ty: &TypeKey) -> bool {
-        let name = bare_lower(&ty.name);
-        // Every catalog relation has a row type (`pg_class`); the two scalar types of that prefix
-        // a column is likely to have are let through. `information_schema` holds views.
-        let catalog = (name.starts_with("pg_") && !matches!(name.as_str(), "pg_lsn" | "pg_snapshot"))
-            || ty.name.trim_start_matches('"').to_lowercase().starts_with("information_schema");
-        catalog || self.row_types.contains(&name)
+    ///
+    /// A name Postgres predefines a type under is that type, whatever the DDL declares: it looks
+    /// an unqualified name up in `pg_catalog` first, so beside `CREATE TABLE point (…)` a column
+    /// written `point` is still the geometric type. Written through another schema
+    /// (`public.point`), it is the table's row type.
+    pub fn row_type(&self, col: &Column) -> bool {
+        let name = bare_lower(&col.ty.name);
+        // The schema the type is written through, if any; a modifier or `[]` follows the name.
+        let written = col.raw_type.split(['(', '[']).next().unwrap_or_default().trim();
+        let schema = written.rsplit_once('.').map(|(q, _)| q.trim_matches('"').to_lowercase());
+        let predefined = crate::catalog::PG_CATALOG_TYPES.contains(&name.as_str());
+        match schema.as_deref() {
+            // The views of `information_schema`, and its handful of domains with them.
+            Some("information_schema") => true,
+            None | Some("pg_catalog") if predefined => false,
+            // Every catalog relation has a row type (`pg_class`).
+            None | Some("pg_catalog") if name.starts_with("pg_") => true,
+            _ => self.row_types.contains(&name),
+        }
     }
 
     fn add(&mut self, t: Table) {
@@ -651,14 +664,23 @@ impl Schema {
         // The row types, whatever the order of the DDL, and then the domains over them (a domain
         // can be over a domain).
         for (st, _) in &statements {
-            use sqlparser::ast::UserDefinedTypeRepresentation as R;
+            use sqlparser::ast::{SetExpr, UserDefinedTypeRepresentation as R};
             let name = match st {
-                Statement::CreateTable(ct) => &ct.name,
-                Statement::CreateView(v) => &v.name,
-                Statement::CreateType { name, representation: Some(R::Composite { .. }), .. } => name,
-                _ => continue,
+                Statement::CreateTable(ct) => last_name(&ct.name),
+                Statement::CreateView(v) => last_name(&v.name),
+                Statement::CreateType { name, representation: Some(R::Composite { .. }), .. } => last_name(name),
+                // `SELECT … INTO t` creates `t`, as `CREATE TABLE t AS` does.
+                Statement::Query(q) => match q.body.as_ref() {
+                    SetExpr::Select(sel) => sel.into.iter().flat_map(|into| &into.targets).find_map(|e| match e {
+                        Expr::Identifier(id) => Some(fold(id)),
+                        Expr::CompoundIdentifier(parts) => parts.last().map(fold),
+                        _ => None,
+                    }),
+                    _ => None,
+                },
+                _ => None,
             };
-            s.row_types.extend(last_name(name).map(|n| bare_lower(&n)));
+            s.row_types.extend(name.map(|n| bare_lower(&n)));
         }
         loop {
             let before = s.row_types.len();
@@ -1394,19 +1416,25 @@ mod tests {
 
     #[test]
     fn the_row_types_are_the_composites_the_relations_and_the_domains_over_them() {
-        let s = Schema::from_ddl(
-            "CREATE TYPE pair AS (a int, b int); CREATE TYPE e AS ENUM ('x'); CREATE TABLE t (x int);
+        let ddl = "CREATE TYPE pair AS (a int, b int); CREATE TYPE e AS ENUM ('x'); CREATE TABLE t (x int);
              CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x; CREATE DOMAIN d AS pair; CREATE DOMAIN n AS int;
-             CREATE DOMAIN arr AS pair[]; CREATE SEQUENCE sq;",
-        );
-        let row = |ty: &str| s.row_type(&key(ty));
-        for ty in ["pair", "public.pair", "\"pair\"", "t", "mv", "d", "pg_class", "pg_catalog.pg_class", "information_schema.tables"] {
+             CREATE DOMAIN arr AS pair[]; CREATE SEQUENCE sq; SELECT 1 AS x, 2 AS y INTO made;
+             CREATE TABLE point (x int, y int);";
+        let row = |ty: &str| {
+            let s = Schema::from_ddl(&format!("{ddl} CREATE TABLE probe (c {ty});"));
+            s.row_type(&s.table("probe").unwrap().columns[0])
+        };
+        for ty in ["pair", "public.pair", "\"pair\"", "t", "mv", "made", "d", "pg_class", "pg_catalog.pg_class", "information_schema.tables"] {
             assert!(row(ty), "{ty}");
         }
         // A sequence has no row type a column can have, and a domain over an array is an array.
-        for ty in ["e", "n", "arr", "sq", "int", "text", "pg_lsn", "pg_catalog.pg_lsn", "uuid"] {
+        for ty in ["e", "n", "arr", "sq", "int", "text", "pg_lsn", "pg_catalog.pg_lsn", "uuid", "varchar(8)"] {
             assert!(!row(ty), "{ty}");
         }
+        // `point` is the type Postgres predefines, which it finds before the table's row type;
+        // through the table's schema it is the row type.
+        assert!(!row("point") && !row("pg_catalog.point") && !row("POINT"));
+        assert!(row("public.point") && row("\"public\".point"));
         assert_eq!(unread_row_type("CREATE TYPE p AS (a int)"), Some("p".into()));
         assert_eq!(unread_row_type("create unlogged table if not exists s.\"T\"(a int)"), Some("t".into()));
         assert_eq!(unread_row_type("CREATE OR REPLACE TEMP RECURSIVE VIEW v AS SELECT 1"), Some("v".into()));

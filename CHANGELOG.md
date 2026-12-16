@@ -304,7 +304,8 @@ the command line, the IR or the library's API.
   over one, passed the comparison of element types (`pair[]` against `pair`), though `unnest` in
   `FROM` returns one column for each field of such an element and Postgres will not prepare that
   side. Both are now `unsupported`: the first whatever the cells are, and where the rule could
-  not be parsed too.
+  not be parsed too. A column written `point` beside a table named `point` is still Postgres's
+  own type, which it finds first, and is proved as before; written `public.point` it is the row.
 - **`sqleq-solver` keeps NOT NULL and keys through a slice both sides hold** (#416). The same
   `ORDER BY … LIMIT` of equal sources on the two sides is replaced by one fresh table, and that
   table was declared with every column nullable and no key. A slice returns rows of its source,

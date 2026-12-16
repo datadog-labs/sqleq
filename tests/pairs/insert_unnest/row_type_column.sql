@@ -16,7 +16,7 @@
 -- witness: Postgres refuses to prepare the unnest side, whatever its arrays: unnest in FROM returns
 --   one column for each field of a row, so SELECT * has three columns for two targets (42601).
 --   The VALUES side inserts its row: $1 = 1, $2 = '(2,3)' leaves (1, (2,3))
-CREATE TABLE point (x int, y int);
-CREATE TABLE items (id int PRIMARY KEY, p point);
+CREATE TABLE coords (x int, y int);
+CREATE TABLE items (id int PRIMARY KEY, p coords);
 INSERT INTO items (id, p) VALUES ($1, $2);
-INSERT INTO items (id, p) SELECT * FROM unnest($1::int[], $2::point[]);
+INSERT INTO items (id, p) SELECT * FROM unnest($1::int[], $2::coords[]);

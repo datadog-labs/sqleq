@@ -136,13 +136,15 @@ everything else:
     as an array type, as `T[]` does, and an `unnest` argument spelled `$j::T ARRAY` is refused, as
     the frontend refuses that spelling.
   - Columns of a row type are refused: a composite type (`CREATE TYPE … AS (…)`), the row type
-    every table and view has under its own name, a domain over one of those, and a system
-    catalog's (`pg_class`). `unnest` in `FROM` returns one column for each field of such an
+    every table and view has under its own name (a table `SELECT … INTO` creates included), a
+    domain over one of those, and a system catalog's (`pg_class`). `unnest` in `FROM` returns one column for each field of such an
     element, not one column holding the row, so `SELECT * FROM unnest($1::int[], $2::pair[])` has
     three columns for two targets and Postgres will not prepare it
     (`tests/pairs/insert_unnest/composite_column.sql`). The types are the ones the DDL declares,
     by their last name without regard to case, one in a statement the reader cannot parse
-    included; a type the DDL does not declare is taken to be a scalar.
+    included; a type the DDL does not declare is taken to be a scalar. A name Postgres predefines
+    a type under is that type: beside `CREATE TABLE point (…)` a column written `point` is still
+    the geometric type, which Postgres finds first, and one written `public.point` is the row.
   - With a mismatched type the two sides apply different coercions. `text[]` into a `uuid` column
     always errors, and `int4[]` into `bigint` differs on overflow. `sqleq-fuzz` refutes such pairs
     under the gather rule ([its README](fuzz.md#the-gather-rule)).
