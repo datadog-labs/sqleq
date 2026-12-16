@@ -138,7 +138,7 @@ launch() {   # launch SLOT CPUS SET STEP: one slot's share of a step, on the slo
 }
 
 run_step() {   # run_step SET STEP: in every slot that has pairs of SET and has not finished the step
-  set=$1 step=$2 PIDS='' n=0
+  set=$1 step=$2 PIDS='' launched='' n=0
   while IFS="$TAB" read -r s cpus node; do
     [ "$s" = reserved ] && continue
     [ -s "$PASS/$s/runs/$set/sample.positions" ] || continue
@@ -146,6 +146,7 @@ run_step() {   # run_step SET STEP: in every slot that has pairs of SET and has 
     if [ -s "$m" ] && [ "$(cut -d' ' -f1 "$m")" = 0 ]; then continue; fi
     rm -f "$m"
     launch "$s" "$cpus" "$set" "$step"
+    launched="$launched $s"
     n=$((n + 1))
   done < "$PASS/slots.tsv"
   [ "$n" -gt 0 ] || return 0
@@ -154,8 +155,15 @@ run_step() {   # run_step SET STEP: in every slot that has pairs of SET and has 
   # wait for them; a gap in this loop's clock is a machine that was paused, and the step's timings with it
   last=$(date +%s) spoiled=''
   while :; do
+    left=0
+    for s in $launched; do [ -e "$PASS/steps/$set.$step.$s" ] || left=$((left + 1)); done
+    [ "$left" -gt 0 ] || break
+    # a slot with no marker whose shell is gone was killed: it is not waited for. (A child that
+    # has ended can still answer a signal until this shell collects it, so ps is asked its state.)
     alive=0
-    for p in $PIDS; do if kill -0 "$p" 2>/dev/null; then alive=1; break; fi; done
+    for p in $PIDS; do
+      case $(ps -o stat= -p "$p" 2>/dev/null || true) in ''|Z*) ;; *) alive=1; break ;; esac
+    done
     [ "$alive" = 1 ] || break
     sleep 5
     now=$(date +%s)
@@ -163,7 +171,8 @@ run_step() {   # run_step SET STEP: in every slot that has pairs of SET and has 
     last=$now
     echo "$now $set.$step" > "$PASS/heartbeat"
   done
-  wait
+  # shellcheck disable=SC2086
+  wait $PIDS || true                    # these alone: the sampler below runs on
   bad=0 longest=0
   while IFS="$TAB" read -r s cpus node; do
     [ "$s" = reserved ] && continue
