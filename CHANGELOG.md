@@ -169,6 +169,20 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **A `LATERAL` subquery that only filters one table is read as the join on its filter** (#316).
+  Every `LATERAL` item was refused (`LATERAL derived table`). One form of it is a join written
+  another way: `[LEFT] JOIN LATERAL (SELECT cols FROM t a WHERE p) x ON q` returns, for each row of
+  the left side, the rows of `t` on which `p` and `q` are true, which is what `[LEFT] JOIN (SELECT
+  cols FROM t a) x ON p AND q` returns. The frontend now reads it so, before lowering. The derived
+  table stays, so `x` shows the columns the list names and no other; a column the filter reads and
+  the list leaves out is carried under a name no input can spell, and only where the query does
+  not read `x` whole. The list may be `*`, and a bare name in the filter is the table's where the
+  DDL says the table has that column. Still refused: a subquery with a `LIMIT`, `ORDER BY`,
+  `DISTINCT`, `GROUP BY`, an aggregate, a join or a subquery of its own; a filter that names
+  something the `ON` could not (a bare name that is not the table's, an item outside the join
+  chain); a comma item, a `USING`, `NATURAL`, `RIGHT` or `FULL` join; a `LATERAL` function; and
+  every `LATERAL` in MySQL mode. See `docs/SOUNDNESS.md`.
+
 - **A table the DDL declares bare and names through a schema is one table** (#91). A pair that
   reads `t` on one side and `s.t` on the other was refused as `unknown table s.t (the catalog has
   t)`: a bare name beside its qualified form may be two tables, and nothing says which schema a

@@ -1792,6 +1792,529 @@ impl VisitorMut for ReplaceCteRefs<'_> {
     }
 }
 
+/// Read a `LATERAL` subquery that only filters one table as the join on its filter (#316).
+///
+/// ```text
+/// [LEFT] JOIN LATERAL (SELECT L FROM T a WHERE p) x ON q
+///     is
+/// [LEFT] JOIN (SELECT L FROM T a) x ON p' AND q
+/// ```
+///
+/// where `p'` is `p` with each column of `a` written as the column of `x` that carries it. For one
+/// row of the left side the `LATERAL` item returns the rows of `T` on which `p` is true, and the
+/// join keeps those of them on which `q` is; the join on `p' AND q` keeps the rows of `T` on which
+/// both are, which are the same rows, and a `LEFT JOIN` pads the same left rows. Nothing else in
+/// the subquery could make its rows depend on each other, which is what the conditions below
+/// say.
+///
+/// The derived table stays, and only `LATERAL` and the filter leave it: `x` shows the columns `L`
+/// lists under the names it gives them and no other, so a reference to a column `L` leaves out is
+/// still the error it was, and a bare name elsewhere in the query resolves as it did. A column
+/// `p` reads and `L` leaves out is added to the list under a name of the frontend's own
+/// (`__sqleq_lateral_N`), which nothing in the input can spell ([`crate::lower::RESERVED_PREFIX`]);
+/// that is not done where the query reads `x` whole (`*`, `x.*`, a bare `x`), which would show it,
+/// nor beside a DDL that has a column under that prefix itself.
+///
+/// Left in place, and so refused by the lowering as every `LATERAL` was, unless all of this holds:
+///
+/// * the item is the right side of an `INNER`, `LEFT` or `CROSS JOIN` written with `ON` or with no
+///   condition, and has an alias with no column list. A comma item, a `USING` or `NATURAL` join
+///   and an item inside a parenthesized join are left;
+/// * the subquery is one `SELECT` over one plain table, with no `DISTINCT`, `GROUP BY`, `HAVING`,
+///   window, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`, lock, `WITH` or set operation. The table is
+///   not a system relation, nor a name a `WITH` of the pair still binds;
+/// * its list is a lone `*` (or `a.*`), or columns of the table, each under its own name or an
+///   alias, no two under one name;
+/// * its filter holds no subquery, and each name in it is a column of the table or is qualified
+///   by an item earlier in the same join chain, which is what the `ON` it moves to can name. A
+///   bare name is the table's where the catalog says the table has that column, as Postgres
+///   resolves it in the innermost query; any other bare name leaves the item in place.
+pub fn lateral_filters_to_joins(queries: &mut [Query], cat: &crate::catalog::Catalog) {
+    let mut bound = CollectCteNames(Vec::new());
+    for q in queries.iter() {
+        let _ = Visit::visit(q, &mut bound);
+    }
+    // A DDL read from a file of its own is not held to the reserved prefix, so a column of its
+    // tables may be spelled like the ones this adds. No column is added beside such a DDL.
+    let taken = cat
+        .tables
+        .iter()
+        .any(|t| t.cols.iter().any(|c| c.0.to_ascii_lowercase().starts_with(crate::lower::RESERVED_PREFIX)));
+    for q in queries {
+        // Numbered within a query, so that the same item on the two sides of a pair is rewritten
+        // to the same text.
+        let _ = q.visit(&mut LateralFilters { cat, bound: &bound.0, taken, next: 0 });
+    }
+}
+
+struct LateralFilters<'a> {
+    cat: &'a crate::catalog::Catalog,
+    /// The names a `WITH` still binds: a subquery over one reads the binding, whose columns the
+    /// catalog does not say.
+    bound: &'a [String],
+    /// Whether the DDL has a column spelled like the ones this adds.
+    taken: bool,
+    /// Numbers the columns added to a derived table for its filter to read.
+    next: usize,
+}
+
+impl VisitorMut for LateralFilters<'_> {
+    type Break = ();
+
+    /// Post-order, so a query is read with the ones inside it already rewritten.
+    fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<Self::Break> {
+        // Read before anything in `q` is rewritten: the names it reads whole.
+        let mut whole = ReadWhole(Vec::new());
+        let _ = Visit::visit(q, &mut whole);
+        self.set_expr(&mut q.body, &whole.0);
+        ControlFlow::Continue(())
+    }
+}
+
+impl LateralFilters<'_> {
+    fn set_expr(&mut self, body: &mut SetExpr, whole: &[String]) {
+        match body {
+            SetExpr::Select(s) => {
+                let star = s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_)));
+                for twj in &mut s.from {
+                    // The items an `ON` of this chain may name, each by the name a qualifier
+                    // reaches it by.
+                    let Some(first) = factor_name(&twj.relation) else { continue };
+                    let mut before = vec![first];
+                    for join in &mut twj.joins {
+                        self.join(join, &before, star, whole);
+                        match factor_name(&join.relation) {
+                            Some(name) => before.push(name),
+                            None => break,
+                        }
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.set_expr(left, whole);
+                self.set_expr(right, whole);
+            }
+            // A parenthesized query is a query of its own, and was visited as one.
+            _ => {}
+        }
+    }
+
+    /// Rewrite `join` if its right side is a `LATERAL` subquery of the form above. Every check is
+    /// made before anything is changed.
+    fn join(&mut self, join: &mut sqlparser::ast::Join, before: &[String], star: bool, whole: &[String]) {
+        use JoinOperator::*;
+        let on = match &join.join_operator {
+            Join(JoinConstraint::On(e)) | Inner(JoinConstraint::On(e)) | Left(JoinConstraint::On(e))
+            | LeftOuter(JoinConstraint::On(e)) => Some(e),
+            CrossJoin(JoinConstraint::None) => None,
+            _ => return,
+        };
+        let TableFactor::Derived { lateral: true, subquery, alias: Some(alias), sample: None } = &join.relation else {
+            return;
+        };
+        if !alias.columns.is_empty() || alias.at.is_some() {
+            return;
+        }
+        let x = crate::dml::fold_ident(&alias.name);
+        let Some((select, table, inner)) = plain_filter(subquery) else { return };
+        if system_relation(table) {
+            return;
+        }
+        if let [bare] = table.0.as_slice() {
+            if bare.as_ident().is_some_and(|b| self.bound.contains(&crate::dml::fold_ident(b))) {
+                return;
+            }
+        }
+        // The table's columns, where the catalog reads it: what a bare name is looked up in.
+        let cat = self.cat;
+        let columns: Option<Vec<&str>> =
+            cat.resolve(table).map(|i| cat.tables[i].cols.iter().map(|c| c.0.as_str()).collect());
+        let ctx = LateralTable { name: &inner, columns: columns.as_deref() };
+        let Some(list) = lateral_list(&select.projection, &ctx) else { return };
+        let mut moved = MoveFilter {
+            ctx,
+            x: &x,
+            alias: &alias.name,
+            before,
+            list: &list,
+            // A column the list leaves out can be added only where nothing reads `x` whole.
+            may_add: !self.taken && !star && !whole.contains(&x),
+            added: Vec::new(),
+            next: self.next,
+            refused: false,
+        };
+        let filter = select.selection.clone().map(|mut p| {
+            let _ = VisitMut::visit(&mut p, &mut moved);
+            p
+        });
+        if moved.refused {
+            return;
+        }
+        let (added, next) = (moved.added, moved.next);
+        let on = match (filter, on) {
+            (None, _) => None,
+            (Some(p), None) => Some(p),
+            (Some(p), Some(q)) if is_true(q) => Some(p),
+            (Some(p), Some(q)) => Some(Expr::BinaryOp {
+                left: Box::new(and_operand(p)),
+                op: BinaryOperator::And,
+                right: Box::new(and_operand(q.clone())),
+            }),
+        };
+        // Checked. From here on the join is rewritten.
+        self.next = next;
+        let TableFactor::Derived { lateral, subquery, .. } = &mut join.relation else { return };
+        *lateral = false;
+        if let SetExpr::Select(s) = &mut *subquery.body {
+            s.selection = None;
+            s.projection.extend(added.into_iter().map(|(_, expr, alias)| SelectItem::ExprWithAlias { expr, alias }));
+        }
+        if let Some(on) = on {
+            match &mut join.join_operator {
+                Join(c) | Inner(c) | Left(c) | LeftOuter(c) => *c = JoinConstraint::On(on),
+                op => *op = Inner(JoinConstraint::On(on)),
+            }
+        }
+    }
+}
+
+/// The name a qualifier reaches a `FROM` item by, folded: its alias, else a table's own last name.
+/// Nothing for an item no qualifier names, or one that holds more than one (a parenthesized join).
+fn factor_name(tf: &TableFactor) -> Option<String> {
+    let alias = match tf {
+        TableFactor::Table { name, alias, .. } => {
+            return match alias {
+                Some(a) => Some(crate::dml::fold_ident(&a.name)),
+                None => name.0.last().and_then(|p| p.as_ident()).map(crate::dml::fold_ident),
+            };
+        }
+        TableFactor::Derived { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::TableFunction { alias, .. } => alias,
+        _ => return None,
+    };
+    alias.as_ref().map(|a| crate::dml::fold_ident(&a.name))
+}
+
+/// The `SELECT` of a subquery that only filters one plain table, with that table's name and the
+/// name its columns are qualified by (its alias, else its own last name), folded.
+fn plain_filter(q: &Query) -> Option<(&sqlparser::ast::Select, &ObjectName, String)> {
+    if q.with.is_some()
+        || q.order_by.is_some()
+        || q.limit_clause.is_some()
+        || q.fetch.is_some()
+        || q.for_clause.is_some()
+        || q.settings.is_some()
+        || q.format_clause.is_some()
+        || !q.locks.is_empty()
+        || !q.pipe_operators.is_empty()
+    {
+        return None;
+    }
+    let SetExpr::Select(s) = &*q.body else { return None };
+    if s.distinct.is_some()
+        || s.top.is_some()
+        || s.into.is_some()
+        || s.prewhere.is_some()
+        || s.having.is_some()
+        || s.qualify.is_some()
+        || s.exclude.is_some()
+        || s.select_modifiers.is_some()
+        || s.value_table_mode.is_some()
+        || !s.lateral_views.is_empty()
+        || !s.connect_by.is_empty()
+        || !s.cluster_by.is_empty()
+        || !s.distribute_by.is_empty()
+        || !s.sort_by.is_empty()
+        || !s.named_window.is_empty()
+        || !s.optimizer_hints.is_empty()
+        || !matches!(s.flavor, sqlparser::ast::SelectFlavor::Standard)
+    {
+        return None;
+    }
+    match &s.group_by {
+        GroupByExpr::Expressions(es, mods) if es.is_empty() && mods.is_empty() => {}
+        _ => return None,
+    }
+    let [TableWithJoins { relation, joins }] = s.from.as_slice() else { return None };
+    if !joins.is_empty() {
+        return None;
+    }
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        with_hints,
+        version: None,
+        with_ordinality: false,
+        partitions,
+        json_path: None,
+        sample: None,
+        index_directives,
+        inheritance: None,
+    } = relation
+    else {
+        return None;
+    };
+    if !with_hints.is_empty() || !partitions.is_empty() || !index_directives.is_empty() {
+        return None;
+    }
+    let inner = match alias {
+        Some(a) if a.columns.is_empty() && a.at.is_none() => crate::dml::fold_ident(&a.name),
+        Some(_) => return None,
+        None => crate::dml::fold_ident(name.0.last()?.as_ident()?),
+    };
+    Some((s, name, inner))
+}
+
+/// The one table of a `LATERAL` subquery, as its names are read.
+#[derive(Clone, Copy)]
+struct LateralTable<'a> {
+    /// What qualifies its columns, folded.
+    name: &'a str,
+    /// Its columns, folded, where the catalog reads the table.
+    columns: Option<&'a [&'a str]>,
+}
+
+impl LateralTable<'_> {
+    /// The column of the table `e` names, if it is nothing but one: `a.c`, or a bare `c` the
+    /// catalog says the table has.
+    fn column<'e>(&self, e: &'e Expr) -> Option<&'e Ident> {
+        match e {
+            Expr::Identifier(c) => {
+                self.columns.is_some_and(|cs| cs.contains(&crate::dml::fold_ident(c).as_str())).then_some(c)
+            }
+            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [q, c] if crate::dml::fold_ident(q) == self.name => Some(c),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// The select list of a `LATERAL` subquery: every column of its table under its own name, or the
+/// listed ones, each as (the column, folded; the name `x` shows it under).
+enum LateralList {
+    Star,
+    Columns(Vec<(String, Ident)>),
+}
+
+fn lateral_list(projection: &[SelectItem], inner: &LateralTable) -> Option<LateralList> {
+    let plain = |o: &sqlparser::ast::WildcardAdditionalOptions| {
+        o.opt_ilike.is_none()
+            && o.opt_exclude.is_none()
+            && o.opt_except.is_none()
+            && o.opt_replace.is_none()
+            && o.opt_rename.is_none()
+            && o.opt_alias.is_none()
+    };
+    match projection {
+        [SelectItem::Wildcard(o)] if plain(o) => return Some(LateralList::Star),
+        [SelectItem::QualifiedWildcard(sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n), o)]
+            if plain(o) =>
+        {
+            let [part] = n.0.as_slice() else { return None };
+            return (crate::dml::fold_ident(part.as_ident()?) == inner.name).then_some(LateralList::Star);
+        }
+        _ => {}
+    }
+    let mut columns: Vec<(String, Ident)> = Vec::new();
+    for item in projection {
+        let (expr, alias) = match item {
+            SelectItem::UnnamedExpr(e) => (e, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+            _ => return None,
+        };
+        let column = inner.column(expr)?;
+        let shown = alias.unwrap_or(column);
+        // Two columns under one name: a reference to it through `x` is ambiguous.
+        if columns.iter().any(|(_, n)| crate::dml::fold_ident(n) == crate::dml::fold_ident(shown)) {
+            return None;
+        }
+        columns.push((crate::dml::fold_ident(column), shown.clone()));
+    }
+    Some(LateralList::Columns(columns))
+}
+
+/// Rewrites the filter of a `LATERAL` subquery to stand in the join's `ON`: each column of the
+/// subquery's table becomes the column of `x` that carries it. `refused` where the filter holds a
+/// name the `ON` would read otherwise, or a subquery.
+struct MoveFilter<'a> {
+    ctx: LateralTable<'a>,
+    /// The item's alias, folded and as written.
+    x: &'a str,
+    alias: &'a Ident,
+    /// The items earlier in the join chain.
+    before: &'a [String],
+    list: &'a LateralList,
+    may_add: bool,
+    /// The columns added to the list: the column, folded; how the filter wrote it; its new name.
+    added: Vec<(String, Expr, Ident)>,
+    next: usize,
+    refused: bool,
+}
+
+impl VisitorMut for MoveFilter<'_> {
+    type Break = ();
+
+    /// A subquery has names of its own, which this does not follow.
+    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {
+        self.refused = true;
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        let shown = match &*e {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => match self.ctx.column(e) {
+                Some(column) => self.shown(column.clone(), e),
+                None => {
+                    // Not the table's. In the `ON` it names what it named in the subquery only if
+                    // an earlier item of the chain qualifies it: a bare name, a longer path, the
+                    // item's own alias (which the subquery could not see) and a name from outside
+                    // the chain do not.
+                    let earlier = match &*e {
+                        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                            [q, _] => {
+                                let q = crate::dml::fold_ident(q);
+                                q != self.x && self.before.contains(&q)
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if earlier {
+                        return ControlFlow::Continue(());
+                    }
+                    None
+                }
+            },
+            Expr::Wildcard(_) | Expr::QualifiedWildcard(..) => None,
+            // `f(a.*)` reads the table's row, which `x` does not carry whole.
+            Expr::Function(f) if !wildcard_arguments(f).is_empty() => None,
+            _ => return ControlFlow::Continue(()),
+        };
+        match shown {
+            Some(name) => {
+                *e = Expr::CompoundIdentifier(vec![self.alias.clone(), name]);
+                ControlFlow::Continue(())
+            }
+            None => {
+                self.refused = true;
+                ControlFlow::Break(())
+            }
+        }
+    }
+}
+
+impl MoveFilter<'_> {
+    /// The name `x` shows `column` under, adding it to the list where the list leaves it out and
+    /// that is allowed. `written` is the reference as the filter wrote it.
+    fn shown(&mut self, column: Ident, written: &Expr) -> Option<Ident> {
+        let folded = crate::dml::fold_ident(&column);
+        let LateralList::Columns(columns) = self.list else {
+            // `*` shows every column but the system ones, which `x` then does not have.
+            return (!crate::catalog::SYSTEM_COLUMNS.contains(&folded.as_str())).then_some(column);
+        };
+        if let Some((_, name)) = columns.iter().find(|(c, _)| *c == folded) {
+            return Some(name.clone());
+        }
+        if let Some((_, _, name)) = self.added.iter().find(|(c, _, _)| *c == folded) {
+            return Some(name.clone());
+        }
+        if !self.may_add {
+            return None;
+        }
+        let name = Ident::new(format!("{}lateral_{}", crate::lower::RESERVED_PREFIX, self.next));
+        self.next += 1;
+        self.added.push((folded, written.clone(), name.clone()));
+        Some(name)
+    }
+}
+
+/// The names a query reads as whole rows, folded: a bare identifier (which is a row where it is a
+/// `FROM` item's name) and the qualifier of a `q.*`, in a select list or an expression, at any depth.
+struct ReadWhole(Vec<String>);
+
+impl ReadWhole {
+    fn items(&mut self, body: &SetExpr) {
+        match body {
+            SetExpr::Select(s) => {
+                for item in &s.projection {
+                    if let SelectItem::QualifiedWildcard(kind, _) = item {
+                        match kind {
+                            sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n) => self.name(n),
+                            // `(expr).*`: the expression is visited as one.
+                            sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(_) => {}
+                        }
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.items(left);
+                self.items(right);
+            }
+            _ => {}
+        }
+    }
+
+    fn name(&mut self, n: &ObjectName) {
+        if let Some(last) = n.0.last().and_then(|p| p.as_ident()) {
+            self.0.push(crate::dml::fold_ident(last));
+        }
+    }
+}
+
+impl Visitor for ReadWhole {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<Self::Break> {
+        self.items(&q.body);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<Self::Break> {
+        match e {
+            Expr::Identifier(id) => self.0.push(crate::dml::fold_ident(id)),
+            Expr::QualifiedWildcard(n, _) => self.name(n),
+            Expr::Function(f) => wildcard_arguments(f).into_iter().flatten().for_each(|n| self.name(n)),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The wildcards among a call's arguments: the qualifier of each `q.*`, and nothing for a `*`.
+fn wildcard_arguments(f: &Function) -> Vec<Option<&ObjectName>> {
+    let FunctionArguments::List(list) = &f.args else { return Vec::new() };
+    list.args
+        .iter()
+        .filter_map(|a| match a {
+            FunctionArg::Unnamed(arg) | FunctionArg::Named { arg, .. } | FunctionArg::ExprNamed { arg, .. } => {
+                match arg {
+                    FunctionArgExpr::QualifiedWildcard(n) => Some(Some(n)),
+                    FunctionArgExpr::Wildcard | FunctionArgExpr::WildcardWithOptions(_) => Some(None),
+                    FunctionArgExpr::Expr(_) => None,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Whether `e` is the literal `TRUE`.
+fn is_true(e: &Expr) -> bool {
+    matches!(e, Expr::Value(v) if matches!(v.value, Value::Boolean(true)))
+}
+
+/// `e` as an operand of `AND`: in parentheses where it is an `OR`, which binds looser.
+fn and_operand(e: Expr) -> Expr {
+    match e {
+        Expr::BinaryOp { op: BinaryOperator::Or, .. } => Expr::Nested(Box::new(e)),
+        e => e,
+    }
+}
+
 /// Whether a schema is the server's rather than the user's: `information_schema`, or any name under
 /// the `pg_` prefix, which Postgres reserves for its own schemas (`CREATE SCHEMA pg_x` is an error).
 /// That is `pg_catalog`, `pg_toast`, the session's `pg_temp` and every `pg_temp_N` and
@@ -2919,6 +3442,234 @@ mod tests {
         // Without a catalog nothing vouches for the qualifier.
         let pair = "SELECT a FROM t WHERE a IN (SELECT a FROM s.t)";
         assert_eq!(unschemad(pair), pair);
+    }
+
+    const LATERAL_DDL: &str = "create table s (id int primary key, k int, arr int[]); \
+                               create table c (sid int, chunk_id int, data text, k int);";
+
+    /// The first query of `sql` after [`lateral_filters_to_joins`], over [`LATERAL_DDL`].
+    fn lateral(sql: &str) -> String {
+        let cat = crate::pgddl::parse_provided_schema(LATERAL_DDL);
+        let mut qs = parse_queries(sql, sql);
+        lateral_filters_to_joins(&mut qs, &cat);
+        qs[0].to_string()
+    }
+
+    /// `sql` as the parser prints it back, which is what an item left in place reads as.
+    fn printed(sql: &str) -> String {
+        parse_queries(sql, sql)[0].to_string()
+    }
+
+    /// #316: the filter moves to the `ON`, each column of the table written as the column of `x`
+    /// that carries it, and the derived table stays.
+    #[test]
+    fn a_lateral_subquery_that_only_filters_one_table_becomes_the_join_on_its_filter() {
+        for (sql, want) in [
+            (
+                "SELECT s.id, x.data FROM s LEFT JOIN LATERAL (SELECT c.sid, c.chunk_id, c.data FROM c \
+                 WHERE c.sid = s.id AND c.chunk_id = ANY(s.arr)) x ON true",
+                "SELECT s.id, x.data FROM s LEFT JOIN (SELECT c.sid, c.chunk_id, c.data FROM c) x \
+                 ON x.sid = s.id AND x.chunk_id = ANY(s.arr)",
+            ),
+            // A lone `*` shows every column under its own name, to this query's `*` as before.
+            (
+                "SELECT x.data FROM s JOIN LATERAL (SELECT * FROM c WHERE c.sid = s.id) x ON true",
+                "SELECT x.data FROM s JOIN (SELECT * FROM c) x ON x.sid = s.id",
+            ),
+            (
+                "SELECT * FROM s JOIN LATERAL (SELECT a.* FROM c a WHERE a.sid = s.id) x ON true",
+                "SELECT * FROM s JOIN (SELECT a.* FROM c a) x ON x.sid = s.id",
+            ),
+            // A renamed column is read under the name `x` shows it by.
+            (
+                "SELECT x.a FROM s JOIN LATERAL (SELECT c.sid AS a FROM c WHERE c.sid = s.id) x ON true",
+                "SELECT x.a FROM s JOIN (SELECT c.sid AS a FROM c) x ON x.a = s.id",
+            ),
+            // A `CROSS JOIN` has no `ON` to take the filter, and is the inner join on it.
+            (
+                "SELECT x.sid FROM s CROSS JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) x",
+                "SELECT x.sid FROM s INNER JOIN (SELECT c.sid FROM c) x ON x.sid = s.id",
+            ),
+            // With no filter only `LATERAL` goes.
+            (
+                "SELECT x.sid FROM s CROSS JOIN LATERAL (SELECT c.sid FROM c) x",
+                "SELECT x.sid FROM s CROSS JOIN (SELECT c.sid FROM c) x",
+            ),
+            (
+                "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c) x ON x.sid = s.id",
+                "SELECT x.sid FROM s JOIN (SELECT c.sid FROM c) x ON x.sid = s.id",
+            ),
+            // The join's own condition stays, after the filter, as the two were read in order; an
+            // `OR` keeps its operands.
+            (
+                "SELECT x.sid FROM s LEFT JOIN LATERAL (SELECT c.sid, c.k FROM c \
+                 WHERE c.sid = s.id OR c.k = s.k) x ON x.k > 0 OR $1",
+                "SELECT x.sid FROM s LEFT JOIN (SELECT c.sid, c.k FROM c) x \
+                 ON (x.sid = s.id OR x.k = s.k) AND (x.k > 0 OR $1)",
+            ),
+            // A filter that reads only the left side is still what decides the padding.
+            (
+                "SELECT x.sid FROM s LEFT OUTER JOIN LATERAL (SELECT c.sid FROM c WHERE s.k > 0) x ON true",
+                "SELECT x.sid FROM s LEFT OUTER JOIN (SELECT c.sid FROM c) x ON s.k > 0",
+            ),
+            // Inside a subquery, and over a qualified table, whose last name qualifies its columns.
+            (
+                "SELECT 1 FROM s WHERE EXISTS (SELECT 1 FROM s s2 JOIN LATERAL \
+                 (SELECT c.sid FROM c WHERE c.sid = s2.id) x ON true)",
+                "SELECT 1 FROM s WHERE EXISTS (SELECT 1 FROM s s2 JOIN (SELECT c.sid FROM c) x ON x.sid = s2.id)",
+            ),
+            (
+                "SELECT x.sid FROM s1.s JOIN LATERAL (SELECT c.sid FROM s1.c WHERE c.sid = s.id) x ON true",
+                "SELECT x.sid FROM s1.s JOIN (SELECT c.sid FROM s1.c) x ON x.sid = s.id",
+            ),
+            // Reading `x` whole is no obstacle where the list already carries what the filter reads.
+            (
+                "SELECT x.* FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) x ON true",
+                "SELECT x.* FROM s JOIN (SELECT c.sid FROM c) x ON x.sid = s.id",
+            ),
+        ] {
+            assert_eq!(lateral(sql), want, "{sql}");
+        }
+    }
+
+    /// A column the filter reads and the list leaves out is carried under a name no input can
+    /// spell, numbered within the query. The table's own name wins over an earlier item's, as in
+    /// the subquery, and a bare name is the table's where the catalog says so.
+    #[test]
+    fn a_column_the_lateral_filter_reads_and_the_list_omits_is_carried_under_a_reserved_name() {
+        for (sql, want) in [
+            (
+                "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k AND c.k > 0) x ON true",
+                "SELECT x.sid FROM s JOIN (SELECT c.sid, c.k AS __sqleq_lateral_0 FROM c) x \
+                 ON x.__sqleq_lateral_0 = s.k AND x.__sqleq_lateral_0 > 0",
+            ),
+            (
+                "SELECT x.sid FROM s JOIN LATERAL (SELECT sid FROM c WHERE chunk_id = s.id) x ON true",
+                "SELECT x.sid FROM s JOIN (SELECT sid, chunk_id AS __sqleq_lateral_0 FROM c) x \
+                 ON x.__sqleq_lateral_0 = s.id",
+            ),
+            (
+                "SELECT x.sid FROM c JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = 1) x ON true",
+                "SELECT x.sid FROM c JOIN (SELECT c.sid, c.k AS __sqleq_lateral_0 FROM c) x ON x.__sqleq_lateral_0 = 1",
+            ),
+            (
+                "SELECT x.sid FROM s JOIN LATERAL (SELECT x.sid FROM c x WHERE x.k = s.k) x ON true",
+                "SELECT x.sid FROM s JOIN (SELECT x.sid, x.k AS __sqleq_lateral_0 FROM c x) x \
+                 ON x.__sqleq_lateral_0 = s.k",
+            ),
+            // Two items of one chain: the second may name the first, and each gets its own number.
+            (
+                "SELECT x.sid, y.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k) x ON true \
+                 JOIN LATERAL (SELECT c.sid FROM c WHERE c.chunk_id = x.sid) y ON true",
+                "SELECT x.sid, y.sid FROM s JOIN (SELECT c.sid, c.k AS __sqleq_lateral_0 FROM c) x \
+                 ON x.__sqleq_lateral_0 = s.k JOIN (SELECT c.sid, c.chunk_id AS __sqleq_lateral_1 FROM c) y \
+                 ON y.__sqleq_lateral_1 = x.sid",
+            ),
+            (
+                "SELECT y.sid FROM s JOIN c c1 ON c1.sid = s.id JOIN LATERAL \
+                 (SELECT c.sid FROM c WHERE c.sid = c1.sid AND c.k = s.k) y ON $1",
+                "SELECT y.sid FROM s JOIN c c1 ON c1.sid = s.id JOIN (SELECT c.sid, c.k AS __sqleq_lateral_0 FROM c) y \
+                 ON y.sid = c1.sid AND y.__sqleq_lateral_0 = s.k AND $1",
+            ),
+        ] {
+            assert_eq!(lateral(sql), want, "{sql}");
+        }
+        // Not where the query reads `x` whole, which would show the added column.
+        for sql in [
+            "SELECT * FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k) x ON true",
+            "SELECT x.* FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k) x ON true",
+            "SELECT count(x.*) FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k) x ON true",
+            "SELECT to_json(x) FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k) x ON true",
+            "SELECT (SELECT x.*) FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k) x ON true",
+            "SELECT s.id FROM s LEFT JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k) x ON true WHERE x IS NULL",
+            // Nor a system column under `*`, which does not show it.
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT * FROM c WHERE c.ctid = s.id) x ON true",
+        ] {
+            assert_eq!(lateral(sql), printed(sql), "{sql}");
+        }
+    }
+
+    /// A DDL that has a column under the reserved prefix (one read from its own file may) gets no
+    /// column added beside it; an item that needs none is still the join.
+    #[test]
+    fn no_column_is_added_beside_a_ddl_that_spells_the_reserved_prefix() {
+        let cat = crate::pgddl::parse_provided_schema(
+            "create table s (id int primary key, k int); \
+             create table c (sid int, k int, __sqleq_lateral_0 int);",
+        );
+        let over = |sql: &str| {
+            let mut qs = parse_queries(sql, sql);
+            lateral_filters_to_joins(&mut qs, &cat);
+            qs[0].to_string()
+        };
+        let adds = "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k) x ON true";
+        assert_eq!(over(adds), printed(adds));
+        assert_eq!(
+            over("SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) x ON true"),
+            "SELECT x.sid FROM s JOIN (SELECT c.sid FROM c) x ON x.sid = s.id"
+        );
+    }
+
+    /// Everything else is left as written, for the lowering to refuse: a subquery whose rows
+    /// depend on each other, a list that computes, and a filter with a name the `ON` would read
+    /// otherwise.
+    #[test]
+    fn a_lateral_subquery_that_does_more_than_filter_one_table_is_left() {
+        for sql in [
+            // The rows depend on each other.
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k LIMIT 1) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k ORDER BY c.sid) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k OFFSET 1) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT DISTINCT c.sid FROM c WHERE c.k = s.k) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k = s.k GROUP BY c.sid) x ON true",
+            "SELECT x.n FROM s JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.k = s.k) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id FOR UPDATE) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id \
+             UNION ALL SELECT c.sid FROM c) x ON true",
+            // More than one plain table.
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c JOIN s s2 ON s2.id = c.sid WHERE c.k = s.k) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c, s s2 WHERE c.k = s.k) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM ONLY c WHERE c.sid = s.id) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c TABLESAMPLE BERNOULLI (10) \
+             WHERE c.sid = s.id) x ON true",
+            "SELECT x.attname FROM s JOIN LATERAL (SELECT pg_attribute.attname FROM pg_attribute \
+             WHERE pg_attribute.attnum = s.id) x ON true",
+            "WITH c AS (SELECT 1 AS sid) SELECT x.sid FROM s JOIN LATERAL \
+             (SELECT c.sid FROM c WHERE c.sid = s.id) x ON true",
+            // A list that is not columns of the table, each under one name.
+            "SELECT x.n FROM s JOIN LATERAL (SELECT c.sid + 1 AS n FROM c WHERE c.k = s.k) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid, c.k AS sid FROM c WHERE c.sid = s.id) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.*, c.sid AS z FROM c WHERE c.sid = s.id) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c AS a WHERE c.sid = s.id) x ON true",
+            // A filter with a subquery, or a name the `ON` would not read as the subquery did: a bare
+            // name that is not the table's (or of a table the catalog does not read), a longer path,
+            // the item's own alias, an item outside the join chain, the table's whole row.
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.k IN (SELECT s2.k FROM s s2)) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c \
+             WHERE EXISTS (SELECT 1 FROM s s2 WHERE s2.k = c.k)) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE sid = id) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = arr[1]) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT u.sid FROM u WHERE sid = s.id) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE v1.c.sid = s.id) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = x.sid) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = o.id) x ON true",
+            "SELECT x.sid FROM s, c c1 JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) x ON true",
+            "SELECT x.sid FROM (s JOIN c c1 ON c1.sid = s.id) JOIN LATERAL \
+             (SELECT c.sid FROM c WHERE c.sid = s.id) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c \
+             WHERE to_jsonb(c.*) IS NOT NULL AND c.sid = s.id) x ON true",
+            // A join that is not an inner or left one on a condition, and an item with no alias, or
+            // one that renames its columns.
+            "SELECT t.id FROM s t, LATERAL (SELECT c.sid FROM c WHERE c.k = t.k) AS l",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) x USING (sid)",
+            "SELECT x.sid FROM s NATURAL JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) x",
+            "SELECT x.sid FROM s RIGHT JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) x ON true",
+            "SELECT x.sid FROM s FULL JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) x ON true",
+            "SELECT x.sid FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) ON true",
+            "SELECT x.a FROM s JOIN LATERAL (SELECT c.sid FROM c WHERE c.sid = s.id) x(a) ON true",
+        ] {
+            assert_eq!(lateral(sql), printed(sql), "{sql}");
+        }
     }
 
     /// The same qualifier repeated is one table, not a collision.
