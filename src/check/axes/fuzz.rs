@@ -217,7 +217,25 @@ pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: 
         raw["ok_trials"] = ok.parse::<u64>().map_or(json!(ok), |n| json!(n));
         raw["trial_error"] = json!(err);
     }
+    // What the verdict rests on beyond the DDL as written (`fuzz::pg::Timing::caveat`): a type
+    // stood in for, a default dropped, a table no drawn row of was accepted. The last says every
+    // trial compared the pair over that table empty, so it is kept in the record, and is the note
+    // where there is no counterexample to show (#381).
+    if let Some(caveat) = lines[1..].iter().find_map(|l| l.strip_prefix("caveat: ")) {
+        raw["caveat"] = json!(caveat);
+        if note.is_empty() {
+            note = format!("caveat: {caveat}");
+        }
+    }
     Answer { word: word.into(), note, ms, raw: Some(raw) }
+}
+
+/// The tables a case's fuzz verdict was reached over empty, if it says so: sqleq-fuzz's caveat
+/// `no generated row of a, b was accepted` ([`fuzz_one`] keeps it in the record). A
+/// `no-counterexample` with one compared the pair over those tables empty on every trial.
+pub fn empty_tables(case: &Case) -> Option<&str> {
+    let caveat = case.f_raw.as_ref()?.get("caveat")?.as_str()?;
+    caveat.split("; ").find_map(|part| part.strip_prefix("no generated row of ")?.strip_suffix(" was accepted"))
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

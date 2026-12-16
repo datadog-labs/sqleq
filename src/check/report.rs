@@ -609,8 +609,28 @@ pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64) {
             println!("{}", c.dim(&format!("  {word:<22}       {}", x.name)));
         }
     }
+    // A verdict of no counterexample that compared the pair over an empty table said little
+    // (#381): each is named, with the tables.
+    let empty: Vec<(&str, &str)> = scored
+        .iter()
+        .filter(|x| x.f_verdict.as_deref().is_some_and(|v| v.starts_with("no-counterexample")))
+        .filter_map(|x| fuzz::empty_tables(x).map(|t| (x.name.as_str(), t)))
+        .collect();
+    for (name, tables) in &empty {
+        println!("{}", c.yellow(&format!("  {:<22}       {name}  — no generated row of {tables} was accepted", "over an empty table")));
+    }
     if let Some(w) = stats.wall_s {
         println!("{}", c.dim(&format!("  {:<22} {w:.2}s", "wall time")));
+    }
+    if !empty.is_empty() {
+        println!(
+            "{}",
+            c.dim(&format!(
+                "  note  {} `no-counterexample` verdict(s) above compared the pair over a table that was empty on\n        \
+                 every trial.",
+                empty.len()
+            ))
+        );
     }
     println!(
         "{}",

@@ -329,6 +329,35 @@ fn a_partial_fuzz_run_says_how_many_trials_compared() {
     assert_eq!(cases[0]["f_verdict"], "no-counterexample", "the word is unchanged");
 }
 
+/// #381. sqleq-fuzz says when its verdict rests on more than the DDL as written. The line that
+/// matters is `no generated row of … was accepted`: every trial then compared the pair over that
+/// table empty. It is kept in the record, is the note, and the report names the pair.
+#[test]
+fn a_fuzz_caveat_is_kept_in_the_record_and_named_in_the_report() {
+    let f = Fakes::new();
+    let mut r = Run::new(&f);
+    let caveat = "2 undeclared types read as text; no generated row of child, parent was accepted";
+    r.set("FAKE_FUZZ_CAVEAT", caveat);
+    let (ran, cases) = r.cases(&["--axes", "fuzz"]);
+    assert_eq!(cases[0]["f_verdict"], "no-counterexample", "the word is unchanged");
+    assert_eq!(cases[0]["f_raw"]["caveat"], caveat);
+    assert_eq!(cases[0]["f_note"], format!("caveat: {caveat}"));
+    assert!(ran.out.contains("over an empty table"), "{}", ran.out);
+    assert!(ran.out.contains("no generated row of child, parent was accepted"), "{}", ran.out);
+
+    // A caveat about a stood-in type alone is kept too, and names no empty table.
+    r.set("FAKE_FUZZ_CAVEAT", "1 undeclared types read as text");
+    let (ran, cases) = r.cases(&["--axes", "fuzz"]);
+    assert_eq!(cases[0]["f_raw"]["caveat"], "1 undeclared types read as text");
+    assert!(!ran.out.contains("over an empty table"), "{}", ran.out);
+
+    // No caveat, no field: a run's record is the one it always was.
+    let f = Fakes::new();
+    let (_, cases) = Run::new(&f).cases(&["--axes", "fuzz"]);
+    assert!(cases[0]["f_raw"].get("caveat").is_none(), "{}", cases[0]["f_raw"]);
+    assert_eq!(cases[0]["f_note"], "");
+}
+
 #[test]
 fn the_prover_runs_under_its_memory_cap() {
     let f = Fakes::new();

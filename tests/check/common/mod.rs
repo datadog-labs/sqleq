@@ -120,7 +120,8 @@ done < "$1"
 /// Prints `$FAKE_FUZZ`, after `$FAKE_FUZZ_SLEEP` seconds when that is set, then `partial:
 /// $FAKE_FUZZ_PARTIAL` when that is set; appends its arguments to `$FAKE_FUZZ_ARGV`. Like the real
 /// one it then says which engine ran the pair: the one `--engine` asked for, or `$FAKE_FUZZ_ENGINE`
-/// when that is set, and nothing when that is `none`.
+/// when that is set, and nothing when that is `none`; and last `caveat: $FAKE_FUZZ_CAVEAT` when
+/// that is set.
 pub const FAKE_FUZZ: &str = r#"[ -n "$FAKE_FUZZ_ARGV" ] && printf '%s\n' "$*" >> "$FAKE_FUZZ_ARGV"
 [ -n "$FAKE_FUZZ_SLEEP" ] && sleep "$FAKE_FUZZ_SLEEP"
 echo "$FAKE_FUZZ"
@@ -132,6 +133,7 @@ for a in "$@"; do
 done
 [ -n "$FAKE_FUZZ_ENGINE" ] && engine=$FAKE_FUZZ_ENGINE
 [ -n "$engine" ] && [ "$engine" != none ] && echo "engine: $engine"
+[ -n "$FAKE_FUZZ_CAVEAT" ] && echo "caveat: $FAKE_FUZZ_CAVEAT"
 exit 0
 "#;
 
