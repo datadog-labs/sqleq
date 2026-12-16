@@ -240,6 +240,11 @@ fn reads(op: &str, ty: &str, types: &[String]) -> Read {
         // four digits whatever the divisor's scale: `1 / 3.0` and `1 / 3.00` are both `0.3333`.
         "q_my_mod" | "q_my_div" => Read::Through,
         "q_my_intdiv" => Read::Value,
+        // MySQL's `ROUND` (`crate::mysql::round_call`) rounds a number by its value, as PostgreSQL's
+        // does: `ROUND(2.5)` and `ROUND(2.50)` are both 3, and a quotient written in the call is
+        // rounded off the digits MySQL keeps of it, which follow the values of a dividend and a
+        // divisor of scale 0, the only ones `crate::mysql` admits there.
+        _ if op.starts_with("q_my_round_") => Read::Through,
         _ if PASS_THROUGH.contains(&op) || op.starts_with("q_subscript_") || op.starts_with("q_array_") => {
             Read::Through
         }

@@ -22,8 +22,8 @@
 //!   the `CHECK`s that read as a condition of a `WHERE` does (`checks`), and `SELECT` over joins,
 //!   `WHERE`, `GROUP BY`, `HAVING`, set
 //!   operations, `ORDER BY` with `LIMIT`, subqueries, the comparisons, `+`, `-`, `*`, `/`, `DIV`,
-//!   `%`, `CASE`, `COALESCE`, `LIKE` and the aggregates `COUNT`, `SUM`, `MIN`, `MAX` and `AVG`.
-//!   What it admits it
+//!   `%`, `ROUND`, `CASE`, `COALESCE`, `LIKE` and the aggregates `COUNT`, `SUM`, `MIN`, `MAX` and
+//!   `AVG`. What it admits it
 //!   rewrites into the spelling that means the same to PostgreSQL: a name in backticks, a string in
 //!   double quotes, a column name in any case, `NULL`s first in an ascending order, and the
 //!   spellings only MySQL has for what both have: `IFNULL`, `IF`, `ISNULL`, `<=>`, `CONCAT` over
@@ -44,7 +44,7 @@
 //!   constant though the plan has none there (a subquery, a column whose derived table spells
 //!   the string), and is compared with a column only where no string column is shorter.
 //!
-//! Everything else is refused by name: `||`, a window, `ROUND`, a string against a number, a
+//! Everything else is refused by name: `||`, a window, `ABS`, a string against a number, a
 //! string where a condition stands. A refusal costs a proof and nothing else.
 //!
 //! ## What a string literal is
@@ -145,6 +145,33 @@
 //! only of a number of scale 0: an integer, a sum of integers, a `DECIMAL(p, 0)`. The scale of
 //! another `DECIMAL`'s quotient follows the dividend's, which the check does not follow to the
 //! column.
+//!
+//! ## Rounding
+//!
+//! `ROUND(x)` and `ROUND(x, n)` are read to a whole number of digits written out, from 0 to 3
+//! (`round_call`). MySQL rounds half away from zero, and an exact number exactly, so what the call
+//! is in the plan follows what is written in it:
+//!
+//! * A division, `ROUND(a / b, n)` and `ROUND(AVG(x), n)`. MySQL rounds the quotient off the digits
+//!   it keeps, not off the four it shows: `ROUND(2499 / 20000, 2)` is `0.12`, of `0.124950000`,
+//!   where the quotient is shown as `0.1250`. That is one function of the dividend and the divisor
+//!   wherever the call stands (a select item, a condition, a key of a group or of an order, the
+//!   argument of an aggregate, a set operation, a subquery, a derived table MySQL writes first),
+//!   which the quotient alone is not. It is `q_my_round_div_<n>` of the two, with no quotient in
+//!   the plan, and is read as any exact number is, of scale `n`. Both operands are numbers of scale
+//!   0, as the dividend of a quotient is: the digits MySQL keeps follow the scales of both.
+//! * An integer. MySQL returns it as it is, and so does the plan. Until `check_plan` has read it
+//!   the integer stands under a mark, `q_my_round_int`: the lowering matches a select item with a
+//!   `GROUP BY` key as MySQL does, and to MySQL `ROUND(id)` is not `id`.
+//! * Any other exact number, a `DECIMAL` or a sum of them: `q_my_round_dec_<n>` of it, of `n`
+//!   digits past the point, or of its own where it has fewer.
+//!
+//! A quotient `ROUND` reads any other way is refused, as one under any other operation is: through
+//! a column (`ROUND(x.q, 2)` over `SELECT a / b AS q` is `0.13` where MySQL wrote the derived table
+//! first and `0.12` where it merged it), by a select alias in `HAVING`, or under an operation of
+//! its own (`ROUND(-(a / b), 2)`, `ROUND(IFNULL(a / b, 0), 2)`). Past three digits `ROUND` of a
+//! quotient returns it as shown, and a count that is no whole number written out MySQL rounds,
+//! converts from a string or reads from a row: both are refused by name.
 //!
 //! ## Names
 //!
@@ -1622,6 +1649,102 @@ const REMAINDER: &str = "q_my_mod";
 /// its default.
 const QUOTIENT_SCALE: u32 = 4;
 
+/// MySQL's `ROUND(a / b, n)`, of a quotient written in the call: `q_my_round_div_<n>` of `a` and
+/// `b`. One function of the two, where the quotient alone is not ([`round_call`]).
+const ROUNDED_QUOTIENT: &str = "q_my_round_div_";
+/// MySQL's `ROUND(x, n)` of an exact number that is no quotient: `q_my_round_dec_<n>` of `x`.
+const ROUNDED: &str = "q_my_round_dec_";
+/// The mark [`round_call`] puts on `ROUND` of an integer, which the provers read as the integer.
+const ROUND_OF_INTEGER: &str = "q_my_round_int";
+
+/// The most digits past the point `ROUND` is read to: fewer than the [`QUOTIENT_SCALE`] MySQL
+/// shows of a quotient, past which `ROUND` returns the quotient as shown.
+const MOST_ROUNDED: u32 = 3;
+
+/// The digits `ROUND` keeps past the point, by its second argument as written: none says 0, and a
+/// whole number from 0 to [`MOST_ROUNDED`] written out says itself. `None` of anything else.
+fn rounded_to(digits: Option<&Expr>) -> Option<u32> {
+    match digits {
+        None => Some(0),
+        Some(Expr::Value(v)) => match &v.value {
+            SqlValue::Number(n, false) if n.len() == 1 => n.parse().ok().filter(|n| *n <= MOST_ROUNDED),
+            _ => None,
+        },
+        Some(_) => None,
+    }
+}
+
+/// The digits a call of the family `family` ([`ROUNDED_QUOTIENT`], [`ROUNDED`]) named `operator`
+/// rounds to; `None` of any other name.
+fn rounds_to(operator: &str, family: &str) -> Option<u32> {
+    operator.strip_prefix(family)?.parse().ok().filter(|n| *n <= MOST_ROUNDED)
+}
+
+/// Whether `e` is a division as written, in parentheses or not: `a / b`, and `AVG(x)` as `read`
+/// wrote it.
+fn is_division(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => is_division(inner),
+        Expr::BinaryOp { op: BinaryOperator::Divide, .. } => true,
+        _ => false,
+    }
+}
+
+/// MySQL's `ROUND`, as [`Admit::call`] admitted it, in the plan's terms; `None` of any other call,
+/// and in the PostgreSQL dialect. `args` is the call's arguments as written and `operand` the same,
+/// lowered.
+///
+/// MySQL rounds half away from zero, and an exact number exactly. What it rounds of a quotient is
+/// not what it shows of one (see "Division"): written in the call, `ROUND(a / b, 2)`, it is the
+/// quotient to the last digit MySQL keeps, so `2499 / 20000`, shown as `0.1250`, rounds to `0.12`;
+/// read through a column, it is that or the value shown, `0.13`, as MySQL runs the query. So the
+/// call is one of three things, by what is written in it:
+///
+/// * of a division written in the call, `q_my_round_div_<n>` of the dividend and the divisor: one
+///   function of the two wherever the call stands, which the quotient is not. Where the lowering
+///   did not compute the division there (it took it for a `GROUP BY` key, which MySQL may round as
+///   it stored it), the call is refused;
+/// * of an integer, the integer, under a mark [`check_plan`] reads and takes off: MySQL returns it
+///   as it is, and the lowering matches a select item with a `GROUP BY` key as MySQL does, `a`
+///   not with `ROUND(a)`;
+/// * of anything else, `q_my_round_dec_<n>` of it: of a `DECIMAL`, the number rounded, and
+///   [`check_plan`] refuses the rest, a quotient read through a column or under an operation among
+///   them.
+///
+/// Each is a function of its own name, which every prover reads as a function and nothing more.
+pub(crate) fn round_call(name: &str, args: &[&Expr], operand: &[Value]) -> Option<Result<Value>> {
+    if name != "ROUND" || !crate::dialect::current().is_mysql() {
+        return None;
+    }
+    let call = |op: String, operand: Vec<Value>, ty: &str| json!({ "operator": op, "operand": operand, "type": ty });
+    let internal = || unsupported("internal: ROUND over other arguments than the reader admits");
+    let (Some(x), Some(written), Some(n)) = (operand.first(), args.first(), rounded_to(args.get(1).copied())) else {
+        return Some(Err(internal()));
+    };
+    if args.len() > 2 || args.len() != operand.len() {
+        return Some(Err(internal()));
+    }
+    if is_division(written) {
+        let parts = x.get("operand").and_then(Value::as_array).map(Vec::as_slice);
+        return Some(match (x.get("operator").and_then(Value::as_str), parts) {
+            (Some(QUOTIENT), Some([a, b])) => {
+                Ok(call(format!("{ROUNDED_QUOTIENT}{n}"), vec![a.clone(), b.clone()], "REAL"))
+            }
+            // A division the lowering read as something else: a `GROUP BY` key, which MySQL may
+            // round as it stored it for the key, to the digits it shows.
+            _ => Err(unsupported(
+                "ROUND of a quotient the query computes elsewhere (a GROUP BY key): MySQL rounds the quotient \
+                 written in the call off the digits it keeps, and one it stored off the digits it shows",
+            )),
+        });
+    }
+    Some(Ok(if crate::types::ty_of(x) == "INTEGER" && !crate::types::is_null_lit(x) {
+        call(ROUND_OF_INTEGER.to_string(), vec![x.clone()], "INTEGER")
+    } else {
+        call(format!("{ROUNDED}{n}"), vec![x.clone()], "REAL")
+    }))
+}
+
 /// Whether `e` holds a quotient of `/` or `AVG`, as written or as `read` wrote it, at any depth:
 /// a value MySQL keeps more digits of than it shows (see "Division").
 pub(crate) fn holds_quotient(e: &Expr) -> bool {
@@ -2475,7 +2598,9 @@ impl Admit<'_> {
     }
 
     /// A call: one of the four aggregates, over one argument or `*`, `COALESCE`, one of four
-    /// functions of MySQL that another spelling says whole, or one of MySQL's dates. `IFNULL(a, b)`
+    /// functions of MySQL that another spelling says whole, one of MySQL's dates, or `ROUND` to a
+    /// whole number of digits written out, from 0 to [`MOST_ROUNDED`] ([`round_call`] says it in the
+    /// plan). `IFNULL(a, b)`
     /// is `COALESCE(a, b)`, `IF(c, a, b)` is `CASE WHEN c THEN a ELSE b END`, `ISNULL(a)` is
     /// `a IS NULL`, and `CONCAT` of two values or more is `||` over them, NULL where one of them is.
     /// `Some` is that spelling, to stand where the call stood.
@@ -2525,10 +2650,11 @@ impl Admit<'_> {
             "DATEDIFF" => plain && args.len() == 2,
             "DATE" => plain && args.len() == 1,
             "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" => plain && args.len() == 2,
+            "ROUND" => plain && matches!(args.len(), 1 | 2),
             _ => {
                 return Err(unsupported(format!(
-                    "the function {function}: the MySQL dialect reads COUNT, SUM, MIN, MAX, AVG, MOD, COALESCE, \
-                     IFNULL, IF, ISNULL, CONCAT, DATEDIFF, DATE, DATE_ADD, DATE_SUB, ADDDATE and SUBDATE"
+                    "the function {function}: the MySQL dialect reads COUNT, SUM, MIN, MAX, AVG, MOD, ROUND, \
+                     COALESCE, IFNULL, IF, ISNULL, CONCAT, DATEDIFF, DATE, DATE_ADD, DATE_SUB, ADDDATE and SUBDATE"
                 )))
             }
         };
@@ -2538,6 +2664,17 @@ impl Admit<'_> {
                 args.len(),
                 if distinct { " with DISTINCT" } else { "" }
             )));
+        }
+        // The digits `ROUND` keeps, where it names them: MySQL takes any value there, and reads one
+        // that is no whole number written out by rules of its own.
+        if let ("ROUND", Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(digits)))) = (function.as_str(), args.get(1)) {
+            if rounded_to(Some(digits)).is_none() {
+                return Err(unsupported(format!(
+                    "ROUND to {digits} digits: the MySQL dialect reads a whole number of them from 0 to \
+                     {MOST_ROUNDED}, written out (past that MySQL returns a quotient as it shows it, and it rounds \
+                     or converts a count that is no whole number)"
+                )));
+            }
         }
         // The day count in the place of the INTERVAL that says it, of the opposite sign where the
         // call subtracts.
@@ -3744,9 +3881,9 @@ fn follows_a_column(v: &Value) -> bool {
 /// The mark [`date_call`] puts on `DATE` of a date, which the provers read as the date.
 const DATE_OF_DATE: &str = "q_my_date_date";
 
-/// `v` with each value under [`DATE_OF_DATE`] in the mark's place.
+/// `v` with each value under a mark ([`DATE_OF_DATE`], [`ROUND_OF_INTEGER`]) in the mark's place.
 fn unmark(v: &mut Value) {
-    let marked = v.get("operator").and_then(Value::as_str) == Some(DATE_OF_DATE);
+    let marked = matches!(v.get("operator").and_then(Value::as_str), Some(DATE_OF_DATE | ROUND_OF_INTEGER));
     let inner = match v.get_mut("operand").and_then(Value::as_array_mut) {
         Some(operand) if marked && operand.len() == 1 => operand.pop(),
         _ => None,
@@ -3782,6 +3919,8 @@ const QUOTIENT_READ: &str = "a quotient of `/` or `AVG` read on its way to the r
 const QUOTIENT_OF_DECIMAL: &str = "`/` or `AVG` of a DECIMAL not known to be of scale 0: MySQL shows the quotient \
                                    to four digits past the dividend's scale, which the check does not follow to its \
                                    column";
+const ROUNDED_OF_DECIMAL: &str = "ROUND of a quotient whose dividend or divisor is a DECIMAL not known to be of \
+                                  scale 0: the digits MySQL keeps of the quotient follow the scales of both";
 const ACROSS_SCALES: &str = "two numbers that are not known to be of one scale (an integer and a DECIMAL(10,2), say), \
                              neither of them a constant: where MySQL joins on it or looks one up among the rows of a \
                              subquery, it compares them at one DECIMAL type and cuts the value that type does not hold";
@@ -3992,7 +4131,7 @@ fn width(e: &ir::Expr) -> Option<Width> {
             // of a second of the one moved, and a count of days, of seven digits at most between
             // the years 1 and 9999.
             ("q_my_date_timestamp", [x]) => width(x).map(|_| Width::default()),
-            (DATE_OF_DATE, [x]) => width(x),
+            (DATE_OF_DATE | ROUND_OF_INTEGER, [x]) => width(x),
             ("q_my_adddays_date" | "q_my_adddays_timestamp", [d, n]) => width(n).and(width(d)),
             ("q_my_datediff", [a, b]) => width(a).and(width(b)).map(|_| Width { int: 7, ..Width::default() }),
             // `CONCAT` of two constants, and the string `null`, which the lowering spells in two
@@ -4486,6 +4625,52 @@ impl Plan<'_> {
                         }
                     }
                 }
+                // MySQL's `ROUND` ([`round_call`]). Of a quotient written in it, a function of the
+                // dividend and the divisor, each of scale 0 as the quotient's dividend is: of that
+                // many digits past the point, and before it one more than the dividend has, for
+                // the carry. A function of the two it is wherever it stands, so it is read as any
+                // exact number is.
+                (name, [a, b]) if rounds_to(name, ROUNDED_QUOTIENT).is_some() => {
+                    let kept = rounds_to(name, ROUNDED_QUOTIENT).expect("checked: a rounded quotient");
+                    let (x, y) = (self.value(a, sight)?, self.value(b, sight)?);
+                    if x.kind != Kind::Number || y.kind != Kind::Number {
+                        return refuse(
+                            "ROUND of a quotient over a value that is not a number, which MySQL converts to one",
+                        );
+                    }
+                    if x.digits.scale() != Some(0) || y.digits.scale() != Some(0) {
+                        return refuse(ROUNDED_OF_DECIMAL);
+                    }
+                    let digits = Digits { int: x.digits.int + 1, frac: kept, least: kept };
+                    if !digits.fits() {
+                        return refuse(format!("ROUND of a quotient {TOO_WIDE}"));
+                    }
+                    typed(Read { digits, ..Read::of(Kind::Number) })
+                }
+                // Of an exact number that is no quotient: the number, to that many digits past the
+                // point where it has more. A quotient under it, or a column that holds one, is
+                // [`Plan::shown`]'s to refuse.
+                (name, [x]) if rounds_to(name, ROUNDED).is_some() => {
+                    let kept = rounds_to(name, ROUNDED).expect("checked: a rounded number");
+                    let read = self.value(x, sight)?;
+                    if read.kind != Kind::Number {
+                        return refuse("ROUND over a value that is not a number, which MySQL converts to one");
+                    }
+                    let digits = Digits {
+                        int: read.digits.int + 1,
+                        frac: read.digits.frac.min(kept),
+                        least: read.digits.least.min(kept),
+                    };
+                    if !digits.fits() {
+                        return refuse(format!("ROUND {TOO_WIDE}"));
+                    }
+                    typed(Read { digits, ..Read::of(Kind::Number) })
+                }
+                // Of an integer, the integer.
+                (ROUND_OF_INTEGER, [x]) => match self.value(x, sight)? {
+                    read @ Read { kind: Kind::Number, .. } if x.ty() == Type::Integer => typed(read),
+                    _ => refuse("internal: ROUND of an integer over a value that is not one"),
+                },
                 // A decimal literal the lowering spells by its text ([`crate::types::number_literal`]).
                 ("q_numeric", [ir::Expr::Literal { value, ty: Type::Varchar }]) => {
                     typed(Read { digits: Digits::of(value), ..Read::of(Kind::Number) })

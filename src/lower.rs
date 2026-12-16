@@ -4625,10 +4625,13 @@ impl AggCtx<'_> {
                 let (name, bare) = fn_names(f);
                 // SOUNDNESS GUARD, the same as `lower_expr`'s.
                 reject_call_by_name(&name, &bare)?;
-                let operand =
-                    scalar_args(f, &name)?.into_iter().map(|e| self.lower_post(e)).collect::<Result<Vec<_>>>()?;
-                // MySQL's dates, as `lower_expr` reads them.
+                let args = scalar_args(f, &name)?;
+                let operand = args.iter().map(|e| self.lower_post(e)).collect::<Result<Vec<_>>>()?;
+                // MySQL's dates and its `ROUND`, as `lower_expr` reads them.
                 if let Some(v) = crate::mysql::date_call(&name, &operand) {
+                    return v;
+                }
+                if let Some(v) = crate::mysql::round_call(&name, &args, &operand) {
                     return v;
                 }
                 let ret = crate::equality::call_type(&name, &operand, fn_ret(self.fns, &name, &bare));
@@ -5700,12 +5703,14 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
             let (name, bare) = fn_names(f);
             // SOUNDNESS GUARD: every refusal the call's name decides.
             reject_call_by_name(&name, &bare)?;
-            let operand = scalar_args(f, &name)?
-                .into_iter()
-                .map(|e| lower_expr(cat, scope, fns, e))
-                .collect::<Result<Vec<_>>>()?;
-            // MySQL's dates, which have names and types of their own in the plan.
+            let args = scalar_args(f, &name)?;
+            let operand = args.iter().map(|e| lower_expr(cat, scope, fns, e)).collect::<Result<Vec<_>>>()?;
+            // MySQL's dates, which have names and types of their own in the plan, and its `ROUND`,
+            // which reads a quotient written in the call by the digits MySQL keeps of it.
             if let Some(v) = crate::mysql::date_call(&name, &operand) {
+                return v;
+            }
+            if let Some(v) = crate::mysql::round_call(&name, &args, &operand) {
                 return v;
             }
             let ret = crate::equality::call_type(&name, &operand, fn_ret(fns, &name, &bare));
