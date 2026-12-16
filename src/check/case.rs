@@ -749,7 +749,7 @@ pub fn package(case: &mut Case, frontend: &str, workdir: &Path, json_name: &str,
 
 /// The second stage: prove equivalence of the plan `json_name` in `workdir`, within `timeout`
 /// seconds, and within `mem_bytes` of address space when that is set. The prover is asked about the
-/// plan as QED may read it ([`qed_plan`]), and answers under the plan's own name.
+/// plan as QED may read it (`qed_plan`), and answers under the plan's own name.
 pub fn prove(
     case: &mut Case,
     workdir: &Path,
@@ -799,7 +799,7 @@ pub fn prove(
 
 /// The suffix of the copy of a plan that QED is asked about, when it is not the plan itself:
 /// `<stem>.qed.json` beside `<stem>.json`.
-pub const QED_PLAN_SUFFIX: &str = ".qed.json";
+const QED_PLAN_SUFFIX: &str = ".qed.json";
 
 /// The name, in `workdir`, of the plan QED is asked about in place of `json_name`: `json_name`
 /// itself, or a copy of it, written here, in which the arithmetic of a `numeric` is a function
