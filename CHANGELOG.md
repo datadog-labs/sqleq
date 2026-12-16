@@ -169,6 +169,18 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **A sort key that cannot order two rows of a slice is not part of the slice** (#415). Two
+  queries that take the same rows under `ORDER BY … LIMIT` lowered to two different `Sort` nodes
+  whenever their keys were spelled differently, and no prover matched them. Two such differences
+  order nothing, and the frontend no longer writes them. A key the `WHERE` equates to a literal or
+  a parameter (`WHERE tenant = $1 … ORDER BY tenant, ready_at` is `ORDER BY ready_at`): every row
+  the slice reads ties on it. And every key after the keys so far hold a `NOT NULL` key of the one
+  table the select reads (`ORDER BY id, ready_at` is `ORDER BY id`): no two rows tie before it.
+  The plan of a slice with such a key changes, to the plan of the slice without it; a slice with
+  none is as it was. Kept as written: an expression, a column the filter only bounds, a tiebreak
+  after a column that is no key, a nullable unique column, and every key over a join, a grouping
+  or a derived table. PostgreSQL only. See `docs/SOUNDNESS.md`.
+
 - **A `LATERAL` subquery that only filters one table is read as the join on its filter** (#316).
   Every `LATERAL` item was refused (`LATERAL derived table`). One form of it is a join written
   another way: `[LEFT] JOIN LATERAL (SELECT cols FROM t a WHERE p) x ON q` returns, for each row of

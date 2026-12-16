@@ -273,6 +273,123 @@ fn collation_order_is_not_canonicalised() {
     assert_ne!(v["queries"][0], v["queries"][1]);
 }
 
+const JOB: &str = "create table job (id BIGINT PRIMARY KEY, tenant INTEGER NOT NULL, queue VARCHAR NOT NULL, \
+                   ready_at INTEGER NOT NULL, payload VARCHAR, u INTEGER UNIQUE);\n\
+                   create table other (job_id BIGINT, x INTEGER);";
+
+/// `SELECT id, payload FROM job <a>` against the same over `<b>`, with parameters.
+fn jobs(a: &str, b: &str) -> serde_json::Value {
+    let sql = format!("{JOB}\nSELECT id, payload FROM job {a};\nSELECT id, payload FROM job {b};");
+    lower_with(&sql, CatalogSource::InferredSeeded).unwrap_or_else(|e| panic!("expected Ok, got {e}: {sql}"))
+}
+
+/// #415: a sort key the filter holds to one value orders no two rows the slice reads, so the
+/// slice is written without it, and the column is not carried for it either. The two spellings
+/// are then one plan.
+#[test]
+fn a_sort_key_the_filter_pins_is_not_written() {
+    for (a, b) in [
+        (
+            "WHERE tenant = $1 AND queue = $2 ORDER BY ready_at, id LIMIT 10",
+            "WHERE tenant = $1 AND queue = $2 ORDER BY tenant, queue, ready_at, id LIMIT 10",
+        ),
+        // A literal, either way round, whatever the key's direction, and under an `OFFSET`.
+        ("WHERE queue = 'a' ORDER BY ready_at LIMIT 10", "WHERE queue = 'a' ORDER BY queue DESC, ready_at LIMIT 10"),
+        (
+            "WHERE $1 = tenant ORDER BY ready_at LIMIT 5 OFFSET 2",
+            "WHERE $1 = tenant ORDER BY tenant, ready_at LIMIT 5 OFFSET 2",
+        ),
+        // Wherever the key stands in the clause.
+        (
+            "WHERE tenant = $1 AND ready_at > $2 ORDER BY ready_at, payload LIMIT 10",
+            "WHERE tenant = $1 AND ready_at > $2 ORDER BY ready_at, tenant, payload LIMIT 10",
+        ),
+    ] {
+        let v = jobs(a, b);
+        assert_eq!(v["queries"][0], v["queries"][1], "{b}");
+    }
+    // The key is gone, not moved: one entry, on the column the projection was widened with.
+    let v = jobs("WHERE tenant = $1 ORDER BY tenant, ready_at LIMIT 10", "WHERE tenant = $1");
+    let sort = find_with_field(&v["queries"][0], "collation").expect("a sort node");
+    assert_eq!(sort["collation"], serde_json::json!([[2, "INTEGER", "ASCENDING NULLS LAST"]]));
+    assert_eq!(sort["source"]["project"]["target"].as_array().unwrap().len(), 3);
+}
+
+/// #415: once the keys kept so far, with the columns the filter pins, hold a `NOT NULL` key of the
+/// one table the slice reads, no two rows tie, and no later key is asked.
+#[test]
+fn sort_keys_after_a_key_of_the_table_are_not_written() {
+    for (a, b) in [
+        ("WHERE tenant = $1 ORDER BY id LIMIT 10", "WHERE tenant = $1 ORDER BY id, ready_at LIMIT 10"),
+        ("ORDER BY ready_at, id LIMIT 10", "ORDER BY ready_at, id, payload, tenant LIMIT 10"),
+        // The key is pinned whole: the slice reads one row at most, in any order.
+        ("WHERE id = $1 LIMIT 3", "WHERE id = $1 ORDER BY ready_at, payload LIMIT 3"),
+    ] {
+        let v = jobs(a, b);
+        assert_eq!(v["queries"][0], v["queries"][1], "{b}");
+    }
+}
+
+/// A key that can order two rows stays, and so the two slices stay two: a tiebreak after a column
+/// that is no key, a unique column that may be NULL, a column the filter bounds or equates under an
+/// `OR` or a `NOT`, or to another column, and an expression over a pinned column.
+#[test]
+fn a_sort_key_that_can_order_two_rows_is_kept() {
+    for (a, b) in [
+        ("ORDER BY ready_at LIMIT 10", "ORDER BY ready_at, id LIMIT 10"),
+        ("ORDER BY u LIMIT 10", "ORDER BY u, id LIMIT 10"),
+        ("WHERE tenant >= $1 ORDER BY ready_at LIMIT 10", "WHERE tenant >= $1 ORDER BY tenant, ready_at LIMIT 10"),
+        (
+            "WHERE tenant = $1 OR queue = $2 ORDER BY ready_at LIMIT 10",
+            "WHERE tenant = $1 OR queue = $2 ORDER BY tenant, ready_at LIMIT 10",
+        ),
+        (
+            "WHERE NOT (tenant = $1) ORDER BY ready_at LIMIT 10",
+            "WHERE NOT (tenant = $1) ORDER BY tenant, ready_at LIMIT 10",
+        ),
+        (
+            "WHERE tenant = ready_at ORDER BY payload LIMIT 10",
+            "WHERE tenant = ready_at ORDER BY tenant, payload LIMIT 10",
+        ),
+        ("WHERE tenant = $1 ORDER BY ready_at LIMIT 10", "WHERE tenant = $1 ORDER BY tenant + 1, ready_at LIMIT 10"),
+        // Two orders, though each ends in the key.
+        ("ORDER BY id, ready_at LIMIT 10", "ORDER BY ready_at, id LIMIT 10"),
+    ] {
+        let v = jobs(a, b);
+        assert_ne!(v["queries"][0], v["queries"][1], "{b}");
+    }
+    // A join's rows are not one table's: nothing is cut after its key.
+    let sql = format!(
+        "{JOB}\nSELECT j.id, o.x FROM job j JOIN other o ON o.job_id = j.id ORDER BY j.id LIMIT 10;\n\
+         SELECT j.id, o.x FROM job j JOIN other o ON o.job_id = j.id ORDER BY j.id, o.x LIMIT 10;"
+    );
+    let v = lower_with(&sql, CatalogSource::InferredSeeded).unwrap();
+    assert_ne!(v["queries"][0], v["queries"][1]);
+}
+
+/// A slice over a subquery `ORDER BY` the lowering drops is refused unless the slice's own keys
+/// cover every output column. A key that is not written is still a key of the clause there: the
+/// pair lowered before #415 and still does, on both paths a clause is lowered by.
+#[test]
+fn a_sort_key_that_is_not_written_still_covers_its_column() {
+    let over = |order: &str| {
+        let q = format!(
+            "SELECT tenant, id FROM (SELECT tenant, id FROM job ORDER BY ready_at) s WHERE tenant = 7 ORDER BY {order} LIMIT 3"
+        );
+        lower_with(&format!("{JOB}\n{q};\n{q};"), CatalogSource::InferredSeeded)
+    };
+    for order in ["tenant, id", "id, s.tenant + 0, tenant"] {
+        let v = over(order).unwrap_or_else(|e| panic!("expected Ok, got {e}: {order}"));
+        let sort = find_with_field(&v["queries"][0], "collation").expect("a sort node");
+        assert_eq!(sort["collation"][0][0], 1, "{order}");
+    }
+    // With the column in no key at all the refusal stands.
+    match over("id") {
+        Err(FrontendError::Unsupported(m)) => assert!(m.contains("row slice over a subquery ORDER BY"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
 /// `ORDER BY 2` is a 1-based position in the select list.
 #[test]
 fn order_by_position_resolves_to_a_column() {

@@ -1186,6 +1186,31 @@ for both — not that either returns the rows you meant. A difference in the pag
 another count, offset or ordering — lowers to a different term, and goes unproved unless the two are
 equal for a reason the prover can see (`LIMIT 0` is empty, `OFFSET 0` is no offset).
 
+One difference in the ordering is no difference in the slice, and is not written into the term: a
+sort key that cannot order two rows the slice reads (`lower::DeadKeys`). The slice is the same
+slice without such a key, whatever the database does with ties, so this asks nothing more of the
+reading above. Two cases are recognised, both on the lowered source of a plain select, where every
+name is already resolved:
+
+- **A key the filter holds to one value.** The `WHERE` has a conjunct `column = constant` (a
+  literal or a parameter, either way round) and the key is that column. Every row the slice reads
+  passed the conjunct, so any two are equal in the column under the type's `=`, which is the
+  equality of the order `ORDER BY` sorts by: they tie on the key, and the next key decides as if
+  this one were not written. `WHERE tenant = $1 … ORDER BY tenant, ready_at LIMIT 10` is
+  `ORDER BY ready_at LIMIT 10`. For strings this rests on `=` being identity, which every plan
+  already assumes ([above](#strings-are-ordered-by-a-collation-no-input-states)).
+- **Every key after a key of the table.** The select reads one table and nothing else, and the keys
+  kept so far, with the columns the filter holds to one value, contain a key of that table whose
+  columns are all `NOT NULL`. No two rows tie on those, so no later key is ever asked. `ORDER BY
+  id, ready_at LIMIT 10` over a table keyed by `id` is `ORDER BY id LIMIT 10`.
+
+Everything else keeps its keys, and its place in the clause: an expression, a column the filter
+bounds or equates under an `OR`, to another column or to a call (a function may be volatile), a
+tiebreak after a column that is no key (`ORDER BY ready_at` against `ORDER BY ready_at, id`: the
+second is one of the answers the first may give, not the same slice), a unique column that may be
+NULL, and any key over a join, a grouping, a `DISTINCT` or a derived table. A pair in MySQL is not
+read this way.
+
 ## A row lock is part of the query, and its place is part of the lock
 
 The provers evaluate one query on one database state, with no other transaction running. There a

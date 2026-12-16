@@ -1093,10 +1093,129 @@ fn apply_pagination(
             };
         }
     };
+    // Asked of every key the clause has: one that orders nothing still says the column is keyed.
     refuse_slice_over_dropped_order(q, &collation, out_cols.len())?;
+    let collation = match sortable {
+        Some(SortScope { scope, outputs: SortOutputs::Widened }) if !crate::dialect::current().is_mysql() => {
+            let (targets, source) = split_projection(&rel, out_cols, scope.base);
+            let mut dead = DeadKeys::of(cat, scope.base, &source);
+            let value = |entry: &Value| entry.get(0).and_then(Value::as_u64).and_then(|i| targets.get(i as usize));
+            collation.into_iter().filter(|entry| !value(entry).is_some_and(|v| dead.is(v))).collect()
+        }
+        _ => collation,
+    };
     Ok(json!({
         "sort": { "collation": collation, "limit": limit, "offset": offset, "source": rel }
     }))
+}
+
+/// Which `ORDER BY` keys of a row slice cannot order two rows of the slice's source (#415). The
+/// slice is the same slice without such a key, so it is not written into the `Sort`: two slices
+/// that differ only in keys that order nothing are then one node, which every prover reads alike.
+///
+/// Read off the lowered source, where every name is already a column level, in clause order:
+///
+/// * **A key the filter holds to one value.** The source is a filter with a conjunct `column =
+///   constant` (a literal or a parameter, either way round), and the key is that column. Every row
+///   the slice reads passed the conjunct, so any two of them are equal in the column under the
+///   type's `=`, which is the equality of the ordering `ORDER BY` sorts by: they tie on the key,
+///   and the next key decides as if this one were not written. `ORDER BY tenant, ready_at` under
+///   `WHERE tenant = $1` is `ORDER BY ready_at`.
+/// * **Every key after the kept keys hold a key of the table.** The source is one table (under a
+///   filter or not), so its rows are rows of that table, and the columns kept so far, with the
+///   ones the filter holds to one value, contain a `NOT NULL` key of it
+///   ([`crate::catalog::Table::not_null_keys`]). No two rows tie on those, so no later key is
+///   ever asked. `ORDER BY id, ready_at` over a table keyed by `id` is `ORDER BY id`.
+///
+/// Anything else keeps its keys: a source that is a join, a grouping or a derived table has no key
+/// read here, and a key that is an expression is neither held to a value nor part of a key. The
+/// order of the kept keys is the clause's ([`apply_pagination`] says why it must be).
+struct DeadKeys {
+    /// The column levels the source's filter equates to a constant.
+    pinned: Vec<u64>,
+    /// The `NOT NULL` keys of the one table the source reads, as column levels.
+    keys: Vec<Vec<u64>>,
+    /// The column levels of the keys kept so far.
+    kept: Vec<u64>,
+    /// Whether `pinned` and `kept` contain one of `keys`: no two rows of the source tie on the
+    /// keys kept so far.
+    total: bool,
+}
+
+impl DeadKeys {
+    /// For a slice whose source projects `source`, the relation of a select's `FROM` and `WHERE`
+    /// whose first column is at level `base`.
+    fn of(cat: &Catalog, base: usize, source: &Value) -> DeadKeys {
+        let mut pinned = Vec::new();
+        let mut table = source;
+        if let Some(filter) = source.get("filter") {
+            if let (Some(condition), Some(below)) = (filter.get("condition"), filter.get("source")) {
+                pinned_levels(condition, &mut pinned);
+                table = below;
+            }
+        }
+        let keys = table
+            .get("scan")
+            .and_then(Value::as_u64)
+            .and_then(|i| cat.tables.get(i as usize))
+            .map(|t| t.not_null_keys().map(|k| k.iter().map(|&c| (base + c) as u64).collect()).collect())
+            .unwrap_or_default();
+        let mut dead = DeadKeys { pinned, keys, kept: Vec::new(), total: false };
+        dead.total = dead.covered();
+        dead
+    }
+
+    fn covered(&self) -> bool {
+        self.keys.iter().any(|k| k.iter().all(|c| self.pinned.contains(c) || self.kept.contains(c)))
+    }
+
+    /// Whether the next key of the clause, whose value is `v`, orders nothing. A key that does is
+    /// counted as kept.
+    fn is(&mut self, v: &Value) -> bool {
+        if self.total {
+            return true;
+        }
+        let Some(level) = column_level(v) else { return false };
+        if self.pinned.contains(&level) {
+            return true;
+        }
+        self.kept.push(level);
+        self.total = self.covered();
+        false
+    }
+}
+
+/// The level of `v` if it is a column and nothing more.
+fn column_level(v: &Value) -> Option<u64> {
+    let o = v.as_object()?;
+    o.keys().all(|k| k == "column" || k == "type").then(|| o.get("column")?.as_u64()).flatten()
+}
+
+/// The columns a condition equates to a constant in a conjunct of its own, added to `out`.
+fn pinned_levels(condition: &Value, out: &mut Vec<u64>) {
+    let Some(args) = condition.get("operand").and_then(Value::as_array) else { return };
+    match (condition.get("operator").and_then(Value::as_str), args.as_slice()) {
+        (Some("AND"), _) => args.iter().for_each(|a| pinned_levels(a, out)),
+        (Some("="), [a, b]) => {
+            for (column, other) in [(a, b), (b, a)] {
+                if let (Some(level), true) = (column_level(column), is_row_constant(other)) {
+                    out.push(level);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a lowered value is the same for every row of a query: a literal, or a parameter. A call
+/// is not taken to be, though its arguments are: a function the DDL declares may be volatile.
+fn is_row_constant(v: &Value) -> bool {
+    let literal = |v: &Value| v.get("operand").and_then(Value::as_array).is_some_and(|a| a.is_empty());
+    let Some(args) = v.get("operand").and_then(Value::as_array) else { return false };
+    let parameter = v.get("operator").and_then(Value::as_str).is_some_and(|name| {
+        name.strip_prefix("QP").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    });
+    literal(v) || (parameter && args.iter().all(literal))
 }
 
 /// In the MySQL dialect, refuse an `ORDER BY` of `q` that takes no slice, which the lowering drops,
@@ -1339,6 +1458,10 @@ fn sort_sandwich(
         None => split_projection(&rel, out_cols, base),
     };
     let mut collation = Vec::with_capacity(keys.len());
+    // Only a plain select's source is the relation of its FROM and WHERE.
+    let mut dead = (outputs.is_none() && !crate::dialect::current().is_mysql())
+        .then(|| DeadKeys::of(cat, base, &source));
+    let mut unwritten = Vec::new();
     for key in keys {
         if key.with_fill.is_some() {
             return Err(unsupported("ORDER BY ... WITH FILL"));
@@ -1356,11 +1479,21 @@ fn sort_sandwich(
             return Err(unsupported("ORDER BY key is not an output column"));
         }
         let ty = ty_of(&v);
+        let ord = ord_string(&key.options)?;
+        // A key that orders nothing is not written ([`DeadKeys`]), and adds no column. One on an
+        // output column still says that column is keyed, to the guard below.
+        if dead.as_mut().is_some_and(|dead| dead.is(&v)) {
+            if let Some(idx) = targets.iter().position(|t| *t == v) {
+                unwritten.push(json!([idx, ty, ord]));
+            }
+            continue;
+        }
         let idx = push_unique(&mut targets, v);
-        collation.push(json!([idx, ty, ord_string(&key.options)?]));
+        collation.push(json!([idx, ty, ord]));
     }
     // The outputs come first in `targets`, so a key on one of them has its position.
-    refuse_slice_over_dropped_order(q, &collation, out_cols.len())?;
+    unwritten.extend(collation.iter().cloned());
+    refuse_slice_over_dropped_order(q, &unwritten, out_cols.len())?;
 
     // Every key was already an output value (`ORDER BY t.a` over `SELECT t.a`): nothing was
     // appended, so the trim would be the identity and the `Sort` can stand on the body directly —
