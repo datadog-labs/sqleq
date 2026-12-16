@@ -25,8 +25,10 @@ the command line, the IR or the library's API.
   operator written by name, subqueries that are plain `SELECT`s over tables the DDL creates.
   Refused still: `nextval`, `clock_timestamp()` or any function off the list inside such a cell; a
   cast over a bare parameter that is not one of the parameter cells (`$1::varchar(8)::uuid`); a
-  parameter shared with another cell; a cell in a `GENERATED ALWAYS` column; a DDL that declares a
-  function the cell calls, a cast, an operator, a rule or a policy. A cell's type is not checked
+  parameter shared with another cell; a cell in a `GENERATED ALWAYS` column; and any pair whose
+  DDL holds more than `CREATE TABLE`, `INDEX`, `SCHEMA` and `SEQUENCE` statements, enum types and
+  `INSERT`s, since a function, an aggregate, an operator, a cast, a domain, a view, a rule or a
+  policy can make Postgres run something the cell's text does not show. A cell's type is not checked
   against its column's: a cell the column always rejects leaves a vacuous proof credited, which
   `tools/lean_replay.py` reports. That script now evaluates each computed cell on the `VALUES`
   side and gives the `unnest` side those values, in one transaction. See `docs/LEAN.md`.

@@ -104,8 +104,6 @@ pub enum Seq {
 pub struct Computed {
     /// The parameters the cell writes, in the order its text has them.
     pub params: Vec<u32>,
-    /// The functions it calls, unqualified and folded. The translator refuses one the DDL declares.
-    pub calls: Vec<String>,
     /// The relations its subqueries read, by their last name, folded. The translator refuses one
     /// that is not a table the DDL declares.
     pub reads: Vec<String>,
@@ -113,8 +111,6 @@ pub struct Computed {
     pub subquery: bool,
     /// It reads the statement's clock.
     pub clock: bool,
-    /// It casts, which a cast the DDL declares could stand in for.
-    pub casts: bool,
 }
 
 impl Cell {
@@ -533,9 +529,6 @@ impl sqlparser::ast::Visitor for Scan {
                 Ok((name, by)) => {
                     self.argument_names.extend(by.into_iter().map(|e| e as *const Expr as usize));
                     self.out.clock |= STATEMENT_CLOCK.contains(&name.as_str());
-                    if !self.out.calls.contains(&name) {
-                        self.out.calls.push(name);
-                    }
                     Continue(())
                 }
                 Err(r) => Break(r),
@@ -551,12 +544,8 @@ impl sqlparser::ast::Visitor for Scan {
             {
                 Break(unsupported("VALUES cell names a column, which a VALUES row has none of"))
             }
-            Expr::Cast { kind, .. } => {
-                if !postgres_cast(kind) {
-                    return Break(unsupported("VALUES cell has a cast Postgres does not have"));
-                }
-                self.out.casts = true;
-                Continue(())
+            Expr::Cast { kind, .. } if !postgres_cast(kind) => {
+                Break(unsupported("VALUES cell has a cast Postgres does not have"))
             }
             _ => Continue(()),
         }
@@ -594,6 +583,13 @@ fn params_in_order(e: &Expr) -> Result<Vec<u32>, Refusal> {
 /// - a subquery is a plain `SELECT` (or a set operation of them) with no `WITH`, no `INTO` and no
 ///   locking clause, over tables and derived tables only;
 /// - outside a subquery nothing names a column.
+///
+/// This reads the cell's text, and the text says what runs only where the DDL declares nothing a
+/// name in it could resolve to instead of the built-in: `c.f` and `ceil(x)` call a function with
+/// no call written, an assignment goes through a cast with no cast written, a cast to a domain
+/// runs its `CHECK`, and a table's name may be a view's. The translator therefore reads a computed
+/// cell only beside a DDL of tables, indexes, schemas, sequences and enums
+/// ([`crate::lean::schema::Schema::other_ddl`]).
 ///
 /// What the cell computes is not read at all. Its type is not checked against its column's either:
 /// a cell whose value the column cannot take makes the `VALUES` side fail on every run, which only
@@ -1190,22 +1186,20 @@ mod tests {
     #[test]
     fn a_cell_that_computes_its_value_is_read_with_what_it_reads() {
         let c = comp("INSERT INTO t (a) VALUES (now() + make_interval(days := $1))");
-        assert_eq!((c.params.as_slice(), c.clock, c.subquery, c.casts), (&[1][..], true, false, false));
-        assert_eq!(c.calls, ["now", "make_interval"]);
+        assert_eq!((c.params.as_slice(), c.clock, c.subquery), (&[1][..], true, false));
         // A literal, a call of a function that gives nothing but a value, a cast over a generator.
         assert_eq!(comp("INSERT INTO t (a) VALUES (1)"), Computed::default());
         assert_eq!(comp("INSERT INTO t (a) VALUES ('x')"), Computed::default());
-        assert_eq!(comp("INSERT INTO t (a) VALUES (lower($1))").calls, ["lower"]);
-        let c = comp("INSERT INTO t (a) VALUES (now()::date)");
-        assert!(c.clock && c.casts);
-        assert!(comp("INSERT INTO t (a) VALUES (NULL::int)").casts);
+        assert_eq!(comp("INSERT INTO t (a) VALUES (lower($1))").params, [1]);
+        assert!(comp("INSERT INTO t (a) VALUES (now()::date)").clock);
+        assert_eq!(comp("INSERT INTO t (a) VALUES (NULL::int)"), Computed::default());
         assert_eq!(comp("INSERT INTO t (a) VALUES (COALESCE($1, $2) || 'x')").params, [1, 2]);
         // A scalar subquery, with the tables it reads and its parameters in the order it writes them.
         let c = comp("INSERT INTO t (a) VALUES ((SELECT o.id FROM app.orders o JOIN lines l ON l.oid = o.id WHERE o.code = $2 ORDER BY 1 LIMIT $3))");
         assert_eq!((c.params.as_slice(), c.subquery, c.clock), (&[2, 3][..], true, false));
         assert_eq!(c.reads, ["orders", "lines"]);
         // An aggregate is a call a subquery may make, and only a subquery.
-        assert_eq!(comp("INSERT INTO t (a) VALUES ((SELECT count(*) FROM u WHERE k = $1))").calls, ["count"]);
+        assert_eq!(comp("INSERT INTO t (a) VALUES ((SELECT count(*) FROM u WHERE k = $1))").reads, ["u"]);
         assert_eq!(comp("INSERT INTO t (a) VALUES ((SELECT max(n) + 1 FROM (SELECT n FROM u) d))").reads, ["u"]);
         // The numbers a cell takes in reading order.
         assert_eq!(first_cell("INSERT INTO t (a) VALUES (lower($3) || $4)").unwrap().numbers(), [3, 4]);

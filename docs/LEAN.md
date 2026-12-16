@@ -192,15 +192,25 @@ value:
   any sequence is refused too;
 - `DEFAULT` on a column whose default is not a constant, a sequence or a recognised generator.
 
-A pair with computed cells is refused where the schema could change what such a cell runs:
+A pair with computed cells is read only beside a plain DDL: `CREATE TABLE`, `CREATE INDEX`,
+`CREATE SCHEMA`, `CREATE SEQUENCE`, `CREATE TYPE … AS ENUM`, and `INSERT`s that fill the tables.
+Any other statement refuses the pair, one the reader could not parse included. The list is short on
+purpose. A computed cell is read off its text to do nothing but give a value, and the text says
+what runs only where the DDL declares nothing that something in it could resolve to instead:
+- a function, which `c.f` and `ceil(x)` call with no call written, and which may be named after
+  any built-in, an aggregate or an operator likewise;
+- a cast, which an assignment to the column or a comparison in a subquery goes through with no
+  cast written;
+- a domain, whose `CHECK` a cast to it runs;
+- a view under the name a subquery reads, a rule or a row-security policy on a table it reads;
+- a rule on the target, which evaluates the cell again, in a later snapshot.
+
+Each of these made a pair differ on PostgreSQL 17 while the cell's own text was unremarkable
+(`tests/pairs/insert_unnest/computed_beside_a_*.sql` pin three of them). Beside a plain DDL, the
+pair is still refused for:
 - a computed cell in a `GENERATED ALWAYS` column, or in a column that also has a generated cell;
 - a target table whose DDL was not read in full, as above;
-- a function the cell calls that the DDL itself declares, whatever built-in it is named after;
-- a cast in a computed cell where the DDL creates a cast, and any computed cell where it creates an
-  operator: Postgres could resolve the cell's own casts and operators to them;
-- a subquery that reads anything but a table the DDL creates and was read in full (so no view,
-  which is a query of its own, and no table the DDL does not declare), or any subquery where the
-  DDL creates a rule or a row-security policy.
+- a subquery that reads anything but a table the DDL creates.
   A column default is read a little more widely than a `VALUES` cell. One of the generators above
   is itself under any schema (`public.uuid_generate_v4()`), since a name the DDL does not declare
   is the extension's or the server's; and an expression over the statement's clock and constants

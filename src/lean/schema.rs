@@ -534,15 +534,45 @@ pub struct Schema {
     /// The DDL declares a cast of its own (`CREATE CAST`), which can stand in for a type's input
     /// function. Read off the raw text, so a mention in a comment counts too.
     pub user_casts: bool,
-    /// The names of the functions the DDL declares, unqualified and folded. One of these is its
-    /// author's function, whatever built-in it is named after.
-    pub declared: HashSet<String>,
-    /// The DDL declares an operator of its own (`CREATE OPERATOR`), which an operator in a query
-    /// could resolve to. Read off the raw text, as `user_casts` is.
-    pub user_operators: bool,
-    /// The DDL declares a rule or a row-security policy (`CREATE RULE`, `CREATE POLICY`), which
-    /// runs when a table is read. Read off the raw text, as `user_casts` is.
-    pub read_rules: bool,
+    /// The first statement of the DDL that is not one a computed `VALUES` cell is read beside (a
+    /// `CREATE TABLE`, `INDEX`, `SCHEMA` or `SEQUENCE`, an enum type, an `INSERT`), by what it is;
+    /// `None` where every statement is one.
+    ///
+    /// A computed cell is read off its text to do nothing but give a value, and that text means
+    /// what it says only where the DDL declares nothing that a name, an operator, a cast or a
+    /// read in it could resolve to: a function (`c.f` and `ceil(x)` call one without the syntax of
+    /// a call), an aggregate, an operator, a cast (an assignment goes through one with no cast
+    /// written), a domain (a cast to it runs its `CHECK`), a view, a rule or a policy.
+    pub other_ddl: Option<&'static str>,
+}
+
+/// Whether `st` is a statement a pair with a computed cell is read beside: one that declares a
+/// table, an index, a schema, a sequence or an enum, or writes rows. `Err` says what it is instead.
+///
+/// An allow-list, and a short one: every statement off it either declares something Postgres can
+/// run where the cell's text shows no call, or is one nobody has needed read beside such a cell.
+fn beside_computed(st: &Statement) -> Result<(), &'static str> {
+    use sqlparser::ast::UserDefinedTypeRepresentation as R;
+    match st {
+        Statement::CreateTable(_)
+        | Statement::CreateIndex(_)
+        | Statement::CreateSchema { .. }
+        | Statement::CreateSequence { .. }
+        | Statement::Insert(_) => Ok(()),
+        Statement::CreateType { representation: Some(R::Enum { .. }), .. } => Ok(()),
+        Statement::CreateType { .. } => Err("a CREATE TYPE that is not an enum"),
+        Statement::CreateFunction(_) => Err("a CREATE FUNCTION"),
+        Statement::CreateAggregate(_) => Err("a CREATE AGGREGATE"),
+        Statement::CreateOperator(_) => Err("a CREATE OPERATOR"),
+        Statement::CreateDomain(_) => Err("a CREATE DOMAIN"),
+        Statement::CreateView(_) => Err("a CREATE VIEW"),
+        Statement::CreateRule(_) => Err("a CREATE RULE"),
+        Statement::CreatePolicy(_) => Err("a CREATE POLICY"),
+        Statement::CreateTrigger(_) => Err("a CREATE TRIGGER"),
+        Statement::CreateExtension(_) => Err("a CREATE EXTENSION"),
+        Statement::AlterTable(_) => Err("an ALTER TABLE"),
+        _ => Err("a statement that is not CREATE TABLE, INDEX, SCHEMA or SEQUENCE, or an enum type"),
+    }
 }
 
 impl Schema {
@@ -595,6 +625,7 @@ impl Schema {
                 }
             }
         }
+        let other_ddl = statements.iter().find_map(|(st, _)| beside_computed(st).err());
         let mut s = Schema::default();
         let mut indexes = Vec::new();
         let mut altered = Vec::new();
@@ -811,7 +842,7 @@ impl Schema {
                 deferrable: false,
             });
         }
-        s.declared = declared;
+        s.other_ddl = other_ddl;
         s
     }
 
@@ -835,12 +866,14 @@ impl Schema {
         let words: Vec<String> = raw.split_whitespace().map(str::to_ascii_lowercase).collect();
         let mut s = Schema::from_statements_declaring(statements.iter().map(|(s, r)| (s, *r)), declared_functions(&words));
         s.user_casts = words.windows(2).any(|w| w[0] == "create" && w[1].starts_with("cast"));
-        let creates = |what: &str| {
-            words.windows(2).any(|w| w[0] == "create" && w[1] == what)
-                || words.windows(4).any(|w| w[0] == "create" && w[1] == "or" && w[2] == "replace" && w[3] == what)
-        };
-        s.user_operators = creates("operator");
-        s.read_rules = creates("rule") || creates("policy");
+        // A statement nothing here could read is one of any kind, and so is whatever a transaction
+        // that is not followed left in effect.
+        if !unread.is_empty() {
+            s.other_ddl.get_or_insert("a statement the reader could not read");
+        }
+        if unfollowed {
+            s.other_ddl.get_or_insert("a transaction the reader does not follow");
+        }
         // A domain sqlparser cannot read (it has no domain-level `NOT NULL`, for one) constrains
         // every column of its type, and those statements never name a table.
         let domains: Vec<String> = unread.iter().filter_map(|u| unread_domain(u)).collect();

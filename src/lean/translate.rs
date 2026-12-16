@@ -704,6 +704,13 @@ pub fn computed_preconditions(
     schema: &Schema,
 ) -> Result<CompSummary, Refusal> {
     let mut sum = CompSummary::default();
+    let any = rows.iter().flatten().any(|c| matches!(c, Cell::Comp(_)));
+    if let Some(what) = schema.other_ddl.filter(|_| any) {
+        return Err(unsupported(format!(
+            "the DDL has {what}: a computed VALUES cell is read only beside CREATE TABLE, INDEX, SCHEMA \
+             and SEQUENCE statements and enum types, since anything else could change what the cell runs"
+        )));
+    }
     for (j, c) in a.cols.iter().enumerate() {
         let col = &table.columns[table.column(c).expect("resolved by lower")];
         let (mut computed, mut generated, mut other) = (false, false, false);
@@ -730,23 +737,6 @@ pub fn computed_preconditions(
                      does the unnest side's"
                 )));
             }
-            if let Some(f) = comp.calls.iter().find(|f| schema.declared.contains(*f)) {
-                return Err(unsupported(format!(
-                    "a computed VALUES cell calls {f}, which the DDL declares: it is its author's \
-                     function, and could do anything besides give a value"
-                )));
-            }
-            if comp.casts && schema.user_casts {
-                return Err(unsupported(
-                    "a computed VALUES cell casts, and the DDL declares a cast of its own, which could \
-                     stand in for it",
-                ));
-            }
-            if schema.user_operators {
-                return Err(unsupported(
-                    "the DDL declares an operator of its own, which a computed VALUES cell could reach",
-                ));
-            }
             for t in &comp.reads {
                 match schema.table(t) {
                     Ok(read) if !read.unread => {}
@@ -758,17 +748,10 @@ pub fn computed_preconditions(
                     }
                     Err(e) => {
                         return Err(unsupported(format!(
-                            "schema: a computed VALUES cell reads {t}, and {e}: it could be a view, \
-                             which may call anything"
+                            "schema: a computed VALUES cell reads {t}, and {e}: it could be anything"
                         )))
                     }
                 }
-            }
-            if comp.subquery && schema.read_rules {
-                return Err(unsupported(
-                    "the DDL declares a rule or a row-security policy, which could run when a computed \
-                     VALUES cell reads a table",
-                ));
             }
         }
         if computed && generated {
@@ -1234,8 +1217,7 @@ mod tests {
     const CDDL: &str = "\
         CREATE TABLE codes (id int PRIMARY KEY, code text NOT NULL);\
         CREATE TABLE c (id int PRIMARY KEY, code_id int, label text, expires_at timestamptz, \
-          al int GENERATED ALWAYS AS IDENTITY, s bigint DEFAULT nextval('c_s'));\
-        CREATE VIEW recent AS SELECT id FROM codes;";
+          al int GENERATED ALWAYS AS IDENTITY, s bigint DEFAULT nextval('c_s'));";
 
     fn cpair_in(ddl: &str, a: &str, b: &str) -> Result<LeanPair, Refusal> {
         let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
@@ -1292,8 +1274,7 @@ mod tests {
         // A GENERATED ALWAYS column takes no value, computed or not.
         let al = "INSERT INTO c (id, al) SELECT * FROM unnest($1::int[], $2::int[])";
         assert!(r("INSERT INTO c (id, al) VALUES ($1, 1 + $2)", al).contains("GENERATED ALWAYS"));
-        // A subquery that reads a view, or a relation the DDL does not declare.
-        assert!(r("INSERT INTO c (id, code_id) VALUES ($1, (SELECT id FROM recent LIMIT 1))", CB_CODE).contains("reads recent"));
+        // A subquery that reads a relation the DDL does not declare.
         assert!(r("INSERT INTO c (id, code_id) VALUES ($1, (SELECT id FROM elsewhere WHERE k = $2))", CB_CODE)
             .contains("reads elsewhere"));
         // A column that holds a computed cell and a generated one.
@@ -1315,42 +1296,70 @@ mod tests {
         assert!(r(CA, "INSERT INTO c (id, expires_at) SELECT * FROM unnest($1::int[])").contains("1 arrays for 2 target columns"));
     }
 
-    /// What a computed cell runs is read off its text, so a DDL that could make that text mean
-    /// something else is refused: a function, a cast or an operator of its own, a rule or a policy
-    /// on a read, a table it reads whose DDL was not read, a target not read in full.
+    /// What a computed cell runs is read off its text, and the text says what runs only beside a DDL
+    /// that declares nothing but tables, indexes, schemas, sequences and enums. Each statement
+    /// here makes Postgres run something the cell does not show: a function behind `c.f` or
+    /// `ceil(x)`, an aggregate or an operator under a built-in's name, a cast an assignment goes
+    /// through, a domain's `CHECK`, a view under a table's name, a rule, a policy.
     #[test]
-    fn a_computed_cell_is_refused_where_the_ddl_could_change_what_it_runs() {
+    fn a_computed_cell_is_read_only_beside_a_plain_ddl() {
         let sub = "INSERT INTO c (id, code_id) VALUES ($1, (SELECT id FROM codes WHERE code = $2))";
-        for (extra, a, why) in [
-            (
-                "CREATE FUNCTION abs(int) RETURNS int AS 'select 1' LANGUAGE sql;",
-                "INSERT INTO c (id, code_id) VALUES ($1, abs($2))",
-                "calls abs, which the DDL declares",
-            ),
-            (
-                "CREATE CAST (text AS int) WITH INOUT;",
-                "INSERT INTO c (id, code_id) VALUES ($1, (1 + $2)::int)",
-                "declares a cast of its own",
-            ),
-            (
-                "CREATE OPERATOR + (LEFTARG = text, RIGHTARG = text, FUNCTION = f);",
-                "INSERT INTO c (id, code_id) VALUES ($1, $2 + 1)",
-                "declares an operator of its own",
-            ),
-            ("CREATE RULE r AS ON SELECT TO other DO INSTEAD NOTHING;", sub, "a rule or a row-security policy"),
-            ("CREATE POLICY p ON other USING (true);", sub, "a rule or a row-security policy"),
-            ("ALTER TABLE codes FROBNICATE;", sub, "reads codes, and a DDL statement naming it could not be read"),
-            ("ALTER TABLE c ADD CHECK (id > 0);", sub, "computed cells need the target table's DDL read in full"),
+        let abs = "INSERT INTO c (id, code_id) VALUES ($1, abs($2))";
+        for (extra, a, what) in [
+            ("CREATE FUNCTION audit(codes) RETURNS int AS 'select 1' LANGUAGE sql;", sub, "a CREATE FUNCTION"),
+            ("CREATE OR REPLACE FUNCTION ceil(text) RETURNS int AS 'select 1' LANGUAGE sql;", abs, "a CREATE FUNCTION"),
+            ("CREATE AGGREGATE sum(text) (SFUNC = acc, STYPE = int);", sub, "a CREATE AGGREGATE"),
+            ("CREATE OPERATOR + (LEFTARG = text, RIGHTARG = text, FUNCTION = f);", abs, "a CREATE OPERATOR"),
+            ("CREATE OPERATOR+ (LEFTARG = text, RIGHTARG = text, FUNCTION = f);", abs, "a CREATE OPERATOR"),
+            ("CREATE CAST (text AS int) WITH FUNCTION f(text) AS ASSIGNMENT;", abs, "could not read"),
+            ("CREATE /**/ CAST (text AS int) WITH INOUT;", abs, "could not read"),
+            ("CREATE DOMAIN d AS int CHECK (VALUE > 0);", abs, "a CREATE DOMAIN"),
+            ("CREATE VIEW recent AS SELECT id FROM codes;", abs, "a CREATE VIEW"),
+            ("CREATE RULE r AS ON INSERT TO c DO ALSO NOTHING;", abs, "a CREATE RULE"),
+            ("CREATE /* x */ POLICY p ON codes USING (true);", sub, "a CREATE POLICY"),
+            ("CREATE TRIGGER tr BEFORE INSERT ON c FOR EACH ROW EXECUTE FUNCTION f();", abs, "a CREATE TRIGGER"),
+            ("CREATE TYPE pt AS (a int, b int);", abs, "a CREATE TYPE that is not an enum"),
+            ("CREATE EXTENSION citext;", abs, "a CREATE EXTENSION"),
+            ("ALTER TABLE codes ENABLE ROW LEVEL SECURITY;", sub, "an ALTER TABLE"),
+            ("ALTER TABLE codes FROBNICATE;", sub, "could not read"),
+            ("COMMENT ON TABLE codes IS 'x';", abs, "a statement that is not"),
+            ("BEGIN; CREATE TABLE other (id int); ROLLBACK TO x;", abs, "a transaction the reader does not follow"),
         ] {
             let ddl = format!("{CDDL} {extra}");
             let got = crefused_in(&ddl, a, CB_CODE);
-            assert!(got.contains(why), "{extra}: {got}");
+            assert!(got.contains("the DDL has") && got.contains(what), "{extra}: {got}");
             // Without that statement the pair translates.
             cpair_in(CDDL, a, CB_CODE).unwrap_or_else(|e| panic!("{a}: {e:?}"));
+            // And with it, a pair that has no computed cell is read as it was.
+            let plain = cpair_in(&ddl, "INSERT INTO c (id, code_id) VALUES ($1, $2)", CB_CODE);
+            assert!(plain.map_or_else(|e| !e.reason().contains("the DDL has"), |_| true), "{extra}");
         }
-        // A rule or a policy is about reads: a computed cell with no subquery is not refused for one.
-        let ddl = format!("{CDDL} CREATE POLICY p ON other USING (true);");
-        cpair_in(&ddl, "INSERT INTO c (id, code_id) VALUES ($1, abs($2))", CB_CODE).unwrap();
+        // The statements a computed cell is read beside.
+        let ddl = format!(
+            "CREATE SCHEMA app; CREATE SEQUENCE c_s; CREATE TYPE mood AS ENUM ('ok', 'no'); {CDDL} \
+             CREATE UNIQUE INDEX codes_code ON codes (code); INSERT INTO codes VALUES (1, 'a');"
+        );
+        cpair_in(&ddl, sub, CB_CODE).unwrap();
+        // Read from statements, as a pair file's DDL is, the same statements refuse.
+        let parse = |sql: &str| Parser::parse_sql(&crate::internals::DIALECT, sql).unwrap();
+        let p = |s: &str| parse(s).remove(0);
+        for extra in [
+            "CREATE FUNCTION audit(codes) RETURNS int AS 'select 1' LANGUAGE sql;",
+            "CREATE OPERATOR + (LEFTARG = text, RIGHTARG = text, FUNCTION = f);",
+            "CREATE DOMAIN d AS int CHECK (VALUE > 0);",
+            "CREATE VIEW recent AS SELECT id FROM codes;",
+            "CREATE RULE r AS ON INSERT TO c DO ALSO NOTHING;",
+            "CREATE POLICY p ON codes USING (true);",
+        ] {
+            let ddl = parse(&format!("{CDDL} {extra}"));
+            let schema = Schema::from_statements(ddl.iter().map(|s| (s, false)));
+            let got = translate(&p(sub), &p(CB_CODE), &schema).expect_err(extra).reason().to_string();
+            assert!(got.contains("the DDL has"), "{extra}: {got}");
+        }
+        // A pair file's two statements are among the ones its schema is read from.
+        let file = parse(&format!("{CDDL} {sub}; {CB_CODE};"));
+        let schema = Schema::from_statements(file.iter().map(|s| (s, false)));
+        translate(&p(sub), &p(CB_CODE), &schema).unwrap();
     }
 
     #[test]
