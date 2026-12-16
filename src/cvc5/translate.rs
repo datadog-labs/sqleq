@@ -374,7 +374,7 @@ fn kind_name(ty: Type) -> &'static str {
 struct Row {
     var: Term,
     base: usize,
-    /// Per column of `var`, whether it is never NULL (see [`never_null`]); shorter or empty where
+    /// Per column of `var`, whether it is never NULL (see [`Relation::never_null`]); shorter or empty where
     /// nothing is known.
     nonnull: Vec<bool>,
 }
@@ -1039,7 +1039,7 @@ impl Encoder {
             }
             Relation::Filter { source, condition } => {
                 let src = self.rel(source, base, schemas)?;
-                let nonnull = never_null_columns(source, base, schemas);
+                let nonnull = source.never_null_columns(base, schemas);
                 self.filter(condition, src.term, base, nonnull, schemas)
             }
             Relation::Project { source, target } => self.projection(source, target, base, schemas),
@@ -1431,7 +1431,7 @@ impl Encoder {
         }
         let elem = self.elem_of(&src.term)?;
         let t = self.var(elem, "t")?;
-        let row = Row { var: t.clone(), base, nonnull: never_null_columns(source, base, schemas) };
+        let row = Row { var: t.clone(), base, nonnull: source.never_null_columns(base, schemas) };
         let cells: Vec<Term> = target.iter().map(|e| self.expr(e, &row, schemas)).collect::<R<_>>()?;
         let body = self.tm.mk_tuple(&cells)?;
         let f = self.lambda(&[t], body)?;
@@ -1487,8 +1487,8 @@ impl Encoder {
         let a = self.rel(left, base, schemas)?.term;
         let b = self.rel(right, base, schemas)?.term;
         let mut product = self.tm.mk_term(self.product_kind(), &[a.clone(), b.clone()])?;
-        let mut nonnull = never_null_columns(left, base, schemas);
-        nonnull.extend(never_null_columns(right, base, schemas));
+        let mut nonnull = left.never_null_columns(base, schemas);
+        nonnull.extend(right.never_null_columns(base, schemas));
         if !is_true(condition) {
             product = self.filter(condition, product, base, nonnull.clone(), schemas)?.term;
         }
@@ -1621,7 +1621,7 @@ impl Encoder {
             }
             let cols: Vec<u32> =
                 call.operand.iter().map(|e| column(e, TranslateError::AggArgNonRef)).collect::<R<_>>()?;
-            let never = cols.iter().all(|c| never_null(source, *c as usize, base, schemas));
+            let never = cols.iter().all(|c| source.never_null(*c as usize, base, schemas));
             if cols.is_empty() || (call.operator == "COUNT" && !call.distinct && never) {
                 args.push(None);
                 extra.push(Vec::new());
@@ -1649,7 +1649,7 @@ impl Encoder {
             let mut call = calls[0].clone();
             call.distinct = false;
             let operands: Vec<u32> = std::iter::once(argument).chain(extra[0].iter().copied()).collect();
-            let never = operands.iter().all(|c| never_null(source, *c as usize, base, schemas));
+            let never = operands.iter().all(|c| source.never_null(*c as usize, base, schemas));
             let (arg, ex) = if call.operator == "COUNT" && never {
                 (None, Vec::new())
             } else {
@@ -1718,7 +1718,7 @@ impl Encoder {
             call.distinct = false;
             // over the deduplicated rows a COUNT of columns that are never NULL counts them all
             let operands: Vec<u32> = std::iter::once(argument).chain(extra[j].iter().copied()).collect();
-            let never = operands.iter().all(|c| never_null(source, *c as usize, base, schemas));
+            let never = operands.iter().all(|c| source.never_null(*c as usize, base, schemas));
             let (arg, ex) = if call.operator == "COUNT" && never {
                 (None, Vec::new())
             } else {
@@ -2751,7 +2751,7 @@ impl Encoder {
             Expr::Literal { value, .. } => value != "NULL",
             _ => false,
         };
-        if operand_never_null && never_null(query, 0, inner_base, schemas) {
+        if operand_never_null && query.never_null(0, inner_base, schemas) {
             // Neither the operand nor a row of the subquery is NULL: IN is TRUE or FALSE.
             let member = self.member(tuple, inner)?;
             return self.some(member);
@@ -2807,7 +2807,7 @@ impl Encoder {
                 Expr::Literal { value, .. } => value != "NULL",
                 _ => false,
             };
-            op_never && never_null(query, c, inner_base, schemas)
+            op_never && query.never_null(c, inner_base, schemas)
         });
         if never {
             return self.some(member);
@@ -2944,64 +2944,6 @@ fn numeric_arith(op: &str) -> Option<(&str, bool)> {
         return None;
     }
     Some((o, l == "real" || r == "real"))
-}
-
-/// Per column of `rel`, whether it is never NULL ([`never_null`]).
-fn never_null_columns(rel: &Relation, base: usize, schemas: &[Schema]) -> Vec<bool> {
-    (0..rel.output_types(schemas).len()).map(|c| never_null(rel, c, base, schemas)).collect()
-}
-
-/// Whether column `c` of `rel` is never NULL: a NOT NULL column of a table, carried through the
-/// operators that copy it (not the padded side of an outer join), a literal other than NULL, or a
-/// `COUNT`. `base` is the number of `rel`'s first column in the numbering its expressions use (an
-/// enclosing query's columns come first in a subquery). Conservative: anything else may be.
-fn never_null(rel: &Relation, c: usize, base: usize, schemas: &[Schema]) -> bool {
-    fn expr_never_null(e: &Expr, source: &Relation, base: usize, schemas: &[Schema]) -> bool {
-        match e {
-            Expr::Column { index, .. } => {
-                (*index as usize).checked_sub(base).is_some_and(|i| never_null(source, i, base, schemas))
-            }
-            Expr::Literal { value, .. } => value != "NULL",
-            Expr::Cast { operand, .. } => expr_never_null(operand, source, base, schemas),
-            Expr::Call { operator, operand, .. } if operator == "CAST" && operand.len() == 1 => {
-                expr_never_null(&operand[0], source, base, schemas)
-            }
-            // `CASE WHEN TRUE THEN x ..`, which Calcite writes for a column it marks nullable
-            Expr::Call { operator, operand, .. } if operator == "CASE" && operand.len() >= 3 && operand.len() % 2 == 1 => {
-                is_true(&operand[0]) && expr_never_null(&operand[1], source, base, schemas)
-            }
-            _ => false,
-        }
-    }
-    match rel {
-        Relation::Scan(i) => schemas.get(*i).and_then(|s| s.nullable.get(c)).is_some_and(|n| !*n),
-        Relation::Filter { source, .. } | Relation::Sort { source, .. } | Relation::Distinct(source) => {
-            never_null(source, c, base, schemas)
-        }
-        Relation::Project { source, target } => target.get(c).is_some_and(|e| expr_never_null(e, source, base, schemas)),
-        Relation::Join { left, right, kind, .. } => {
-            let w = left.output_types(schemas).len();
-            if c < w {
-                matches!(kind, JoinKind::Inner | JoinKind::Left) && never_null(left, c, base, schemas)
-            } else {
-                matches!(kind, JoinKind::Inner | JoinKind::Right) && never_null(right, c - w, base, schemas)
-            }
-        }
-        Relation::Group { source, keys, function } => {
-            if c < keys.len() {
-                expr_never_null(&keys[c], source, base, schemas)
-            } else {
-                function.get(c - keys.len()).is_some_and(|f| f.operator == "COUNT")
-            }
-        }
-        Relation::Values { content, .. } => content
-            .iter()
-            .all(|row| row.get(c).is_some_and(|e| matches!(e, Expr::Literal { value, .. } if value != "NULL"))),
-        Relation::Union(sides) | Relation::Intersect(sides) | Relation::IntersectAll(sides) => {
-            never_null(&sides[0], c, base, schemas) && never_null(&sides[1], c, base, schemas)
-        }
-        Relation::Except(sides) | Relation::ExceptAll(sides) => never_null(&sides[0], c, base, schemas),
-    }
 }
 
 /// The first column at or above `base` that `e` reads: in a `VALUES` cell, which has no row of its
