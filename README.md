@@ -221,7 +221,7 @@ statement reductions in `src/dml.rs`).
 | **schema** | keys and per-column nullability read from the DDL: `PRIMARY KEY`, `UNIQUE` (unless `DEFERRABLE`), `NOT NULL` |
 | **statements** | a pair of `SELECT`s; also a pair of `DELETE`s, of `UPDATE`s, or of `INSERT`s into one table under one explicit column list, each reduced to the query computing its effect |
 
-What it does **not** support, it refuses by name — window functions, `LATERAL`, set-returning functions in scalar position, `FETCH … WITH TIES`, `DISTINCT ON` over an
+What it does **not** support, it refuses by name — window functions, `LATERAL` (but for a subquery that only filters one table), set-returning functions in scalar position, `FETCH … WITH TIES`, `DISTINCT ON` over an
 aggregate query, and others — rather than lowering something it cannot lower faithfully. That trade
 is the whole soundness argument, and [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md) makes it.
 

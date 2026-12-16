@@ -638,6 +638,89 @@ fn refuses_lateral_derived_table() {
     );
 }
 
+#[test]
+fn lowers_a_lateral_subquery_that_only_filters_one_table_as_the_join_on_its_filter() {
+    // #316. For each row of the left side the item returns the table's rows on which its filter is
+    // true, which is the join on that filter. The derived table stays, so the plan is the one of
+    // that join over the same derived table, written out.
+    let one_plan = |lateral: &str, join: &str| {
+        let v = ok(&pair(lateral, join));
+        assert_eq!(v["queries"][0], v["queries"][1], "{lateral}");
+    };
+    one_plan(
+        r#"SELECT "t1"."a", "x"."b" FROM "t" AS "t1" LEFT JOIN LATERAL
+           (SELECT "u"."a", "u"."b" FROM "t" AS "u" WHERE "u"."a" = "t1"."a") AS "x" ON TRUE"#,
+        r#"SELECT "t1"."a", "x"."b" FROM "t" AS "t1" LEFT JOIN
+           (SELECT "u"."a", "u"."b" FROM "t" AS "u") AS "x" ON "x"."a" = "t1"."a""#,
+    );
+    // A column the filter reads and the list leaves out reaches the `ON` under a name of the
+    // frontend's own, which is one more column of the derived table to the plan.
+    one_plan(
+        r#"SELECT "t1"."a", "x"."b" FROM "t" AS "t1" LEFT JOIN LATERAL
+           (SELECT "u"."b" FROM "t" AS "u" WHERE "u"."a" = "t1"."a") AS "x" ON TRUE"#,
+        r#"SELECT "t1"."a", "x"."b" FROM "t" AS "t1" LEFT JOIN
+           (SELECT "u"."b", "u"."a" AS "h" FROM "t" AS "u") AS "x" ON "x"."h" = "t1"."a""#,
+    );
+    // A bare name the table has is the table's, as in the subquery, though the left side has a
+    // column of that name too.
+    one_plan(
+        r#"SELECT "t1"."a" FROM "t" AS "t1" JOIN LATERAL
+           (SELECT "u"."b" FROM "t" AS "u" WHERE "a" = 1) AS "x" ON TRUE"#,
+        r#"SELECT "t1"."a" FROM "t" AS "t1" JOIN
+           (SELECT "u"."b", "u"."a" AS "h" FROM "t" AS "u") AS "x" ON "x"."h" = 1"#,
+    );
+}
+
+#[test]
+fn a_lateral_subquery_shows_only_the_columns_it_lists() {
+    // The item is not read as its table: a column its list leaves out is no column of `x`, in the
+    // select list or the join's own condition, whether or not the filter reads it.
+    rejected(
+        &same(
+            r#"SELECT "x"."b" FROM "t" AS "t1" JOIN LATERAL
+               (SELECT "u"."a" FROM "t" AS "u" WHERE "u"."a" = "t1"."a") AS "x" ON TRUE"#,
+        ),
+        "unresolved column x.b",
+    );
+    rejected(
+        &same(
+            r#"SELECT "t1"."a" FROM "t" AS "t1" JOIN LATERAL
+               (SELECT "u"."a" FROM "t" AS "u" WHERE "u"."b" = "t1"."b") AS "x" ON "x"."b" = 'k'"#,
+        ),
+        "unresolved column x.b",
+    );
+    // Nor can an input write the name such a column is carried under.
+    refused(
+        &same(
+            r#"SELECT "x"."__sqleq_lateral_0" FROM "t" AS "t1" JOIN LATERAL
+               (SELECT "u"."a" FROM "t" AS "u" WHERE "u"."b" = "t1"."b") AS "x" ON TRUE"#,
+        ),
+        "an identifier named __sqleq_lateral_0",
+    );
+}
+
+#[test]
+fn refuses_a_lateral_subquery_that_is_not_the_join_on_its_filter() {
+    for q in [
+        // The first match for each row of the left side, an aggregate over the matches.
+        r#"SELECT "t1"."a" FROM "t" AS "t1" JOIN LATERAL
+           (SELECT "u"."a" FROM "t" AS "u" WHERE "u"."a" = "t1"."a" LIMIT 1) AS "x" ON TRUE"#,
+        r#"SELECT "x"."n" FROM "t" AS "t1" JOIN LATERAL
+           (SELECT COUNT(*) AS "n" FROM "t" AS "u" WHERE "u"."a" = "t1"."a") AS "x" ON TRUE"#,
+        // A filter that reads what the `ON` cannot name: the query around this one, and a bare
+        // name that is not the table's.
+        r#"SELECT "o"."a" FROM "t" AS "o" WHERE EXISTS (SELECT 1 FROM "t" AS "t1" JOIN LATERAL
+           (SELECT "u"."a" FROM "t" AS "u" WHERE "u"."a" = "o"."a") AS "x" ON TRUE)"#,
+        r#"SELECT "t1"."a" FROM "t" AS "t1" JOIN LATERAL
+           (SELECT "u"."a" FROM "t" AS "u" WHERE "u"."a" = "nope") AS "x" ON TRUE"#,
+        // A column to carry where the query reads `x` whole.
+        r#"SELECT * FROM "t" AS "t1" JOIN LATERAL
+           (SELECT "u"."a" FROM "t" AS "u" WHERE "u"."b" = "t1"."b") AS "x" ON TRUE"#,
+    ] {
+        refused(&same(q), "LATERAL derived table");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Aggregate FILTER
 // ---------------------------------------------------------------------------------------------

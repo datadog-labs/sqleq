@@ -1569,6 +1569,12 @@ fn parse_input(
     // Before `strip_schema`, which would otherwise turn `part_16.c` into something a CTE named `c`
     // captures.
     normalize::inline_ctes(&mut queries);
+    // After `inline_ctes`, so a `LATERAL` item in a binding is read where it now sits, and before
+    // everything that reads a join: a `LATERAL` subquery that only filters one table becomes the
+    // join on its filter (#316). Postgres's reading of it; MySQL's `LATERAL` is left refused.
+    if !mysql {
+        normalize::lateral_filters_to_joins(&mut queries, &catalog);
+    }
     // After `inline_ctes`, so a `RANK()` in a binding is rewritten where it now sits, over the
     // table the binding read. Before `strip_schema`: the rewrite writes the table's own name, which
     // `strip_schema` then treats like any other.

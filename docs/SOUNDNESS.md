@@ -29,7 +29,7 @@ two assumptions below, a false positive can only come from unfaithful lowering. 
 therefore **refuses** (returns an error) any construct it cannot lower faithfully — window
 functions (but for the one `RANK()` shape described below), `HAVING` it can't express, correlated columns it can't resolve,
 `LIKE ... ESCAPE`, set-returning functions (they expand one row into many, so modelling the call as
-a scalar understates cardinality), `LATERAL`, `TABLESAMPLE`/`WITH ORDINALITY`, `FETCH ... WITH
+a scalar understates cardinality), `LATERAL` (but for the one form described below), `TABLESAMPLE`/`WITH ORDINALITY`, `FETCH ... WITH
 TIES`, a `WITH` it cannot inline (`RECURSIVE`, or one with a data-modifying binding, at any level),
 etc. — rather than emitting best-effort IR. It never panics or exits on bad input: a statement whose
 expressions or set operations nest more than 1,024 levels deep, which the parser builds with a loop
@@ -118,6 +118,46 @@ otherwise reach a `RANK()` that ranks the subquery's rows, not this table's; the
 query of its own, is rewritten against its own table under the same guard. Every other window call is
 refused as before. The rewrite writes the identifier `__sqleq_window`, which no input spells (see
 above).
+
+One `LATERAL` item is lowered rather than refused: a subquery that only filters one table, on the
+right of an `INNER`, `LEFT` or `CROSS JOIN`. `normalize::lateral_filters_to_joins` writes it as the
+join on its filter,
+
+```sql
+[LEFT] JOIN LATERAL (SELECT L FROM T a WHERE p) x ON q      -- as written
+[LEFT] JOIN (SELECT L FROM T a) x ON p' AND q               -- as lowered
+```
+
+where `p'` is `p` with each column of `a` written as the column of `x` that carries it. For one row
+of the left side the item returns the rows of `T` on which `p` is true and the join keeps those on
+which `q` is; the join on `p' AND q` keeps the rows of `T` on which both are, which are the same
+rows, and a `LEFT JOIN` pads the same left rows. The derived table stays, so `x` shows the columns
+`L` lists, under the names `L` gives them, and no other: a reference to a column `L` leaves out is
+the error it was, and a bare name elsewhere resolves as it did. A column `p` reads and `L` leaves
+out is added to the list as `__sqleq_lateral_N`, which no input spells (see above), and only where
+the query does not read `x` whole (`*`, `x.*`, a bare `x`), which would show it.
+
+The item is left as written, and refused as every other `LATERAL` is, unless nothing in the
+subquery makes its rows depend on each other and every name in `p` means in the `ON` what it meant
+in the subquery:
+
+- the subquery is one `SELECT` over one plain table (no `ONLY`, `TABLESAMPLE`, system relation or
+  remaining `WITH` binding), with no `DISTINCT`, `GROUP BY`, `HAVING`, window, `ORDER BY`, `LIMIT`,
+  `OFFSET`, `FETCH`, lock, `WITH` or set operation. A `LIMIT 1` item, the top row for each row of
+  the left side, is no join and stays refused;
+- `L` is a lone `*` or `a.*`, or columns of the table, each under its own name or an alias, no two
+  under one name;
+- `p` holds no subquery, and each name in it is a column of the table or is qualified by an item
+  earlier in the same join chain, which is all an `ON` can name. A bare name is the table's where
+  the DDL says the table has that column, which is how Postgres resolves it in the innermost
+  query; any other bare name, a three-part name, the item's own alias and a name from outside the
+  chain leave the item in place. Under `*` a system column (`ctid`) does too, since `*` does not
+  show it;
+- the item has an alias with no column list, and the join is written with `ON` or is a `CROSS
+  JOIN`. A comma item, a `USING` or `NATURAL` join, a `RIGHT` or `FULL` join and an item inside a
+  parenthesized join are left.
+
+A `LATERAL` function, and MySQL's `LATERAL`, are refused as before.
 
 The same reasoning sets the direction of schema inference. A key or a `NOT NULL` *shrinks* the space
 of instances the prover quantifies over, so inventing one could turn a non-equivalence into a
