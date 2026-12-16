@@ -29,7 +29,7 @@ two assumptions below, a false positive can only come from unfaithful lowering. 
 therefore **refuses** (returns an error) any construct it cannot lower faithfully — window
 functions (but for the one `RANK()` shape described below), `HAVING` it can't express, correlated columns it can't resolve,
 `LIKE ... ESCAPE`, set-returning functions (they expand one row into many, so modelling the call as
-a scalar understates cardinality), `LATERAL` (but for the one form described below), `TABLESAMPLE`/`WITH ORDINALITY`, `FETCH ... WITH
+a scalar understates cardinality; one shape is read, described below), `LATERAL` (but for the one form described below), `TABLESAMPLE`/`WITH ORDINALITY`, `FETCH ... WITH
 TIES`, a `WITH` it cannot inline (`RECURSIVE`, or one with a data-modifying binding, at any level),
 etc. — rather than emitting best-effort IR. It never panics or exits on bad input: a statement whose
 expressions or set operations nest more than 1,024 levels deep, which the parser builds with a loop
@@ -831,8 +831,30 @@ what it is or refused:
   functions those are is read off Postgres's catalog (`SET_RETURNING_FUNCTIONS`): every function
   `pg_catalog` marks as returning a set, 83 names in PostgreSQL 17, the ones of the extensions it
   ships, and Spark's. A call of one in an expression is refused wherever it stands, whether or not
-  the lowering reads that expression. A set-returning function a user defines is a name like any
-  other, as a volatile one is.
+  the lowering reads that expression, but for the shape of the next point. A set-returning function
+  a user defines is a name like any other, as a volatile one is.
+- **Where only the set of a function's rows is asked, the rows are read as one array.** `x IN
+  (SELECT f(A))`, `x = ANY (SELECT f(A))`, `x NOT IN (SELECT f(A))` and `x <> ALL (SELECT f(A))`
+  ask which values `f(A)` returns and not how many times, so there the call is not a scalar's
+  understated count. For `f` one of `unnest` of one array, `jsonb_array_elements`,
+  `jsonb_array_elements_text` and the two `json_` functions, alone or under one `->` or `->>`, in a
+  subquery that is nothing else but a `DISTINCT`, the comparison is lowered as `= ANY` over
+  `ARRAY(SELECT f(A))`, under a `NOT` for the two negative spellings: an uninterpreted function of
+  `A`, and of the operator's other operand, that is never NULL, since no rows make the empty array. The provers take it for any function of
+  its arguments, so two such subqueries are one term exactly where they are one expression. A
+  `jsonb` or `json` argument is one a symbol reads, and is refused as any such read is
+  ([above](#values-that--calls-equal-and-that-are-still-two-values)): `[1.0]` and `[1.00]` are
+  equal and their elements' texts are not.
+  In a filter (`WHERE`, `HAVING`, a join's `ON`, under `AND` and `OR` only) `x IN (SELECT
+  unnest(A))` and `x = ANY (SELECT unnest(A))` are `x = ANY(A)` itself: the two differ only over a
+  NULL `A`, FALSE against NULL, and a filter keeps a row for neither. Anywhere else they are two
+  terms, as they are two values.
+  Refused as before: a subquery with a `FROM`, where the function runs once for each row; `EXISTS`,
+  which asks whether the function returned a row at all (`regexp_matches` returns none where
+  nothing matches); a row on the left; any other function, and any other expression over the call.
+  And an `A` that holds an aggregate or a window function stays in its subquery, because Postgres
+  computes it there: the `count(*)` of `(SELECT unnest(ARRAY[count(*)]))` is 1, the one row of a
+  `SELECT` with no `FROM`, and not the count of a group of the query around it.
 - **A constant says its value and nothing more.** A prover reads a constant's value off its name,
   so a string spelled `null` in any case, which a prover would read as SQL NULL, is emitted as a
   concatenation (`'n' || 'ull'`). A numeric literal has Postgres's type — `1e-5` and an integer past

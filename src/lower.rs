@@ -243,8 +243,35 @@ const ORDER_BLIND_AGGS: [&str; 8] =
 /// from one over `numeric`, nor a `sum` over a float from one over an integer, and takes every one of
 /// these to read the order of the rows below it.
 pub(crate) fn sees_row_order(bare: &str) -> bool {
-    let known = is_known_agg(bare) || ORDER_SENSITIVE_AGGS.contains(&bare) || UNMODELLED_AGGS.contains(&bare);
-    known && !ORDER_BLIND_AGGS.contains(&bare)
+    is_builtin_agg(bare) && !ORDER_BLIND_AGGS.contains(&bare)
+}
+
+/// Whether `bare`, a call's unqualified name upper-cased, is a built-in aggregate: one this module
+/// lowers ([`is_known_agg`]) or one it refuses by name ([`ORDER_SENSITIVE_AGGS`],
+/// [`UNMODELLED_AGGS`]).
+fn is_builtin_agg(bare: &str) -> bool {
+    is_known_agg(bare) || ORDER_SENSITIVE_AGGS.contains(&bare) || UNMODELLED_AGGS.contains(&bare)
+}
+
+/// Whether `f` is a call Postgres evaluates over the rows of a query level, and not from its
+/// arguments alone: a window function, or an aggregate. An aggregate is a built-in one by its bare
+/// name, whatever schema the call is written through (a name this cannot classify only blocks
+/// more), one the input declared, a call with a `FILTER` or a `WITHIN GROUP`, and `GROUPING`.
+///
+/// SOUNDNESS GUARD for [`crate::normalize::unnest_in_to_any`], which takes an expression out of
+/// the subquery it is written in. An aggregate with no column of an enclosing query in its
+/// arguments is computed over the rows of the query it stands in, and so is a window function:
+/// `count(*)` in `(SELECT unnest(ARRAY[count(*)]))` is 1, the one row of a `SELECT` with no `FROM`,
+/// and taken out of that subquery it would count the rows of a group of the query around it.
+pub(crate) fn reads_a_query_level(fns: &Fns, f: &Function) -> bool {
+    let (full, bare) = fn_names(f);
+    f.over.is_some()
+        || f.filter.is_some()
+        || !f.within_group.is_empty()
+        || is_builtin_agg(&bare)
+        || bare == "GROUPING"
+        || crate::infer::is_agg_name(&bare)
+        || fn_decl(fns, &full, &bare).is_some_and(|d| d.aggregate)
 }
 
 /// The functions Postgres declares `VOLATILE`: their result can differ between two calls with the
@@ -822,7 +849,7 @@ fn reject_float_summing(name: &str, args: &[Value]) -> Result<()> {
 /// and by it, so `ORDER BY unnest(a)` was no `ORDER BY`, though it returns a row for each element
 /// ([`order_by_changes_rows`] says so for the side that compares two queries unlowered). The trees
 /// are asked for every expression all the same, whatever the lowering reads of them today, once
-/// `normalize::unnest_in_to_any` has rewritten the one shape the frontend reads.
+/// `normalize::unnest_in_to_any` has rewritten the shapes the frontend reads.
 ///
 /// A call in `FROM` is not an expression, and is not found: the lowering reads every `FROM` item,
 /// and refuses the ones it has no relation for.
