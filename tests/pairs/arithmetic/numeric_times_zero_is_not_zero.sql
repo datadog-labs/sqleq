@@ -6,7 +6,7 @@
 -- truth: not-equivalent
 -- expect frontend: emit
 -- expect fuzz: counterexample
--- expect qed: proved !known-unsound
+-- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect cvc5: no-proof
 -- expect lean: unsupported

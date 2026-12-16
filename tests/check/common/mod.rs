@@ -139,8 +139,10 @@ exit 0
 
 /// Writes `<stem>.result` saying `provable` when `$FAKE_QED` is `proved`. Appends its pid to
 /// `$FAKE_PIDS`, sleeps `$FAKE_QED_SLEEP` seconds when that is set, and 30 seconds the first time
-/// it runs when `$FAKE_QED_ONCE` names a file that does not exist yet.
+/// it runs when `$FAKE_QED_ONCE` names a file that does not exist yet. Copies the plan it was given
+/// to `$FAKE_QED_SEEN`.
 pub const FAKE_PROVER: &str = r#"for a in "$@"; do json=$a; done
+[ -n "$FAKE_QED_SEEN" ] && cp "$json" "$FAKE_QED_SEEN"
 [ -n "$FAKE_PIDS" ] && echo $$ >> "$FAKE_PIDS"
 [ -n "$FAKE_ULIMIT" ] && ulimit -v >> "$FAKE_ULIMIT"
 if [ -n "$FAKE_QED_ONCE" ] && [ ! -e "$FAKE_QED_ONCE" ]; then : > "$FAKE_QED_ONCE"; sleep 30; fi

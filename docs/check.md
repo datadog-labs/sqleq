@@ -77,7 +77,7 @@ that it refuses the rest). The case's dialect then decides, for every axis, who 
 |---|---|
 | frontend | run with `--dialect mysql`; the plan it writes says `"dialect": "mysql"`, and a plan that names another dialect than its case is an `error`, not handed on |
 | `sqleq-solver`, `cvc5` | read the plan and repeat its dialect in their answer; a proof whose answer names another dialect than the case is an `error` |
-| `qed` | reads the plan. It does not know the field, and does not need to: nothing in a MySQL plan carries a name whose PostgreSQL meaning differs |
+| `qed` | reads the plan as it is written, where a PostgreSQL plan's `numeric` arithmetic is [rewritten for it](#second-opinion-the-qed-prover): a `DECIMAL` has no `NaN`. It does not know the field, and does not need to: nothing in a MySQL plan carries a name whose PostgreSQL meaning differs |
 | `fuzz` | run with `--engine mysql`, on the server `SQLEQ_MYSQL_URL` names ([fuzz.md](fuzz.md#the-mysql-engine)). The engine is named from the case's dialect and nothing else, and the answer counts only when its `engine:` line names that engine, so a MySQL pair is never judged by Postgres or DuckDB, nor the reverse; a `sqleq-fuzz` built without the `mysql` feature answers `error`, and so does one that names another engine, or none, for a MySQL pair |
 | `lean`, `sqlsolver-jvm` | not asked: both read the pair's text as PostgreSQL, and answer `unsupported` |
 
@@ -296,6 +296,20 @@ the same pair, an [alarm](#alarms). `--expect pinned` judges its pins like any o
 under `--portfolio` its proof counts toward the combined verdict. Its answers are the case's
 `status` (`provable`, `unprovable`, `panic`, …), and its crashes and timeouts are retried at the
 end of the pass, with the `--retry-*` budget.
+
+**The same plan, but for arithmetic over a `numeric`.** The plan types a `numeric` REAL and keeps
+its `+`, `-`, `*` and `%` as operators. QED reads such an operator over the real numbers, where
+`x * 0 = 0` and `x + 1 > x`; a `numeric` has `NaN` and the infinities, where they fail
+([SOUNDNESS.md](SOUNDNESS.md#types-the-provers-would-read-with-the-wrong-arithmetic-or-the-wrong-equality)),
+and sqleq-solver and sqleq-cvc5 read the node as a function for that reason. So when a PostgreSQL
+plan has an arithmetic operator typed REAL, QED is asked about a copy of it, `<stem>.qed.json`
+beside `<stem>.json`, in which each one is the function the frontend names an operator it does not
+keep (`q_arith_mul_real_integer`, `q_arith_neg_real`), with the operands of `+` and `*` in one
+order, by their text, so that `amt + n` and `n + amt` stay one term. Its answer is the case's, in
+`<stem>.result` as ever; `--keep` keeps the copy too. A plan with no such operator, and a MySQL
+plan, are handed over as they are. A plan nested too deep to be read here, with a REAL in it, is
+not handed over at all: its `qed` answer is `no-plan`, with the reason in the note, as for a plan
+with a node QED's IR cannot read.
 
 ```sh
 sqleq-check --expect report-only --qed -j 8 -t 30 corpus/
