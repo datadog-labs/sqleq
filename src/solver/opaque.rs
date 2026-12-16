@@ -24,6 +24,13 @@
 //! every key; a slice or `DISTINCT ON` over a subquery whose `ORDER BY` lowering drops is refused
 //! there; and so is a slice ordered by a string where a column declares a collation.
 //!
+//! The fresh table is not one that may hold anything where the node says more of its rows. A slice
+//! returns some of its source's rows, so a column its source never returns NULL in is `NOT NULL`
+//! in the table, and a key of its source is a key of the table (`slice_facts`). Without them a
+//! pair that needs either is lost with the slice in it and proved with the slice taken out:
+//! `NOT IN` against `NOT EXISTS` needs the column to hold no NULL, and `IN` against a join needs
+//! it to be a key (#416). An opaque aggregate keeps the table that may hold anything.
+//!
 //! A node that reads a column of an enclosing query is left alone (its rows differ from one outer
 //! row to the next), and so is a pair in which any refused node finds no partner: translation then
 //! refuses it as before. Matching is one to one, so two nodes on one side never share a table.
@@ -74,8 +81,9 @@ pub fn abstract_opaque(input: &Input, depth: usize) -> Option<Input> {
     let first = schemas.len();
     for (i, l) in left.iter().enumerate() {
         let types = l.output_types(&schemas).into_iter().collect::<Option<Vec<_>>>()?;
-        let nullable = vec![true; types.len()];
-        schemas.push(Schema { name: format!("#opaque{i}"), types, key: Vec::new(), nullable, opaque_identity: Vec::new(), violations: Vec::new(), references: Vec::new() });
+        let j = partner.iter().position(|p| *p == Some(i)).expect("every left node was matched above");
+        let (nullable, key) = slice_facts(l, &right[j], &schemas[..first]);
+        schemas.push(Schema { name: format!("#opaque{i}"), types, key, nullable, opaque_identity: Vec::new(), violations: Vec::new(), references: Vec::new() });
     }
     let replace = |q: &Relation, table: &dyn Fn(usize) -> usize| {
         let mut q = q.clone();
@@ -93,6 +101,37 @@ pub fn abstract_opaque(input: &Input, depth: usize) -> Option<Input> {
     let l = replace(&input.queries[0], &|i| i);
     let r = replace(&input.queries[1], &|j| partner[j].expect("every right node was matched above"));
     Some(Input { schemas, queries: [l, r], identity_params: input.identity_params.clone() })
+}
+
+/// What the table that stands for two matched nodes may be declared with: per column whether it
+/// may hold NULL, and its keys. The nodes return the same rows (`congruent`), so what either one
+/// guarantees of its rows holds of the table.
+///
+/// For two slices: a column is `NOT NULL` where either node never returns NULL in it
+/// ([`Relation::never_null`]), and a key is a position set no two rows of either node agree on
+/// ([`card::Shape::keys`]: a slice keeps a sub-bag of its source, so it keeps its source's), kept
+/// where every column of it is `NOT NULL`, which is what [`Schema::enforced_keys`] reads. The empty
+/// set, the key of a node with at most one row, says nothing a table's key can.
+///
+/// For anything else (an opaque aggregate), every column nullable and no key.
+fn slice_facts(l: &Relation, r: &Relation, schemas: &[Schema]) -> (Vec<bool>, Vec<Vec<usize>>) {
+    let width = l.output_types(schemas).len();
+    if !matches!((l, r), (Relation::Sort { .. }, Relation::Sort { .. })) {
+        return (vec![true; width], Vec::new());
+    }
+    let (ln, rn) = (l.never_null_columns(0, schemas), r.never_null_columns(0, schemas));
+    let never = |c: usize| ln.get(c) == Some(&true) || rn.get(c) == Some(&true);
+    let nullable: Vec<bool> = (0..width).map(|c| !never(c)).collect();
+    let mut key: Vec<Vec<usize>> = Vec::new();
+    for node in [l, r] {
+        for k in card::shape(node, 0, schemas).keys() {
+            let k: Vec<usize> = k.into_iter().collect();
+            if !k.is_empty() && k.iter().all(|c| *c < width && never(*c)) && !key.contains(&k) {
+                key.push(k);
+            }
+        }
+    }
+    (nullable, key)
 }
 
 /// Whether translation refuses `r`, at level `base`, for being a node it cannot read.

@@ -219,6 +219,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-solver` keeps NOT NULL and keys through a slice both sides hold** (#416). The same
+  `ORDER BY … LIMIT` of equal sources on the two sides is replaced by one fresh table, and that
+  table was declared with every column nullable and no key. A slice returns rows of its source,
+  so the table now keeps the columns the source never returns NULL in and the keys of the source.
+  `NOT IN` against `NOT EXISTS` over such a slice, and `IN` against a join with it, were not
+  proved though they are without the slice, and are now. Which slices are matched is unchanged.
 - **`sqleq-fuzz` fills the tables its tables reference** (#380). The PostgreSQL engine drew rows
   for the tables the two statements name and for the ones that inherit from them, and left a
   table those reference through a `FOREIGN KEY` empty when neither statement named it. Postgres

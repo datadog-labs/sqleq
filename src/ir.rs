@@ -451,6 +451,67 @@ impl Relation {
             }
         }
     }
+
+    /// Per output column, whether it is never NULL ([`Relation::never_null`]).
+    pub fn never_null_columns(&self, base: usize, schemas: &[Schema]) -> Vec<bool> {
+        (0..self.output_types(schemas).len()).map(|c| self.never_null(c, base, schemas)).collect()
+    }
+
+    /// Whether output column `c` is never NULL: a NOT NULL column of a table, carried through the
+    /// operators that copy it (not the padded side of an outer join), a literal other than NULL,
+    /// or a `COUNT`. `base` is the number of the relation's first column in the numbering its
+    /// expressions use (an enclosing query's columns come first in a subquery). Conservative:
+    /// anything else may be NULL. Read by `sqleq-cvc5`'s translation and by `sqleq-solver` for the
+    /// table that stands for a slice.
+    pub fn never_null(&self, c: usize, base: usize, schemas: &[Schema]) -> bool {
+        fn expr_never_null(e: &Expr, source: &Relation, base: usize, schemas: &[Schema]) -> bool {
+            match e {
+                Expr::Column { index, .. } => {
+                    (*index as usize).checked_sub(base).is_some_and(|i| source.never_null(i, base, schemas))
+                }
+                Expr::Literal { value, .. } => value != "NULL",
+                Expr::Cast { operand, .. } => expr_never_null(operand, source, base, schemas),
+                Expr::Call { operator, operand, .. } if operator == "CAST" && operand.len() == 1 => {
+                    expr_never_null(&operand[0], source, base, schemas)
+                }
+                // `CASE WHEN TRUE THEN x ..`, which Calcite writes for a column it marks nullable
+                Expr::Call { operator, operand, .. } if operator == "CASE" && operand.len() >= 3 && operand.len() % 2 == 1 => {
+                    let always = matches!(&operand[0], Expr::Literal { value, ty: Type::Boolean } if value.eq_ignore_ascii_case("true"));
+                    always && expr_never_null(&operand[1], source, base, schemas)
+                }
+                _ => false,
+            }
+        }
+        match self {
+            Relation::Scan(i) => schemas.get(*i).and_then(|s| s.nullable.get(c)).is_some_and(|n| !*n),
+            Relation::Filter { source, .. } | Relation::Sort { source, .. } | Relation::Distinct(source) => {
+                source.never_null(c, base, schemas)
+            }
+            Relation::Project { source, target } => target.get(c).is_some_and(|e| expr_never_null(e, source, base, schemas)),
+            Relation::Join { left, right, kind, .. } => {
+                let w = left.output_types(schemas).len();
+                if c < w {
+                    matches!(kind, JoinKind::Inner | JoinKind::Left) && left.never_null(c, base, schemas)
+                } else {
+                    matches!(kind, JoinKind::Inner | JoinKind::Right) && right.never_null(c - w, base, schemas)
+                }
+            }
+            Relation::Group { source, keys, function } => {
+                if c < keys.len() {
+                    expr_never_null(&keys[c], source, base, schemas)
+                } else {
+                    function.get(c - keys.len()).is_some_and(|f| f.operator == "COUNT")
+                }
+            }
+            Relation::Values { content, .. } => content
+                .iter()
+                .all(|row| row.get(c).is_some_and(|e| matches!(e, Expr::Literal { value, .. } if value != "NULL"))),
+            Relation::Union(sides) | Relation::Intersect(sides) | Relation::IntersectAll(sides) => {
+                sides[0].never_null(c, base, schemas) && sides[1].never_null(c, base, schemas)
+            }
+            Relation::Except(sides) | Relation::ExceptAll(sides) => sides[0].never_null(c, base, schemas),
+        }
+    }
 }
 
 fn set_op(v: &Value, schema_count: usize, kind: &str) -> Result<[Box<Relation>; 2], TranslateError> {

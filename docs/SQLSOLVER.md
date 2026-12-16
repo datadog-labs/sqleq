@@ -239,7 +239,11 @@ What it rewrites, in the order the ladder runs it:
   `DISTINCT ON` carrier) over equal sources. That reads a slice as a function of its source's bag,
   the reading QED's opaque `limit` and the frontend's `strip_identical_pagination` already take; a
   slice over an `ORDER BY` translation erases is not replaced unless its own keys cover every
-  column, since that order decides the ties.
+  column, since that order decides the ties. The table that stands for a slice keeps what the
+  slice's rows keep of their source: a column the source never returns NULL in is `NOT NULL`, and
+  a key of the source is a key (#416). So `NOT IN` against `NOT EXISTS`, and `IN` against a join,
+  are proved over a slice both sides hold as they are without it. The table of an opaque
+  aggregate has every column nullable and no key.
 
 Not rewritten: the **LIA\* rung**. What it adds over the rungs above is mostly reasoning across
 summands (a disjoint `OR` against a `UNION ALL`, a count compared with a constant), and several of

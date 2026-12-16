@@ -258,3 +258,48 @@ fn count_distinct_counts_the_distinct_non_null_values() {
     let plain = group(project(scan(0), vec![int(2)]), vec![], vec![agg("SUM", "INTEGER", vec![int(0)])]);
     assert_eq!(verdict(summed, plain), Verdict::Refused(TranslateError::DistinctAggregateUnsupported));
 }
+
+/// `SELECT <col> FROM t WHERE b = $1 ORDER BY c LIMIT $2`, lowered with the order key in the slice's
+/// source and trimmed above it; `base` is the number of its first column where it stands.
+fn slice_of_t(col_of_t: u32, base: u32) -> Value {
+    let source = project(filter(scan(0), eq(int(base + 2), param(1))), vec![int(base + col_of_t), int(base + 3)]);
+    project(page(source, &[(1, false)], Some(param(2)), None), vec![int(base)])
+}
+
+/// Issue #416. The table that stands for the two slices held every column nullable, so `NOT IN`
+/// against `NOT EXISTS` was lost with the slice in it though it is proved with the slice taken
+/// out. A slice returns rows of its source: a column its source never returns NULL in holds none.
+#[test]
+fn the_table_of_a_shared_slice_keeps_the_columns_that_are_never_null() {
+    // `SELECT id FROM u WHERE NOT id IN (slice)` against `… WHERE NOT EXISTS (SELECT 1 FROM (slice) s
+    // WHERE s.x = u.id)`. `u` is `(id, t_k)`, so the subquery's columns start at 2.
+    let not_in = |col| project(filter(scan(1), pred("NOT", vec![in_(vec![int(0)], slice_of_t(col, 2))])), vec![int(0)]);
+    let not_exists = |col| {
+        let hit = project(filter(slice_of_t(col, 2), eq(int(2), int(0))), vec![one()]);
+        project(filter(scan(1), pred("NOT", vec![exists(hit)])), vec![int(0)])
+    };
+    // `k` is `NOT NULL` in `t`.
+    assert!(proved(&verdict(not_in(0), not_exists(0))));
+    // `a` is nullable: where the slice holds a NULL, `NOT IN` selects no row and `NOT EXISTS` every
+    // row it does not match.
+    assert!(!proved(&verdict(not_in(1), not_exists(1))));
+}
+
+/// Issue #416, the other half: the table had no key, so `IN` against a join was lost. A slice
+/// keeps a sub-bag of its source, so no two of its rows agree on a key of its source.
+#[test]
+fn the_table_of_a_shared_slice_keeps_the_keys_of_its_source() {
+    // `SELECT id FROM u WHERE id IN (slice)` against `SELECT u.id FROM (slice) s JOIN u ON u.id = s.x`.
+    let within = |col| project(filter(scan(1), in_(vec![int(0)], slice_of_t(col, 2))), vec![int(0)]);
+    let joined = |col| {
+        let on = eq(int(1), int(0));
+        project(json!({ "join": { "kind": "INNER", "left": slice_of_t(col, 0), "right": scan(1), "condition": on } }), vec![int(1)])
+    };
+    // `k` is the key of `t`.
+    assert!(proved(&verdict(within(0), joined(0))));
+    // `c` is `NOT NULL` and no key by itself (`(b, c)` is one): a value the slice holds twice is a
+    // row of `u` the join returns twice.
+    assert!(!proved(&verdict(within(3), joined(3))));
+    // `a` is neither.
+    assert!(!proved(&verdict(within(1), joined(1))));
+}
