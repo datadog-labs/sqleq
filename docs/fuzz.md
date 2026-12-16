@@ -500,11 +500,13 @@ escapes in a string, `"…"` is a string, `#` starts a comment).
 
 `row` and `file` print the verdict on the first line. A `NOT-EQUIVALENT` is followed by a
 `counterexample: …` line holding the instance, and a `NO-COUNTEREXAMPLE` that only some trials
-reached by a `partial: K trials compared both sides; last error: …` line. Those lines are what
-`sqleq-check` reads. An `engine: postgres 17.N` (or `engine: duckdb …`, or `engine: mysql 8.4.N`)
-line follows, and with the Postgres engine a `caveat: …` line when the verdict rests on a
-stood-in type or a dropped default, or, with it or the MySQL engine, when the server accepted no
-generated row of a table, which every trial then compared empty.
+reached by a `partial: K trials compared both sides; last error: …` line. An `engine: postgres
+17.N` (or `engine: duckdb …`, or `engine: mysql 8.4.N`) line follows, and with the Postgres engine
+a `caveat: …` line when the verdict rests on a stood-in type or a dropped default, or, with it or
+the MySQL engine, when the server accepted no generated row of a table, which every trial then
+compared empty. `sqleq-check` reads all of these lines: the caveat goes into its record
+(`f_raw.caveat`), is the note of a verdict with no counterexample, and its report names each
+`no-counterexample` that compared the pair over an empty table.
 
 `csv` mode takes each name in `names.txt` to the corpus row its digits number (`pairNNNN` is row
 `NNNN`), prints a `name: LABEL Tms` line per row as it finishes (with `(ok=K/N)` after the label when

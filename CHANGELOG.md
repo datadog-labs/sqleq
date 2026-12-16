@@ -205,6 +205,12 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-check` keeps `sqleq-fuzz`'s caveat** (#381). The fuzz axis read the verdict, the
+  counterexample and the partial-trial line, and dropped the `caveat:` line, so a
+  `no-counterexample` reached over a table no generated row of was accepted, empty on every
+  trial, was recorded like any other. The caveat is now in the record (`f_raw.caveat`), is the
+  note of a verdict with no counterexample, and the report's fuzz section names each
+  `no-counterexample` that compared the pair over an empty table. The verdict's word is unchanged.
 - **A constant key of `GROUP BY`, `ORDER BY` or `DISTINCT ON` is read as PostgreSQL reads it.**
   PostgreSQL reads an integer constant as a position in the select list, through parentheses and
   under a `-` its grammar folds into the constant, in each base it writes integers in, and rejects

@@ -398,6 +398,10 @@ fn fuzz_labels_map_to_their_kind() {
         ("echo NO-COUNTEREXAMPLE", ("no-counterexample", "")),
         ("echo NOT-EQUIVALENT-GATHER; echo 'counterexample: $1=0'", ("counterexample-gather", "$1=0")),
         ("echo NO-COUNTEREXAMPLE-GATHER", ("no-counterexample-gather", "")),
+        // A caveat is the note of a verdict with nothing else to show (#381), never of one with a
+        // counterexample.
+        ("echo NO-COUNTEREXAMPLE; echo 'caveat: no generated row of t was accepted'", ("no-counterexample", "caveat: no generated row of t was accepted")),
+        ("echo NOT-EQUIVALENT; echo 'counterexample: t=[(0)]'; echo 'caveat: 1 undeclared types read as text'", ("counterexample", "t=[(0)]")),
         ("echo 'NOT-COMPARABLE:gather: generated cells'", ("not-comparable", "gather: generated cells")),
         ("echo 'PARAM-MISALIGNED:$1 vs $2'", ("param-misaligned", "$1 vs $2")),
         ("echo 'ERROR:Binder Error'", ("error", "Binder Error")),
