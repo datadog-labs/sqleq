@@ -489,6 +489,10 @@ pub struct Table {
     /// such a table gets none.
     pub altered: bool,
     pub has_trigger: bool,
+    /// The DDL has a rule on this table (`CREATE RULE … TO t`). A rule rewrites the `INSERT`: what
+    /// runs is the rule's statement, with each cell's expression (not its value) where the rule
+    /// says `NEW.column`, so a `nextval` in a cell is drawn again. No pair over such a table is read.
+    pub has_rule: bool,
     /// Some DDL statement naming this table could not be read, so a constraint may be missing.
     pub unread: bool,
     /// The table has an `EXCLUDE` constraint, which the witness model does not know.
@@ -544,6 +548,10 @@ pub struct Schema {
     /// a call), an aggregate, an operator, a cast (an assignment goes through one with no cast
     /// written), a domain (a cast to it runs its `CHECK`), a view, a rule or a policy.
     pub other_ddl: Option<&'static str>,
+    /// The types the DDL declares whose values are rows, by [`bare_lower`] name: a composite type
+    /// (`CREATE TYPE … AS (…)`), the row type every table and view has (a table `SELECT … INTO`
+    /// creates included), and a domain over one.
+    row_types: HashSet<String>,
 }
 
 /// Whether `st` is a statement a pair with a computed cell is read beside: one that declares a
@@ -581,6 +589,32 @@ impl Schema {
             Some(Some(t)) => Ok(t),
             Some(None) => Err(format!("table {name} is declared more than once")),
             None => Err(format!("table {name} is not declared")),
+        }
+    }
+
+    /// Whether a value `col` holds is a row: its type is a composite type, a table's or a view's
+    /// row type, or a domain over one, as far as the DDL declares it, or a system catalog's.
+    ///
+    /// `unnest` in `FROM` returns one column for each field of such an element, not one column
+    /// holding the row, so `SELECT * FROM unnest($1::int[], $2::pair[])` is three columns wide.
+    ///
+    /// A name Postgres predefines a type under is that type, whatever the DDL declares: it looks
+    /// an unqualified name up in `pg_catalog` first, so beside `CREATE TABLE point (…)` a column
+    /// written `point` is still the geometric type. Written through another schema
+    /// (`public.point`), it is the table's row type.
+    pub fn row_type(&self, col: &Column) -> bool {
+        let name = bare_lower(&col.ty.name);
+        // The schema the type is written through, if any; a modifier or `[]` follows the name.
+        let written = col.raw_type.split(['(', '[']).next().unwrap_or_default().trim();
+        let schema = written.rsplit_once('.').map(|(q, _)| q.trim_matches('"').to_lowercase());
+        let predefined = crate::catalog::PG_CATALOG_TYPES.contains(&name.as_str());
+        match schema.as_deref() {
+            // The views of `information_schema`, and its handful of domains with them.
+            Some("information_schema") => true,
+            None | Some("pg_catalog") if predefined => false,
+            // Every catalog relation has a row type (`pg_class`).
+            None | Some("pg_catalog") if name.starts_with("pg_") => true,
+            _ => self.row_types.contains(&name),
         }
     }
 
@@ -627,9 +661,45 @@ impl Schema {
         }
         let other_ddl = statements.iter().find_map(|(st, _)| beside_computed(st).err());
         let mut s = Schema::default();
+        // The row types, whatever the order of the DDL, and then the domains over them (a domain
+        // can be over a domain).
+        for (st, _) in &statements {
+            use sqlparser::ast::{SetExpr, UserDefinedTypeRepresentation as R};
+            let name = match st {
+                Statement::CreateTable(ct) => last_name(&ct.name),
+                Statement::CreateView(v) => last_name(&v.name),
+                Statement::CreateType { name, representation: Some(R::Composite { .. }), .. } => last_name(name),
+                // `SELECT … INTO t` creates `t`, as `CREATE TABLE t AS` does.
+                Statement::Query(q) => match q.body.as_ref() {
+                    SetExpr::Select(sel) => sel.into.iter().flat_map(|into| &into.targets).find_map(|e| match e {
+                        Expr::Identifier(id) => Some(fold(id)),
+                        Expr::CompoundIdentifier(parts) => parts.last().map(fold),
+                        _ => None,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            };
+            s.row_types.extend(name.map(|n| bare_lower(&n)));
+        }
+        loop {
+            let before = s.row_types.len();
+            for (st, _) in &statements {
+                if let Statement::CreateDomain(d) = st {
+                    let over = type_key(&d.data_type);
+                    if !over.array && s.row_types.contains(&bare_lower(&over.name)) {
+                        s.row_types.extend(last_name(&d.name).map(|n| bare_lower(&n)));
+                    }
+                }
+            }
+            if s.row_types.len() == before {
+                break;
+            }
+        }
         let mut indexes = Vec::new();
         let mut altered = Vec::new();
         let mut triggered = Vec::new();
+        let mut ruled = Vec::new();
         for (st, retried) in statements {
             let ct = match st {
                 Statement::CreateTable(ct) => ct,
@@ -645,6 +715,10 @@ impl Schema {
                     triggered.extend(last_name(&tr.table_name));
                     continue;
                 }
+                Statement::CreateRule(r) => {
+                    ruled.extend(last_name(&r.table_name));
+                    continue;
+                }
                 _ => continue,
             };
             let Some(name) = last_name(&ct.name) else { continue };
@@ -658,6 +732,7 @@ impl Schema {
                 retried,
                 altered: false,
                 has_trigger: false,
+                has_rule: false,
                 unread: false,
                 has_exclude: false,
             };
@@ -795,13 +870,13 @@ impl Schema {
             }
             s.add(t);
         }
-        for (names, flag) in [(altered, 0), (triggered, 1)] {
+        for (names, flag) in [(altered, 0), (triggered, 1), (ruled, 2)] {
             for n in names {
                 if let Some(Some(t)) = s.tables.get_mut(&n) {
-                    if flag == 0 {
-                        t.altered = true;
-                    } else {
-                        t.has_trigger = true;
+                    match flag {
+                        0 => t.altered = true,
+                        1 => t.has_trigger = true,
+                        _ => t.has_rule = true,
                     }
                 }
             }
@@ -880,6 +955,24 @@ impl Schema {
         for t in s.tables.values_mut().flatten() {
             t.unread = unread.iter().any(|u| mentions(u, &t.name))
                 || t.columns.iter().any(|c| domains.iter().any(|d| d == unqualified(&c.ty.name)));
+            // A rule that did not parse is a rule on whichever table it names.
+            t.has_rule |= unread.iter().any(|u| unread_rule(u) && mentions(u, &t.name));
+        }
+        // A table, view or type that did not parse declares a row type all the same, and an
+        // unread domain is one over a row type where it names one.
+        s.row_types.extend(unread.iter().filter_map(|u| unread_row_type(u)));
+        loop {
+            let before = s.row_types.len();
+            for u in &unread {
+                if let Some(d) = unread_domain(u) {
+                    if s.row_types.iter().any(|r| *r != bare_lower(&d) && mentions(u, r)) {
+                        s.row_types.insert(bare_lower(&d));
+                    }
+                }
+            }
+            if s.row_types.len() == before {
+                break;
+            }
         }
         if unfollowed {
             s.unread_all();
@@ -897,6 +990,51 @@ impl Schema {
 /// A type name without its schema: domains are keyed by their bare name, as tables are.
 fn unqualified(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
+}
+
+/// A type's or a relation's name as the row types are keyed: its last part, without quotes, in
+/// lower case. Coarser than Postgres, which tells `"Pair"` from `pair`: the coarse reading only
+/// refuses more.
+fn bare_lower(name: &str) -> String {
+    unqualified(name).trim_matches('"').to_lowercase()
+}
+
+/// Whether an unreadable statement is a `CREATE [OR REPLACE] RULE`.
+fn unread_rule(stmt: &str) -> bool {
+    let mut words = stmt.split_whitespace().map(str::to_ascii_lowercase);
+    words.next().as_deref() == Some("create")
+        && match words.next().as_deref() {
+            Some("rule") => true,
+            Some("or") => words.next().as_deref() == Some("replace") && words.next().as_deref() == Some("rule"),
+            _ => false,
+        }
+}
+
+/// The row type an unreadable `CREATE … TABLE`, `VIEW` or `TYPE` statement declares, by
+/// [`bare_lower`] name. A type that is not written as an enum or a range counts: what it is was
+/// not read.
+fn unread_row_type(stmt: &str) -> Option<String> {
+    let words: Vec<&str> = stmt.split_whitespace().collect();
+    if !words.first()?.eq_ignore_ascii_case("create") {
+        return None;
+    }
+    // `CREATE [OR REPLACE] [GLOBAL | LOCAL] [TEMP | UNLOGGED] [MATERIALIZED | RECURSIVE | FOREIGN]`
+    let kind = words.iter().take(7).position(|w| ["table", "view", "type"].iter().any(|k| w.eq_ignore_ascii_case(k)))?;
+    let mut rest = &words[kind + 1..];
+    if rest.len() > 3 && rest[0].eq_ignore_ascii_case("if") {
+        rest = &rest[3..];
+    }
+    let name = rest.first()?.split('(').next()?;
+    if words[kind].eq_ignore_ascii_case("type")
+        && rest.get(1).is_some_and(|w| w.eq_ignore_ascii_case("as"))
+        && rest.get(2).is_some_and(|w| {
+            let w = w.split('(').next().unwrap_or(w);
+            w.eq_ignore_ascii_case("enum") || w.eq_ignore_ascii_case("range")
+        })
+    {
+        return None;
+    }
+    (!name.is_empty()).then(|| bare_lower(name))
 }
 
 /// The domain an unreadable `CREATE DOMAIN name …` declares, folded as `type_key` folds a type name.
@@ -1261,6 +1399,50 @@ mod tests {
         );
         assert!(s.table("a").unwrap().altered);
         assert!(!s.table("b").unwrap().altered && s.table("b").unwrap().has_trigger);
+        assert!(!s.table("a").unwrap().has_rule && !s.table("b").unwrap().has_rule);
+    }
+
+    #[test]
+    fn a_table_with_a_rule_is_marked() {
+        let s = Schema::from_ddl(
+            "CREATE TABLE a (x int); CREATE TABLE b (y int); CREATE TABLE c (z int);
+             CREATE OR REPLACE RULE r AS ON INSERT TO public.a DO INSTEAD NOTHING;
+             CREATE RULE r2 AS ON INSERT TO c DO ALSO (DELETE FROM c; DELETE FROM c);",
+        );
+        assert!(s.table("a").unwrap().has_rule, "a rule that parses");
+        assert!(s.table("c").unwrap().has_rule, "a rule that does not");
+        assert!(!s.table("b").unwrap().has_rule);
+    }
+
+    #[test]
+    fn the_row_types_are_the_composites_the_relations_and_the_domains_over_them() {
+        let ddl = "CREATE TYPE pair AS (a int, b int); CREATE TYPE e AS ENUM ('x'); CREATE TABLE t (x int);
+             CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x; CREATE DOMAIN d AS pair; CREATE DOMAIN n AS int;
+             CREATE DOMAIN arr AS pair[]; CREATE SEQUENCE sq; SELECT 1 AS x, 2 AS y INTO made;
+             CREATE TABLE point (x int, y int);";
+        let row = |ty: &str| {
+            let s = Schema::from_ddl(&format!("{ddl} CREATE TABLE probe (c {ty});"));
+            s.row_type(&s.table("probe").unwrap().columns[0])
+        };
+        for ty in ["pair", "public.pair", "\"pair\"", "t", "mv", "made", "d", "pg_class", "pg_catalog.pg_class", "information_schema.tables"] {
+            assert!(row(ty), "{ty}");
+        }
+        // A sequence has no row type a column can have, and a domain over an array is an array.
+        for ty in ["e", "n", "arr", "sq", "int", "text", "pg_lsn", "pg_catalog.pg_lsn", "uuid", "varchar(8)"] {
+            assert!(!row(ty), "{ty}");
+        }
+        // `point` is the type Postgres predefines, which it finds before the table's row type;
+        // through the table's schema it is the row type.
+        assert!(!row("point") && !row("pg_catalog.point") && !row("POINT"));
+        assert!(row("public.point") && row("\"public\".point"));
+        assert_eq!(unread_row_type("CREATE TYPE p AS (a int)"), Some("p".into()));
+        assert_eq!(unread_row_type("create unlogged table if not exists s.\"T\"(a int)"), Some("t".into()));
+        assert_eq!(unread_row_type("CREATE OR REPLACE TEMP RECURSIVE VIEW v AS SELECT 1"), Some("v".into()));
+        assert_eq!(unread_row_type("CREATE TYPE e AS ENUM('x')"), None);
+        assert_eq!(unread_row_type("CREATE TYPE r AS RANGE (subtype = int)"), None);
+        assert_eq!(unread_row_type("CREATE UNIQUE INDEX i ON t (x)"), None);
+        assert!(unread_rule("create  or replace RULE r AS ON INSERT TO t DO NOTHING"));
+        assert!(unread_rule("CREATE RULE r AS ON INSERT TO t DO NOTHING") && !unread_rule("CREATE TABLE rule (x int)"));
     }
 
     #[test]
