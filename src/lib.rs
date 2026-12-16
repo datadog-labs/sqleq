@@ -676,6 +676,14 @@ fn pipeline(
         declared
     };
 
+    // Lock clauses the two sides carry on the same subqueries in different places (#211). Here and
+    // not with the other strips, since it asks the lowering what each locked subquery is: the trees
+    // are the ones `emit` lowers, parameters typed, and the catalog and declarations are the ones it
+    // lowers them with. Postgres's row locks; MySQL's clause stays refused out of place.
+    if !dialect::current().is_mysql() {
+        let narrowed = collation::narrow(catalog, &queries);
+        normalize::strip_locks_on_equal_subqueries(&mut queries, narrowed.as_ref().unwrap_or(catalog), &decls);
+    }
     match emit(catalog, &decls, &queries, stores, &inferred_params) {
         Ok(input) => Ok((input, misaligned)),
         // The pair does not lower. A refusal this misalignment could have manufactured yields to it; a

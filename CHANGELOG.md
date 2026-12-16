@@ -169,6 +169,18 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **The same locked subquery in two places is the same lock** (#211). A pair was refused
+  (`row-locking clause … not identical on both sides`) whenever a lock clause sat on another query
+  node on each side, though both sides locked the same subquery: `DELETE … WHERE id IN (SELECT …
+  LIMIT $2 FOR UPDATE SKIP LOCKED)` against `DELETE … USING (the same subquery) AS v WHERE …`, or
+  against the subquery in a `WITH`. The clauses are now dropped when the two sides carry them on
+  the same subqueries, as many times. Two subqueries are the same when each lowers on its own,
+  reading nothing of the statement around it, to the same plan; the select list of an `EXISTS` is
+  not compared. Still refused: a clause on one side only, under another strength or wait, on the
+  statement's own query, with an `OF` list or `NOWAIT`, on a subquery that reads the statement
+  around it or holds another locked subquery, and two subqueries that differ in a filter, an order
+  or a count. PostgreSQL only. See `docs/SOUNDNESS.md`.
+
 - **A sort key that cannot order two rows of a slice is not part of the slice** (#415). Two
   queries that take the same rows under `ORDER BY … LIMIT` lowered to two different `Sort` nodes
   whenever their keys were spelled differently, and no prover matched them. Two such differences

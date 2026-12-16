@@ -1223,6 +1223,43 @@ positions, and a pair with any other is refused (`row-locking clause … not ide
 sides`). Identical clauses in identical places are taken to lock the same rows, the assumption a
 shared slice is read under [above](#a-row-slice-is-taken-as-deterministic).
 
+**The same locked subquery in another place is the same lock** (#211). A queue statement picks
+its rows with a locked subquery, and is written with that subquery under `IN` or as a derived
+table it joins:
+
+```sql
+DELETE FROM q WHERE id IN (SELECT id FROM q WHERE state = $1 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED);
+DELETE FROM q USING (SELECT id FROM q WHERE state = $1 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED) AS v
+ WHERE q.id = v.id;
+```
+
+The clause is on another query node on each side, so the rule above leaves it. A second rule,
+`normalize::strip_locks_on_equal_subqueries`, drops the clauses of a pair whose two sides carry
+them on the same subqueries, as many times. A subquery is compared by the plan it lowers to on its
+own, with its clause set aside and nothing around it. Two that lower to one plan are one query to
+every prover, whatever their aliases are called (the select list of an `EXISTS` is left out of
+the comparison: `EXISTS (SELECT $1 …)` is `EXISTS (SELECT 1 …)`). One that lowers with nothing
+around it reads nothing of its statement, so it returns the same rows wherever it is written.
+What is assumed is that it also locks, and skips, the same rows there, which PostgreSQL 17 bears
+out on the pair above: both forms delete `2,4` of five ready rows, and `4,6` while another
+session holds a lock on row 2. The same holds with the subquery in a `WITH`, and for an `UPDATE`
+that reads it as `id = (…)` against one that joins it. That the subquery's rows are fixed at all
+when it has a `LIMIT` and no `ORDER BY` is the assumption a slice is already read under
+[above](#a-row-slice-is-taken-as-deterministic), not a new one.
+
+The rule reads only this much, and a pair with anything else stays refused:
+
+- a clause on the statement's own query (`SELECT … FOR UPDATE`) is not on a subquery: it is the
+  moved lock below;
+- a clause with an `OF` list names an alias, and two subqueries of one plan may give that name to
+  two tables;
+- `NOWAIT` raises or not by whether the subquery is run at all, which an `IN` over no row and a
+  join may answer differently;
+- a subquery that reads a column of the statement around it, or holds another locked subquery,
+  has no plan of its own to compare;
+- a subquery locked on one side only, under another strength or wait, or beside another filter,
+  order or count, is not the other side's.
+
 **A lock that moves is not the same lock** (#220). These two return the same rows on a database
 no one else writes to, and with both clauses taken out they are proved:
 
