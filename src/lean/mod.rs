@@ -11,7 +11,7 @@
 //! batch of pairs ([`emit`]), and runs `lake env lean` on it ([`run`]).
 //!
 //! What a proof here means is stated in `lean/Sqleq/Check.lean` (`EquivGather`, and
-//! `EquivGatherGen` for pairs with generated cells) and in `docs/LEAN.md`.
+//! `EquivGatherGen` for pairs with generated or computed cells) and in `docs/LEAN.md`.
 
 pub mod emit;
 pub mod idents;
@@ -46,6 +46,38 @@ pub const PROVED_GENERATED: &str = "proved-gather-generated";
 
 /// The kernel proved `EquivGatherGen`, but no witness shows the `VALUES` side can succeed.
 pub const NO_WITNESS_GENERATED: &str = "no-witness-generated";
+
+/// The kernel proved `EquivGatherGen` of a pair whose `VALUES` side has cells that compute their
+/// value (B reproduces A given what A's cells computed), and the canonical run succeeds. Weaker
+/// than [`PROVED_GENERATED`]: such a cell reads parameters B never receives, and may read the
+/// database.
+pub const PROVED_COMPUTED: &str = "proved-gather-computed";
+
+/// The kernel proved that, but no witness shows the `VALUES` side can succeed.
+pub const NO_WITNESS_COMPUTED: &str = "no-witness-computed";
+
+/// The `computed` field of a record: what the pair's computed cells are.
+fn computed_json(c: &translate::CompSummary) -> Value {
+    json!({
+        "columns": c.columns,
+        "cells": c.cells,
+        "parameters": c.parameters,
+        "subquery": c.subquery,
+        "clock": c.clock,
+        "mixed": c.mixed,
+    })
+}
+
+/// The claim a translated pair is checked under.
+fn claim_of(p: &LeanPair) -> &'static str {
+    if p.computed.is_some() {
+        "gather-computed"
+    } else if p.generated.is_some() {
+        "gather-generated"
+    } else {
+        "gather"
+    }
+}
 
 /// The `generated` field of a record: what the pair's generated cells are.
 fn generated_json(g: &translate::GenSummary) -> Value {
@@ -154,6 +186,8 @@ pub fn replay_plan(case: &Case, p: &LeanPair) -> Value {
                         }}),
                         // The replay binds `$n` to a sequence of its own, as the witness assumes.
                         translate::LCell::SeqP(n) => json!({"gen": "fresh", "seq_param": n}),
+                        // The replay asks Postgres what each of these parameters is typed as.
+                        translate::LCell::Comp(ps) => json!({"gen": "computed", "params": ps}),
                     })
                     .collect()
             })
@@ -176,9 +210,14 @@ pub fn replay_plan(case: &Case, p: &LeanPair) -> Value {
     if !p.replay.widened.is_empty() {
         plan["widened"] = json!(p.replay.widened);
     }
-    if let Some(g) = &p.generated {
+    if p.generated.is_some() || p.computed.is_some() {
         plan["values_clause"] = json!(p.replay.values_text);
+    }
+    if let Some(g) = &p.generated {
         plan["generated"] = generated_json(g);
+    }
+    if let Some(c) = &p.computed {
+        plan["computed"] = computed_json(c);
     }
     plan
 }
@@ -194,11 +233,14 @@ pub fn translate_only(cases: &[Case]) -> Vec<(String, Value)> {
                 Ok(p) => {
                     let mut v = json!({
                         "verdict": "translated",
-                        "claim": if p.generated.is_some() { "gather-generated" } else { "gather" },
+                        "claim": claim_of(&p),
                         "shape": p.shape.name(),
                     });
                     if let Some(g) = &p.generated {
                         v["generated"] = generated_json(g);
+                    }
+                    if let Some(c) = &p.computed {
+                        v["computed"] = computed_json(c);
                     }
                     if let translate::Witness::Skip(r) = &p.witness {
                         v["witness_skipped"] = json!(r);
@@ -263,6 +305,22 @@ fn explain(p: &LeanPair, w: &str) -> String {
         return format!(
             "the witness finds no run of the VALUES side with non-NULL parameters that succeeds: {why}, \
              which it reads as total"
+        );
+    }
+    // The witness gives every computed cell of a column one value, which two cells that compute
+    // from different parameters need not have. A collision on a key with such a column is then
+    // the witness's, and not always Postgres's.
+    let on_computed = matches!(tag, "unique" | "secondTime")
+        && match (&p.witness, &p.computed, arg) {
+            (translate::Witness::Spec(spec), Some(c), Some(u)) => spec.uniques.get(u).is_some_and(|(cols, _)| {
+                cols.iter().any(|&i| p.col_names.get(i).is_some_and(|n| c.columns.contains(n)))
+            }),
+            _ => false,
+        };
+    if on_computed {
+        return format!(
+            "the witness finds no run of the VALUES side with non-NULL parameters that succeeds: {why}, \
+             where it takes the computed cells of a column to be one value"
         );
     }
     // Where the statement's only arbiter is a partial index, the witness has none, and a collision
@@ -407,6 +465,7 @@ pub fn check(
                             // The words follow the statement the audit read and the kernel proved.
                             let (proved, no_witness) = match claim {
                                 Some(run::Claim::GatherGenerated) => (PROVED_GENERATED, NO_WITNESS_GENERATED),
+                                Some(run::Claim::GatherComputed) => (PROVED_COMPUTED, NO_WITNESS_COMPUTED),
                                 _ => (PROVED, NO_WITNESS),
                             };
                             match (&p.witness, w) {
@@ -432,10 +491,20 @@ pub fn check(
                     if let Some(g) = &p.generated {
                         v["generated"] = generated_json(g);
                     }
+                    if let Some(c) = &p.computed {
+                        v["computed"] = computed_json(c);
+                    }
                     if !p.unmodelled.is_empty() {
                         v["unmodelled"] = json!(p.unmodelled);
                     }
-                    let checked = [PROVED, NO_WITNESS, PROVED_GENERATED, NO_WITNESS_GENERATED];
+                    let checked = [
+                        PROVED,
+                        NO_WITNESS,
+                        PROVED_GENERATED,
+                        NO_WITNESS_GENERATED,
+                        PROVED_COMPUTED,
+                        NO_WITNESS_COMPUTED,
+                    ];
                     if with_plan && checked.contains(&verdict.as_str()) {
                         v["replay"] = replay_plan(c, p);
                     }
@@ -490,5 +559,26 @@ mod tests {
             assert_eq!(on_key, "the VALUES side fails every run with non-NULL parameters: two of its rows collide on w_pkey (id)", "{tail}");
             assert!(explain(&p, "unique 1").ends_with("which it reads as total"), "{tail}");
         }
+    }
+
+    /// The witness takes the computed cells of a column to be one value. Two that compute from
+    /// different parameters need not be, so a collision on a key they are in is the witness's.
+    #[test]
+    fn a_collision_on_a_computed_column_is_the_witnesss() {
+        let ddl = "CREATE TABLE k (id int PRIMARY KEY, slug text UNIQUE, n int);";
+        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        let a = "INSERT INTO k (id, slug, n) VALUES ($1, lower($2), 1), ($3, lower($4), 1)";
+        let b = "INSERT INTO k (id, slug, n) SELECT * FROM unnest($1::int[], $2::text[], $3::int[])";
+        let pair = translate(&p(a), &p(b), &Schema::from_ddl(ddl)).unwrap();
+        let on_slug = explain(&pair, "unique 1");
+        assert!(
+            on_slug.starts_with("the witness finds no run")
+                && on_slug.contains("collide on k_slug_key (slug)")
+                && on_slug.ends_with("where it takes the computed cells of a column to be one value"),
+            "{on_slug}"
+        );
+        // A key with no computed column, and what Postgres raises before any key, stay the statement's.
+        assert!(explain(&pair, "unique 0").starts_with("the VALUES side fails every run"));
+        assert!(explain(&pair, "notNull 0").starts_with("the VALUES side fails every run"));
     }
 }

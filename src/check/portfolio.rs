@@ -27,7 +27,7 @@ use crate::check::axes::{cvc5, fuzz, lean, solver};
 use crate::check::case::{self, Case, Workdir, ERROR, LOWERED, PANIC, TIMEOUT as CASE_TIMEOUT};
 use crate::check::discover::{Cvc5Driver, SsDriver};
 use crate::check::inputs::{first_row_name, CorpusRow, Item};
-use crate::check::suite::{self, ALARM_BINDINGS, AXES, GATHER, GATHER_GENERATED, INDEX};
+use crate::check::suite::{self, ALARM_BINDINGS, AXES, GATHER, GATHER_COMPUTED, GATHER_GENERATED, INDEX};
 use crate::check::util::tail;
 
 /// A proof and a counterexample under the same binding: one of the two backends is wrong.
@@ -44,19 +44,23 @@ pub const EQUIVALENT: &str = "equivalent";
 pub const EQUIVALENT_GATHER: &str = "equivalent-gather";
 /// Only Lean proved it, under the gather rule's weaker generated form.
 pub const EQUIVALENT_GATHER_GENERATED: &str = "equivalent-gather-generated";
+/// Only Lean proved it, under the gather rule's weakest form: the `unnest` side is also given
+/// what the `VALUES` side's cells computed.
+pub const EQUIVALENT_GATHER_COMPUTED: &str = "equivalent-gather-computed";
 /// Nothing decisive, and a backend was still running at the deadline: more time might decide it.
 pub const TIMEOUT: &str = "timeout";
 /// Nothing decisive, and every backend finished.
 pub const UNDECIDED: &str = "undecided";
 /// The index binding's verdicts come first, then the gather rule's: a case is read under the
 /// binding every axis answers under before the one only some do.
-pub const ORDER: [&str; 8] = [
+pub const ORDER: [&str; 9] = [
     ALARM,
     NOT_EQUIVALENT,
     EQUIVALENT,
     NOT_EQUIVALENT_GATHER,
     EQUIVALENT_GATHER,
     EQUIVALENT_GATHER_GENERATED,
+    EQUIVALENT_GATHER_COMPUTED,
     TIMEOUT,
     UNDECIDED,
 ];
@@ -122,7 +126,11 @@ pub fn verdict(observed: &HashMap<String, (String, String)>) -> (&'static str, V
     if !refuted.is_empty() {
         return (NOT_EQUIVALENT_GATHER, refuted, pending);
     }
-    for (b, v) in [(GATHER, EQUIVALENT_GATHER), (GATHER_GENERATED, EQUIVALENT_GATHER_GENERATED)] {
+    for (b, v) in [
+        (GATHER, EQUIVALENT_GATHER),
+        (GATHER_GENERATED, EQUIVALENT_GATHER_GENERATED),
+        (GATHER_COMPUTED, EQUIVALENT_GATHER_COMPUTED),
+    ] {
         let evidence = saying(b, &|a| suite::evidence_equivalent(a, b));
         if !evidence.is_empty() {
             return (v, evidence, pending);
@@ -483,6 +491,8 @@ mod tests {
             ("lean and fuzz", vec![("lean", "proved-gather"), ("fuzz", "counterexample")], NOT_EQUIVALENT),
             ("lean alone", vec![("frontend", "refuse:parameter-misaligned"), ("lean", "proved-gather")], EQUIVALENT_GATHER),
             ("lean generated", vec![("lean", "proved-gather-generated")], EQUIVALENT_GATHER_GENERATED),
+            ("lean computed", vec![("lean", "proved-gather-computed")], EQUIVALENT_GATHER_COMPUTED),
+            ("lean computed, no witness", vec![("lean", "no-witness-computed")], UNDECIDED),
             // The same binding: a gather counterexample contradicts a Lean proof, vacuous or not.
             ("lean and a gather counterexample", vec![("lean", "proved-gather"), ("fuzz", "counterexample-gather")], ALARM),
             ("lean no-witness and a gather counterexample", vec![("lean", "no-witness"), ("fuzz", "counterexample-gather")], ALARM),

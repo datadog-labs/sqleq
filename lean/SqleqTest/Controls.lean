@@ -208,6 +208,59 @@ example : ¬ EquivGatherGen seqParam swapped := not_equivGen_of_rows (by decide)
 example : ¬ EquivGatherGen ⟨1, cols2, .values [[.gen .dflt, .p 1], [.p 2]], tail0⟩ unnest2 :=
   not_equivGen_of_rows (by decide)
 
+/-! ### Computed cells
+
+`checkGatherComp` admits a cell that computes its value. Its claim is `EquivGatherGen`, so the
+counterexamples are built as above, with `g i j` what the cell computed. -/
+
+/-- `INSERT INTO t (c1, c2) VALUES ($1, now() + make_interval(days := $2)), ($3, now() +
+make_interval(days := $4))`: each computed cell takes the number of the parameter it writes. -/
+def computed : Insert := ⟨1, cols2, .values [[.p 1, .comp [2]], [.p 3, .comp [4]]], tail0⟩
+
+example : checkGatherComp tys2 computed unnest2 = true := by decide +kernel
+/-- A computed cell that writes no parameter (a literal), one that writes two, and a generated
+cell beside them. -/
+example : checkGatherComp tys2
+    ⟨1, cols2, .values [[.p 1, .comp []], [.gen .dflt, .comp [2, 3]], [.p 4, .null]], tail0⟩
+    unnest2 = true := by decide +kernel
+
+/-- Neither other checker admits a computed cell. `checkGather` has no value for one, and
+`checkGatherGen` refuses it so that its verdict never covers the weaker reading. -/
+example : checkGather tys2 computed unnest2 = false := by decide +kernel
+example : checkGatherGen tys2 computed unnest2 = false := by decide +kernel
+example : checkGatherGen tys2 ⟨1, cols2, .values [[.gen .dflt, .comp []]], tail0⟩ unnest2 = false := by
+  decide +kernel
+
+/-- A pair with no computed cell is not this checker's. -/
+example : checkGatherComp tys2 rowMajor unnest2 = false := by decide +kernel
+example : checkGatherComp tys2 dfltCol unnest2 = false := by decide +kernel
+
+/-- A parameter the computed cell shares with a plain cell, `VALUES ($1, f($1))`, or with another
+computed cell, `VALUES ($1, f($2)), ($3, f($2))`: used twice. -/
+example : checkGatherComp tys2 ⟨1, cols2, .values [[.p 1, .comp [1]]], tail0⟩ unnest2 = false := by
+  decide +kernel
+example : checkGatherComp tys2 ⟨1, cols2, .values [[.p 1, .comp [2]], [.p 3, .comp [2]]], tail0⟩
+    unnest2 = false := by decide +kernel
+
+/-- Numbered as if a computed cell's parameter took no number, `VALUES ($1, f($3)), ($2, f($4))`,
+and out of order inside the cell, `VALUES ($1, f($3, $2))`. -/
+example : checkGatherComp tys2 ⟨1, cols2, .values [[.p 1, .comp [3]], [.p 2, .comp [4]]], tail0⟩
+    unnest2 = false := by decide +kernel
+example : checkGatherComp tys2 ⟨1, cols2, .values [[.p 1, .comp [3, 2]]], tail0⟩ unnest2 = false := by
+  decide +kernel
+
+/-- A gap, `VALUES ($1, f($3))`: nothing types `$2`. -/
+example : checkGatherComp tys2 ⟨1, cols2, .values [[.p 1, .comp [3]]], tail0⟩ unnest2 = false := by
+  decide +kernel
+
+/-- A cast to a type that is not the column's, beside a computed cell. -/
+example : checkGatherComp tys2 ⟨1, cols2, .values [[.pc 1 9, .comp [2]]], tail0⟩ unnest2 = false := by
+  decide +kernel
+
+/-- **Swapped unnest arguments** with a computed column: refused, and genuinely not equivalent. -/
+example : checkGatherComp tys2 computed swapped = false := by decide +kernel
+example : ¬ EquivGatherGen computed swapped := not_equivGen_of_rows (by decide)
+
 /-! ### Element types that widen
 
 `widens` admits an unnest element type that holds every value of its column's type unchanged:

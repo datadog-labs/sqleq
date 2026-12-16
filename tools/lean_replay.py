@@ -7,8 +7,9 @@
 """Re-run sqleq-lean's INSERT pairs on a real Postgres, as an independent check of the Lean axis.
 
 `sqleq-lean --replay-plan plan.json` writes, for every pair it proved (`proved-gather`,
-`proved-gather-generated`) or proved without a witness (`no-witness`, `no-witness-generated`), the
-DDL, both statements, the VALUES rows and the target table's column types and defaults. This script
+`proved-gather-generated`, `proved-gather-computed`) or proved without a witness (`no-witness`,
+`no-witness-generated`, `no-witness-computed`), the DDL, both statements, the VALUES rows and the
+target table's column types and defaults. This script
 replays each pair on Postgres and asks two questions.
 
 1. **Does the witness hold?** The Lean witness model says whether the VALUES side's canonical run
@@ -45,6 +46,17 @@ probe learns them first (see `probe_script`), and the unnest side is then run un
 the canonical binding with those values filled in, one set per execution. Sequences the VALUES side
 advances and the unnest side does not are outside the claim, and the table comparison does not
 look at them.
+
+**Computed cells.** For a `proved-gather-computed` or `no-witness-computed` pair, the unnest side
+needs what the VALUES side's computed cells evaluate to, and the same probe learns it. A parameter
+written inside such a cell sits in no column, so its type is the one Postgres infers for it: the
+VALUES side is prepared once and `pg_prepared_statements` is read. A subquery in a computed cell
+reads the tables the DDL creates, which are empty here, so the value it computes is the one an
+empty database gives, usually NULL. The model takes a computed cell to give a value its column can
+hold; where the cell raises instead, or is NULL in a NOT NULL column, the VALUES side fails here.
+A credited pair is then `witness-disagrees`, unless one of its computed cells has a subquery: the
+empty tables may be the whole reason, so that pair is `inconclusive`, and says so. The two sides
+are compared either way.
 
 It needs `psql` and a server it can reach. Nothing is written to the database outside the rolled
 back transactions.
@@ -284,7 +296,8 @@ def array_literal(items: list[str | None]) -> str:
 
 def is_param(cell) -> bool:
     """A plan cell is a parameter number, `None` for `NULL`, or `{"gen": kind}` for a generated cell;
-    `nextval($n)` is `{"gen": "fresh", "seq_param": n}`."""
+    `nextval($n)` is `{"gen": "fresh", "seq_param": n}`, and a cell that computes its value is
+    `{"gen": "computed", "params": [n, ...]}`, with the parameters it writes."""
     return isinstance(cell, int) and not isinstance(cell, bool)
 
 
@@ -296,6 +309,11 @@ SEQ_PARAM = "sqleq_replay_seqparam"
 def seq_params(plan: dict) -> set[int]:
     """The parameters that name a sequence."""
     return {c["seq_param"] for r in plan["rows"] for c in r if isinstance(c, dict) and "seq_param" in c}
+
+
+def computed_params(plan: dict) -> set[int]:
+    """The parameters written inside computed cells. None sits in a column."""
+    return {n for r in plan["rows"] for c in r if isinstance(c, dict) for n in c.get("params", [])}
 
 
 # A parameter in a column that also holds generated cells is offset by this much, so that its
@@ -314,24 +332,34 @@ def param_columns(plan: dict) -> dict[int, int]:
     return col_of
 
 
-def bindings(plan: dict) -> list[str]:
-    """The VALUES side's canonical binding, as literals."""
+def bindings(plan: dict, inferred: dict[int, str] | None = None) -> list[str]:
+    """The VALUES side's canonical binding, as literals. `inferred` gives the type Postgres infers
+    for each parameter written inside a computed cell (see `inferred_types`)."""
     types = {c["name"]: c["type"] for c in plan["columns"]}
     enums = enums_in(plan["ddl"])
     insert = plan["insert"]
     rows = plan["rows"]
     col_of = param_columns(plan)
     seqs = seq_params(plan)
+    comp = computed_params(plan)
     gen_cols = {j for r in rows for j, cell in enumerate(r) if isinstance(cell, dict)}
-    if not col_of and not seqs:
+    if not col_of and not seqs and not comp:
         return []
-    top = max(col_of.keys() | seqs)
-    missing = [n for n in range(1, top + 1) if n not in col_of and n not in seqs]
+    top = max(col_of.keys() | seqs | comp)
+    missing = [n for n in range(1, top + 1) if n not in col_of and n not in seqs and n not in comp]
     if missing:
         raise NoValue(f"parameter ${missing[0]} is not used, so Postgres cannot type it")
-    return [SEQ_PARAM if n in seqs else
-            value_for(types[insert[col_of[n]]], n + (GEN_OFFSET if col_of[n] in gen_cols else 0), enums)
-            for n in range(1, top + 1)]
+
+    def value(n: int) -> str:
+        if n in seqs:
+            return SEQ_PARAM
+        if n in comp:
+            if not inferred or n not in inferred:
+                raise NoValue(f"Postgres gave no type for parameter ${n} of a computed cell")
+            return value_for(inferred[n], n, enums)
+        return value_for(types[insert[col_of[n]]], n + (GEN_OFFSET if col_of[n] in gen_cols else 0), enums)
+
+    return [value(n) for n in range(1, top + 1)]
 
 
 def extremes(plan: dict, scalars: list[str]) -> list[str] | None:
@@ -604,6 +632,33 @@ def script(plan: dict, sql: str, args: list[list[str]], cols: list[str]) -> str:
     return "\n".join(out) + "\n"
 
 
+def types_script(plan: dict) -> str:
+    """Ask Postgres what it types each parameter of the VALUES side as: prepare the statement and
+    read `pg_prepared_statements`. One record per parameter, in order."""
+    out = preamble(plan)
+    out += ["\\echo @@prepare", f"PREPARE s AS {plan['values_sql']}\n;",
+            "\\echo @@prepared :ERROR :LAST_ERROR_SQLSTATE", "\\echo @@exec 0",
+            "SELECT unnest(parameter_types::text[]) FROM pg_prepared_statements WHERE name = 's';",
+            "\\echo @@done 0 :ERROR :SQLSTATE :ROW_COUNT", "\\echo @@end", "ROLLBACK;"]
+    return "\n".join(out) + "\n"
+
+
+def inferred_types(plan: dict, psql: list[str], timeout: int) -> dict[int, str]:
+    """The type Postgres infers for each parameter written inside a computed cell of the (localised)
+    plan. Such a parameter sits in no column, so nothing else says what a value of it looks like."""
+    comp = computed_params(plan)
+    if not comp:
+        return {}
+    res = parse(run(psql, types_script(plan), timeout), 1)
+    if res["prepared"] is not True or len(res["runs"]) != 1 or not res["runs"][0]["ok"]:
+        raise NoValue("the VALUES side does not prepare, so the parameters of its computed cells have no type"
+                      + (" (some DDL was rejected)" if res["ddl_failed"] else ""))
+    names = [fields(x)[0] for x in res["runs"][0]["returning"]]
+    if any(n > len(names) or names[n - 1] is None for n in comp):
+        raise NoValue("Postgres typed fewer parameters than the VALUES side's computed cells write")
+    return {n: names[n - 1] for n in comp}
+
+
 def probe_script(plan: dict, scalars: list[str], times: int) -> str:
     """Learn what the VALUES side's generated cells evaluate to: run its VALUES clause, `times`
     times, into a copy of the target with the target's defaults and identities, and read the rows
@@ -673,7 +728,7 @@ def outcome(r: dict) -> tuple:
     return runs + ((tuple(r["table"] or ()),) if ok else ())
 
 
-CREDITED = ("proved-gather", "proved-gather-generated")
+CREDITED = ("proved-gather", "proved-gather-generated", "proved-gather-computed")
 
 
 def probe(plan: dict, scalars: list[str], psql: list[str], timeout: int) -> list[list[list[str | None]]]:
@@ -710,20 +765,46 @@ def probe_disagrees(plan: dict, cols: list[str], values_run: dict, g: list[list[
     return got != want
 
 
+def values_side_fails(plan: dict, scalars: list[str], cols: list[str], psql: list[str], timeout: int) -> dict | None:
+    """The VALUES side's one run on the empty table, where it prepares and then fails; `None`
+    otherwise."""
+    res = parse(run(psql, script(plan, plan["values_sql"], [scalars], cols), timeout), 1)
+    if res["prepared"] is not True or res["ddl_failed"] or len(res["runs"]) != 1 or res["runs"][0]["ok"]:
+        return None
+    return res["runs"][0]
+
+
 def replay(name: str, plan: dict, psql: list[str], timeout: int) -> dict:
+    local = localise(plan)
     try:
-        scalars = bindings(plan)
+        scalars = bindings(plan, inferred_types(local, psql, timeout))
     except NoValue as e:
         return {"status": f"inconclusive: {e}"}
+    except subprocess.TimeoutExpired:
+        return {"status": "inconclusive: psql timed out"}
     cols = compared_columns(plan)
     rec: dict = {"lean": plan["verdict"]}
-    plan = localise(plan)
+    computed = bool(plan.get("computed"))
+    # A computed cell with a subquery reads tables that are empty here: a VALUES side that fails
+    # may succeed on a database with rows, so its failure says nothing about the witness.
+    empty_db = "inconclusive: the VALUES side fails here, where a computed cell reads tables that are empty"
+    reads_db = bool((plan.get("computed") or {}).get("subquery"))
+    plan = local
     generated = plan.get("values_clause") is not None
     g = None
     if generated:
         try:
             g = probe(plan, scalars, psql, timeout)
         except NoValue as e:
+            # A computed cell that raises fails the probe, and the VALUES side with it. The model
+            # takes such a cell to give a value, so a pair it credited is one it should not have.
+            try:
+                failed = values_side_fails(plan, scalars, cols, psql, timeout) if computed else None
+            except subprocess.TimeoutExpired:
+                failed = None
+            if failed is not None and plan["verdict"] in CREDITED:
+                rec["pg_values"] = {"ok": False, "sqlstate": failed["sqlstate"], "rows": failed["rows"]}
+                return {**rec, "status": empty_db if reads_db else "witness-disagrees"}
             return {**rec, "status": f"inconclusive: {e}"}
         except subprocess.TimeoutExpired:
             return {**rec, "status": "inconclusive: psql timed out"}
@@ -777,6 +858,8 @@ def replay(name: str, plan: dict, psql: list[str], timeout: int) -> dict:
         # disagreement says nothing about the model.
         if first["ddl_failed"]:
             return {**rec, "status": "inconclusive: witness disagrees, but some DDL was rejected"}
+        if model_ok and reads_db:
+            return {**rec, "status": empty_db}
         return {**rec, "status": "witness-disagrees"}
     return {**rec, "status": "confirmed" if model_ok else "confirmed-fails"}
 

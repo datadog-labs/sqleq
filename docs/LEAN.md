@@ -53,13 +53,47 @@ later `DEFAULT` can collide with an id the `unnest` side inserted. As a rewrite 
 though the claim holds. A record whose generated cells draw from a sequence says so
 (`generated.sequence`).
 
+### Computed cells
+
+A `VALUES` cell can also compute its value, from parameters, the statement's clock or the
+database:
+
+```sql
+INSERT INTO t (id, expires_at) VALUES ($1, now() + make_interval(days := $2)), ($3, now() + make_interval(days := $4));
+INSERT INTO t (id, expires_at) SELECT * FROM unnest($1::int[], $2::timestamptz[]);
+```
+
+Such a pair is proved under the generated cells' theorem, `EquivGatherGen`, with a verdict of its
+own, `proved-gather-computed`: the `unnest` side reproduces the `VALUES` side **when given the
+values the `VALUES` side's computed cells evaluated to**. The caveat above weighs more here, which
+is why the verdict is separate and a caller decides separately whether it counts:
+
+- **A computed cell reads parameters the `unnest` side never receives** (`$2` and `$4` above). As
+  a rewrite, the application now computes the cell itself, and a mistake in how it does (the wrong
+  number of days) is invisible to the proof.
+- **The clock and a scalar subquery are read at statement time.** A value the application computed
+  a moment earlier, or read in another snapshot, is not the one the `VALUES` side would have
+  computed.
+
+What the cell computes is not read. The proof holds for every value it could evaluate to, so all
+that is checked of a computed cell is that it does nothing *but* give a value (the fragment below).
+A record says which cells were computed and what they read (`computed`: the `columns` that hold
+one, how many `cells` and how many `parameters` inside them, whether any has a `subquery` or reads
+the `clock`, and `mixed` where a column holds a computed cell in one row and a parameter or `NULL`
+in another). A pair that also has generated cells carries its `generated` record as well.
+
 ## What a proof assumes
 
 Only this: an `INSERT`'s effect is determined by its target, its column list, its tail, and the
 sequence of typed rows its source yields. For `proved-gather-generated`, one more: a generated cell
 contributes only its value. What a generator does besides produce its value (a sequence it
 advances) is not compared, and the claim speaks of runs in which every generated cell evaluates
-without error.
+without error. For `proved-gather-computed` the same is assumed of a computed cell, and one thing
+more: the cell gives a value its column can hold. The cell's type is not checked against the
+column's, so a cell the column always rejects (a text that is no timestamp, a NULL in a NOT NULL
+column) makes the `VALUES` side fail on every run, and the proof vacuous, where the witness
+[below](#non-vacuity) says it succeeds. [The Postgres replay](#checking-it-against-postgres)
+reports such a pair as `witness-disagrees`, where no subquery could be the reason.
 
 The checker enforces the conditions that make "typed rows" the same on both sides, and refuses
 everything else:
@@ -101,8 +135,23 @@ everything else:
   - A generated cell is `DEFAULT`, `nextval` of a string literal or of a bare parameter (either
     optionally cast to `regclass`), or one of a short list of generators called with no argument:
     the clocks (`now()`, `current_timestamp`, `localtimestamp`, `clock_timestamp()`, …) and the
-    uuid generators. Any other parameter in a generator, a cast over one, and any other function
-    are refused.
+    uuid generators. Any other parameter in a generator and a cast over one are refused.
+  - A computed cell is any other cell, where it can do nothing but give a value:
+    - every function it calls is on a short list of built-ins Postgres does not mark volatile
+      (the statement's clock with no argument, `make_interval`, `date_trunc`, `to_char`, `lower`,
+      `coalesce`, …), unqualified or in `pg_catalog`, with plain or named arguments. So `nextval`,
+      `clock_timestamp()` and `gen_random_uuid()` *inside* a computed cell are refused, with every
+      function not on the list: what such a call does besides give a value would happen on the
+      `VALUES` side alone;
+    - no operator is written by name (`OPERATOR(s.+)`), which could be the user's;
+    - a subquery is a plain `SELECT`, or a set operation of them, over tables and derived tables:
+      no `WITH`, no `INTO`, no locking clause, no function in `FROM`, no system relation. It may
+      call `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` and `every`;
+    - outside a subquery it names no column, since a `VALUES` row has none.
+
+    A cast over a bare parameter and nothing else is never a computed cell. Where it is not one of
+    the parameter cells above (`$1::varchar(8)::uuid`, which truncates), the pair stays refused:
+    the `unnest` side is given that parameter, and the two sides do not treat it alike.
 - **Parameter placement.** Each `VALUES` parameter is pinned to one column: `$n` sits in column
   `(n − 1) mod k`. A parameter spread over columns of different types fails Postgres's type
   inference, and the model cannot see that failure. Nor may a parameter number go unused, which
@@ -110,7 +159,9 @@ everything else:
   the parameters must instead be `$1, $2, …` in reading order, each once. The sequence name in
   `nextval($n)` takes its number like any other parameter, so `(nextval($1), $2), (nextval($3),
   $4)` is in order; it is the `VALUES` side's parameter only, and the claim holds whatever sequence
-  it names.
+  it names. The parameters a computed cell writes take their numbers the same way, in the order
+  its text has them, so `($1, lower($1))` is refused: a parameter shared between a plain cell and
+  a computed one is what the two sides would each need to be given.
 - **The tail.** The two tails are identical once their identifiers are resolved as Postgres
   resolves them, and mention no parameter.
   - Resolving folds an unquoted name to lower case (ASCII only) and takes it to be the quoted name,
@@ -140,6 +191,16 @@ value:
   A sequence a parameter names could be any, so then an omitted column whose default draws from
   any sequence is refused too;
 - `DEFAULT` on a column whose default is not a constant, a sequence or a recognised generator.
+
+A pair with computed cells is refused where the schema could change what such a cell runs:
+- a computed cell in a `GENERATED ALWAYS` column, or in a column that also has a generated cell;
+- a target table whose DDL was not read in full, as above;
+- a function the cell calls that the DDL itself declares, whatever built-in it is named after;
+- a cast in a computed cell where the DDL creates a cast, and any computed cell where it creates an
+  operator: Postgres could resolve the cell's own casts and operators to them;
+- a subquery that reads anything but a table the DDL creates and was read in full (so no view,
+  which is a query of its own, and no table the DDL does not declare), or any subquery where the
+  DDL creates a rule or a row-security policy.
   A column default is read a little more widely than a `VALUES` cell. One of the generators above
   is itself under any schema (`public.uuid_generate_v4()`), since a name the DDL does not declare
   is the extension's or the server's; and an expression over the statement's clock and constants
@@ -178,6 +239,10 @@ The model covers:
   value, and any other generator as the column's once-per-statement value, which maximises
   collisions. The canonical binding names one new sequence in every sequence-name parameter
   (`nextval($n)`), so those cells are fresh values too;
+- computed cells: one non-NULL value per column, the same in every row, which maximises collisions
+  as a once-per-statement generator does. So two computed cells in a unique column leave the pair
+  `no-witness-computed`, though `lower($1)` and `lower($2)` need not collide: the model does not
+  evaluate a cell, and credit withheld is the safe direction;
 - NOT NULL;
 - unique constraints and unique indexes, including `NULLS NOT DISTINCT`;
 - conflict-target inference, `DO NOTHING`, and `DO UPDATE`, which cannot touch a row the same
@@ -230,6 +295,8 @@ credit or withhold credit wrongly.
 | `no-witness` | The kernel proved `EquivGather`, but the `VALUES` side fails every run with non-NULL parameters, or the witness model cannot tell: its table's DDL could not be read reliably enough, or the statement's arbiter is a partial index the model does not evaluate. The proof may be vacuous, so it is not credited as evidence, though it is still a claim. |
 | `proved-gather-generated` | The kernel proved `EquivGatherGen`, the weaker claim for generated cells, and checked a witness. Credited under its own name, for a pair whose truth is stated in that weaker form. |
 | `no-witness-generated` | The kernel proved `EquivGatherGen`, but no witness shows the `VALUES` side can succeed. A claim, not credited, as `no-witness` is. |
+| `proved-gather-computed` | The kernel proved `EquivGatherGen` of a pair whose `VALUES` side has a [computed cell](#computed-cells), and checked a witness. Credited under its own name: the `unnest` side is given what those cells evaluated to, which the application would have to compute as the `VALUES` side did. |
+| `no-witness-computed` | The same proof, but no witness shows the `VALUES` side can succeed. A claim, not credited. |
 | `unsupported` | Outside the fragment above. Not a claim about the pair. |
 | `invalid-sql` | Postgres rejects the pair as written, e.g. a `VALUES` row narrower than the column list. |
 | `error`, `timeout` | Lean did not accept the proof, or did not finish. |
@@ -237,11 +304,13 @@ credit or withhold credit wrongly.
 How `sqleq-check` reads them follows from what each claims (`src/check/suite.rs`). In the
 pinned suite a pair headed `-- binding: gather` is credited by `proved-gather` alone: a generated
 proof claims less than that truth. Under `-- binding: gather-generated` either proof counts, since a
-plain gather proof claims more. A proof the binding counts is a claim of equivalence whether or not
-a witness was found, so a `no-witness` pinned against a not-equivalent truth fails the run as a
-false proof would. Under `--portfolio` a Lean proof gives a verdict of its own rather than plain
-`equivalent`: `proved-gather` makes a case `equivalent-gather`, and `proved-gather-generated` makes
-it `equivalent-gather-generated`. A Lean proof and a `sqleq-fuzz` `counterexample-gather`, which
+plain gather proof claims more, and a computed proof does not: it claims less again. Under
+`-- binding: gather-computed` all three count. A proof the binding counts is a claim of equivalence
+whether or not a witness was found, so a `no-witness` pinned against a not-equivalent truth fails
+the run as a false proof would. Under `--portfolio` a Lean proof gives a verdict of its own rather
+than plain `equivalent`: `proved-gather` makes a case `equivalent-gather`, `proved-gather-generated`
+makes it `equivalent-gather-generated`, and `proved-gather-computed` makes it
+`equivalent-gather-computed`. A Lean proof and a `sqleq-fuzz` `counterexample-gather`, which
 `sqleq-fuzz` finds by running the pair under the gather rule, answer under one binding, so together
 they make the case an alarm. A Lean proof and a plain `counterexample` answer under different
 bindings, so together they make a case `not-equivalent`, not an alarm.
@@ -252,8 +321,10 @@ A proof counts only if both of these checks pass:
   audit (`run::audit`), a second definition of the file format written apart from the emitter:
   - every line must be one the emitter writes;
   - each proof must state exactly `EquivGather A B`, or `EquivGatherGen A B`, of its own pair's `A`
-    and `B`. The verdict follows which, so a pair is `proved-gather-generated` because the kernel
-    checked that statement, and the kernel checks that its `VALUES` side has a generated cell;
+    and `B`, and say which of the package's three checkers the kernel evaluated for it. The verdict
+    follows those two lines, so a pair is `proved-gather-generated` because the kernel checked that
+    statement with the checker that requires a generated cell on the `VALUES` side and no computed
+    one, and `proved-gather-computed` because it ran the one that requires a computed cell;
   - every definition must be pure data, built only from the package's constructors, numerals and
     booleans;
   - nothing else may appear, so no `axiom`, no `set_option` (such as `debug.skipKernelTC`), and no
@@ -273,7 +344,7 @@ Lean's own kernel is still trusted. Re-checking the proofs with an independent k
 `tools/lean_replay.py` is an independent check that uses no Lean. Its input is a replay plan:
 `sqleq-check --axes lean --expect report-only --lean-replay-plan plan.json` over pair files or a
 `--corpus` has `sqleq-lean` record, for each pair the kernel proved (`proved-gather`, `no-witness`,
-or either one's `-generated` form), its DDL, both statements, the `VALUES` rows, and the target's
+or either one's `-generated` or `-computed` form), its DDL, both statements, the `VALUES` rows, and the target's
 column types and defaults. `--portfolio` does not pass the option on. The script then replays each
 pair on a real Postgres:
 
@@ -307,6 +378,17 @@ itself. The `unnest` side is then run with those values gathered into its arrays
 each execution. Every sequence-name parameter (`nextval($n)`) is bound to one sequence the run
 creates, as the witness model assumes. A difference between the sides that the probe explains (the `VALUES` side inserted
 other generated values than it found) is reported as inconclusive rather than as an alarm.
+
+A pair with computed cells goes through the same probe: Postgres evaluates each computed cell on
+the `VALUES` side, and the `unnest` side is given those values, in one transaction. A parameter
+written inside a computed cell sits in no column, so its value is one of the type Postgres infers
+for it (the `VALUES` side is prepared and `pg_prepared_statements` read). A subquery in a computed
+cell reads the DDL's tables, which are empty in the replay, so what it computes there is what an
+empty database gives, usually NULL. Where a computed cell raises, or is NULL in a NOT NULL column,
+the `VALUES` side fails. A credited pair is then `witness-disagrees`, the gap
+[above](#what-a-proof-assumes), unless one of its computed cells has a subquery: the empty tables
+may be the whole reason, so that pair is `inconclusive`, with that as the reason. The two sides
+are compared either way.
 
     python3 tools/lean_replay.py --setup --plan plan.json --json replay.json --host <socket dir>
 
@@ -347,8 +429,9 @@ options have no `sqleq-check` counterpart, among them `--batch` (pairs per Lean 
 be checked under.
 
 The axis's pinned pairs are in [`tests/pairs/insert_unnest/`](../tests/pairs/insert_unnest/),
-headed `-- binding: gather` because their truth is stated under the gather rule, or `-- binding:
-gather-generated` for a pair with generated cells; [the pinned-pair README](../tests/pairs/README.md)
+headed `-- binding: gather` because their truth is stated under the gather rule, `-- binding:
+gather-generated` for a pair with generated cells, or `-- binding: gather-computed` for one with
+computed cells; [the pinned-pair README](../tests/pairs/README.md)
 describes the format. `cargo test --features lean` checks every `-- expect lean:` pin under
 `tests/pairs/` against real Lean, and `sqleq-check --expect pinned --axes lean tests/pairs` does the
 same with the suite's other rules.

@@ -58,15 +58,21 @@ impl Display for LCell {
                 write!(f, "Sqleq.Cell.gen Sqleq.GenKind.{k}")
             }
             LCell::SeqP(n) => write!(f, "Sqleq.Cell.seqp {n}"),
+            LCell::Comp(ps) => write!(f, "Sqleq.Cell.comp {}", List(ps)),
         }
     }
 }
 
 /// The checker, its soundness theorem and the claim a pair is proved under: `checkGather` for a
 /// pair whose `VALUES` side has only parameters and `NULL`s, `checkGatherGen` for one with generated
-/// cells.
-pub fn claim_lines(generated: bool) -> [&'static str; 2] {
-    if generated {
+/// cells, `checkGatherComp` for one with computed cells.
+pub fn claim_lines(p: &LeanPair) -> [&'static str; 2] {
+    if p.computed.is_some() {
+        [
+            "theorem ok : checkGatherComp tys A B = true := by decide +kernel",
+            "theorem equiv : EquivGatherGen A B := checkGatherComp_sound tys A B ok",
+        ]
+    } else if p.generated.is_some() {
         [
             "theorem ok : checkGatherGen tys A B = true := by decide +kernel",
             "theorem equiv : EquivGatherGen A B := checkGatherGen_sound tys A B ok",
@@ -198,7 +204,7 @@ pub fn batch(pairs: &[&LeanPair]) -> (String, Vec<Entry>) {
     for (i, p) in pairs.iter().enumerate() {
         let ns = namespace(i);
         let start = out.lines().count();
-        let [ok, equiv] = claim_lines(p.generated.is_some());
+        let [ok, equiv] = claim_lines(p);
         let _ = write!(out, "namespace {ns}\n{}{ok}\n{equiv}\nend {ns}\n#print axioms {ns}.equiv\n", defs(p));
         let proof = (start..out.lines().count(), format!("{ns}.equiv"));
         let witness = matches!(p.witness, Witness::Spec(_)).then(|| {
@@ -256,6 +262,8 @@ mod tests {
             ["Sqleq.Cell.gen Sqleq.GenKind.dflt", "Sqleq.Cell.gen Sqleq.GenKind.fresh", "Sqleq.Cell.gen Sqleq.GenKind.once"]
         );
         assert_eq!(LCell::SeqP(8).to_string(), "Sqleq.Cell.seqp 8");
+        assert_eq!(LCell::Comp(vec![2, 3]).to_string(), "Sqleq.Cell.comp [2, 3]");
+        assert_eq!(LCell::Comp(vec![]).to_string(), "Sqleq.Cell.comp []");
         assert_eq!(LSource::Unnest(vec![(1, 3), (2, 4)]).to_string(), "Sqleq.Source.unnest [Sqleq.Arg.mk 1 3, Sqleq.Arg.mk 2 4]");
         assert_eq!(LSource::Values(vec![]).to_string(), "Sqleq.Source.values []");
         let spec = LSpec {

@@ -534,6 +534,15 @@ pub struct Schema {
     /// The DDL declares a cast of its own (`CREATE CAST`), which can stand in for a type's input
     /// function. Read off the raw text, so a mention in a comment counts too.
     pub user_casts: bool,
+    /// The names of the functions the DDL declares, unqualified and folded. One of these is its
+    /// author's function, whatever built-in it is named after.
+    pub declared: HashSet<String>,
+    /// The DDL declares an operator of its own (`CREATE OPERATOR`), which an operator in a query
+    /// could resolve to. Read off the raw text, as `user_casts` is.
+    pub user_operators: bool,
+    /// The DDL declares a rule or a row-security policy (`CREATE RULE`, `CREATE POLICY`), which
+    /// runs when a table is read. Read off the raw text, as `user_casts` is.
+    pub read_rules: bool,
 }
 
 impl Schema {
@@ -802,6 +811,7 @@ impl Schema {
                 deferrable: false,
             });
         }
+        s.declared = declared;
         s
     }
 
@@ -825,6 +835,12 @@ impl Schema {
         let words: Vec<String> = raw.split_whitespace().map(str::to_ascii_lowercase).collect();
         let mut s = Schema::from_statements_declaring(statements.iter().map(|(s, r)| (s, *r)), declared_functions(&words));
         s.user_casts = words.windows(2).any(|w| w[0] == "create" && w[1].starts_with("cast"));
+        let creates = |what: &str| {
+            words.windows(2).any(|w| w[0] == "create" && w[1] == what)
+                || words.windows(4).any(|w| w[0] == "create" && w[1] == "or" && w[2] == "replace" && w[3] == what)
+        };
+        s.user_operators = creates("operator");
+        s.read_rules = creates("rule") || creates("policy");
         // A domain sqlparser cannot read (it has no domain-level `NOT NULL`, for one) constrains
         // every column of its type, and those statements never name a table.
         let domains: Vec<String> = unread.iter().filter_map(|u| unread_domain(u)).collect();

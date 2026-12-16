@@ -63,9 +63,13 @@ pub fn canonical_axis(name: &str) -> &str {
 pub const INDEX: &str = "index";
 pub const GATHER: &str = "gather";
 pub const GATHER_GENERATED: &str = "gather-generated";
+pub const GATHER_COMPUTED: &str = "gather-computed";
 /// The bindings a pair may be stated under.
-pub const BINDINGS: [&str; 3] = [INDEX, GATHER, GATHER_GENERATED];
-pub const GATHERS: [&str; 2] = [GATHER, GATHER_GENERATED];
+pub const BINDINGS: [&str; 4] = [INDEX, GATHER, GATHER_GENERATED, GATHER_COMPUTED];
+/// The gather rule's bindings, each a weaker claim than the one before it: the `unnest` side's
+/// arrays carry the `VALUES` side's parameters, then also what its generated cells evaluated to,
+/// then also what its computed cells did.
+pub const GATHERS: [&str; 3] = [GATHER, GATHER_GENERATED, GATHER_COMPUTED];
 /// The plan's own reading: the IR as the provers get it, with `$N` bound alike on both sides and
 /// without the constraints the frontend does not carry (an expression or opclass unique index,
 /// `UNIQUE NULLS NOT DISTINCT`; for every prover but cvc5, a `CHECK` or a foreign key). A proof under it is a proof under `index` -- fewer
@@ -75,13 +79,14 @@ pub const GATHERS: [&str; 2] = [GATHER, GATHER_GENERATED];
 /// contradiction they are.
 pub const IR: &str = "ir";
 /// The bindings under which a claim and a refutation contradict each other.
-pub const ALARM_BINDINGS: [&str; 4] = [INDEX, IR, GATHER, GATHER_GENERATED];
+pub const ALARM_BINDINGS: [&str; 5] = [INDEX, IR, GATHER, GATHER_GENERATED, GATHER_COMPUTED];
 
 /// The bindings an axis answers under. Lean reads a scalar and an array at the same `$N` only as
 /// the gather rule relates them. sqleq-fuzz answers under `index`, and under `gather` for a pair of
 /// the gather rule's shape, which it runs with the `unnest` side's arrays built from the `VALUES`
-/// side's values; it refuses a generated cell, so it never answers under `gather-generated`. Every
-/// other axis refuses such a pair, and answers under `index` and the plan's own reading, [`IR`].
+/// side's values; it refuses a generated or computed cell, so it never answers under
+/// `gather-generated` or `gather-computed`. Every other axis refuses such a pair, and answers under
+/// `index` and the plan's own reading, [`IR`].
 pub fn axis_bindings(axis: &str) -> &'static [&'static str] {
     match axis {
         "lean" => &GATHERS,
@@ -147,6 +152,8 @@ pub fn words(axis: &str) -> &'static [&'static str] {
             "no-witness",
             "proved-gather-generated",
             "no-witness-generated",
+            "proved-gather-computed",
+            "no-witness-computed",
             "unsupported",
             "invalid-sql",
             "error",
@@ -158,8 +165,22 @@ pub fn words(axis: &str) -> &'static [&'static str] {
 /// The answers that claim equivalence under `binding`. Under `gather-generated`, Lean's
 /// `*-generated` answers claim the relation the truth is stated in, and a plain gather proof claims
 /// more than that, so it counts too. Under `gather` a generated answer claims less than the truth,
-/// so it does not.
+/// so it does not. `gather-computed` is one step weaker again: every Lean proof counts under it,
+/// and a `*-computed` answer counts under nothing else.
 pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
+    if binding == GATHER_COMPUTED {
+        return match axis {
+            "lean" => &[
+                "proved-gather-computed",
+                "no-witness-computed",
+                "proved-gather-generated",
+                "no-witness-generated",
+                "proved-gather",
+                "no-witness",
+            ],
+            _ => &[],
+        };
+    }
     if binding == GATHER_GENERATED {
         return match axis {
             "lean" => &["proved-gather-generated", "no-witness-generated", "proved-gather", "no-witness"],
@@ -182,6 +203,12 @@ pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
 /// stands for no pair's truth, until the bag work is in a cvc5 release and the axis has been
 /// cross-checked against sqleq-fuzz.
 pub fn evidence_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
+    if binding == GATHER_COMPUTED {
+        return match axis {
+            "lean" => &["proved-gather-computed", "proved-gather-generated", "proved-gather"],
+            _ => &[],
+        };
+    }
     if binding == GATHER_GENERATED {
         return match axis {
             "lean" => &["proved-gather-generated", "proved-gather"],
@@ -496,7 +523,11 @@ pub fn lint(h: &Header) -> Vec<String> {
         });
     }
     if truth == Some(EQUIVALENT) && !says(&|a| evidence_equivalent(a, &h.binding)) && !has("argument") {
-        let proved = if h.binding == GATHER_GENERATED { "proved-gather-generated" } else { "proved-gather" };
+        let proved = match h.binding.as_str() {
+            GATHER_COMPUTED => "proved-gather-computed",
+            GATHER_GENERATED => "proved-gather-generated",
+            _ => "proved-gather",
+        };
         errs.push(if gather {
             format!("an equivalent pair needs `expect lean: {proved}` or an `argument:`")
         } else {
@@ -860,6 +891,44 @@ mod tests {
                 "contradicts `truth: not-equivalent`",
                 with(&NEQ_OK, &["-- binding: gather-generated", "-- expect lean: no-witness-generated"]),
             ),
+            // A computed proof claims less than either stronger binding's truth, so it is evidence
+            // under neither...
+            (
+                "needs `expect lean: proved-gather` or an `argument:`",
+                vec!["-- truth: equivalent", "-- binding: gather", "-- origin: x", "-- expect lean: proved-gather-computed"],
+            ),
+            (
+                "needs `expect lean: proved-gather-generated` or an `argument:`",
+                vec![
+                    "-- truth: equivalent",
+                    "-- binding: gather-generated",
+                    "-- origin: x",
+                    "-- expect lean: proved-gather-computed",
+                ],
+            ),
+            // ...its possibly vacuous form is none under its own...
+            (
+                "needs `expect lean: proved-gather-computed` or an `argument:`",
+                vec![
+                    "-- truth: equivalent",
+                    "-- binding: gather-computed",
+                    "-- origin: x",
+                    "-- expect lean: no-witness-computed",
+                ],
+            ),
+            // ...where sqleq-fuzz answers nothing, and every Lean proof contradicts the other truth.
+            (
+                "a non-equivalent pair needs a `witness:`",
+                vec!["-- truth: not-equivalent", "-- binding: gather-computed", "-- origin: x"],
+            ),
+            (
+                "contradicts `truth: not-equivalent`",
+                with(&NEQ_OK, &["-- binding: gather-computed", "-- expect lean: no-witness-computed"]),
+            ),
+            (
+                "contradicts `truth: not-equivalent`",
+                with(&NEQ_OK, &["-- binding: gather-computed", "-- expect lean: proved-gather-generated"]),
+            ),
             (
                 "contradicts `truth: not-equivalent`",
                 with(&NEQ_OK, &["-- binding: gather-generated", "-- expect lean: proved-gather"]),
@@ -892,6 +961,11 @@ mod tests {
             ]),
             none
         );
+        // Under `gather-computed` a computed proof is the evidence, and a stronger proof is too.
+        for proved in ["proved-gather-computed", "proved-gather-generated", "proved-gather"] {
+            let expect = format!("-- expect lean: {proved}");
+            assert_eq!(errors(&["-- truth: equivalent", "-- binding: gather-computed", "-- origin: x", &expect]), none);
+        }
     }
 
     #[test]

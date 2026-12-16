@@ -77,13 +77,13 @@ reads looks exactly like one that holds.
 |---|---|---|
 | `truth:` | a person; `--bless` never writes it | `equivalent` or `not-equivalent` |
 | `expect <axis>:` | `--bless` | what that axis said, as one word from the table below |
-| `binding:` | a person | `index` (the default), `gather` or `gather-generated`: how the truth binds `$N` across the two sides ([below](#the-gather-rule)) |
+| `binding:` | a person | `index` (the default), `gather`, `gather-generated` or `gather-computed`: how the truth binds `$N` across the two sides ([below](#the-gather-rule)) |
 | `cvc5-bound:` | `--bless` | beside an `expect cvc5-bounded:` pin, the bound it was answered at: `--expect pinned` asks the pair at that bound. A pin without it fails lint |
 | `catalog:` | a person | `declared` (the default), `inferred` or `inferred-seeded`. A pair that uses `$N` needs an inferred catalog: under the declared one the frontend refuses a bare placeholder. |
 | `dialect:` | a person | `postgres` (the default) or `mysql`: the SQL the pair is written in, and so the database its truth is a claim about. The pairs written in MySQL are in [`tests/pairs-mysql`](../pairs-mysql/README.md). |
 | `origin:` | a person; required | why the pair is here — the defect, and the commit or PR that fixed it |
 | `witness:` | a person | for a non-equivalent pair, an instance on which the two sides differ. Required unless the pair pins `expect fuzz: counterexample` under `binding: index`, or `expect fuzz: counterexample-gather` under `binding: gather`. |
-| `argument:` | a person | for an equivalent pair, why it is one. Required unless a prover's pin is `proved` or `proved-literal` (cvc5's `proved` excepted, while the axis is experimental), the frontend's is `emit-reflexive` or `reflexive`, or Lean's is `proved-gather` under `binding: gather`, or `proved-gather-generated` (or `proved-gather`) under `binding: gather-generated`. |
+| `argument:` | a person | for an equivalent pair, why it is one. Required unless a prover's pin is `proved` or `proved-literal` (cvc5's `proved` excepted, while the axis is experimental), the frontend's is `emit-reflexive` or `reflexive`, or Lean's is `proved-gather` under `binding: gather`, `proved-gather-generated` (or `proved-gather`) under `binding: gather-generated`, or any of Lean's three proofs under `binding: gather-computed`. |
 
 ## What each axis may say
 
@@ -98,7 +98,7 @@ nothing and changing what is refused moves a pin.
 | `sqleq-solver`, `sqlsolver-jvm` | `proved`, `proved-literal`, `no-proof`, `unsupported` (the bridge could not express the plan), `no-plan`, `error` |
 | `cvc5` | `proved`, `proved-literal`, `model` (a database on which cvc5's encodings of the two plans differ: a refutation of the plan under its own reading, which lacks the constraints the frontend does not carry, so an equivalent pair may carry one), `no-proof`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md). The pins are answers under bag semantics; `--expect pinned` refuses `--cvc5-semantics sets`, whose `proved-sets` and `model-sets` claim and refute nothing. The axis is experimental: its `proved` is reported, and is an alarm against a refutation, but it decides no portfolio verdict and is no evidence for a pair's truth. |
 | `cvc5-bounded` | `proved-literal`, `model` (as `cvc5`'s, with at most the bound's rows a table), `no-model` (no database that small tells the two plans apart: **no proof**), `unknown`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md#the-cvc5-bounded-axis-small-databases). A `no-model` holds of one bound only, so the pin's bound is on a `cvc5-bound:` line beside it. |
-| `lean` | `proved-gather`, `no-witness` (proved, but possibly vacuously), `proved-gather-generated`, `no-witness-generated` (the same, under the weaker claim for generated cells), `unsupported`, `invalid-sql`, `error` — see [LEAN.md](../../docs/LEAN.md) |
+| `lean` | `proved-gather`, `no-witness` (proved, but possibly vacuously), `proved-gather-generated`, `no-witness-generated` (the same, under the weaker claim for generated cells), `proved-gather-computed`, `no-witness-computed` (the same, for cells that compute their value), `unsupported`, `invalid-sql`, `error` — see [LEAN.md](../../docs/LEAN.md) |
 
 `sqleq-solver` is the Rust rewrite of SQLSolver in this repository, and `sqlsolver-jvm` the original,
 kept as its cross-check; a `!known-unsound` pin on `sqlsolver-jvm` is one of that fork's known false
@@ -149,12 +149,19 @@ evaluated to, so its truth is stated in the weaker relation Lean's `proved-gathe
 claims: the `unnest` side reproduces the `VALUES` side when given the generated values. A
 `witness:` for such a pair gives the `unnest` side the values the `VALUES` side generated.
 
+A pair whose `VALUES` side has cells that compute a value (`now() + make_interval(days := $2)`, a
+scalar subquery, a literal) is headed `-- binding: gather-computed`. Its `unnest` side's arrays
+carry what those cells evaluated to, in the statement's own snapshot and at its own clock, so its
+truth is stated in the relation Lean's `proved-gather-computed` claims. The parameters such a cell
+reads reach the `unnest` side only through those values.
+
 Only an axis answering under a pair's binding can contradict its truth or stand as evidence for it.
-Under `gather` that is Lean, and `sqleq-fuzz`'s `-gather` answers; under `gather-generated` it is
-Lean alone, since `sqleq-fuzz` refuses a generated cell. The provers refuse to compare a scalar with
+Under `gather` that is Lean, and `sqleq-fuzz`'s `-gather` answers; under `gather-generated` and `gather-computed` it is
+Lean alone, since `sqleq-fuzz` refuses a generated or computed cell. The provers refuse to compare a scalar with
 an array at the same `$N`, and their pins record exactly that. Under `gather` a generated answer
 claims less than the truth, so it is neither evidence nor a contradiction there; under
-`gather-generated` a plain gather proof claims more, so it is both. Under the default binding,
+`gather-generated` a plain gather proof claims more, so it is both, and a computed proof claims
+less, so it is neither. Under `gather-computed` every Lean proof is both. Under the default binding,
 Lean's answers and `sqleq-fuzz`'s `-gather` ones are ordinary pins.
 
 ## `!known-unsound`

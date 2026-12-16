@@ -22,18 +22,20 @@ use serde_json::Value;
 use crate::check::case::Case;
 use crate::check::util::tail;
 
-pub const LEAN_ORDER: [&str; 9] = [
+pub const LEAN_ORDER: [&str; 11] = [
     "proved-gather",
     "no-witness",
     "proved-gather-generated",
     "no-witness-generated",
+    "proved-gather-computed",
+    "no-witness-computed",
     "unsupported",
     "invalid-sql",
     "error",
     "timeout",
     "missing",
 ];
-pub const LEAN_PROVED: [&str; 2] = ["proved-gather", "proved-gather-generated"];
+pub const LEAN_PROVED: [&str; 3] = ["proved-gather", "proved-gather-generated", "proved-gather-computed"];
 
 /// The Lean axis's answer on a pair that is not written in PostgreSQL, without asking sqleq-lean.
 pub fn unsupported_dialect(x: &mut Case) {

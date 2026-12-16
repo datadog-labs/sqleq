@@ -761,7 +761,8 @@ pub fn print_lean(c: Color, cases: &[Case], stats: &lean::Stats) {
             "  note  `proved-gather` is proved under the gather rule: the unnest\n        side's array $j is column \
              j of the VALUES rows. It is not the\n        same-$N claim `provable` makes. \
              `proved-gather-generated` is\n        weaker still: the arrays also carry the values the VALUES \
-             side's\n        generated cells (DEFAULT, now()) evaluated to. See docs/LEAN.md."
+             side's\n        generated cells (DEFAULT, now()) evaluated to, and under\n        \
+             `proved-gather-computed` what its computed cells did. See docs/LEAN.md."
         )
     );
 }
@@ -896,6 +897,8 @@ pub struct VerdictCounts {
     pub equivalent_gather: usize,
     #[serde(rename = "equivalent-gather-generated")]
     pub equivalent_gather_generated: usize,
+    #[serde(rename = "equivalent-gather-computed")]
+    pub equivalent_gather_computed: usize,
     pub timeout: usize,
     pub undecided: usize,
 }
@@ -925,6 +928,7 @@ impl PortfolioMeta {
                 portfolio::NOT_EQUIVALENT_GATHER => counts.not_equivalent_gather += 1,
                 portfolio::EQUIVALENT_GATHER => counts.equivalent_gather += 1,
                 portfolio::EQUIVALENT_GATHER_GENERATED => counts.equivalent_gather_generated += 1,
+                portfolio::EQUIVALENT_GATHER_COMPUTED => counts.equivalent_gather_computed += 1,
                 portfolio::TIMEOUT => counts.timeout += 1,
                 _ => counts.undecided += 1,
             }

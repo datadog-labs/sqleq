@@ -190,8 +190,8 @@ These are the words `sqleq-check` reports: an answer per axis for each pair, and
 
 Under `--portfolio` each pair gets one verdict: `alarm` (a proof *and* a counterexample under the
 same parameter binding — one backend is wrong), `not-equivalent`, `equivalent`,
-`not-equivalent-gather`, `equivalent-gather` or `equivalent-gather-generated` (the claims under the
-gather rule), `timeout` (nothing decisive, and a backend was cut off) or `undecided`.
+`not-equivalent-gather`, `equivalent-gather`, `equivalent-gather-generated` or
+`equivalent-gather-computed` (the claims under the gather rule), `timeout` (nothing decisive, and a backend was cut off) or `undecided`.
 
 Two consequences worth internalizing before you read any output:
 

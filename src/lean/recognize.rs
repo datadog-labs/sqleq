@@ -6,8 +6,9 @@
 //! Read one `INSERT` into the parts the Lean checker models, or say why not.
 //!
 //! The fragment is `INSERT INTO t [AS a] (c₁, …, cₖ) <source> [ON CONFLICT …] [RETURNING …]` where
-//! the source is either `VALUES` rows of parameters, `NULL`s and generated cells (`DEFAULT`, or a
-//! generator such as `now()`), or
+//! the source is either `VALUES` rows of parameters, `NULL`s, generated cells (`DEFAULT`, or a
+//! generator such as `now()`) and computed cells (an expression with no effect besides its value,
+//! such as `now() + make_interval(days := $2)` or a scalar subquery), or
 //! `SELECT * FROM unnest($1::T₁[], …, $k::Tₖ[])`. Everything after the source is kept as rendered
 //! text, the *tail*: the checker never interprets it, it only requires the two sides' tails to be
 //! parameter-free and identical once their identifiers are resolved as Postgres resolves them
@@ -55,13 +56,14 @@ fn unsupported(r: impl Into<String>) -> Refusal {
     Refusal::Unsupported(r.into())
 }
 
-/// A `VALUES` cell: `$n`, optionally cast (by `CAST` or `::`) to a type, `NULL`, or a cell the
-/// database fills in.
+/// A `VALUES` cell: `$n`, optionally cast (by `CAST` or `::`) to a type, `NULL`, a cell the
+/// database fills in, or a cell that computes its value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cell {
     Param(u32, Option<DataType>),
     Null,
     Gen(Generated),
+    Comp(Computed),
 }
 
 /// What fills a generated cell, as the witness models it (`Sqleq.GenKind`).
@@ -94,15 +96,42 @@ pub enum Seq {
     Param(u32),
 }
 
+/// A cell that computes its value (`Sqleq.Cell.comp`): an expression over literals, parameters,
+/// the statement's clock and the database, which the recognizer has read to have no effect
+/// besides its value. What it computes is not modelled: the claim holds for every value the cell
+/// could take.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Computed {
+    /// The parameters the cell writes, in the order its text has them.
+    pub params: Vec<u32>,
+    /// The functions it calls, unqualified and folded. The translator refuses one the DDL declares.
+    pub calls: Vec<String>,
+    /// The relations its subqueries read, by their last name, folded. The translator refuses one
+    /// that is not a table the DDL declares.
+    pub reads: Vec<String>,
+    /// It has a subquery, so its value depends on the database.
+    pub subquery: bool,
+    /// It reads the statement's clock.
+    pub clock: bool,
+    /// It casts, which a cast the DDL declares could stand in for.
+    pub casts: bool,
+}
+
 impl Cell {
-    /// The parameter number this cell takes in reading order: its own, or the sequence name's in
-    /// `nextval($n)`.
-    pub fn number(&self) -> Option<u32> {
+    /// The parameter numbers this cell takes in reading order: its own, the sequence name's in
+    /// `nextval($n)`, or the ones a computed cell writes.
+    pub fn numbers(&self) -> &[u32] {
         match self {
-            Cell::Param(n, _) => Some(*n),
-            Cell::Gen(Generated { seq: Some(Seq::Param(n)), .. }) => Some(*n),
-            _ => None,
+            Cell::Param(n, _) => std::slice::from_ref(n),
+            Cell::Gen(Generated { seq: Some(Seq::Param(n)), .. }) => std::slice::from_ref(n),
+            Cell::Comp(c) => &c.params,
+            _ => &[],
         }
+    }
+
+    /// A cell whose value is the database's: generated or computed.
+    pub fn filled_in(&self) -> bool {
+        matches!(self, Cell::Gen(_) | Cell::Comp(_))
     }
 }
 
@@ -270,16 +299,314 @@ fn cell(e: &Expr) -> Result<Cell, Refusal> {
                         .or_else(|| string_cast_param(expr, data_type))
                         .or_else(|| repeated_cast_param(expr, data_type))
                 })
-                .flatten()
-                .ok_or_else(|| unsupported("VALUES cell is a cast of something other than a parameter"))?;
-            Ok(Cell::Param(n, Some(data_type.clone())))
+                .flatten();
+            match n {
+                Some(n) => Ok(Cell::Param(n, Some(data_type.clone()))),
+                // Casts over a parameter and nothing else are a parameter cell this cannot read as
+                // one: `$1::varchar(8)::uuid` truncates, `$1::int::bigint` goes through another
+                // type. The cell's only input is the parameter the `unnest` side is given, so
+                // calling it computed would hide that the two sides do not treat it alike.
+                None if casts_a_parameter(expr) => {
+                    Err(unsupported("VALUES cell is a cast of something other than a parameter"))
+                }
+                // A cast of anything else computes a value.
+                None => computed(e).map(Cell::Comp),
+            }
         }
         Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default") => {
             Ok(Cell::Gen(Generated { kind: GenKind::Default, func: "default".into(), seq: None }))
         }
-        Expr::Function(f) => generator(f).map(Cell::Gen),
-        _ => Err(unsupported("VALUES cell is not a parameter, a cast parameter, NULL or a generator")),
+        // A plain generator call is a generated cell. Any other call computes a value, where it is
+        // one a computed cell may make; a call named as a generator keeps the generator's reason.
+        Expr::Function(f) => match generator(f) {
+            Ok(g) => Ok(Cell::Gen(g)),
+            Err(why) => computed(e).map(Cell::Comp).map_err(|other| {
+                let named = last_name(&f.name)
+                    .is_some_and(|n| n == "nextval" || GENERATORS.iter().any(|(g, _, _)| *g == n));
+                if named {
+                    why
+                } else {
+                    other
+                }
+            }),
+        },
+        _ => computed(e).map(Cell::Comp),
     }
+}
+
+/// Whether `e` is a parameter under any number of casts and parentheses.
+fn casts_a_parameter(e: &Expr) -> bool {
+    match strip(e) {
+        Expr::Cast { expr, .. } => casts_a_parameter(expr),
+        other => placeholder(other).is_some(),
+    }
+}
+
+/// The functions that read the statement's clock: one value for the whole statement. Each takes
+/// no argument.
+const STATEMENT_CLOCK: &[&str] = &[
+    "now",
+    "current_timestamp",
+    "current_date",
+    "current_time",
+    "localtime",
+    "localtimestamp",
+    "statement_timestamp",
+    "transaction_timestamp",
+];
+
+/// The functions a computed cell may call, besides the clock's and
+/// [`crate::catalog::IMMUTABLE_FUNCTIONS`]: built-ins Postgres does not mark `VOLATILE`, so a call
+/// does nothing but give a value. Kept short on purpose, as [`GENERATORS`] is: a function that is
+/// not here is refused, never guessed at.
+const STABLE_FUNCTIONS: &[&str] = &[
+    "make_interval",
+    "make_date",
+    "make_time",
+    "make_timestamp",
+    "make_timestamptz",
+    "date_trunc",
+    "date_part",
+    "age",
+    "timezone",
+    "to_char",
+    "to_timestamp",
+    "to_date",
+    "to_number",
+    "md5",
+    "concat",
+    "concat_ws",
+    "left",
+    "right",
+    "lpad",
+    "rpad",
+    "initcap",
+    "trunc",
+    "power",
+    "sqrt",
+];
+
+/// The aggregates a subquery of a computed cell may call.
+const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every"];
+
+/// A call a computed cell may make: a function of [`STATEMENT_CLOCK`], [`STABLE_FUNCTIONS`] or
+/// [`crate::catalog::IMMUTABLE_FUNCTIONS`], or inside a subquery one of [`AGGREGATES`], unqualified
+/// or in `pg_catalog`, with plain arguments and no other clause. Its name, folded, and the names
+/// its arguments are passed by (`days` in `make_interval(days := $1)`), which are not columns.
+///
+/// A volatile function is refused wherever it is, `nextval` and `clock_timestamp()` included: what
+/// it does besides give a value (advance a sequence, write a row) would happen on the `VALUES` side
+/// alone. So is any function this does not know, which a user's is.
+fn pure_call(f: &sqlparser::ast::Function, in_subquery: bool) -> Result<(String, Vec<&Expr>), Refusal> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let unknown = || {
+        unsupported(format!(
+            "VALUES cell calls {}, which the checker does not know to have no effect besides its value",
+            f.name
+        ))
+    };
+    match f.name.0.as_slice() {
+        [_] => {}
+        [schema, _] if schema.as_ident().is_some_and(|s| fold(s) == "pg_catalog") => {}
+        _ => return Err(unknown()),
+    }
+    let Some(name) = last_name(&f.name) else { return Err(unknown()) };
+    let listed = |list: &[&str]| list.contains(&name.as_str());
+    let aggregate = listed(AGGREGATES);
+    if aggregate && !in_subquery {
+        return Err(unsupported(format!("VALUES cell calls the aggregate {name} outside a subquery")));
+    }
+    if !(aggregate || listed(STATEMENT_CLOCK) || listed(STABLE_FUNCTIONS) || listed(&crate::catalog::IMMUTABLE_FUNCTIONS)) {
+        return Err(unknown());
+    }
+    let clause = || unsupported(format!("VALUES cell calls {name} with a clause the checker does not read"));
+    let plain = !f.uses_odbc_syntax
+        && matches!(f.parameters, FunctionArguments::None)
+        && f.filter.is_none()
+        && f.null_treatment.is_none()
+        && f.over.is_none()
+        && f.within_group.is_empty();
+    if !plain {
+        return Err(clause());
+    }
+    let args: &[FunctionArg] = match &f.args {
+        FunctionArguments::None => &[],
+        // `count(DISTINCT x)` is still only a value.
+        FunctionArguments::List(l) if l.clauses.is_empty() && (aggregate || l.duplicate_treatment.is_none()) => {
+            &l.args
+        }
+        _ => return Err(clause()),
+    };
+    if listed(STATEMENT_CLOCK) && !args.is_empty() {
+        return Err(unsupported(format!("VALUES cell calls {name} with an argument")));
+    }
+    let mut names = Vec::new();
+    for a in args {
+        match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(_)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(_), .. } => {}
+            // How the Postgres dialect reads `name := value` and `name => value`.
+            FunctionArg::ExprNamed { name: by @ Expr::Identifier(_), arg: FunctionArgExpr::Expr(_), .. } => {
+                names.push(by)
+            }
+            FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if name == "count" => {}
+            _ => return Err(clause()),
+        }
+    }
+    Ok((name, names))
+}
+
+/// Reads a cell for [`computed`]: every call, operator, subquery and relation in it.
+struct Scan {
+    /// How many subqueries enclose the node being read.
+    depth: usize,
+    /// The identifiers that name a call's argument, by address: they are read as expressions, and
+    /// are not columns.
+    argument_names: Vec<usize>,
+    out: Computed,
+}
+
+impl sqlparser::ast::Visitor for Scan {
+    type Break = Refusal;
+
+    fn pre_visit_query(&mut self, q: &Query) -> std::ops::ControlFlow<Refusal> {
+        use std::ops::ControlFlow::{Break, Continue};
+        self.depth += 1;
+        self.out.subquery = true;
+        // A lock is something the `VALUES` side does besides compute a value.
+        if !q.locks.is_empty() {
+            return Break(unsupported("VALUES cell has a subquery that locks the rows it reads"));
+        }
+        // A `WITH` can hold a statement that writes; none is read.
+        if q.with.is_some() {
+            return Break(unsupported("VALUES cell has a subquery with a WITH clause"));
+        }
+        fn reads_only(body: &SetExpr) -> bool {
+            match body {
+                SetExpr::Select(s) => s.into.is_none(),
+                SetExpr::Query(_) => true,
+                SetExpr::SetOperation { left, right, .. } => reads_only(left) && reads_only(right),
+                _ => false,
+            }
+        }
+        if !reads_only(&q.body) {
+            return Break(unsupported("VALUES cell has a subquery that is not a plain SELECT"));
+        }
+        Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> std::ops::ControlFlow<Refusal> {
+        self.depth -= 1;
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> std::ops::ControlFlow<Refusal> {
+        use std::ops::ControlFlow::{Break, Continue};
+        match t {
+            TableFactor::Table {
+                name, args: None, with_ordinality: false, sample: None, json_path: None, version: None, ..
+            } => {
+                // A system relation is not the DDL's table of that bare name (#202).
+                if crate::internals::system_relation(name) {
+                    return Break(unsupported(format!("VALUES cell has a subquery that reads the system relation {name}")));
+                }
+                match last_name(name) {
+                    Some(n) => {
+                        if !self.out.reads.contains(&n) {
+                            self.out.reads.push(n);
+                        }
+                        Continue(())
+                    }
+                    None => Break(unsupported("VALUES cell has a subquery that reads something other than a table")),
+                }
+            }
+            TableFactor::Derived { lateral: false, .. } | TableFactor::NestedJoin { .. } => Continue(()),
+            // A function in FROM is a call like any other, and none is on the lists.
+            _ => Break(unsupported("VALUES cell has a subquery that reads something other than a table")),
+        }
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> std::ops::ControlFlow<Refusal> {
+        use sqlparser::ast::BinaryOperator as B;
+        use std::ops::ControlFlow::{Break, Continue};
+        match e {
+            Expr::Function(f) => match pure_call(f, self.depth > 0) {
+                Ok((name, by)) => {
+                    self.argument_names.extend(by.into_iter().map(|e| e as *const Expr as usize));
+                    self.out.clock |= STATEMENT_CLOCK.contains(&name.as_str());
+                    if !self.out.calls.contains(&name) {
+                        self.out.calls.push(name);
+                    }
+                    Continue(())
+                }
+                Err(r) => Break(r),
+            },
+            // An operator written by name is one Postgres looks up, a user's included.
+            Expr::BinaryOp { op: B::Custom(_) | B::PGCustomBinaryOperator(_), .. } => {
+                Break(unsupported("VALUES cell uses an operator the checker does not know"))
+            }
+            // A `VALUES` row has no row to read a column of. (An unquoted `DEFAULT` that is the
+            // whole cell never reaches here.)
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+                if self.depth == 0 && !self.argument_names.contains(&(e as *const Expr as usize)) =>
+            {
+                Break(unsupported("VALUES cell names a column, which a VALUES row has none of"))
+            }
+            Expr::Cast { kind, .. } => {
+                if !postgres_cast(kind) {
+                    return Break(unsupported("VALUES cell has a cast Postgres does not have"));
+                }
+                self.out.casts = true;
+                Continue(())
+            }
+            _ => Continue(()),
+        }
+    }
+}
+
+/// The parameters `e` writes, in the order its text has them. Read off the tokens of sqlparser's
+/// rendering, so that "reading order" is the text's and not the order a tree walk happens to take.
+fn params_in_order(e: &Expr) -> Result<Vec<u32>, Refusal> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let text = e.to_string();
+    let tokens = Tokenizer::new(&crate::internals::DIALECT, &text)
+        .tokenize()
+        .map_err(|e| unsupported(format!("VALUES cell does not read back ({e})")))?;
+    tokens
+        .iter()
+        .filter_map(|t| match t {
+            Token::Placeholder(p) => Some(
+                p.strip_prefix('$')
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(|| unsupported(format!("VALUES cell has the parameter {p}, which is not $n"))),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A cell that computes its value: any expression that is not a parameter, a cast parameter,
+/// `NULL` or a generator, and that does nothing but give a value.
+///
+/// What is read, wherever it is in the cell:
+/// - every call is one [`pure_call`] admits, so none is volatile, `nextval` included, and none is
+///   a function of the user's;
+/// - no operator is written by name (`OPERATOR(s.+)`, or one sqlparser does not know);
+/// - a subquery is a plain `SELECT` (or a set operation of them) with no `WITH`, no `INTO` and no
+///   locking clause, over tables and derived tables only;
+/// - outside a subquery nothing names a column.
+///
+/// What the cell computes is not read at all. Its type is not checked against its column's either:
+/// a cell whose value the column cannot take makes the `VALUES` side fail on every run, which only
+/// the Postgres replay sees.
+fn computed(e: &Expr) -> Result<Computed, Refusal> {
+    use sqlparser::ast::Visit;
+    let mut scan = Scan { depth: 0, argument_names: Vec::new(), out: Computed::default() };
+    if let std::ops::ControlFlow::Break(r) = e.visit(&mut scan) {
+        return Err(r);
+    }
+    let mut out = scan.out;
+    out.params = params_in_order(e)?;
+    Ok(out)
 }
 
 /// `$n` in `CAST(CAST($n AS text) AS t)` or `$n::varchar::t`: a parameter cast to a string type and
@@ -732,8 +1059,6 @@ mod tests {
             "INSERT INTO t (a) SELECT * FROM unnest($1::int[]) LIMIT 1",
             "INSERT INTO t (a) VALUES ($1) LIMIT 1",
             "INSERT INTO t (a) WITH w AS (SELECT 1) SELECT * FROM unnest($1::int[])",
-            "INSERT INTO t (a) VALUES (1)",
-            "INSERT INTO t (a) VALUES (lower($1))",
             "INSERT INTO t (a) SELECT * FROM unnest($1)",
             "INSERT INTO t (a) SELECT * FROM unnest(CAST($1 AS INT ARRAY))",
             "INSERT INTO t DEFAULT VALUES",
@@ -791,8 +1116,8 @@ mod tests {
             let got = first_cell(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             assert_eq!(got, Cell::Gen(Generated { kind, func: func.into(), seq }), "{sql}");
         }
-        assert_eq!(first_cell("INSERT INTO t (a) VALUES (nextval($4))").unwrap().number(), Some(4));
-        assert_eq!(first_cell("INSERT INTO t (a) VALUES (nextval('s'))").unwrap().number(), None);
+        assert_eq!(first_cell("INSERT INTO t (a) VALUES (nextval($4))").unwrap().numbers(), [4]);
+        assert!(first_cell("INSERT INTO t (a) VALUES (nextval('s'))").unwrap().numbers().is_empty());
     }
 
     #[test]
@@ -814,7 +1139,8 @@ mod tests {
         assert!(!rec("INSERT INTO t (a) VALUES ($1::uuid::UUID)").unwrap().string_casts);
         for sql in [
             // A length truncates; a string target and the types with a cast of their own from text are
-            // not their input function; a cast through a non-string type is not one at all.
+            // not their input function; a cast through a non-string type is not one at all. Casts
+            // over a parameter and nothing else are never read as a computed cell (#221).
             "INSERT INTO t (a) VALUES (CAST($1::varchar(8) AS uuid))",
             "INSERT INTO t (a) VALUES ($1::text::varchar)",
             "INSERT INTO t (a) VALUES ($1::text::regclass)",
@@ -823,8 +1149,12 @@ mod tests {
             "INSERT INTO t (a) VALUES ($1::text::char(3))",
             "INSERT INTO t (a) VALUES ($1::int::bigint)",
             "INSERT INTO t (a) VALUES ($1::varchar(3)::varchar(3))",
+            "INSERT INTO t (a) VALUES ((($1)::int)::int::bigint)",
         ] {
-            assert!(matches!(rec(sql), Err(Refusal::Unsupported(_))), "{sql} was not refused");
+            assert!(
+                matches!(rec(sql), Err(Refusal::Unsupported(r)) if r.contains("cast of something other than a parameter")),
+                "{sql} was not refused"
+            );
         }
     }
 
@@ -837,16 +1167,88 @@ mod tests {
             // An argument where the generator takes none, or a sequence that is not a literal.
             "INSERT INTO t (a) VALUES (now(1))",
             "INSERT INTO t (a) VALUES (nextval(x))",
-            // A function in a user's schema, a cast over a generator, and a quoted `DEFAULT`, which
-            // is a column reference.
+            // A function in a user's schema, and a quoted `DEFAULT`, which is a column reference.
             "INSERT INTO t (a) VALUES (app.now())",
-            "INSERT INTO t (a) VALUES (now()::date)",
             "INSERT INTO t (a) VALUES (\"default\")",
             // Clauses on the call.
             "INSERT INTO t (a) VALUES (now() OVER ())",
             "INSERT INTO t (a) VALUES (current_timestamp(3))",
         ] {
             assert!(matches!(rec(sql), Err(Refusal::Unsupported(_))), "{sql} was not refused");
+        }
+    }
+
+    fn comp(sql: &str) -> Computed {
+        match first_cell(sql) {
+            Ok(Cell::Comp(c)) => c,
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    /// A cell that is not a parameter, a cast parameter, `NULL` or a generator computes its value
+    /// (#221), and is read for what the translator has to know about it.
+    #[test]
+    fn a_cell_that_computes_its_value_is_read_with_what_it_reads() {
+        let c = comp("INSERT INTO t (a) VALUES (now() + make_interval(days := $1))");
+        assert_eq!((c.params.as_slice(), c.clock, c.subquery, c.casts), (&[1][..], true, false, false));
+        assert_eq!(c.calls, ["now", "make_interval"]);
+        // A literal, a call of a function that gives nothing but a value, a cast over a generator.
+        assert_eq!(comp("INSERT INTO t (a) VALUES (1)"), Computed::default());
+        assert_eq!(comp("INSERT INTO t (a) VALUES ('x')"), Computed::default());
+        assert_eq!(comp("INSERT INTO t (a) VALUES (lower($1))").calls, ["lower"]);
+        let c = comp("INSERT INTO t (a) VALUES (now()::date)");
+        assert!(c.clock && c.casts);
+        assert!(comp("INSERT INTO t (a) VALUES (NULL::int)").casts);
+        assert_eq!(comp("INSERT INTO t (a) VALUES (COALESCE($1, $2) || 'x')").params, [1, 2]);
+        // A scalar subquery, with the tables it reads and its parameters in the order it writes them.
+        let c = comp("INSERT INTO t (a) VALUES ((SELECT o.id FROM app.orders o JOIN lines l ON l.oid = o.id WHERE o.code = $2 ORDER BY 1 LIMIT $3))");
+        assert_eq!((c.params.as_slice(), c.subquery, c.clock), (&[2, 3][..], true, false));
+        assert_eq!(c.reads, ["orders", "lines"]);
+        // An aggregate is a call a subquery may make, and only a subquery.
+        assert_eq!(comp("INSERT INTO t (a) VALUES ((SELECT count(*) FROM u WHERE k = $1))").calls, ["count"]);
+        assert_eq!(comp("INSERT INTO t (a) VALUES ((SELECT max(n) + 1 FROM (SELECT n FROM u) d))").reads, ["u"]);
+        // The numbers a cell takes in reading order.
+        assert_eq!(first_cell("INSERT INTO t (a) VALUES (lower($3) || $4)").unwrap().numbers(), [3, 4]);
+        assert!(first_cell("INSERT INTO t (a) VALUES (1)").unwrap().filled_in());
+        assert!(!first_cell("INSERT INTO t (a) VALUES ($1)").unwrap().filled_in());
+    }
+
+    /// What a computed cell does besides give a value would happen on the `VALUES` side alone, so
+    /// a cell that could do anything is refused, each for its reason.
+    #[test]
+    fn a_cell_that_could_do_more_than_compute_a_value_is_refused() {
+        for (sql, why) in [
+            // A volatile function, wherever it is: a sequence, the wall clock, a random source.
+            ("INSERT INTO t (a) VALUES (nextval('s') + 1)", "calls nextval"),
+            ("INSERT INTO t (a) VALUES (COALESCE($1, nextval('s')))", "calls nextval"),
+            ("INSERT INTO t (a) VALUES (clock_timestamp() + make_interval(days := $1))", "calls clock_timestamp"),
+            ("INSERT INTO t (a) VALUES (lower(gen_random_uuid()::text))", "calls gen_random_uuid"),
+            ("INSERT INTO t (a) VALUES ((SELECT setval('s', $1)))", "calls setval"),
+            ("INSERT INTO t (a) VALUES ((SELECT id FROM u WHERE k = random()))", "calls random"),
+            // A function the checker does not know, which a user's is, however it is spelled.
+            ("INSERT INTO t (a) VALUES (my_fn($1))", "calls my_fn"),
+            ("INSERT INTO t (a) VALUES (app.lower($1))", "calls app.lower"),
+            ("INSERT INTO t (a) VALUES (\"LOWER\"($1))", "calls \"LOWER\""),
+            ("INSERT INTO t (a) VALUES ((SELECT get_id($1)))", "calls get_id"),
+            // A call with a clause, the clock with an argument, an aggregate with no rows to read.
+            ("INSERT INTO t (a) VALUES (lower($1) OVER ())", "with a clause"),
+            ("INSERT INTO t (a) VALUES (1 + now(1))", "calls now with an argument"),
+            ("INSERT INTO t (a) VALUES (count(*))", "aggregate count outside a subquery"),
+            // An operator written by name.
+            ("INSERT INTO t (a) VALUES ($1 OPERATOR(app.+) 1)", "operator the checker does not know"),
+            // A subquery that locks, writes, or reads something other than a table.
+            ("INSERT INTO t (a) VALUES ((SELECT id FROM u WHERE k = $1 FOR UPDATE))", "locks the rows it reads"),
+            ("INSERT INTO t (a) VALUES ((WITH w AS (SELECT 1) SELECT 1 FROM w))", "WITH clause"),
+            ("INSERT INTO t (a) VALUES ((SELECT n FROM generate_series(1, $1) AS g(n)))", "something other than a table"),
+            ("INSERT INTO t (a) VALUES ((SELECT relname FROM pg_class LIMIT 1))", "system relation"),
+            // A column outside a subquery, an argument's name aside.
+            ("INSERT INTO t (a) VALUES (b + 1)", "names a column"),
+            ("INSERT INTO t (a) VALUES (make_interval(days := d))", "names a column"),
+        ] {
+            match rec(sql) {
+                Err(Refusal::Unsupported(r)) if r.contains(why) => {}
+                other => panic!("{sql}: {other:?}"),
+            }
         }
     }
 

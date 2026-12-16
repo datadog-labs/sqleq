@@ -103,4 +103,23 @@ def freshPair : Spec := ⟨[serial, plain, plain], [⟨[0], false⟩, ⟨[1], fa
 example : witness freshPair (two [[.gen .fresh, .p 1], [.gen .fresh, .p 2]]) = .ok 2 := by
   decide +kernel
 
+/-! ### Computed cells -/
+
+def compRows : List (List Cell) := [[.comp [1], .p 2, .p 3], [.comp [4], .p 5, .p 6]]
+-- A computed cell shares its column's once-per-statement value, so alone in a key two rows
+-- collide...
+example : witness (keyedBy plain) (three compRows) = .unique 0 := by decide +kernel
+-- ...beside a parameter in the key they do not...
+def keyedByTwo : Spec := ⟨[plain, plain, plain], [⟨[0, 1], false⟩], [0, 1, 2], .none⟩
+example : witness keyedByTwo (three compRows) = .ok 2 := by decide +kernel
+-- ...and the value is taken to be non-NULL.
+def firstNotNull : Spec := ⟨[notNull, plain, plain], [], [0, 1, 2], .none⟩
+example : witness firstNotNull (three compRows) = .ok 2 := by decide +kernel
+-- A computed cell and a `DEFAULT` on a once-per-statement default are one value too.
+example : witness (keyedBy ⟨false, .same, false⟩)
+    (three [[.comp [], .p 1, .p 2], [.gen .dflt, .p 3, .p 4]]) = .unique 0 := by decide +kernel
+-- A `GENERATED ALWAYS` column rejects a computed value as it does any other.
+example : witness (keyedBy ⟨false, .fresh, true⟩) (three compRows) = .generated 0 := by
+  decide +kernel
+
 end Sqleq.WitnessControls

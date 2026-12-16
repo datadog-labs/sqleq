@@ -158,6 +158,10 @@ INSERT INTO g (id, name) SELECT * FROM unnest($1::int[], $2::text[]);";
 const PLAIN: &str = "CREATE TABLE g (id serial PRIMARY KEY, name text);
 INSERT INTO g (id, name) VALUES ($1, $2), ($3, $4);
 INSERT INTO g (id, name) SELECT * FROM unnest($1::int[], $2::text[]);";
+/// A pair with cells that compute their value (#221).
+const COMPUTED: &str = "CREATE TABLE g (id serial PRIMARY KEY, name text);
+INSERT INTO g (id, name) VALUES ($1, lower($2)), ($3, lower($4));
+INSERT INTO g (id, name) SELECT * FROM unnest($1::int[], $2::text[]);";
 
 fn lean_pair(text: &str) -> sqleq::lean::translate::LeanPair {
     let case = Case::from_file("pair".into(), text);
@@ -187,20 +191,42 @@ fn a_generated_pair_is_proved_under_its_own_claim() {
     assert_eq!(rec["generated"]["sequence"], true, "{rec}");
 }
 
+#[test]
+fn a_computed_pair_is_proved_under_its_own_claim() {
+    let lean = Lean::from_env(Duration::from_secs(600));
+    let got = check(&[Case::from_file("c".into(), COMPUTED)], &lean, 50, 1, None, false).unwrap();
+    let rec = &got[0].1;
+    assert_eq!(rec["verdict"], sqleq::lean::PROVED_COMPUTED, "{rec}");
+    assert_eq!(rec["computed"]["parameters"], 2, "{rec}");
+    assert_eq!(rec["computed"]["columns"], serde_json::json!(["name"]), "{rec}");
+    assert!(rec.get("generated").is_none(), "{rec}");
+}
+
 /// Which claim a pair is proved under is the kernel's to check, not the translator's: a pair with
 /// generated cells emitted under `checkGather`, and one without emitted under `checkGatherGen`,
-/// are both well-formed batches that the kernel must refuse.
+/// are both well-formed batches that the kernel must refuse. So is a pair with computed cells
+/// emitted under either of those, and a pair without emitted under `checkGatherComp`.
 #[test]
 fn the_kernel_checks_which_claim_a_pair_is_proved_under() {
-    for (text, generated) in [(GENERATED, true), (PLAIN, false)] {
+    // (pair, the claim it is forged under: computed, generated)
+    let forgeries = [
+        (GENERATED, false, false),
+        (PLAIN, false, true),
+        (COMPUTED, false, false),
+        (COMPUTED, false, true),
+        (GENERATED, true, false),
+        (PLAIN, true, false),
+    ];
+    for (i, (text, computed, generated)) in forgeries.into_iter().enumerate() {
         let mut p = lean_pair(text);
-        assert_eq!(p.generated.is_some(), generated);
-        p.generated = if generated { None } else { Some(Default::default()) };
+        assert_ne!((p.computed.is_some(), p.generated.is_some()), (computed, generated), "not a forgery");
+        p.computed = computed.then(Default::default);
+        p.generated = generated.then(Default::default);
         let (src, entries) = sqleq::lean::emit::batch(&[&p]);
-        let out = kernel(&src, "claim");
+        let out = kernel(&src, &format!("claim{i}"));
         sqleq::lean::run::audit(&src).expect("the forgery is a well-formed batch");
         let o = sqleq::lean::run::outcomes(&src, &out, &[entries[0].proof.clone()]);
-        assert!(matches!(&o[0], sqleq::lean::run::Outcome::Failed(_)), "forged claim was proved: {out}");
+        assert!(matches!(&o[0], sqleq::lean::run::Outcome::Failed(_)), "forged claim {i} was proved: {out}");
     }
 }
 
@@ -209,15 +235,21 @@ fn the_kernel_checks_which_claim_a_pair_is_proved_under() {
 #[test]
 fn the_audit_reads_each_entrys_claim() {
     use sqleq::lean::run::{audit, Claim};
-    let (g, p) = (lean_pair(GENERATED), lean_pair(PLAIN));
-    let (src, _) = sqleq::lean::emit::batch(&[&p, &g, &p]);
-    assert_eq!(audit(&src).unwrap(), [Claim::Gather, Claim::GatherGenerated, Claim::Gather]);
+    let (g, p, c) = (lean_pair(GENERATED), lean_pair(PLAIN), lean_pair(COMPUTED));
+    let (src, _) = sqleq::lean::emit::batch(&[&p, &g, &c, &p]);
+    assert_eq!(audit(&src).unwrap(), [Claim::Gather, Claim::GatherGenerated, Claim::GatherComputed, Claim::Gather]);
     let tamper = [
         (
             "theorem equiv : EquivGatherGen A B := checkGatherGen_sound tys A B ok",
             "theorem equiv : EquivGather A B := checkGather_sound tys A B ok",
         ),
+        // The same statement by the other checker's theorem: the two claim lines must agree.
+        (
+            "theorem equiv : EquivGatherGen A B := checkGatherComp_sound tys A B ok",
+            "theorem equiv : EquivGatherGen A B := checkGatherGen_sound tys A B ok",
+        ),
         ("Sqleq.GenKind.dflt", "Sqleq.GenKind.other"),
+        ("Sqleq.Cell.comp [2]", "Sqleq.Cell.computed [2]"),
     ];
     for (from, to) in tamper {
         assert!(src.contains(from), "{from:?} not in the emitted batch");
