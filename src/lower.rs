@@ -973,8 +973,9 @@ fn lower_query_ctx(cat: &Catalog, fns: &Fns, q: &Query, outer: &[Binding]) -> Re
         return Err(unsupported("WITH clause that is not inlined (RECURSIVE, or a data-modifying binding)"));
     }
     // Every query node passes through here, so this is the one place a lock clause can be caught.
-    // Identical ones were already dropped by `normalize::strip_identical_locks`; any left differ
-    // between the sides, and the prover has no concurrency to tell them apart.
+    // Identical ones were already dropped by `normalize::strip_identical_locks`, and the ones on
+    // the same subqueries in two places by `normalize::strip_locks_on_equal_subqueries`; any left
+    // differ between the sides, and the prover has no concurrency to tell them apart.
     if !q.locks.is_empty() {
         return Err(unsupported(
             "row-locking clause (FOR UPDATE / FOR SHARE) not identical on both sides",

@@ -2829,3 +2829,151 @@ fn a_shared_lock_clause_inside_a_cte_is_dropped() {
         r#"WITH "c" AS (SELECT "a" FROM "t" WHERE 1 < "a" FOR UPDATE SKIP LOCKED) SELECT "a" FROM "c""#,
     ));
 }
+
+const QUEUE: &str = "create table q (id INTEGER PRIMARY KEY, state VARCHAR, created_at INTEGER);\n\
+                     create table seen (qid INTEGER, at INTEGER);";
+
+/// The locked subquery every queue test below reads, without its clause.
+const NEXT: &str = "SELECT id FROM q WHERE state = $1 ORDER BY id LIMIT $2";
+
+fn queue(a: &str, b: &str) -> String {
+    format!("{QUEUE}\n{a};\n{b};")
+}
+
+/// The same locked subquery in two places (#211): under `IN` on one side, a derived table the
+/// statement joins on the other. Each pair lowers to exactly what it lowers to with the clauses
+/// taken out of its text.
+#[test]
+fn a_locked_subquery_in_two_places_lowers_as_if_unlocked() {
+    let skip = format!("{NEXT} FOR UPDATE SKIP LOCKED");
+    let wait = format!("{NEXT} FOR UPDATE");
+    let pairs = [
+        // The issue's pair.
+        (
+            format!("DELETE FROM q WHERE id IN ({skip})"),
+            format!("DELETE FROM q USING ({skip}) AS v WHERE q.id = v.id"),
+        ),
+        // A clause that waits, and a weaker one.
+        (
+            format!("DELETE FROM q WHERE id IN ({wait})"),
+            format!("DELETE FROM q USING ({wait}) AS v WHERE q.id = v.id"),
+        ),
+        (
+            format!("DELETE FROM q WHERE id IN ({NEXT} FOR SHARE SKIP LOCKED)"),
+            format!("DELETE FROM q USING ({NEXT} FOR SHARE SKIP LOCKED) AS v WHERE q.id = v.id"),
+        ),
+        // The subquery as a `WITH` binding, joined and read through a second `IN`.
+        (
+            format!("DELETE FROM q WHERE id IN ({skip})"),
+            format!("WITH c AS ({skip}) DELETE FROM q USING c WHERE q.id = c.id"),
+        ),
+        (
+            format!("DELETE FROM q WHERE id IN ({skip})"),
+            format!("WITH c AS ({skip}) DELETE FROM q WHERE id IN (SELECT id FROM c)"),
+        ),
+        // Two spellings of one subquery: other aliases, and another select list under `EXISTS`.
+        (
+            "DELETE FROM q WHERE id IN (SELECT ri.id FROM q ri WHERE NOT EXISTS \
+             (SELECT $1 FROM seen s WHERE s.qid = ri.id) LIMIT $2 FOR UPDATE SKIP LOCKED)"
+                .to_string(),
+            "DELETE FROM q r USING (SELECT ri2.id FROM q ri2 WHERE NOT EXISTS \
+             (SELECT 1 FROM seen x WHERE x.qid = ri2.id) LIMIT $2 FOR UPDATE SKIP LOCKED) v WHERE r.id = v.id"
+                .to_string(),
+        ),
+        // An `UPDATE`, whose reduction reads the subquery more than once on each side.
+        (
+            format!("UPDATE q SET state = $3 WHERE id = ({skip}) RETURNING *"),
+            format!("WITH c AS ({skip}) UPDATE q t SET state = $3 FROM c WHERE t.id = c.id RETURNING t.*"),
+        ),
+    ];
+    let unlocked = |sql: &str| {
+        sql.replace(" FOR SHARE SKIP LOCKED", "").replace(" FOR UPDATE SKIP LOCKED", "").replace(" FOR UPDATE", "")
+    };
+    for (a, b) in &pairs {
+        let locked = ok_inf(&queue(a, b));
+        let plain = ok_inf(&queue(&unlocked(a), &unlocked(b)));
+        assert!(!unlocked(a).contains(" FOR "), "{a}");
+        assert_eq!(locked, plain, "{a}\n{b}");
+    }
+}
+
+/// What the rule above does not read as the same lock: each pair stays refused.
+#[test]
+fn a_locked_subquery_that_is_not_the_other_sides_is_refused() {
+    let skip = format!("{NEXT} FOR UPDATE SKIP LOCKED");
+    let under_in = |sub: &str| format!("DELETE FROM q WHERE id IN ({sub})");
+    let joined = |sub: &str| format!("DELETE FROM q USING ({sub}) AS v WHERE q.id = v.id");
+    let pairs = [
+        // On one side only.
+        (under_in(&skip), joined(NEXT)),
+        // Another strength, another wait.
+        (under_in(&skip), joined(&format!("{NEXT} FOR SHARE SKIP LOCKED"))),
+        (under_in(&skip), joined(&format!("{NEXT} FOR UPDATE"))),
+        // Another subquery: its filter, its order, its count.
+        (
+            under_in(&skip),
+            joined("SELECT id FROM q WHERE state <> $1 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED"),
+        ),
+        (
+            under_in(&skip),
+            joined("SELECT id FROM q WHERE state = $1 ORDER BY id DESC LIMIT $2 FOR UPDATE SKIP LOCKED"),
+        ),
+        (
+            under_in(&skip),
+            joined("SELECT id FROM q WHERE state = $1 ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED"),
+        ),
+        // An order one side adds: the other side's rows are not fixed.
+        (
+            under_in("SELECT id FROM q WHERE state = $1 LIMIT $2 FOR UPDATE SKIP LOCKED"),
+            joined(&skip),
+        ),
+        // `NOWAIT` raises or not by whether the subquery is run.
+        (
+            under_in(&format!("{NEXT} FOR UPDATE NOWAIT")),
+            joined(&format!("{NEXT} FOR UPDATE NOWAIT")),
+        ),
+        // An `OF` list names an alias, which the plans compared do not hold.
+        (
+            under_in(&format!("{NEXT} FOR UPDATE OF q SKIP LOCKED")),
+            joined(&format!("{NEXT} FOR UPDATE OF q SKIP LOCKED")),
+        ),
+        // A subquery that reads the statement around it has no plan of its own.
+        (
+            "DELETE FROM q WHERE id IN (SELECT s.qid FROM seen s WHERE s.at > q.created_at FOR UPDATE SKIP LOCKED)"
+                .to_string(),
+            "DELETE FROM q WHERE EXISTS (SELECT 1 FROM (SELECT s.qid FROM seen s WHERE s.at > q.created_at \
+             FOR UPDATE SKIP LOCKED) v WHERE v.qid = q.id)"
+                .to_string(),
+        ),
+        // A locked subquery inside a locked subquery.
+        (
+            under_in(&format!("SELECT id FROM ({skip}) i FOR UPDATE SKIP LOCKED")),
+            joined(&format!("SELECT id FROM ({skip}) i FOR UPDATE SKIP LOCKED")),
+        ),
+        // Once on one side, twice on the other.
+        (
+            under_in(&skip),
+            format!("DELETE FROM q USING ({skip}) AS v, ({skip}) AS w WHERE q.id = v.id AND q.id = w.id"),
+        ),
+        // An aggregate under `EXISTS` is not a select list to forget: it decides the rows.
+        (
+            under_in(
+                "SELECT ri.id FROM q ri WHERE EXISTS (SELECT count(*) FROM seen s WHERE s.qid = ri.id) \
+                 LIMIT $2 FOR UPDATE SKIP LOCKED",
+            ),
+            joined(
+                "SELECT ri.id FROM q ri WHERE EXISTS (SELECT 1 FROM seen s WHERE s.qid = ri.id) \
+                 LIMIT $2 FOR UPDATE SKIP LOCKED",
+            ),
+        ),
+    ];
+    for (a, b) in &pairs {
+        refused_inf(&queue(a, b), "row-locking clause");
+    }
+    // The statement's own clause against the same one on a subquery: `strip_identical_locks`'s pin
+    // above, under the catalog these tests read.
+    refused_inf(
+        &queue("SELECT id FROM (SELECT id FROM q FOR UPDATE) AS s", "SELECT id FROM q FOR UPDATE"),
+        "row-locking clause",
+    );
+}

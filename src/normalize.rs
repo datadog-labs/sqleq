@@ -1582,6 +1582,129 @@ pub fn strip_identical_locks(queries: &mut [Query]) {
     }
 }
 
+/// Drop the row-locking clauses of a pair whose two sides lock the same subqueries in different
+/// places (#211): the queue shape written once with the locked subquery under `IN` and once as a
+/// derived table the statement joins.
+///
+/// ```text
+/// DELETE FROM q WHERE id IN (SELECT id FROM q WHERE state = $1 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
+/// DELETE FROM q USING (SELECT id FROM q WHERE state = $1 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED) v
+///  WHERE q.id = v.id
+/// ```
+///
+/// [`strip_identical_locks`] leaves these: the clause is on the second query node of one side and
+/// on another of the other. Here "the same subquery" stands in for "the same place". A subquery is
+/// compared by what the lowering makes of it **on its own**, with its lock clause set aside and
+/// nothing around it ([`locked_subqueries`]): two that lower to one plan are one query to every
+/// prover, whatever their aliases are called and however their names are qualified, and one that
+/// lowers on its own reads nothing of the statement around it, so where it sits does not change
+/// what it returns. The pair is then taken to lock, and to skip, the same rows on both sides, which
+/// is what [`strip_identical_locks`] already takes of two clauses in one place over queries it
+/// does not compare at all.
+///
+/// Left in place, for lowering to refuse:
+///
+/// * a clause on the statement's own query (`SELECT .. FOR UPDATE`), which locks what its `FROM`
+///   reads and is no subquery of anything;
+/// * a clause with an `OF` list: it names an alias, and two subqueries of one plan may give the
+///   name to two tables;
+/// * `NOWAIT`: whether the statement raises depends on whether the subquery is run at all, which
+///   an `IN` over no row and a join are free to answer differently;
+/// * a subquery that reads the statement around it, that holds another locked subquery, or that
+///   the lowering refuses;
+/// * two sides whose locked subqueries, each with its clauses, are not the same ones, as many
+///   times.
+///
+/// The select list of an `EXISTS` is not part of what is compared ([`forget_exists_lists`]).
+///
+/// Run last, on the trees the lowering reads, against the catalog it reads them with.
+pub fn strip_locks_on_equal_subqueries(
+    queries: &mut [Query],
+    cat: &crate::catalog::Catalog,
+    fns: &HashMap<String, crate::catalog::FnDecl>,
+) {
+    let [a, b] = queries else { return };
+    let (Some(left), Some(right)) = (locked_subqueries(a, cat, fns), locked_subqueries(b, cat, fns)) else {
+        return;
+    };
+    if left.is_empty() || left != right {
+        return;
+    }
+    for q in [a, b] {
+        let _ = q.visit(&mut ClearLocks);
+    }
+}
+
+/// Each subquery of `q` that carries a lock clause, as its clauses and the plan it lowers to on
+/// its own. `None` when a clause is somewhere [`strip_locks_on_equal_subqueries`] does not read
+/// one, or on a subquery that has no plan of its own.
+fn locked_subqueries(
+    q: &Query,
+    cat: &crate::catalog::Catalog,
+    fns: &HashMap<String, crate::catalog::FnDecl>,
+) -> Option<Vec<(String, String)>> {
+    struct Locked(Vec<Query>);
+    impl Visitor for Locked {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<Self::Break> {
+            if !q.locks.is_empty() {
+                self.0.push(q.clone());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    if !q.locks.is_empty() {
+        return None;
+    }
+    let mut found = Locked(Vec::new());
+    let _ = q.visit(&mut found);
+    found
+        .0
+        .into_iter()
+        .map(|mut sub| {
+            let mut clauses = Vec::with_capacity(sub.locks.len());
+            for l in std::mem::take(&mut sub.locks) {
+                if l.of.is_some() || matches!(l.nonblock, Some(sqlparser::ast::NonBlock::Nowait)) {
+                    return None;
+                }
+                clauses.push(l.to_string());
+            }
+            clauses.sort();
+            // With no binding around it: a name the subquery takes from the statement does not
+            // resolve, and a lock clause left inside it is refused, so neither has a plan.
+            let (mut plan, types) = crate::lower::lower_query(cat, fns, &sub).ok()?;
+            forget_exists_lists(&mut plan);
+            Some((clauses.join(" "), serde_json::json!([plan, types]).to_string()))
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|mut subs| {
+            subs.sort();
+            subs
+        })
+}
+
+/// Empty the select list of every `EXISTS` subquery of a lowered plan, for comparing two plans:
+/// `EXISTS (SELECT $1 FROM ..)` and `EXISTS (SELECT 1 FROM ..)` ask the same thing. A projection
+/// returns one row for each row of its source whatever it computes, and Postgres does not evaluate
+/// the select list of an `EXISTS`, so nothing in it can fail either. Only a projection is emptied:
+/// an aggregate under the `EXISTS` decides how many rows there are.
+fn forget_exists_lists(plan: &mut serde_json::Value) {
+    use serde_json::Value;
+    match plan {
+        Value::Object(node) => {
+            if node.get("operator").and_then(Value::as_str) == Some("EXISTS") {
+                if let Some(target) = node.get_mut("query").and_then(|q| q.get_mut("project")).and_then(|p| p.get_mut("target"))
+                {
+                    *target = Value::Array(Vec::new());
+                }
+            }
+            node.values_mut().for_each(forget_exists_lists);
+        }
+        Value::Array(items) => items.iter_mut().for_each(forget_exists_lists),
+        _ => {}
+    }
+}
+
 /// Every lock clause in `q`, with the pre-order position of the query node that carries it.
 fn lock_sites(q: &Query) -> Vec<(usize, String)> {
     let mut sites = LockSites { seen: 0, out: Vec::new() };
