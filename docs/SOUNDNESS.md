@@ -1064,7 +1064,9 @@ behaves, by everything above the subquery that can see it:
 
 The lowering drops an `ORDER BY` without a slice at its own level, so it holds each of these to that
 order another way. The aggregates of the first item are refused wherever they are lowered (a sum
-only over a float), and so are window functions and `ARRAY(SELECT …)`. A slice or `DISTINCT ON`
+only over a float), and so are window functions and `ARRAY(SELECT …)`: a window with an empty
+`OVER ()` over a sorted subquery is refused also where both sides sort the subquery alike
+([below](#an-empty-over--is-not-read-by-the-order-of-its-subquery)). A slice or `DISTINCT ON`
 over a subquery whose `ORDER BY` the lowering drops is refused, unless the slice's own ordering keys
 every column it returns (`DISTINCT ON` is refused regardless): rows that ordering ties are then
 equal in every column it returns, and whichever it keeps, the values are the same. Which subquery
@@ -1090,6 +1092,29 @@ that differ in it are two queries (`lower::order_by_changes_rows`). Where the se
 `GROUP BY` or a `HAVING` aggregates already, an aggregate in the `ORDER BY` orders the groups, and
 is dropped with it as before.
 
+### An empty `OVER ()` is not read by the order of its subquery
+
+```sql
+SELECT name, row_number() OVER () AS pos, lag(name) OVER () AS prev
+  FROM (SELECT name FROM ev WHERE grp IN ($1, $2) ORDER BY due) s;
+```
+
+Two queries of this shape that differ only in how the filter is spelled are refused, like every
+other window call, and that is a decision (#297), not a gap. Reading the window by the subquery's
+`ORDER BY` would rest on two things:
+
+1. **That Postgres hands the subquery's order on to the window.** It does in every plan it makes
+   today, and the documentation leaves the order an `OVER ()` processes its rows in unspecified.
+2. **That two executions break ties alike.** Where the `ORDER BY` is not total, rows that tie on
+   it arrive in an order nothing settles, and `row_number` and `lag` give them different values.
+   A proof would then say the two queries agree provided two runs break ties the same way,
+   which is more than is assumed of a slice [below](#a-row-slice-is-taken-as-deterministic): a
+   slice that ties leave open returns rows of the table, and such a window computes values that
+   are in no row.
+
+`tests/pairs/subqueries/window_over_sorted_subquery.sql` pins the pair that reading must never
+equate, the same window over the subquery sorted the other way.
+
 ## A row slice is taken as deterministic
 
 `LIMIT 10` with no `ORDER BY`, or with one that leaves ties, does not say which rows it returns:
@@ -1110,6 +1135,42 @@ that ties leave open says the two sides agree whenever the database settles the 
 for both — not that either returns the rows you meant. A difference in the pagination itself —
 another count, offset or ordering — lowers to a different term, and goes unproved unless the two are
 equal for a reason the prover can see (`LIMIT 0` is empty, `OFFSET 0` is no offset).
+
+## A row lock is part of the query, and its place is part of the lock
+
+The provers evaluate one query on one database state, with no other transaction running. There a
+row-locking clause (`FOR UPDATE`, `FOR SHARE`, with `NOWAIT` or `SKIP LOCKED`) does nothing: no
+row is locked by anyone else. Under concurrency it does: `SKIP LOCKED` changes which rows come
+back, `NOWAIT` turns a wait into an error, and a lock taken is one another session waits on. So
+the clauses are compared before lowering and never lowered: `normalize::strip_identical_locks`
+drops them when both sides carry exactly the same clauses on the query nodes at the same
+positions, and a pair with any other is refused (`row-locking clause … not identical on both
+sides`). Identical clauses in identical places are taken to lock the same rows, the assumption a
+shared slice is read under [above](#a-row-slice-is-taken-as-deterministic).
+
+**A lock that moves is not the same lock** (#220). These two return the same rows on a database
+no one else writes to, and with both clauses taken out they are proved:
+
+```sql
+SELECT t.id, t.s, r.v FROM t JOIN r ON t.k = r.k WHERE t.id = $1 FOR UPDATE OF t;
+WITH c AS (SELECT * FROM t WHERE id = $1 FOR UPDATE)
+SELECT c.id, c.s, r.v FROM c JOIN r ON c.k = r.k;
+```
+
+PostgreSQL 17 tells them apart under its default `READ COMMITTED`:
+
+- **A concurrent update of the join column.** While another transaction moves the row's `k` from
+  1 to 2 and commits, each query waits for the row lock and then re-checks the row's new version.
+  The first re-evaluates the join with the `r` row it had already joined, and returns nothing. The
+  second re-checks only `id = $1` inside the CTE, and the join outside it then finds the `r` row
+  for the new `k`: one row.
+- **A row the join drops.** The second locks the `t` row whether or not it has a partner in `r`,
+  because the CTE is evaluated before the join; the first locks only rows the join keeps. Another
+  session's `FOR UPDATE NOWAIT` on that row fails against one and not the other.
+
+So the pair is refused, and `tests/pairs/locking/lock_moved_into_a_cte.sql` pins it. Accepting it
+would mean a proof no longer speaks of what a query does beside other transactions, which is what
+a lock clause is written for.
 
 ## The parameter assumption: `$N` on one side is `$N` on the other
 

@@ -37,7 +37,9 @@
 #
 # `msrv` is apart for its toolchain rather than its cost: it compiles the light build and the `lean`
 # feature with the oldest Rust that Cargo.toml's `rust-version` names, so the declared floor is one
-# that builds.
+# that builds. The default features and `cvc5` it does not compile (a Z3 and a cvc5 build); of
+# those it reads the `rust-version` every locked package declares, which is what a dependency
+# bump raises.
 #
 # Every other job uses the runner's preinstalled stable, unpinned, and runs clippy with
 # `-D warnings`, so a lint added in a new Rust release can fail a pull request that changed nothing
@@ -407,6 +409,37 @@ jobs:
       # them would bring DuckDB's download and a Z3 compile into this job.
       - run: |
           cargo "+$MSRV" check --locked --all-targets --no-default-features --features lean
+
+      # What `cargo install sqleq` builds is the default features, `solver` and `fuzz`, and those
+      # and `cvc5` are not compiled above. Cargo refuses a locked package whose `rust-version` is
+      # newer than the toolchain, so the way a dependency bump breaks the floor is by declaring a
+      # newer one, and that is read here from the lockfile's packages without building any of them:
+      # none that the default features or `cvc5` bring in may declare a Rust above the floor. A
+      # package that declares none says nothing, and what its code needs is not checked.
+      - name: no locked package of the default features or cvc5 declares a newer Rust
+        run: |
+          set -euo pipefail
+          cargo "+$MSRV" metadata --locked --format-version 1 --features cvc5 > "$RUNNER_TEMP/metadata.json"
+          python3 - "$RUNNER_TEMP/metadata.json" <<'EOF'
+          import json, os, sys
+
+          def version(text):
+              parts = [int(x) for x in text.split(".")]
+              return tuple(parts + [0] * (3 - len(parts)))
+
+          floor = version(os.environ["MSRV"])
+          meta = json.load(open(sys.argv[1]))
+          built = {node["id"] for node in meta["resolve"]["nodes"]}
+          above = sorted(
+              (p["name"], p["version"], p["rust_version"])
+              for p in meta["packages"]
+              if p["id"] in built and p.get("rust_version") and version(p["rust_version"]) > floor
+          )
+          for name, ver, rust in above:
+              print(f"::error::{name} {ver} declares rust-version {rust}, above the floor {os.environ['MSRV']}")
+          print(f"{len(built)} locked packages, {len(above)} above Rust {os.environ['MSRV']}")
+          sys.exit(1 if above else 0)
+          EOF
 
   licenses:
     name: licenses
