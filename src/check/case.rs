@@ -748,7 +748,8 @@ pub fn package(case: &mut Case, frontend: &str, workdir: &Path, json_name: &str,
 }
 
 /// The second stage: prove equivalence of the plan `json_name` in `workdir`, within `timeout`
-/// seconds, and within `mem_bytes` of address space when that is set.
+/// seconds, and within `mem_bytes` of address space when that is set. The prover is asked about the
+/// plan as QED may read it (`qed_plan`), and answers under the plan's own name.
 pub fn prove(
     case: &mut Case,
     workdir: &Path,
@@ -766,9 +767,19 @@ pub fn prove(
         case.qed_unasked = Some(format!("the plan has an {node} node, which QED's IR cannot read"));
         return;
     }
+    // Nor is a plan with `numeric` arithmetic handed over as it is written: QED is asked about a
+    // copy in which that arithmetic is a function ([`qed_plan`]).
+    let asked = match qed_plan(case.dialect, workdir, json_name) {
+        Ok(asked) => asked,
+        Err(why) => {
+            case.status = s(LOWERED);
+            case.qed_unasked = Some(why);
+            return;
+        }
+    };
     let env: Vec<(String, String)> =
         smt_timeout_ms.map(|ms| vec![(s("QED_SMT_TIMEOUT"), ms.to_string())]).unwrap_or_default();
-    let argv = [prover.to_string(), json_name.to_string()];
+    let argv = [prover.to_string(), asked.clone()];
     let qr = crate::check::proc::run_limited(&argv, Some(workdir), &env, Some(timeout), mem_bytes);
     case.prove_wall = qr.wall;
     if qr.timed_out {
@@ -776,8 +787,115 @@ pub fn prove(
         case.message = s("prover timed out");
         return;
     }
-    let stem = json_name.strip_suffix(".json").unwrap_or(json_name);
-    read_result(case, &workdir.join(format!("{stem}.result")), &qr);
+    let result_of = |plan: &str| workdir.join(format!("{}.result", plan.strip_suffix(".json").unwrap_or(plan)));
+    let result = result_of(json_name);
+    if asked != json_name {
+        // The prover names its answer after the file it was given. The case's answer is under the
+        // case's own name, where every reader of a kept directory looks for it.
+        let _ = std::fs::rename(result_of(&asked), &result);
+    }
+    read_result(case, &result, &qr);
+}
+
+/// The suffix of the copy of a plan that QED is asked about, when it is not the plan itself:
+/// `<stem>.qed.json` beside `<stem>.json`.
+const QED_PLAN_SUFFIX: &str = ".qed.json";
+
+/// The name, in `workdir`, of the plan QED is asked about in place of `json_name`: `json_name`
+/// itself, or a copy of it, written here, in which the arithmetic of a `numeric` is a function
+/// ([`uninterpret_real_arithmetic`]). `Err` says why QED cannot be asked at all.
+///
+/// A MySQL plan is handed over as it is: its REAL is a `DECIMAL`, which has no `NaN` and no
+/// infinity, and the frontend refuses the pair whose decimals MySQL would round
+/// (docs/SOUNDNESS.md). A plan that names no dialect is PostgreSQL's, as it is to every prover.
+///
+/// The plan the frontend wrote is left as it is: it is what the other provers read, and what
+/// `--keep` keeps under the case's name.
+fn qed_plan(dialect: crate::Dialect, workdir: &Path, json_name: &str) -> Result<String, String> {
+    let as_written = || Ok(json_name.to_string());
+    if dialect.is_mysql() {
+        return as_written();
+    }
+    // A plan that is not there to read is the prover's to complain about, as it was.
+    let Ok(text) = std::fs::read_to_string(workdir.join(json_name)) else { return as_written() };
+    // No node is typed REAL without the word, so most plans are not parsed a second time.
+    if !text.contains("\"REAL\"") {
+        return as_written();
+    }
+    let mut plan = match serde_json::from_str::<Value>(&text) {
+        Ok(plan) => plan,
+        // Past `serde_json`'s nesting limit, as in [`bag_set_op_in_text`], QED may still read the
+        // plan: withholding it can only cost a proof, and handing it over as written could be a
+        // false one.
+        Err(e) if e.to_string().contains("recursion limit") => {
+            return Err(s("the plan has a REAL in it and is nested too deep to be rewritten for QED, \
+                          which reads REAL arithmetic as the real numbers'"));
+        }
+        // What is not JSON is no plan to QED either.
+        Err(_) => return as_written(),
+    };
+    if !uninterpret_real_arithmetic(&mut plan) {
+        return as_written();
+    }
+    let asked = format!("{}{QED_PLAN_SUFFIX}", json_name.strip_suffix(".json").unwrap_or(json_name));
+    std::fs::write(workdir.join(&asked), plan.to_string())
+        .map_err(|e| format!("cannot write {asked}, the plan QED is asked about: {e}"))?;
+    Ok(asked)
+}
+
+/// The arithmetic operators the IR keeps native over a REAL, and the name each has in the
+/// frontend's uninterpreted `q_arith_<op>_<left>_<right>` functions (`types::make_arith`).
+const REAL_ARITHMETIC: [(&str, &str); 5] = [("+", "add"), ("-", "sub"), ("*", "mul"), ("/", "div"), ("%", "mod")];
+
+/// Makes every arithmetic node typed REAL in `plan` an uninterpreted function, and says whether
+/// there was one (#234).
+///
+/// A REAL is a Postgres `numeric`, which holds `NaN`, `Infinity` and `-Infinity`
+/// (docs/SOUNDNESS.md), and the frontend keeps `+`, `-`, `*` and `%` over one native.
+/// `sqleq-solver` and `sqleq-cvc5` read such a node, in their own translations, as a function of
+/// which they know only what holds of those three values too. QED reads the plan as it is
+/// written, and a native REAL `+` is to it addition over the real numbers, where `x * 0 = 0`,
+/// `x - x = 0` and `x + 1 > x` hold: it proved `WHERE amt + 1 > amt` equal to
+/// `WHERE amt IS NOT NULL`, which differ on a `NaN`. So the plan QED is asked about spells each
+/// such node as the function the frontend would have named had it not kept the operator:
+/// `q_arith_add_real_integer`, of which QED knows nothing but that equal arguments give equal
+/// results. What is kept is that `+` and `*` commute: their operands are put in one order, by their
+/// text, before the node is named after their types.
+///
+/// A node is an object with an `operator`, a `type` and operands. A literal is one too, with no
+/// operand (`'+'` is `{"operator": "+", "operand": [], "type": "VARCHAR"}`), and is left alone.
+fn uninterpret_real_arithmetic(plan: &mut Value) -> bool {
+    let fields = match plan {
+        Value::Array(items) => return items.iter_mut().fold(false, |any, v| uninterpret_real_arithmetic(v) | any),
+        Value::Object(fields) => fields,
+        _ => return false,
+    };
+    // Operands first, so that the order of a sum's operands is the order of what QED will read.
+    let any = fields.values_mut().fold(false, |any, v| uninterpret_real_arithmetic(v) | any);
+    let op = fields.get("operator").and_then(Value::as_str);
+    let Some(&(_, name)) = op.and_then(|op| REAL_ARITHMETIC.iter().find(|(native, _)| *native == op)) else {
+        return any;
+    };
+    if fields.get("type").and_then(Value::as_str) != Some("REAL") {
+        return any;
+    }
+    let Some(Value::Array(operand)) = fields.get_mut("operand") else { return any };
+    if operand.is_empty() {
+        return any;
+    }
+    if matches!(name, "add" | "mul") {
+        operand.sort_by_cached_key(Value::to_string);
+    }
+    // The one operator of one operand is the sign, `- x`.
+    let name = if name == "sub" && operand.len() == 1 { "neg" } else { name };
+    let mut symbol = format!("q_arith_{name}");
+    for o in operand.iter() {
+        let ty = o.get("type").and_then(Value::as_str).unwrap_or("unknown").to_lowercase();
+        symbol.push('_');
+        symbol.extend(ty.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }));
+    }
+    fields.insert(s("operator"), Value::String(symbol));
+    true
 }
 
 /// The IR nodes QED's IR has no reading of: the bag set operations.
@@ -891,5 +1009,119 @@ mod tests {
         assert_eq!(bag_set_op_in_text(literal), None);
         // a plan that does not parse falls back to the text, which withholds it
         assert_eq!(bag_set_op_in_text(r#"{"exceptAll": ["#), Some("exceptAll"));
+    }
+
+    /// `text` as QED is asked about it, and whether that is another plan than `text`.
+    fn for_qed(text: &str) -> (Value, bool) {
+        let mut plan: Value = serde_json::from_str(text).unwrap();
+        let changed = uninterpret_real_arithmetic(&mut plan);
+        (plan, changed)
+    }
+
+    const AMT: &str = r#"{"column": 3, "type": "REAL"}"#;
+    const N: &str = r#"{"column": 1, "type": "INTEGER"}"#;
+
+    fn node(op: &str, operands: &[&str], ty: &str) -> String {
+        format!(r#"{{"operator": "{op}", "operand": [{}], "type": "{ty}"}}"#, operands.join(", "))
+    }
+
+    #[test]
+    fn numeric_arithmetic_is_a_function_to_qed() {
+        // `amt * 0`, `amt - amt` and `amt % n`: each a function named after the operand types
+        let zero = r#"{"operator": "0", "operand": [], "type": "INTEGER"}"#;
+        for (op, operands, symbol) in [
+            ("*", [AMT, zero], "q_arith_mul_real_integer"),
+            ("-", [AMT, AMT], "q_arith_sub_real_real"),
+            ("%", [AMT, N], "q_arith_mod_real_integer"),
+            ("/", [N, AMT], "q_arith_div_integer_real"),
+        ] {
+            let (plan, changed) = for_qed(&node(op, &operands, "REAL"));
+            assert!(changed, "{op}");
+            assert_eq!(plan["operator"], symbol);
+            assert_eq!(plan["type"], "REAL");
+            let kept: Vec<Value> = operands.iter().map(|o| serde_json::from_str(o).unwrap()).collect();
+            let got = plan["operand"].as_array().unwrap();
+            assert!(kept.iter().all(|o| got.contains(o)) && got.len() == 2, "{op}: {plan}");
+        }
+        // the sign of a numeric
+        assert_eq!(for_qed(&node("-", &[AMT], "REAL")).0["operator"], "q_arith_neg_real");
+    }
+
+    #[test]
+    fn a_numeric_sum_and_product_still_commute_to_qed() {
+        for op in ["+", "*"] {
+            let (one, _) = for_qed(&node(op, &[AMT, N], "REAL"));
+            let (other, _) = for_qed(&node(op, &[N, AMT], "REAL"));
+            assert_eq!(one, other, "{op}");
+        }
+        // and a difference does not
+        let (one, _) = for_qed(&node("-", &[AMT, N], "REAL"));
+        let (other, _) = for_qed(&node("-", &[N, AMT], "REAL"));
+        assert_ne!(one, other);
+        assert_eq!(one["operand"][0]["type"], "REAL");
+        // nested: `(amt + n) * amt` against `amt * (n + amt)`
+        let (one, _) = for_qed(&node("*", &[&node("+", &[AMT, N], "REAL"), AMT], "REAL"));
+        let (other, _) = for_qed(&node("*", &[AMT, &node("+", &[N, AMT], "REAL")], "REAL"));
+        assert_eq!(one, other);
+        assert!(!one.to_string().contains(r#""+""#) && !one.to_string().contains(r#""*""#), "{one}");
+    }
+
+    #[test]
+    fn what_is_not_numeric_arithmetic_is_left_to_qed_as_written() {
+        // integer arithmetic, a comparison of numerics, a literal `'+'`, a numeric literal
+        for text in [
+            node("+", &[N, N], "INTEGER"),
+            node(">", &[AMT, N], "BOOLEAN"),
+            node("+", &[], "VARCHAR"),
+            node("1.5", &[], "REAL"),
+            node("q_arith_div_real_real", &[AMT, AMT], "REAL"),
+        ] {
+            let before: Value = serde_json::from_str(&text).unwrap();
+            let (plan, changed) = for_qed(&text);
+            assert!(!changed, "{text}");
+            assert_eq!(plan, before);
+        }
+        // one numeric sum deep inside a plan is found, and nothing else moves
+        let plan = format!(
+            r#"{{"schemas": [], "queries": [{{"filter": {{"condition": {}, "source": {{"scan": 0}}}}}}, {{"scan": 0}}]}}"#,
+            node(">", &[&node("+", &[AMT, N], "REAL"), N], "BOOLEAN")
+        );
+        let (after, changed) = for_qed(&plan);
+        assert!(changed);
+        let sum = &after["queries"][0]["filter"]["condition"]["operand"][0];
+        assert_eq!(sum["operator"], "q_arith_add_integer_real");
+        assert_eq!(after["queries"][0]["filter"]["condition"]["operator"], ">");
+        assert_eq!(after["queries"][1], serde_json::json!({"scan": 0}));
+    }
+
+    #[test]
+    fn qed_is_asked_about_a_copy_only_of_a_postgres_plan_with_numeric_arithmetic() {
+        let dir = crate::check::util::make_temp_dir("sqleq-qed-plan-").unwrap();
+        let write = |text: &str| std::fs::write(dir.join("p.json"), text).unwrap();
+        let sum = format!(r#"{{"schemas": [], "queries": [{{"filter": {{"condition": {}}}}}]}}"#, node("+", &[AMT, N], "REAL"));
+        let pg = crate::Dialect::Postgres;
+
+        write(&sum);
+        assert_eq!(qed_plan(pg, &dir, "p.json").as_deref(), Ok("p.qed.json"));
+        let copy = std::fs::read_to_string(dir.join("p.qed.json")).unwrap();
+        assert!(copy.contains("q_arith_add_integer_real") && !copy.contains(r#""+""#), "{copy}");
+        assert_eq!(std::fs::read_to_string(dir.join("p.json")).unwrap(), sum, "the plan itself is not touched");
+
+        // MySQL's REAL is a DECIMAL, which has no NaN: the plan as written
+        assert_eq!(qed_plan(crate::Dialect::MySql, &dir, "p.json").as_deref(), Ok("p.json"));
+        // a REAL column and no arithmetic over it
+        write(&format!(r#"{{"queries": [{AMT}]}}"#));
+        assert_eq!(qed_plan(pg, &dir, "p.json").as_deref(), Ok("p.json"));
+        // no REAL at all, and a plan that is not there
+        write(r#"{"queries": [{"scan": 0}]}"#);
+        assert_eq!(qed_plan(pg, &dir, "p.json").as_deref(), Ok("p.json"));
+        assert_eq!(qed_plan(pg, &dir, "absent.json").as_deref(), Ok("absent.json"));
+        // a plan with a REAL that cannot be read here is not QED's to answer
+        write(&format!("{}{AMT}{}", "[".repeat(200), "]".repeat(200)));
+        assert!(qed_plan(pg, &dir, "p.json").unwrap_err().contains("nested too deep"));
+        // and what is not JSON is the prover's to complain about
+        write(&format!("{AMT} + {AMT}"));
+        assert_eq!(qed_plan(pg, &dir, "p.json").as_deref(), Ok("p.json"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

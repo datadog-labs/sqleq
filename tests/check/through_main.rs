@@ -706,6 +706,77 @@ fn a_plan_handed_in_is_read_in_the_dialect_it_names() {
     assert_eq!((case.get("dialect"), case["s_bucket"].as_str()), (None, Some("proved")), "{case}");
 }
 
+/// QED reads a REAL `+` as the real numbers' addition, and a PostgreSQL `numeric` has `NaN` (#234):
+/// it is asked about a copy of the plan in which that arithmetic is a function, and its answer is
+/// the case's, under the case's own name. A MySQL plan, whose REAL is a `DECIMAL`, and a plan with
+/// no such arithmetic are handed over as they are.
+#[test]
+fn qed_is_asked_about_numeric_arithmetic_as_a_function() {
+    let f = Fakes::new();
+    let plan = f.path().join("plan.json");
+    let seen = f.path().join("seen.json");
+    let keep = f.path().join("kept");
+    let run_plan = |text: &str| {
+        std::fs::write(&plan, text).unwrap();
+        let _ = std::fs::remove_file(&seen);
+        let out = f.path().join("plan-report.json");
+        let argv: Vec<String> = [
+            "--expect",
+            "report-only",
+            "--axes",
+            "frontend,qed",
+            "-j",
+            "1",
+            "--no-retry",
+            "--frontend",
+            &f.frontend.to_string_lossy(),
+            "--prover",
+            &f.prover.to_string_lossy(),
+            "--keep",
+            &keep.to_string_lossy(),
+            "--json",
+            &out.to_string_lossy(),
+            &plan.to_string_lossy(),
+        ]
+        .iter()
+        .map(|x| s(x))
+        .collect();
+        let ran = run(f.path(), &argv, &[("FAKE_QED", "proved"), ("FAKE_QED_SEEN", &seen.to_string_lossy())]);
+        assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+        let v: serde_json::Value = serde_json::from_str(&read(&out)).unwrap();
+        v["cases"][0].clone()
+    };
+    // The one case's directory under `--keep`.
+    let kept = |name: &str| std::fs::read_dir(&keep).unwrap().next().unwrap().unwrap().path().join(name);
+    let sum = |dialect: &str| {
+        format!(
+            r#"{{"schemas": [], "queries": [{{"filter": {{"condition": {{"operator": ">", "operand": [{{"operator": "+", "operand": [{{"column": 1, "type": "REAL"}}, {{"column": 0, "type": "INTEGER"}}], "type": "REAL"}}, {{"column": 1, "type": "REAL"}}], "type": "BOOLEAN"}}, "source": {{"scan": 0}}}}}}, {{"scan": 0}}]{dialect}}}"#
+        )
+    };
+
+    // `amt + n > amt`: the prover sees a function of the two, the integer first by its text.
+    let case = run_plan(&sum(""));
+    assert_eq!(case["status"], "provable", "{case}");
+    let asked = read(&seen);
+    assert!(asked.contains("q_arith_add_integer_real") && !asked.contains(r#""+""#), "{asked}");
+    assert!(asked.contains(r#""operator":">""#), "the comparison is still QED's to read: {asked}");
+    // The kept directory has the plan as it was lowered, the copy QED read, and one answer.
+    assert_eq!(read(&kept("plan.json")), sum(""));
+    assert_eq!(read(&kept("plan.qed.json")), asked);
+    assert!(kept("plan.result").exists() && !kept("plan.qed.result").exists());
+
+    // MySQL's `DECIMAL` has no such value, and its plan is QED's as it is written.
+    let case = run_plan(&sum(r#", "dialect": "mysql""#));
+    assert_eq!((case["status"].as_str(), case["dialect"].as_str()), (Some("provable"), Some("mysql")), "{case}");
+    assert_eq!(read(&seen), sum(r#", "dialect": "mysql""#));
+    assert!(!kept("plan.qed.json").exists());
+
+    // Integer arithmetic is QED's own.
+    let ints = sum("").replace("REAL", "INTEGER");
+    assert_eq!(run_plan(&ints)["status"], "provable");
+    assert_eq!(read(&seen), ints);
+}
+
 /// sqleq-lean reads the pair file itself, as PostgreSQL: a pair written in MySQL is not handed to
 /// it, and its answer there is `unsupported`.
 #[test]

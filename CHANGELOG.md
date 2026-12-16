@@ -205,6 +205,17 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-check` no longer lets QED read `numeric` arithmetic as the real numbers'** (#234). A
+  `numeric` is REAL in the plan, with `+`, `-`, `*` and `%` kept as operators, and QED read them
+  over the reals: it proved `WHERE amt + 1 > amt` and `WHERE amt * 0 = 0` equal to
+  `WHERE amt IS NOT NULL`, which differ on `NaN` and on an infinity, the last false proof of
+  that family (`sqleq-solver` and `sqleq-cvc5` were fixed in their own translations). QED is now
+  asked about a copy of a PostgreSQL plan in which each such operator is the uninterpreted
+  function the frontend would name it (`q_arith_add_real_integer`), the operands of `+` and `*`
+  in one order so that they still commute; the copy is `<stem>.qed.json` under `--keep`. The
+  three pins of the family lose `!known-unsound`. What QED loses with it is every proof that
+  needs more of `numeric` arithmetic than commutativity, such as `amt * 1` for `amt`. A MySQL
+  plan, whose REAL is a `DECIMAL`, is handed over as before.
 - **`sqleq-check` keeps `sqleq-fuzz`'s caveat** (#381). The fuzz axis read the verdict, the
   counterexample and the partial-trial line, and dropped the `caveat:` line, so a
   `no-counterexample` reached over a table no generated row of was accepted, empty on every

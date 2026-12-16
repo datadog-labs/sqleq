@@ -368,9 +368,17 @@ type's. Both provers read REAL as exact rational arithmetic and any type's `=` a
   (`NaN * 0` and `Infinity * 0` are `NaN`), `x - x = 0`, and `x + 1 > x`. `sqleq-solver` reads a
   product with a `numeric` in it as an uninterpreted function of which it knows only that it
   commutes, so nothing folds it to zero; it leaves sums uncancelled, and it does not interpret the
-  order of REAL values. The QED prover reads REAL as
-  the real numbers, so it proves pairs that differ only at these values; such a pair is pinned
-  with `qed: proved !known-unsound`.
+  order of REAL values. The QED prover reads a native REAL operator as the real numbers', and
+  reading the plan as the frontend writes it, it proved `WHERE amt + 1 > amt` equal to
+  `WHERE amt IS NOT NULL`. So `sqleq-check` does not ask it about that plan: it asks about a copy
+  in which every `+`, `-`, `*`, `/` and `%` typed REAL is the uninterpreted function the frontend
+  names an operator it does not keep, `q_arith_add_real_integer`, with the operands of `+` and `*`
+  put in one order first, so that `amt + n` and `n + amt` are still one term
+  ([check.md](check.md#second-opinion-the-qed-prover)). QED then knows of a `numeric` sum what
+  holds of `NaN` too, and no more: it no longer folds `amt * 1` to `amt` or `amt + 0` to `amt`,
+  which do hold, and a proof that needs one is left to the other provers. A MySQL plan is handed
+  over as written: its REAL is a `DECIMAL`, which has neither value. Only `sqleq-check` does this;
+  `qed-prover` run by hand on a plan reads it as written.
   A numeric's text shows its scale, `1.0` and `1.00` being one number and two strings, and so does
   the scale a division rounds to; what that costs is
   [below](#values-that--calls-equal-and-that-are-still-two-values).
