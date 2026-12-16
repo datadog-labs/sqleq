@@ -208,6 +208,16 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-fuzz` fills the tables its tables reference** (#380). The PostgreSQL engine drew rows
+  for the tables the two statements name and for the ones that inherit from them, and left a
+  table those reference through a `FOREIGN KEY` empty when neither statement named it. Postgres
+  then refused every drawn row that held a reference: all of them where the reference is
+  `NOT NULL`, so the pair was compared over an empty table (`NO-COUNTEREXAMPLE`, with the
+  `caveat` of #381), and all but the rows with a NULL there otherwise, with nothing said. Every
+  table reached through a foreign key, as the catalog holds the constraints once the DDL has
+  run, now gets rows, and an instance is loaded with a referenced table before the ones that
+  reference it, so a chain of three is filled in one pass. A counterexample shows the
+  referenced rows. A pair with no such table draws what it drew before.
 - **`sqleq-check` no longer lets QED read `numeric` arithmetic as the real numbers'** (#234). A
   `numeric` is REAL in the plan, with `+`, `-`, `*` and `%` kept as operators, and QED read them
   over the reals: it proved `WHERE amt + 1 > amt` and `WHERE amt * 0 = 0` equal to

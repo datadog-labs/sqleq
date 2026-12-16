@@ -923,6 +923,85 @@ fn a_table_no_drawn_row_of_was_accepted_is_said_so() {
     }
 }
 
+/// Issue #380. A table that the queries' tables reference, and that neither query names, was
+/// created and left empty, so Postgres refused every drawn row that held a reference: all of them
+/// where the reference is NOT NULL, which left the pair compared over an empty table, and all but
+/// the rows with a NULL there otherwise, with nothing said.
+#[test]
+fn a_table_reached_only_through_a_foreign_key_has_rows() {
+    let not_null = "CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT);
+                    CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id), v INTEGER)";
+    if let Some(o) = outcome("SELECT v FROM child", "SELECT DISTINCT v FROM child", not_null) {
+        assert_eq!(o.timing.caveat(), None);
+        match o.verdict {
+            // The instance shows the referenced rows too: it does not load without them.
+            Verdict::NotEquivalent(w) => assert!(w.contains("child=[") && w.contains("parent=["), "{w}"),
+            v => panic!("{}", v.label()),
+        }
+    }
+    // The key of `child` still binds it.
+    assert_kind!("SELECT id FROM child", "SELECT DISTINCT id FROM child", not_null, "NO-COUNTEREXAMPLE");
+    // A nullable reference: the rows that hold one are in the instance, not only the ones with NULL.
+    let nullable = not_null.replace("NOT NULL REFERENCES", "REFERENCES");
+    assert_kind!(
+        "SELECT v FROM child WHERE parent_id IS NOT NULL",
+        "SELECT DISTINCT v FROM child WHERE parent_id IS NOT NULL",
+        &nullable,
+        "NOT-EQUIVALENT"
+    );
+    // One level further: `parent` is named and references a table that is not. `child` is drawn
+    // first, by its name, and is inserted last.
+    let chain = "CREATE TABLE grandparent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE parent (id INTEGER PRIMARY KEY, g INTEGER NOT NULL REFERENCES grandparent(id));
+                 CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id), v INTEGER)";
+    let (a, b) = (
+        "SELECT c.v FROM child c JOIN parent p ON p.id = c.parent_id",
+        "SELECT DISTINCT c.v FROM child c JOIN parent p ON p.id = c.parent_id",
+    );
+    assert_kind!(a, b, chain, "NOT-EQUIVALENT");
+    // Two levels of tables neither query names.
+    assert_kind!("SELECT v FROM child", "SELECT DISTINCT v FROM child", chain, "NOT-EQUIVALENT");
+    // References that come back to where they started end, and a table that references itself is
+    // no parent to wait for.
+    let cycle = "CREATE TABLE a (id INTEGER PRIMARY KEY, b_id INTEGER, self INTEGER REFERENCES a(id));
+                 CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id));
+                 ALTER TABLE a ADD FOREIGN KEY (b_id) REFERENCES b(id);
+                 CREATE TABLE child (id INTEGER PRIMARY KEY, a_id INTEGER NOT NULL REFERENCES a(id), v INTEGER)";
+    assert_kind!("SELECT v FROM child", "SELECT DISTINCT v FROM child", cycle, "NOT-EQUIVALENT");
+    // A constraint the DDL dropped on the way is not followed: `parent` stays out of the instance.
+    let dropped = format!("{not_null}; ALTER TABLE child DROP CONSTRAINT child_parent_id_fkey");
+    if let Some(o) = outcome("SELECT v FROM child", "SELECT DISTINCT v FROM child", &dropped) {
+        match o.verdict {
+            Verdict::NotEquivalent(w) => assert!(!w.contains("parent=["), "{w}"),
+            v => panic!("{}", v.label()),
+        }
+    }
+}
+
+/// No statement names a table reached only through a foreign key, so what is asked of the tables
+/// the statements write is not asked of it: its volatile default weakens no comparison.
+#[test]
+fn a_referenced_table_is_not_one_the_statements_write() {
+    let ddl = "CREATE TABLE parent (id INTEGER PRIMARY KEY, token UUID DEFAULT gen_random_uuid());
+               CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), v INTEGER)";
+    assert_kind!(
+        "INSERT INTO child (id, v) VALUES ($1, 1)",
+        "INSERT INTO child (id, v) VALUES ($1, 2)",
+        ddl,
+        "NOT-EQUIVALENT"
+    );
+    // With the default on the table written, only the number of rows is compared.
+    let own = "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+               CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), v INTEGER,
+                                   token UUID DEFAULT gen_random_uuid())";
+    assert_kind!(
+        "INSERT INTO child (id, v) VALUES ($1, 1)",
+        "INSERT INTO child (id, v) VALUES ($1, 2)",
+        own,
+        "NO-COUNTEREXAMPLE"
+    );
+}
+
 #[test]
 fn a_gather_parameter_of_a_type_with_no_domain_is_not_compared() {
     let ddl = r#"create table "s" ("id" INTEGER, "v" POINT NOT NULL)"#;

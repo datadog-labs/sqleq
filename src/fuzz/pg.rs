@@ -1133,6 +1133,54 @@ fn descendants(db: &mut Db, roots: &[i64]) -> Result<Vec<(i64, i64)>, String> {
     Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
+/// Every FOREIGN KEY that starts at one of `roots` or at a table reached from one through such a
+/// key: (referencing table, referenced table) by oid, the referenced ones in creation order. Read
+/// from the catalog and not from the DDL's text, so a constraint the DDL dropped on the way is not
+/// followed. Only a constraint declared on the table counts (`conparentid = 0`): the copies
+/// Postgres keeps for the partitions of either side name tables that rows reach through their
+/// parent.
+fn references(db: &mut Db, roots: &[i64]) -> Result<Vec<(i64, i64)>, String> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.trips += 1;
+    let rows = db
+        .c
+        .query(
+            "WITH RECURSIVE e(child, parent) AS ( \
+                SELECT c.conrelid, c.confrelid FROM pg_constraint c \
+                 WHERE c.contype = 'f' AND c.conparentid = 0 \
+                   AND c.conrelid = ANY (ARRAY(SELECT r::oid FROM unnest($1::int8[]) AS r)) \
+                UNION \
+                SELECT c.conrelid, c.confrelid FROM e JOIN pg_constraint c \
+                    ON c.conrelid = e.parent AND c.contype = 'f' AND c.conparentid = 0) \
+             SELECT e.child::int8, e.parent::int8 FROM e JOIN pg_class p ON p.oid = e.parent \
+             WHERE p.relkind IN ('r', 'p') \
+             ORDER BY e.parent, e.child",
+            &[&roots],
+        )
+        .map_err(|e| msg(&e))?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+}
+
+/// The positions of `oids` with each table after the tables it references (`refs`: referencing,
+/// referenced), so that a row's parent is there when the row is inserted. Tables with no
+/// reference between them keep their order, and so do tables that reference each other: their
+/// rows go in on the second pass.
+fn parents_first(oids: &[i64], refs: &[(i64, i64)]) -> Vec<usize> {
+    let mut left: Vec<usize> = (0..oids.len()).collect();
+    let mut out: Vec<usize> = Vec::with_capacity(oids.len());
+    while !left.is_empty() {
+        let ready = left.iter().position(|&i| {
+            refs.iter()
+                .filter(|(child, parent)| *child == oids[i] && parent != child)
+                .all(|(_, parent)| !oids.contains(parent) || out.iter().any(|&o| oids[o] == *parent))
+        });
+        out.push(left.remove(ready.unwrap_or(0)));
+    }
+    out
+}
+
 /// What the catalog holds of one type at one typmod, as far as the extended values of a column go
 /// ([`gen::extended`]).
 struct TypeFacts {
@@ -2269,6 +2317,37 @@ fn run_pair(
         tables.insert(key.clone(), table);
         targets.push((key, tg));
     }
+    // The tables above are the ones a statement reads or writes. A row of one is accepted only
+    // where each table it references holds the row it names, so every table reached from them
+    // through a FOREIGN KEY gets rows as well, after all of those: a pair with no such table draws
+    // what it drew before. No statement names one of these, so what is asked of the tables the
+    // statements touch (a volatile default, a trigger, the rows a mutation leaves) is not asked
+    // of them.
+    let scanned = targets.len();
+    let roots: Vec<i64> = targets.iter().map(|(_, tg)| tg.oid).collect();
+    let refs = match references(db, &roots) {
+        Ok(r) => r,
+        Err(e) => return Verdict::Error(e),
+    };
+    for &(_, parent) in &refs {
+        if keyed.contains_key(&parent) {
+            continue;
+        }
+        let (tg, table) = match relation(db, parent, None) {
+            Ok(found) => found,
+            Err(e) => return Verdict::Error(e),
+        };
+        let mut key = tg.reg.clone();
+        if tables.contains_key(&key) {
+            key = format!("{key}#{parent}");
+        }
+        keyed.insert(parent, key.clone());
+        loaded.push(key.clone());
+        tables.insert(key.clone(), table);
+        targets.push((key, tg));
+    }
+    // The order rows are inserted in: a referenced table before the ones that reference it.
+    let insert_order = parents_first(&targets.iter().map(|(_, tg)| tg.oid).collect::<Vec<_>>(), &refs);
     // The analyses run again on what a scan of each of the queries' tables reads, since an order
     // they found total on the DDL as read need not be total on the rows loaded.
     let mut scan: Schema = schema.clone();
@@ -2319,7 +2398,7 @@ fn run_pair(
     // tree, as a `:funcid` or an operator's `:opfuncid`; `pg_depend` would miss the built-in ones,
     // on which no dependency is recorded.
     let volatile_default = mutates && {
-        let regs: Vec<String> = targets.iter().map(|(_, t)| t.reg.clone()).collect();
+        let regs: Vec<String> = targets[..scanned].iter().map(|(_, t)| t.reg.clone()).collect();
         db.trips += 1;
         match db.c.query(
             "SELECT EXISTS (SELECT 1 FROM pg_attrdef ad \
@@ -2337,7 +2416,7 @@ fn run_pair(
     // What Postgres stored decides, not the text: a default that still reads the real clock (a
     // spelling the rewrite does not know) would give an insert an instant no statement reads.
     if clocked && mutates {
-        let regs: Vec<String> = targets.iter().map(|(_, t)| t.reg.clone()).collect();
+        let regs: Vec<String> = targets[..scanned].iter().map(|(_, t)| t.reg.clone()).collect();
         db.trips += 1;
         match db.c.query(
             "SELECT EXISTS (SELECT 1 FROM pg_attrdef ad \
@@ -2503,7 +2582,7 @@ fn run_pair(
     let plan = match &gathered {
         Some(g) => {
             let declared = |col: &str| -> Vec<String> {
-                targets
+                targets[..scanned]
                     .iter()
                     .flat_map(|(k, tg)| {
                         tables[k].cols.iter().zip(&tg.col_types).filter_map(|(c, t)| {
@@ -2533,7 +2612,7 @@ fn run_pair(
                 }
                 meets.insert(n, meet);
             }
-            let regs: Vec<String> = targets.iter().map(|(_, t)| t.reg.clone()).collect();
+            let regs: Vec<String> = targets[..scanned].iter().map(|(_, t)| t.reg.clone()).collect();
             db.trips += 1;
             let rewritten = match db.c.query(
                 "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE NOT tgisinternal \
@@ -3158,11 +3237,13 @@ fn run_pair(
             }
         }
 
-        // Load the instance: one statement per table when every row is accepted, else row by row,
-        // twice, so a child row whose parent comes later in name order still finds it.
+        // Load the instance, a referenced table before the ones that reference it: one statement
+        // per table when every row is accepted, else row by row, twice, so that the rows of tables
+        // that reference each other still find the row they name.
         let mut kept: RowData = RowData::new();
-        let all: Vec<String> = targets
+        let all: Vec<String> = insert_order
             .iter()
+            .map(|&i| &targets[i])
             .filter_map(|(k, t)| insert_sql(t, &rowdata[k].iter().collect::<Vec<_>>()))
             .collect();
         // A row trial's rows are not counted among the ones the verdict rests on, here and below:
@@ -3181,9 +3262,10 @@ fn run_pair(
             if let Err(e) = db.exec("ROLLBACK TO SAVEPOINT ins") {
                 return Verdict::Error(e);
             }
-            let mut pending: Vec<(String, usize)> = targets
+            let mut pending: Vec<(String, usize)> = insert_order
                 .iter()
-                .flat_map(|(k, _)| (0..rowdata[k].len()).map(move |j| (k.clone(), j)))
+                .map(|&i| &targets[i].0)
+                .flat_map(|k| (0..rowdata[k].len()).map(move |j| (k.clone(), j)))
                 .collect();
             for _pass in 0..2 {
                 let mut failed = Vec::new();
@@ -3284,11 +3366,11 @@ fn run_pair(
             }
             None => (substitute(a, &ph_a, &binds, &types_a), substitute(b, &ph_b, &binds, &types_b)),
         };
-        let side_a = run_side(db, &sub_a, is_query_a, ret_a, &reset, &targets);
+        let side_a = run_side(db, &sub_a, is_query_a, ret_a, &reset, &targets[..scanned]);
         // Under the gather rule a side that raises is an outcome to compare, so the other runs too.
         let side_b = match &side_a {
-            Ok(_) => run_side(db, &sub_b, is_query_b, ret_b, &reset, &targets),
-            Err(_) if gathered.is_some() => run_side(db, &sub_b, is_query_b, ret_b, &reset, &targets),
+            Ok(_) => run_side(db, &sub_b, is_query_b, ret_b, &reset, &targets[..scanned]),
+            Err(_) if gathered.is_some() => run_side(db, &sub_b, is_query_b, ret_b, &reset, &targets[..scanned]),
             Err(_) => Err(SideError { code: None, msg: String::new() }),
         };
         let (ra, rb) = match (side_a, side_b) {

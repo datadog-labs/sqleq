@@ -83,7 +83,15 @@ How the Postgres engine differs from the DuckDB one:
   `NULL` in some rows exactly where Postgres admits a `NULL`. Whatever the DDL did on the way —
   a `DROP NOT NULL`, a `RENAME COLUMN`, a `CREATE TABLE … (LIKE …)`, a `DO` block — is what the
   catalog holds. Every table that `INHERITS` from one the queries read gets rows too, since a scan
-  of a table reads its children's. The cut and tie rules below read the keys Postgres enforces on
+  of a table reads its children's. So does every table one of those references through a
+  `FOREIGN KEY`, and each table that one references in turn, as the catalog holds the constraints
+  once the DDL has run: Postgres accepts a row only where the row it references is there, so a
+  referenced table left empty would keep out every row that holds a reference, which is every
+  row where the reference is `NOT NULL`. These tables are drawn after all the others, so a pair
+  with none draws what it always drew, and every instance is loaded with a referenced table
+  before the ones that reference it. No statement names them: a counterexample shows their rows,
+  and they are not among the tables a mutation's result is compared on, nor among the ones whose
+  defaults and triggers are looked at. The cut and tie rules below read the keys Postgres enforces on
   every statement (not partial, not deferred), and a table that others inherit from has none for
   them, since its key does not bind its children's rows.
 - **Each `$N` is typed as Postgres types it.** Both statements are prepared, and each placeholder
