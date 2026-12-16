@@ -229,7 +229,7 @@ fn the_dialect_does_not_outlive_its_lowering() {
     let before = postgres(pg_a, pg_b).unwrap();
     mysql("SELECT id FROM Emp", "SELECT id FROM Emp WHERE TRUE").unwrap();
     assert_eq!(postgres(pg_a, pg_b).unwrap(), before);
-    refused("SELECT ROUND(id) AS h FROM Emp", "SELECT id AS h FROM Emp", "the function ROUND");
+    refused("SELECT ABS(id) AS h FROM Emp", "SELECT id AS h FROM Emp", "the function ABS");
     assert_eq!(postgres(pg_a, pg_b).unwrap(), before);
     // To PostgreSQL the untyped literal '1' takes the type of what it meets; had the MySQL reading
     // stayed entered, this would be a conversion, and refused.
@@ -390,7 +390,7 @@ fn what_mysql_means_otherwise_is_refused() {
         ("SELECT COALESCE(name, dept) AS c FROM Emp", "SELECT name AS c FROM Emp", "MySQL"),
         // MySQL's own functions, and PostgreSQL's under the same name, are not read.
         ("SELECT LENGTH(name) AS n FROM Emp", "SELECT 1 AS n FROM Emp", "the function LENGTH"),
-        ("SELECT ROUND(salary) AS n FROM Emp", "SELECT salary AS n FROM Emp", "the function ROUND"),
+        ("SELECT ABS(salary) AS n FROM Emp", "SELECT salary AS n FROM Emp", "the function ABS"),
         ("SELECT CAST(id AS CHAR) AS n FROM Emp", "SELECT name AS n FROM Emp", "CAST"),
         ("SELECT id FROM Emp WHERE hired > DATE '2020-01-01' - INTERVAL 1 MONTH", whole, "INTERVAL n DAY"),
         ("SELECT YEAR(hired) AS y FROM Emp", "SELECT 1 AS y FROM Emp", "the function YEAR"),
@@ -1307,6 +1307,167 @@ fn a_division_is_a_function_of_its_own() {
     }
     // MySQL's `a MOD b`, which the parser does not read.
     assert_eq!(refusal("SELECT id MOD 2 AS r FROM Emp", whole).0, "parse");
+}
+
+/// MySQL's `ROUND` in the plan's terms, to a whole number of digits from 0 to 3 written out. What
+/// it rounds of a quotient is not what MySQL shows of one: `ROUND(2499 / 20000, 2)` is `0.12`, off
+/// the `0.124950000` MySQL keeps, and the same quotient read through a column of a derived table
+/// MySQL wrote first is `0.1250`, and rounds to `0.13`. So `ROUND` of a division written in the call
+/// is one function of the dividend and the divisor, read wherever a value is, with no quotient in
+/// the plan; of an integer it is the integer; of any other exact number a function of it; and of a
+/// quotient it reads any other way it is refused. Every query here was run on MySQL 8.4.
+#[test]
+fn a_round_is_a_function_of_what_is_written_in_it() {
+    let whole = "SELECT id FROM Emp";
+    // Spellings MySQL computes alike lower to one plan.
+    for (my, spelled) in [
+        ("SELECT dept, ROUND(AVG(id), 2) AS v FROM Emp GROUP BY dept", "SELECT dept, ROUND(SUM(id) / COUNT(id), 2) AS v FROM Emp GROUP BY dept"),
+        (
+            "SELECT ROUND(AVG(DISTINCT dept), 1) AS v FROM Emp",
+            "SELECT ROUND(SUM(DISTINCT dept) / COUNT(DISTINCT dept), 1) AS v FROM Emp",
+        ),
+        ("SELECT ROUND(id / dept) AS r FROM Emp", "SELECT ROUND(id / dept, 0) AS r FROM Emp"),
+        ("SELECT ROUND((id / dept), 1) AS r FROM Emp", "SELECT ROUND(id / dept, 1) AS r FROM Emp"),
+        ("SELECT ROUND (id / dept, 2) AS r FROM Emp", "SELECT round(id / dept, 2) AS r FROM Emp"),
+        ("SELECT ROUND(salary) AS r FROM Emp", "SELECT ROUND(salary, 0) AS r FROM Emp"),
+        // Of an integer, the integer, whatever the digits.
+        ("SELECT ROUND(id) AS r FROM Emp", "SELECT id AS r FROM Emp"),
+        ("SELECT ROUND(dept, 2) AS r FROM Emp", "SELECT dept AS r FROM Emp"),
+        ("SELECT ROUND(id DIV 2, 1) AS r FROM Emp", "SELECT id DIV 2 AS r FROM Emp"),
+        // The rounded value is an exact number: grouped by and made distinct as one.
+        ("SELECT DISTINCT ROUND(id / dept, 1) AS r FROM Emp", "SELECT ROUND(id / dept, 1) AS r FROM Emp GROUP BY ROUND(id / dept, 1)"),
+        (
+            "SELECT ROUND(id / dept, 1) AS r, COUNT(*) AS n FROM Emp GROUP BY r",
+            "SELECT ROUND(id / dept, 1) AS r, COUNT(*) AS n FROM Emp GROUP BY ROUND(id / dept, 1)",
+        ),
+        (
+            "SELECT dept, ROUND(AVG(id), 2) AS v FROM Emp GROUP BY dept ORDER BY v DESC LIMIT 1",
+            "SELECT dept, ROUND(AVG(id), 2) AS v FROM Emp GROUP BY dept ORDER BY 2 DESC LIMIT 1",
+        ),
+    ] {
+        let plan = mysql(my, spelled).unwrap_or_else(|e| panic!("{my}\n  refused: {e}"));
+        assert_eq!(queries(&plan)[0], queries(&plan)[1], "{my}\n  does not lower as\n{spelled}");
+    }
+    // Each reading is a function of its own name, never PostgreSQL's `ROUND`, and the one over a
+    // division holds its operands and no quotient.
+    for (q, name) in [
+        ("SELECT ROUND(id / dept, 2) AS r FROM Emp", "q_my_round_div_2"),
+        ("SELECT ROUND(100 * id / dept, 1) AS r FROM Emp", "q_my_round_div_1"),
+        ("SELECT dept, ROUND(AVG(id), 3) AS v FROM Emp GROUP BY dept", "q_my_round_div_3"),
+        ("SELECT ROUND(id / dept) AS r FROM Emp", "q_my_round_div_0"),
+        ("SELECT ROUND(salary, 1) AS r FROM Emp", "q_my_round_dec_1"),
+        ("SELECT ROUND(SUM(salary)) AS r FROM Emp", "q_my_round_dec_0"),
+        ("SELECT ROUND(SUM(id), 2) AS r FROM Emp", "q_my_round_dec_2"),
+    ] {
+        let plan = mysql(q, q).unwrap_or_else(|e| panic!("{q}\n  refused: {e}"));
+        let call = node(&plan, name).unwrap_or_else(|| panic!("{q}: no {name} in {plan}"));
+        assert_eq!(call["type"], "REAL", "{q}");
+        assert_eq!(call["operand"].as_array().map(Vec::len), Some(if name.contains("_div_") { 2 } else { 1 }), "{q}");
+        for other in ["ROUND", "q_my_div", "q_my_round_int"] {
+            assert!(node(&plan, other).is_none(), "{q}: {other} in {plan}");
+        }
+    }
+    // The mark on an integer's `ROUND` does not reach the provers.
+    let plan = mysql("SELECT ROUND(id) AS r FROM Emp GROUP BY ROUND(id)", "SELECT ROUND(COUNT(*), 2) AS r FROM Emp").unwrap();
+    assert!(!plan.to_string().contains("q_my_round"), "{plan}");
+    // Read wherever a value is: compared, with a constant and with a column of its scale, sorted
+    // by, aggregated, in a set operation and a subquery, passed on and read again.
+    for (a, b) in [
+        ("SELECT id FROM Emp WHERE ROUND(id / dept, 2) > 0.5", "SELECT id FROM Emp WHERE 0.5 < ROUND(id / dept, 2)"),
+        (
+            "SELECT dept FROM Emp GROUP BY dept HAVING ROUND(AVG(id), 1) > 1",
+            "SELECT dept FROM Emp GROUP BY dept HAVING ROUND(SUM(id) / COUNT(id), 1) > 1",
+        ),
+        ("SELECT id FROM Emp WHERE ROUND(id / dept, 2) = salary", "SELECT id FROM Emp WHERE salary = ROUND(id / dept, 2)"),
+        ("SELECT id FROM Emp WHERE ROUND(id / dept) = dept", "SELECT id FROM Emp WHERE dept = ROUND(id / dept)"),
+        ("SELECT id FROM Emp ORDER BY ROUND(id / dept, 2), id LIMIT 3", "SELECT id FROM Emp ORDER BY ROUND(id / dept, 2), id LIMIT 3"),
+        ("SELECT SUM(ROUND(id / dept, 2)) AS s FROM Emp", "SELECT SUM(ROUND(id / dept, 2)) AS s FROM Emp WHERE TRUE"),
+        ("SELECT id, COALESCE(ROUND(id / dept, 2), 0) AS q FROM Emp", "SELECT id, IFNULL(ROUND(id / dept, 2), 0) AS q FROM Emp"),
+        ("SELECT -ROUND(id / dept, 2) AS q FROM Emp", "SELECT -ROUND(id / dept, 2) AS q FROM Emp WHERE TRUE"),
+        (
+            "SELECT ROUND(id / dept, 2) AS r FROM Emp UNION ALL SELECT ROUND(id / 2, 2) FROM Dept",
+            "SELECT ROUND(id / 2, 2) AS r FROM Dept UNION ALL SELECT ROUND(id / dept, 2) FROM Emp",
+        ),
+        (
+            "SELECT e.id FROM Emp e WHERE ROUND(e.id / e.dept, 2) IN (SELECT ROUND(d.id / 3, 2) FROM Dept d)",
+            "SELECT e.id FROM Emp e WHERE EXISTS (SELECT 1 FROM Dept d WHERE ROUND(d.id / 3, 2) = ROUND(e.id / e.dept, 2))",
+        ),
+        ("SELECT id, (SELECT ROUND(AVG(id), 2) FROM Dept) AS v FROM Dept", "SELECT id, (SELECT ROUND(AVG(id), 2) FROM Dept) AS v FROM Dept"),
+        (
+            "SELECT x.r FROM (SELECT ROUND(id / dept, 2) AS r FROM Emp) x WHERE x.r > 1",
+            "SELECT ROUND(id / dept, 2) AS r FROM Emp WHERE ROUND(id / dept, 2) > 1",
+        ),
+        ("SELECT x.r + 1 AS w FROM (SELECT ROUND(id / dept, 2) AS r FROM Emp) x", "SELECT ROUND(id / dept, 2) + 1 AS w FROM Emp"),
+        (
+            "SELECT e.id FROM Emp e JOIN Dept d ON d.id = e.dept AND ROUND(e.id / 2, 1) > 1",
+            "SELECT e.id FROM Emp e JOIN Dept d ON d.id = e.dept WHERE ROUND(e.id / 2, 1) > 1",
+        ),
+        // A division of two exact columns of a derived table, and of a rounded quotient.
+        (
+            "SELECT ROUND(x.s / x.n, 2) AS r FROM (SELECT dept, SUM(id) AS s, COUNT(*) AS n FROM Emp GROUP BY dept) x",
+            "SELECT ROUND(SUM(id) / COUNT(*), 2) AS r FROM Emp GROUP BY dept",
+        ),
+        ("SELECT ROUND(ROUND(id / dept) / 3, 2) AS r FROM Emp", "SELECT ROUND(ROUND(id / dept, 0) / 3, 2) AS r FROM Emp"),
+        // Of a DECIMAL: exact, and at the column's scale where it names more digits.
+        ("SELECT id FROM Emp WHERE ROUND(salary, 1) > 2.5", "SELECT id FROM Emp WHERE 2.5 < ROUND(salary, 1)"),
+        ("SELECT id FROM Emp WHERE ROUND(salary, 3) = salary", "SELECT id FROM Emp WHERE salary = ROUND(salary, 3)"),
+        // Beside an `ORDER BY` of the quotient MySQL reads and the plan drops.
+        ("SELECT ROUND(id / dept, 2) AS r FROM Emp ORDER BY id / dept", "SELECT ROUND(id / dept, 2) AS r FROM Emp"),
+    ] {
+        mysql(a, b).unwrap_or_else(|e| panic!("{a}\n  refused: {e}"));
+    }
+    // A quotient `ROUND` does not hold as written: read through a column, by an alias, or under
+    // another operation, where MySQL may round what it stored.
+    for a in [
+        "SELECT ROUND(x.q, 2) AS r FROM (SELECT id / dept AS q FROM Emp) x",
+        "SELECT ROUND(x.v, 2) AS r FROM (SELECT dept, AVG(id) AS v FROM Emp GROUP BY dept) x",
+        "SELECT dept, AVG(id) AS v FROM Emp GROUP BY dept HAVING ROUND(v, 1) > 1",
+        "SELECT ROUND(-(id / dept), 2) AS r FROM Emp",
+        "SELECT ROUND(COALESCE(id / dept, 0), 2) AS r FROM Emp",
+    ] {
+        refused(a, whole, "a quotient of `/` or `AVG` read");
+    }
+    // The digits: a whole number from 0 to 3, written out. Past 3 MySQL returns a quotient as it
+    // shows it, and any other count it rounds, converts or reads from a row.
+    for digits in ["4", "30", "-1", "1 + 1", "'2'", "2.0", "NULL", "dept", "(2)", "02"] {
+        refused(&format!("SELECT ROUND(id / dept, {digits}) AS r FROM Emp"), whole, &format!("ROUND to {digits} digits"));
+        refused(&format!("SELECT ROUND(salary, {digits}) AS r FROM Emp"), whole, &format!("ROUND to {digits} digits"));
+    }
+    for (a, fragment) in [
+        ("SELECT ROUND() AS r FROM Emp", "ROUND over 0 argument(s)"),
+        ("SELECT ROUND(id, 1, 2) AS r FROM Emp", "ROUND over 3 argument(s)"),
+        ("SELECT ROUND(DISTINCT id) AS r FROM Emp", "ROUND over 1 argument(s) with DISTINCT"),
+        ("SELECT `ROUND`(id) AS r FROM Emp", "the function `ROUND`"),
+        // A dividend or a divisor that is a DECIMAL of another scale, or a quotient.
+        ("SELECT ROUND(salary / 2, 2) AS r FROM Emp", "ROUND of a quotient whose dividend or divisor is a DECIMAL"),
+        ("SELECT ROUND(id / 2.5, 2) AS r FROM Emp", "ROUND of a quotient whose dividend or divisor is a DECIMAL"),
+        ("SELECT ROUND(AVG(salary), 2) AS r FROM Emp", "ROUND of a quotient whose dividend or divisor is a DECIMAL"),
+        ("SELECT ROUND(id / dept / 2, 2) AS r FROM Emp", "ROUND of a quotient whose dividend or divisor is a DECIMAL"),
+        // A product over the quotient is a product of decimals.
+        ("SELECT ROUND(id / dept * 100, 2) AS r FROM Emp", "`*` over anything but two integers"),
+        // Of a string or a date MySQL makes a number first.
+        ("SELECT ROUND(name, 1) AS r FROM Emp", "ROUND over a value that is not a number"),
+        ("SELECT ROUND(hired) AS r FROM Emp", "ROUND over a value that is not a number"),
+        ("SELECT ROUND(name / 2, 1) AS r FROM Emp", "ROUND of a quotient over a value that is not a number"),
+        // The rounded number is of its own scale: compared with a column of another, MySQL may cut
+        // one of the two.
+        ("SELECT id FROM Emp WHERE ROUND(salary, 1) = salary", "not known to be of one scale"),
+        ("SELECT id FROM Emp WHERE ROUND(id / dept, 1) = salary", "not known to be of one scale"),
+        // MySQL matches a key as it is written: `ROUND(id)` is not the column, and a division under
+        // `ROUND` is not the key that is the division (1055 for both). `ROUND(id, 0)` MySQL takes
+        // for the key `ROUND(id)`, which it writes so itself; the lowering compares the two as
+        // they are spelled, and refuses.
+        ("SELECT name FROM Emp GROUP BY ROUND(id)", "not functionally dependent on GROUP BY"),
+        ("SELECT ROUND(id / dept, 2) AS r, COUNT(*) AS n FROM Emp GROUP BY id / dept", "not functionally dependent on GROUP BY"),
+        ("SELECT ROUND(id, 0) AS r FROM Emp GROUP BY ROUND(id)", "not functionally dependent on GROUP BY"),
+        // A derived table on the NULL side of an outer join selects columns and no call.
+        (
+            "SELECT e.id FROM Emp e LEFT JOIN (SELECT id, ROUND(id / 2, 1) AS h FROM Dept) d ON d.id = e.dept WHERE d.h IS NULL",
+            "on the side of an outer join that may be NULL",
+        ),
+    ] {
+        refused(a, whole, fragment);
+    }
 }
 
 #[test]

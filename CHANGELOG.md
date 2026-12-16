@@ -9,6 +9,19 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The MySQL dialect reads `ROUND`** (#402), to a whole number of digits from 0 to 3 written out.
+  MySQL rounds a quotient off the digits it keeps, not off the four it shows:
+  `ROUND(2499 / 20000, 2)` is `0.12`, of `0.124950000`, where the quotient is shown as `0.1250`,
+  and the same quotient rounded through a column of a derived table MySQL wrote first is `0.13`.
+  So `ROUND` of a division written in the call (`ROUND(a / b, 2)`, `ROUND(AVG(x), 2)`), of two
+  numbers of scale 0, is one function of the dividend and the divisor, `q_my_round_div_<n>`, with
+  no quotient in the plan: an exact number wherever the call stands, compared, grouped by, sorted
+  by and aggregated as one. `ROUND` of an integer is the integer, and of any other exact number
+  `q_my_round_dec_<n>` of it. Refused: `ROUND` of a quotient it reads any other way (through a
+  column, by a `HAVING` alias, under `IFNULL` or a minus), of a quotient of a `DECIMAL` of another
+  scale, of a string or a date, and to any other count of digits (past three MySQL returns a
+  quotient as shown). See `docs/SOUNDNESS.md`.
+
 - **Lean proves `VALUES` cells that compute a value, under a verdict of their own** (#221).
   `sqleq-lean` refused an `INSERT … VALUES` pair whose cells compute something
   (`now() + make_interval(days := $2)`, a scalar subquery, a literal) against an `unnest` side that
