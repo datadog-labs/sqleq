@@ -489,4 +489,5 @@ def main():
     json.dump(cactus, open(f"{DATA}/cactus.json", "w"))
 
 
-main()
+if __name__ == "__main__":   # stability.py imports the loaders
+    main()

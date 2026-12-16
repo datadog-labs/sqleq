@@ -184,6 +184,10 @@ jobs:
       - name: bench converters
         run: python3 -I bench/verieql-comparison/test_converters.py
 
+      # run_slots.sh's slicing and merging, on made-up results: no tool, no engine, no cgroup.
+      - name: bench slots
+        run: python3 -I bench/verieql-comparison/test_slots.py
+
   fuzz:
     name: sqleq-fuzz
     # Not `ubuntu-latest`: the PostgreSQL the build fetches links `libxml2.so.2`, which Ubuntu 26.04
