@@ -126,9 +126,10 @@ pub enum Outcome {
 /// The only names a definition in a batch may mention: the Lean package's constructors. With
 /// these, numerals and booleans, a definition is pure data. It cannot refer to a theorem, an axiom
 /// or another definition.
-const CONSTRUCTORS: [&str; 25] = [
+const CONSTRUCTORS: [&str; 26] = [
     "Sqleq.Insert.mk", "Sqleq.Source.values", "Sqleq.Source.unnest", "Sqleq.Arg.mk",
-    "Sqleq.Cell.p", "Sqleq.Cell.pc", "Sqleq.Cell.null", "Sqleq.Cell.gen", "Sqleq.Cell.seqp", "Sqleq.GenKind.dflt",
+    "Sqleq.Cell.p", "Sqleq.Cell.pc", "Sqleq.Cell.null", "Sqleq.Cell.gen", "Sqleq.Cell.seqp", "Sqleq.Cell.comp",
+    "Sqleq.GenKind.dflt",
     "Sqleq.GenKind.fresh", "Sqleq.GenKind.once", "Sqleq.Tok.word", "Sqleq.Tok.param",
     "Sqleq.Spec.mk", "Sqleq.Col.mk", "Sqleq.Dflt.null", "Sqleq.Dflt.same", "Sqleq.Dflt.fresh",
     "Sqleq.Uniq.mk", "Sqleq.Conflict.none", "Sqleq.Conflict.nothing", "Sqleq.Conflict.nothingOn",
@@ -142,11 +143,14 @@ pub enum Claim {
     Gather,
     /// `EquivGatherGen A B`, by `checkGatherGen_sound`: the weaker claim, for generated cells.
     GatherGenerated,
+    /// `EquivGatherGen A B`, by `checkGatherComp_sound`: the same claim, of a pair with computed
+    /// cells, where it says less.
+    GatherComputed,
 }
 
 /// The two forms an entry's proof may take, written out here rather than taken from `emit`, so that
 /// the audit is a second statement of the format.
-const CLAIMS: [(Claim, &str, &str); 2] = [
+const CLAIMS: [(Claim, &str, &str); 3] = [
     (
         Claim::Gather,
         "theorem ok : checkGather tys A B = true := by decide +kernel",
@@ -156,6 +160,11 @@ const CLAIMS: [(Claim, &str, &str); 2] = [
         Claim::GatherGenerated,
         "theorem ok : checkGatherGen tys A B = true := by decide +kernel",
         "theorem equiv : EquivGatherGen A B := checkGatherGen_sound tys A B ok",
+    ),
+    (
+        Claim::GatherComputed,
+        "theorem ok : checkGatherComp tys A B = true := by decide +kernel",
+        "theorem equiv : EquivGatherGen A B := checkGatherComp_sound tys A B ok",
     ),
 ];
 
@@ -178,15 +187,15 @@ fn is_data(term: &str) -> bool {
 /// tactic. This closes both. A batch passes only if every line is one `emit::batch` writes, in
 /// order:
 /// - each proof is literally `theorem equiv : EquivGather A B := checkGather_sound tys A B ok`, or
-///   the same with `EquivGatherGen` and `checkGatherGen_sound`, inside `namespace Q<i>`, so it is
-///   about that namespace's own `A` and `B`;
+///   the same with `EquivGatherGen` and `checkGatherGen_sound` or `checkGatherComp_sound`, inside
+///   `namespace Q<i>`, so it is about that namespace's own `A` and `B`;
 /// - each witness is literally `(witness Q<i>.spec Q<i>.A).isOk = true` in `namespace W<i>`;
 /// - every definition is data, built only from `CONSTRUCTORS`, numerals and booleans;
 /// - nothing else appears.
 ///
-/// Returns which of the two claims each entry proves, in order. The verdict is taken from this,
-/// so a pair is called `proved-gather-generated` because the kernel checked that statement, not
-/// because the translator said so.
+/// Returns which of the three claims each entry proves, in order. The verdict is taken from this,
+/// so a pair is called `proved-gather-generated` or `proved-gather-computed` because the kernel
+/// checked that statement, not because the translator said so.
 ///
 /// It is written separately from `emit` on purpose: it is a second statement of the format, so an
 /// emitter change that alters what is proved fails here instead of passing silently.

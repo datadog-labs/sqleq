@@ -75,13 +75,15 @@ parameter pinned to this column, or `NULL`.
 
 A generated cell is refused. It has no parameter to gather, and `cellVal` reads it as NULL, so
 without this arm the claim would be about a statement that inserts NULL where the real one inserts
-a default. Only `checkGatherGen` admits one, under its own claim. -/
+a default. Only `checkGatherGen` admits one, under its own claim. A computed cell is refused for
+the same reason, and only `checkGatherComp` admits one. -/
 def cellOk (k j t : Nat) : Cell → Bool
   | .p n => slotOk k j n
   | .pc n c => c == t && slotOk k j n
   | .null => true
   | .gen _ => false
   | .seqp _ => false
+  | .comp _ => false
 
 /-- A `VALUES` row has exactly one admissible cell per column. `j` counts the columns seen. -/
 def rowOk (k : Nat) : Nat → List Nat → List Cell → Bool
@@ -130,7 +132,11 @@ def EquivGather (a b : Insert) : Prop :=
 `checkGatherGen` admits `VALUES` cells the database fills in (`DEFAULT`, `now()`, `nextval('s')`,
 `nextval($n)`) where the unnest side supplies that column's array itself. Its claim,
 `EquivGatherGen`, is weaker than `EquivGather`: B reproduces A when B's arrays hold the values A's
-generated cells evaluated to. -/
+generated cells evaluated to.
+
+`checkGatherComp` admits, besides those, cells that compute their value from parameters, the clock
+or the database (`Cell.comp`). The claim is the same `EquivGatherGen`; the checker is separate so
+that the kernel, not the translator, says which of the two a pair was proved under. -/
 
 /-- A cell's type, for the generated-cell checker: a cast must be to the column's own type. Where
 a parameter may sit is checked apart, by `pinSeq`. -/
@@ -147,14 +153,22 @@ def rowsOkG (tys : List Nat) : List (List Cell) → Bool
   | [] => true
   | r :: rs => rowOkG tys r && rowsOkG tys rs
 
+/-- Reading the parameters a computed cell writes, where the next must be `$nx`: the number
+expected after them, or `0` once one breaks the order. -/
+def seqParams : Nat → List Nat → Nat
+  | nx, [] => nx
+  | nx, n :: ns => if nx != 0 && n == nx then seqParams (nx + 1) ns else 0
+
 /-- Reading one row, where the next parameter must be `$nx`: the number expected after the row,
 or `0` once a cell breaks the order. `NULL` and generated cells take no number, except
-`nextval($n)`, whose sequence name is a parameter. -/
+`nextval($n)`, whose sequence name is a parameter. A computed cell takes one number for each
+parameter it writes. -/
 def seqRow : Nat → List Cell → Nat
   | nx, [] => nx
   | nx, .p n :: cs => if nx != 0 && n == nx then seqRow (nx + 1) cs else 0
   | nx, .pc n _ :: cs => if nx != 0 && n == nx then seqRow (nx + 1) cs else 0
   | nx, .seqp n :: cs => if nx != 0 && n == nx then seqRow (nx + 1) cs else 0
+  | nx, .comp ps :: cs => seqRow (seqParams nx ps) cs
   | nx, _ :: cs => seqRow nx cs
 
 def seqRows : Nat → List (List Cell) → Nat
@@ -162,12 +176,16 @@ def seqRows : Nat → List (List Cell) → Nat
   | nx, r :: rs => seqRows (seqRow nx r) rs
 
 /-- The parameters are `$1, $2, …` in reading order, each exactly once: row-major numbering that
-skips `NULL` and generated cells, but not the sequence name of `nextval($n)`.
+skips `NULL` and generated cells, but not the sequence name of `nextval($n)` nor the parameters a
+computed cell writes.
 
 A modelling precondition, like `slotOk`. A parameter used once sits in one place, so Postgres
-types it from there: a cell from its column, a sequence name as `nextval`'s `regclass`. With no
-gaps, no parameter is left untyped, which would fail type inference before any row is read. The
-slot rule does not carry over, because a generated cell takes a column but no number. -/
+types it from there: a cell from its column, a sequence name as `nextval`'s `regclass`, a
+parameter of a computed cell from the expression around it. With no gaps, no parameter is left
+untyped, which would fail type inference before any row is read. The slot rule does not carry
+over, because a generated cell takes a column but no number. Used once also means that no
+computed cell reads a parameter another cell holds, so its value is never forced to equal that
+cell's, which the witness model relies on. -/
 def pinSeq (rows : List (List Cell)) : Bool :=
   seqRows 1 rows != 0
 
@@ -183,13 +201,34 @@ def hasGen : List (List Cell) → Bool
   | [] => false
   | r :: rs => hasGenRow r || hasGen rs
 
-/-- As `checkGather`, with generated cells admitted and parameters numbered by `pinSeq`. -/
+def hasCompRow : List Cell → Bool
+  | [] => false
+  | .comp _ :: _ => true
+  | _ :: cs => hasCompRow cs
+
+/-- Some cell is computed. This makes "`proved-gather-computed` ⇒ A really has a computed cell",
+and "`proved-gather-generated` ⇒ A has none", something the kernel checks. -/
+def hasComp : List (List Cell) → Bool
+  | [] => false
+  | r :: rs => hasCompRow r || hasComp rs
+
+/-- As `checkGather`, with generated cells admitted and parameters numbered by `pinSeq`. A pair
+with a computed cell is `checkGatherComp`'s. -/
 def checkGatherGen (tys : List Nat) (a b : Insert) : Bool :=
   match a.src, b.src with
   | .values rows@(_ :: _), .unnest args@(_ :: _) =>
       a.target == b.target && a.cols == b.cols && a.tail == b.tail && tailOk a.tail &&
       tys.length == a.cols.length && argsOk 1 tys args && rowsOkG tys rows && pinSeq rows &&
-      hasGen rows
+      hasGen rows && !hasComp rows
+  | _, _ => false
+
+/-- As `checkGatherGen`, for a pair with a computed cell, beside any generated ones. -/
+def checkGatherComp (tys : List Nat) (a b : Insert) : Bool :=
+  match a.src, b.src with
+  | .values rows@(_ :: _), .unnest args@(_ :: _) =>
+      a.target == b.target && a.cols == b.cols && a.tail == b.tail && tailOk a.tail &&
+      tys.length == a.cols.length && argsOk 1 tys args && rowsOkG tys rows && pinSeq rows &&
+      hasComp rows
   | _, _ => false
 
 /-- **What `proved-gather-generated` claims.** For every value type, every binding of A's scalar
@@ -199,7 +238,13 @@ whose generated cells evaluate to `g`.
 
 So B reproduces A when it is given A's generated values. Nothing here says where B would get
 them. For a sequence or an identity, that is the caller supplying ids, which leaves the sequence
-behind them: what a generator does besides produce its value is outside the claim. -/
+behind them: what a generator does besides produce its value is outside the claim.
+
+**`proved-gather-computed` claims the same**, by `checkGatherComp`, of a pair whose `VALUES` side
+has a cell that computes its value. `g` then also ranges over every value such a cell could
+evaluate to, so B reproduces A when it is given what A's cells computed. That reading is weaker
+still: a computed cell reads parameters B never receives, and may read the database, so whoever
+runs B has to compute the same values from the same inputs, which nothing here checks. -/
 def EquivGatherGen (a b : Insert) : Prop :=
   match a.src, b.src with
   | .values rows, .unnest args =>

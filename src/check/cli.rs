@@ -214,9 +214,9 @@ pub struct Args {
     pub timeout: f64,
 
     /// Run every asked backend on each case at once, within the one --timeout, and report one
-    /// combined verdict per case: equivalent, equivalent-gather or equivalent-gather-generated
-    /// (Lean's weaker claims), not-equivalent, alarm (a proof and a counterexample), timeout or
-    /// undecided. Asks frontend, qed, sqleq-solver and fuzz unless --axes says otherwise; --lean
+    /// combined verdict per case: equivalent, equivalent-gather, equivalent-gather-generated or
+    /// equivalent-gather-computed (Lean's weaker claims), not-equivalent, alarm (a proof and a
+    /// counterexample), timeout or undecided. Asks frontend, qed, sqleq-solver and fuzz unless --axes says otherwise; --lean
     /// adds Lean. The verdict decides the exit code, and an alarm always fails the run. Not with
     /// --expect pinned or --sqlsolver-jvm.
     #[arg(long)]

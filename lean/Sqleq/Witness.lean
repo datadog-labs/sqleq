@@ -38,6 +38,12 @@ parameters fails, and none of them is a witness.
   generator call with a new value per row (`nextval('s')`, `nextval($n)`, `gen_random_uuid()`) is
   `fresh`, and any other (`now()`, `clock_timestamp()`) shares the column's once-per-statement
   value.
+- **Computed cells**: a cell that computes its value shares the column's once-per-statement
+  value, as a generator not known to differ between rows does. Two such cells may well evaluate to
+  one value (the same literal, the same subquery), and this is the choice that maximises
+  collisions. The value is taken to be non-NULL and of the column's type. A computed cell that is
+  NULL in a NOT NULL column, or that the column cannot take, makes the `VALUES` side fail where
+  this model says it succeeds, which the Postgres replay is there to catch.
 - **NOT NULL** is checked before the conflict clause, as Postgres does.
 - **Unique constraints**: two rows collide when every key column is non-NULL and equal, or, under
   `NULLS NOT DISTINCT`, equal treating NULLs as equal.
@@ -140,7 +146,8 @@ def dfltW (c : Col) (i fr : Nat) : Option WVal × Nat :=
   | .fresh => (some (.fresh fr), fr + 1)
 
 /-- A listed cell's value in table column `i`, and the next fresh value. A generator not known to
-differ between rows shares the column's once-per-statement value, which maximises collisions. -/
+differ between rows, and a computed cell, share the column's once-per-statement value, which
+maximises collisions. -/
 def cellW (c : Col) (i fr : Nat) : Cell → Option WVal × Nat
   | .p n => (some (.param n), fr)
   | .pc n _ => (some (.param n), fr)
@@ -149,6 +156,7 @@ def cellW (c : Col) (i fr : Nat) : Cell → Option WVal × Nat
   | .gen .fresh => (some (.fresh fr), fr + 1)
   | .gen .once => (some (.same i), fr)
   | .seqp _ => (some (.fresh fr), fr + 1)
+  | .comp _ => (some (.same i), fr)
 
 /-- The full table row for one `VALUES` row, starting at table column `i`, with `fr` the next
 fresh value. Returns the row and the next fresh value. -/

@@ -9,6 +9,30 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **Lean proves `VALUES` cells that compute a value, under a verdict of their own** (#221).
+  `sqleq-lean` refused an `INSERT … VALUES` pair whose cells compute something
+  (`now() + make_interval(days := $2)`, a scalar subquery, a literal) against an `unnest` side that
+  supplies that column's array (`VALUES cell is not a parameter, a cast parameter, NULL or a
+  generator`). Such a pair is now proved by the generated cells' theorem, `EquivGatherGen`, through
+  a checker of its own (`checkGatherComp`), and answered `proved-gather-computed`, or
+  `no-witness-computed` where no witness shows the `VALUES` side can succeed. The claim: the
+  `unnest` side reproduces the `VALUES` side when given what those cells evaluated to. It is weaker
+  as a rewrite than a generated cell's, since the cell reads parameters the `unnest` side never
+  receives, and the clock and the database at statement time, so nothing credits it that credits
+  `proved-gather-generated`: `--portfolio` says `equivalent-gather-computed`, and a pinned pair
+  states its truth under `-- binding: gather-computed`. A computed cell is read only where it can
+  do nothing but give a value: calls of a short list of built-ins that are not volatile, no
+  operator written by name, subqueries that are plain `SELECT`s over tables the DDL creates.
+  Refused still: `nextval`, `clock_timestamp()` or any function off the list inside such a cell; a
+  cast over a bare parameter that is not one of the parameter cells (`$1::varchar(8)::uuid`); a
+  parameter shared with another cell; a cell in a `GENERATED ALWAYS` column; and any pair whose
+  DDL holds more than `CREATE TABLE`, `INDEX`, `SCHEMA` and `SEQUENCE` statements, enum types and
+  `INSERT`s, since a function, an aggregate, an operator, a cast, a domain, a view, a rule or a
+  policy can make Postgres run something the cell's text does not show. A cell's type is not checked
+  against its column's: a cell the column always rejects leaves a vacuous proof credited, which
+  `tools/lean_replay.py` reports. That script now evaluates each computed cell on the `VALUES`
+  side and gives the `unnest` side those values, in one transaction. See `docs/LEAN.md`.
+
 - **`--dialect mysql`** on `sqleq-frontend` and `sqleq-check`, and a `-- dialect: mysql` header in
   a case file: the pair is read as MySQL 8.4 reads it, under its default `sql_mode` and the
   collation `utf8mb4_0900_bin`. The default is `postgres`, and a PostgreSQL pair lowers to the

@@ -149,7 +149,7 @@ sqleq-check --keep ./work rewrites/
 | `--cvc5-opt NAME=VALUE` | A further cvc5 option, repeatable: `bags-deq-decompose=false`, say. |
 | `--cvc5-timeout MS` | cvc5's own cap on each case's check (default: `-t` in ms); the process is killed at the case's deadline regardless. |
 | `--cvc5-mem-gib G` | Cap each `sqleq-cvc5` process's address space, as `ulimit -v` does. Its workers reserve a 512 MiB stack each, which the cap counts, so give it a few GiB at least; a case it kills is an `error`. |
-| `--lean` | Also run the Lean axis, `sqleq-lean`, over the `.sql` cases and corpus rows: `INSERT … VALUES` vs `INSERT … SELECT * FROM unnest(…)` pairs, proved under the gather rule (or, with generated cells such as `DEFAULT`, its weaker generated form). It reads the pair itself, so it answers pairs the frontend refuses. The same as adding `lean` to `--axes`; outside `--expect pinned` it never changes the exit code. See [`docs/LEAN.md`](LEAN.md). |
+| `--lean` | Also run the Lean axis, `sqleq-lean`, over the `.sql` cases and corpus rows: `INSERT … VALUES` vs `INSERT … SELECT * FROM unnest(…)` pairs, proved under the gather rule (or, with generated cells such as `DEFAULT` or cells that compute a value, its weaker generated form). It reads the pair itself, so it answers pairs the frontend refuses. The same as adding `lean` to `--axes`; outside `--expect pinned` it never changes the exit code. See [`docs/LEAN.md`](LEAN.md). |
 | `--lean-bin PATH` | The `sqleq-lean` binary ([lookup order](#requirements)). It needs `lake` on `PATH`. |
 | `--lean-replay-plan FILE` | Have sqleq-lean also write what `tools/lean_replay.py` needs. Not under `--portfolio`, which runs Lean per case. |
 | `-v, --verbose` / `-q, --quiet` | Verbose (every case) / quiet (summary only). Default shows the cases the run's prover did not prove, and the summary. |
@@ -431,6 +431,7 @@ parameter binding:
 | `not-equivalent-gather` | sqleq-fuzz found an instance on which the two sides differ under the gather rule (`counterexample-gather`), and nothing was decided under index binding. |
 | `equivalent-gather` | Only Lean proved it, under the gather rule. A different claim from `equivalent` — see [`docs/LEAN.md`](LEAN.md). |
 | `equivalent-gather-generated` | Only Lean proved it, under the gather rule's weaker generated form. |
+| `equivalent-gather-computed` | Only Lean proved it, under that form for `VALUES` cells that compute a value (`proved-gather-computed`): the `unnest` side is given what the cells evaluated to. |
 | `timeout` | Nothing decisive, and some backend (the frontend included) was still running at the deadline. More time might decide it. A case only cvc5 left running is `undecided`: its answer could not have decided it. |
 | `undecided` | Nothing decisive, and every backend finished. |
 
@@ -480,9 +481,9 @@ A proof and a counterexample on the same pair mean one of the two backends is wr
 proof (`proved` or `proved-literal`), or the frontend's finding that the two sides are one query
 (`emit-reflexive` or `reflexive`), against a sqleq-fuzz `counterexample`; a proof or that finding
 against a cvc5 `model`, which refutes the plan they were reached on; or a Lean proof
-(`proved-gather` or `no-witness`) against a sqleq-fuzz `counterexample-gather`. cvc5's own
-`proved` counts here, experimental as it is: it is a claim, and a counterexample beside it is worth
-knowing about. Every run that asks
+(`proved-gather` or `no-witness`, or either one's `-generated` or `-computed` form) against a
+sqleq-fuzz `counterexample-gather`. cvc5's own `proved` counts here, experimental as it is: it is a
+claim, and a counterexample beside it is worth knowing about. Every run that asks
 both sides compares them, with or without `--portfolio`, by the same rule its `alarm` verdict uses,
 and under the same parameter binding only. Each alarm is printed by name with the answers that met,
 `--json` lists the cases in `meta.alarms`, and **an alarm fails the run whatever `--expect` says**,

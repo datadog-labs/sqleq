@@ -9,7 +9,8 @@ import Sqleq.Check
 # Soundness of the gather checker
 
 `checkGather_sound`: if the kernel computes `checkGather tys a b = true`, then `EquivGather a b`.
-`checkGatherGen_sound` is the same for generated cells: `checkGatherGen` gives `EquivGatherGen`.
+`checkGatherGen_sound` is the same for generated cells: `checkGatherGen` gives `EquivGatherGen`,
+and `checkGatherComp_sound` gives it for a pair with computed cells.
 
 The whole argument is the **gather lemma**, `unnestRows_gather`: unnest over the gathered arrays
 yields exactly the `VALUES` rows, row for row and cell for cell. After that the two statements feed
@@ -223,6 +224,33 @@ theorem checkGatherGen_sound (tys : List Nat) (a b : Insert) (h : checkGatherGen
   | nil => simp [checkGatherGen] at h
   | cons x xs =>
   simp only [checkGatherGen, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨ht, hc⟩, htail⟩, _⟩, _⟩, hargs⟩, hrows⟩, _⟩, _⟩, _⟩ := h
+  intro V R run β g
+  simp only
+  rw [unnestRows_gatherG β g tys (r :: rs) (x :: xs) hargs hrows (by simp), ht, hc, htail]
+
+/-- The same claim for a pair with a computed cell: `g` gives a computed cell its value as it
+gives a generated cell its own, and `hasComp` is a modelling precondition the proof does not
+use. -/
+theorem checkGatherComp_sound (tys : List Nat) (a b : Insert) (h : checkGatherComp tys a b = true) :
+    EquivGatherGen a b := by
+  cases a with
+  | mk ta ac asrc atail =>
+  cases b with
+  | mk bt bc bsrc btail =>
+  cases asrc with
+  | unnest _ => simp [checkGatherComp] at h
+  | values rows =>
+  cases bsrc with
+  | values _ => cases rows <;> simp [checkGatherComp] at h
+  | unnest args =>
+  cases rows with
+  | nil => simp [checkGatherComp] at h
+  | cons r rs =>
+  cases args with
+  | nil => simp [checkGatherComp] at h
+  | cons x xs =>
+  simp only [checkGatherComp, Bool.and_eq_true, beq_iff_eq] at h
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨ht, hc⟩, htail⟩, _⟩, _⟩, hargs⟩, hrows⟩, _⟩, _⟩ := h
   intro V R run β g
   simp only

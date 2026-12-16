@@ -48,6 +48,12 @@ inductive Cell where
   Its value is the database's, never `$n`'s; `n` is kept only so that `pinSeq` can see that every
   parameter is used. Only `checkGatherGen` admits it. -/
   | seqp (n : Nat)
+  /-- A cell that computes its value: an expression over the clock, the database and the parameters
+  `ps`, listed in the order the cell writes them, such as `now() + make_interval(days := $2)` or a
+  scalar subquery. Its value is the database's, as a generated cell's is, and never one of its
+  parameters'; `ps` is kept only so that `pinSeq` can see that every parameter is used. Only
+  `checkGatherComp` admits it. -/
+  | comp (ps : List Nat)
   deriving DecidableEq, Repr
 
 /-- One argument of a multi-argument `unnest`: `$param::ty[]`, where `ty` is the element type. -/
@@ -86,14 +92,15 @@ variable {V : Type}
 abbrev Scalars (V : Type) := Nat → Option V
 abbrev Arrays (V : Type) := Nat → List (Option V)
 
-/-- A cell's value under `β`. A generated cell has no value here; no pair `checkGather` accepts has
-one. -/
+/-- A cell's value under `β`. A generated or computed cell has no value here; no pair `checkGather`
+accepts has one. -/
 def cellVal (β : Scalars V) : Cell → Option V
   | .p n => β n
   | .pc n _ => β n
   | .null => none
   | .gen _ => none
   | .seqp _ => none
+  | .comp _ => none
 
 /-- The rows `VALUES` produces, in order. -/
 def valuesRows (β : Scalars V) (rows : List (List Cell)) : List (List (Option V)) :=
@@ -123,17 +130,22 @@ def gather (rows : List (List Cell)) (β : Scalars V) : Arrays V :=
 A generated cell's value is chosen by the database, not by a parameter. `Generated V` gives each
 position a value: `g i j` is what the cell in row `i`, column `j` (both from 0) evaluated to.
 Indexing by position, not by a name the translator assigns, means two cells can never be forced to
-share a value. -/
+share a value.
+
+A computed cell is read the same way: `g i j` is what its expression evaluated to. Nothing here
+says how that value follows from the cell's parameters, the clock or the database, so a claim over
+every `g` covers whatever the expression computes. -/
 
 abbrev Generated (V : Type) := Nat → Nat → Option V
 
-/-- `cellVal`, with `v` the value the cell evaluated to if it is generated. -/
+/-- `cellVal`, with `v` the value the cell evaluated to if it is generated or computed. -/
 def cellValG (β : Scalars V) (v : Option V) : Cell → Option V
   | .p n => β n
   | .pc n _ => β n
   | .null => none
   | .gen _ => v
   | .seqp _ => v
+  | .comp _ => v
 
 /-- The rows `VALUES` produces when its generated cells evaluate to `g`. -/
 def valuesRowsG (β : Scalars V) (g : Generated V) (rows : List (List Cell)) :

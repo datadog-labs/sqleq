@@ -54,6 +54,8 @@ pub enum LCell {
     Gen(GenKind),
     /// `nextval($n)`: a fresh generated cell whose sequence name is parameter `n`.
     SeqP(u32),
+    /// A cell that computes its value, with the parameters it writes, in order.
+    Comp(Vec<u32>),
 }
 
 /// What a pair's generated cells are, for its record: the claim is the same for all of them, but
@@ -73,6 +75,26 @@ pub struct GenSummary {
     /// Some `DEFAULT` cell's column default is a constant or `NULL`, so its value is fixed by the
     /// schema.
     pub constant_default: bool,
+}
+
+/// What a pair's computed cells are, for its record. The claim takes their values as given, so a
+/// reader needs to know what whoever runs the `unnest` side would have to compute in their place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompSummary {
+    /// The target columns holding a computed cell, in column-list order.
+    pub columns: Vec<String>,
+    /// How many cells are computed.
+    pub cells: usize,
+    /// How many parameters are written inside computed cells. The `unnest` side never receives
+    /// them.
+    pub parameters: usize,
+    /// Some computed cell has a subquery, so its value depends on the database as the statement
+    /// finds it.
+    pub subquery: bool,
+    /// Some computed cell reads the statement's clock.
+    pub clock: bool,
+    /// Some column holds a computed cell in one row and a parameter or `NULL` in another.
+    pub mixed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,8 +164,11 @@ pub struct LeanPair {
     /// is partial. A run the witness fails on a collision is then one Postgres may complete, by
     /// skipping the row first, and the failure is worded as the witness's.
     pub unmodelled_arbiter: Option<usize>,
-    /// The `VALUES` side has generated cells, so the pair is checked by `checkGatherGen`.
+    /// The `VALUES` side has generated cells, so the pair is checked by `checkGatherGen`, or by
+    /// `checkGatherComp` where it has computed cells too.
     pub generated: Option<GenSummary>,
+    /// The `VALUES` side has computed cells, so the pair is checked by `checkGatherComp`.
+    pub computed: Option<CompSummary>,
     /// Constraints the witness model does not check: `check`, `foreign-key`.
     pub unmodelled: Vec<&'static str>,
     /// Table column names and unique constraint descriptions, for reporting a failed witness.
@@ -432,29 +457,34 @@ fn shape(rows: &[Vec<Cell>]) -> Shape {
         return Shape::Repeated;
     }
     // A generated cell takes no parameter number, so it does not break row-major numbering; the
-    // sequence name of `nextval($n)` does take one.
+    // sequence name of `nextval($n)` does take one, and so does each parameter a computed cell
+    // writes.
     let mut next = 1;
     for c in rows.iter().flatten() {
-        match (c, c.number()) {
-            (_, Some(n)) if n == next => next += 1,
-            (Cell::Gen(_), None) => {}
-            _ => return Shape::Other,
+        if matches!(c, Cell::Null) {
+            return Shape::Other;
+        }
+        for &n in c.numbers() {
+            if n != next {
+                return Shape::Other;
+            }
+            next += 1;
         }
     }
     Shape::RowMajor
 }
 
-/// `Sqleq.pinSeq`: with generated cells, the parameters must be `$1, $2, …` in reading order, each
-/// exactly once. `NULL` and generated cells take no number, except the sequence name of
-/// `nextval($n)` ([`Cell::number`]).
+/// `Sqleq.pinSeq`: with generated or computed cells, the parameters must be `$1, $2, …` in reading
+/// order, each exactly once. `NULL` and generated cells take no number, except the sequence name of
+/// `nextval($n)`; a computed cell takes one for each parameter it writes ([`Cell::numbers`]).
 fn pin_seq(rows: &[Vec<Cell>]) -> Result<(), Refusal> {
     let mut next = 1;
     for c in rows.iter().flatten() {
-        if let Some(n) = c.number() {
+        for &n in c.numbers() {
             if n != next {
                 return Err(unsupported(format!(
-                    "${n} is out of reading order, where ${next} was expected: with generated cells, \
-                     the parameters must be $1, $2, … in reading order, each once"
+                    "${n} is out of reading order, where ${next} was expected: with generated or \
+                     computed cells, the parameters must be $1, $2, … in reading order, each once"
                 )));
             }
             next += 1;
@@ -582,12 +612,7 @@ pub fn generated_preconditions(a: &Parts, rows: &[Vec<Cell>], table: &Table) -> 
             sum.mixed |= other;
         }
     }
-    if table.unread || table.altered || table.retried {
-        return Err(unsupported(
-            "schema: generated cells need the target table's DDL read in full (a statement naming it \
-             could not be read, alters it, or only parsed after simplification)",
-        ));
-    }
+    read_in_full(table, "generated")?;
     sum.sequence = !seqs.is_empty() || unknown_seq;
     if sum.sequence {
         let tail = format!("{} {}", a.tail.on.as_deref().unwrap_or(""), a.tail.returning.as_deref().unwrap_or(""));
@@ -648,6 +673,99 @@ pub fn generated_preconditions(a: &Parts, rows: &[Vec<Cell>], table: &Table) -> 
     Ok(sum)
 }
 
+/// A table whose DDL was not read in full may have a `GENERATED ALWAYS` column, or a rule, without
+/// our knowing, so a pair with `kind` (generated, computed) cells over it is refused.
+fn read_in_full(table: &Table, kind: &str) -> Result<(), Refusal> {
+    if table.unread || table.altered || table.retried {
+        return Err(unsupported(format!(
+            "schema: {kind} cells need the target table's DDL read in full (a statement naming it \
+             could not be read, alters it, or only parsed after simplification)"
+        )));
+    }
+    Ok(())
+}
+
+/// The preconditions of a pair with computed cells that need the schema, checked here alone, as
+/// [`generated_preconditions`] are. Returns the pair's [`CompSummary`].
+///
+/// Each closes a way in which a computed cell is *not* the same as B supplying its value:
+/// - a `GENERATED ALWAYS` column rejects any explicit value, a computed one included;
+/// - a function the DDL declares is its author's, whatever built-in it is named after, and may do
+///   anything besides give a value;
+/// - a cast or an operator the DDL declares could stand in for the built-in one the cell writes;
+/// - a subquery that reads anything but a table the DDL declares could read a view, whose body may
+///   call anything, and a rule or a row-security policy runs when a table is read;
+/// - a column that holds a computed cell and a generated one can hold colliding values the witness
+///   model treats as distinct.
+pub fn computed_preconditions(
+    a: &Parts,
+    rows: &[Vec<Cell>],
+    table: &Table,
+    schema: &Schema,
+) -> Result<CompSummary, Refusal> {
+    let mut sum = CompSummary::default();
+    let any = rows.iter().flatten().any(|c| matches!(c, Cell::Comp(_)));
+    if let Some(what) = schema.other_ddl.filter(|_| any) {
+        return Err(unsupported(format!(
+            "the DDL has {what}: a computed VALUES cell is read only beside CREATE TABLE, INDEX, SCHEMA \
+             and SEQUENCE statements and enum types, since anything else could change what the cell runs"
+        )));
+    }
+    for (j, c) in a.cols.iter().enumerate() {
+        let col = &table.columns[table.column(c).expect("resolved by lower")];
+        let (mut computed, mut generated, mut other) = (false, false, false);
+        for r in rows {
+            let comp = match &r[j] {
+                Cell::Comp(comp) => comp,
+                Cell::Gen(_) => {
+                    generated = true;
+                    continue;
+                }
+                _ => {
+                    other = true;
+                    continue;
+                }
+            };
+            computed = true;
+            sum.cells += 1;
+            sum.parameters += comp.params.len();
+            sum.subquery |= comp.subquery;
+            sum.clock |= comp.clock;
+            if col.always {
+                return Err(unsupported(format!(
+                    "column {c} is GENERATED ALWAYS: Postgres rejects a computed value there, as it \
+                     does the unnest side's"
+                )));
+            }
+            for t in &comp.reads {
+                match schema.table(t) {
+                    Ok(read) if !read.unread => {}
+                    Ok(_) => {
+                        return Err(unsupported(format!(
+                            "schema: a computed VALUES cell reads {t}, and a DDL statement naming it \
+                             could not be read"
+                        )))
+                    }
+                    Err(e) => {
+                        return Err(unsupported(format!(
+                            "schema: a computed VALUES cell reads {t}, and {e}: it could be anything"
+                        )))
+                    }
+                }
+            }
+        }
+        if computed && generated {
+            return Err(unsupported(format!("column {c} holds a computed cell and a generated one")));
+        }
+        if computed {
+            sum.columns.push(c.clone());
+            sum.mixed |= other;
+        }
+    }
+    read_in_full(table, "computed")?;
+    Ok(sum)
+}
+
 fn unsupported(r: impl Into<String>) -> Refusal {
     Refusal::Unsupported(r.into())
 }
@@ -663,7 +781,7 @@ pub fn translate(first: &Statement, second: &Statement, schema: &Schema) -> Resu
         (Source::Unnest { .. }, Source::Unnest { .. }) => return Err(unsupported("both sides are unnest")),
     };
     let (a, b) = (implicit_cols(a, schema)?, implicit_cols(b, schema)?);
-    let Lowered { tys, a: la, b: lb, shape, generated, widened } = lower(&a, &b, schema)?;
+    let Lowered { tys, a: la, b: lb, shape, generated, computed, widened } = lower(&a, &b, schema)?;
     let table = schema.table(&a.target).expect("resolved by lower");
     let mut unmodelled = Vec::new();
     if table.has_check {
@@ -685,6 +803,7 @@ pub fn translate(first: &Statement, second: &Statement, schema: &Schema) -> Resu
         witness,
         unmodelled_arbiter,
         generated,
+        computed,
         unmodelled,
         replay: Replay {
             target_sql: a.target_sql(),
@@ -831,9 +950,10 @@ fn lower(a: &Parts, b: &Parts, schema: &Schema) -> Result<Lowered, Refusal> {
         lb_args.push((arg.param, e));
     }
 
-    // With a generated cell the pair is `checkGatherGen`'s, which numbers parameters by reading
-    // order (`pinSeq`) instead of by slot: a generated cell takes a column but no number.
-    let has_gen = rows.iter().flatten().any(|c| matches!(c, Cell::Gen(_)));
+    // With a generated or computed cell the pair is `checkGatherGen`'s or `checkGatherComp`'s,
+    // which number parameters by reading order (`pinSeq`) instead of by slot: a generated cell takes
+    // a column but no number, and a computed one as many as it writes.
+    let has_gen = rows.iter().flatten().any(Cell::filled_in);
     if has_gen {
         pin_seq(rows)?;
     }
@@ -851,6 +971,10 @@ fn lower(a: &Parts, b: &Parts, schema: &Schema) -> Result<Lowered, Refusal> {
                         Some(Seq::Param(n)) => LCell::SeqP(n),
                         _ => LCell::Gen(g.kind),
                     });
+                    continue;
+                }
+                Cell::Comp(c) => {
+                    out.push(LCell::Comp(c.params.clone()));
                     continue;
                 }
                 Cell::Param(n, _) => *n,
@@ -875,7 +999,7 @@ fn lower(a: &Parts, b: &Parts, schema: &Schema) -> Result<Lowered, Refusal> {
                     }
                     out.push(LCell::Pc(n, id));
                 }
-                Cell::Null | Cell::Gen(_) => unreachable!(),
+                Cell::Null | Cell::Gen(_) | Cell::Comp(_) => unreachable!(),
             }
         }
         la_rows.push(out);
@@ -883,7 +1007,17 @@ fn lower(a: &Parts, b: &Parts, schema: &Schema) -> Result<Lowered, Refusal> {
     if !has_gen {
         no_gaps(rows)?;
     }
-    let generated = if has_gen { Some(generated_preconditions(a, rows, table)?) } else { None };
+    let any = |f: fn(&Cell) -> bool| rows.iter().flatten().any(f);
+    let generated = if any(|c| matches!(c, Cell::Gen(_))) {
+        Some(generated_preconditions(a, rows, table)?)
+    } else {
+        None
+    };
+    let computed = if any(|c| matches!(c, Cell::Comp(_))) {
+        Some(computed_preconditions(a, rows, table, schema)?)
+    } else {
+        None
+    };
 
     let tail_a = tokens(&a.key, &mut interner);
     if tail_a.iter().any(|t| matches!(t, LTok::Param(_))) {
@@ -903,7 +1037,7 @@ fn lower(a: &Parts, b: &Parts, schema: &Schema) -> Result<Lowered, Refusal> {
     debug_assert_eq!(ca, col_ids);
     let la = LInsert { target: ta, cols: ca, src: LSource::Values(la_rows), tail: tla };
     let lb = LInsert { target: tb, cols: cb, src: LSource::Unnest(lb_args), tail: tlb };
-    Ok(Lowered { tys, a: la, b: lb, shape: shape(rows), generated, widened })
+    Ok(Lowered { tys, a: la, b: lb, shape: shape(rows), generated, computed, widened })
 }
 
 struct Lowered {
@@ -912,6 +1046,7 @@ struct Lowered {
     b: LInsert,
     shape: Shape,
     generated: Option<GenSummary>,
+    computed: Option<CompSummary>,
     widened: Vec<usize>,
 }
 
@@ -1077,6 +1212,154 @@ mod tests {
         assert!(grefused("INSERT INTO g (id, name) VALUES (DEFAULT, $2), (DEFAULT, $1)", GB).contains("reading order"));
         assert!(grefused("INSERT INTO g (id, name) VALUES (DEFAULT, $1), (DEFAULT, $3)", GB).contains("reading order"));
         assert!(grefused("INSERT INTO g (id, name) VALUES (DEFAULT, $1), (DEFAULT, $1)", GB).contains("reading order"));
+    }
+
+    const CDDL: &str = "\
+        CREATE TABLE codes (id int PRIMARY KEY, code text NOT NULL);\
+        CREATE TABLE c (id int PRIMARY KEY, code_id int, label text, expires_at timestamptz, \
+          al int GENERATED ALWAYS AS IDENTITY, s bigint DEFAULT nextval('c_s'));";
+
+    fn cpair_in(ddl: &str, a: &str, b: &str) -> Result<LeanPair, Refusal> {
+        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        translate(&p(a), &p(b), &Schema::from_ddl(ddl))
+    }
+
+    fn crefused_in(ddl: &str, a: &str, b: &str) -> String {
+        cpair_in(ddl, a, b).expect_err(&format!("{a} | {b} was not refused")).reason().to_string()
+    }
+
+    const CA: &str = "INSERT INTO c (id, expires_at) VALUES ($1, now() + make_interval(days := $2)), \
+                      ($3, now() + make_interval(days := $4))";
+    const CB: &str = "INSERT INTO c (id, expires_at) SELECT * FROM unnest($1::int[], $2::timestamptz[])";
+    const CB_CODE: &str = "INSERT INTO c (id, code_id) SELECT * FROM unnest($1::int[], $2::int[])";
+
+    /// A cell that computes its value takes a column and the numbers of the parameters it writes
+    /// (#221), and the pair is `checkGatherComp`'s, with or without generated cells beside it.
+    #[test]
+    fn computed_cells_go_to_checkgathercomp() {
+        let p = cpair_in(CDDL, CA, CB).unwrap();
+        let LSource::Values(rows) = &p.a.src else { panic!() };
+        assert_eq!(rows[0], [LCell::P(1), LCell::Comp(vec![2])]);
+        assert_eq!(rows[1], [LCell::P(3), LCell::Comp(vec![4])]);
+        assert!(p.generated.is_none());
+        let s = p.computed.as_ref().expect("a computed pair");
+        assert_eq!(s.columns, ["expires_at"]);
+        assert_eq!((s.cells, s.parameters, s.subquery, s.clock, s.mixed), (2, 2, false, true, false));
+        assert_eq!(p.shape, Shape::RowMajor);
+
+        // A scalar subquery over a table the DDL declares and a literal, beside a `DEFAULT`, a
+        // parameter and a `NULL` in the computed columns.
+        let p = cpair_in(
+            CDDL,
+            "INSERT INTO c (id, code_id, label, s) VALUES \
+             ($1, (SELECT id FROM codes WHERE code = $2 LIMIT $3), 'new', DEFAULT), ($4, NULL, $5, DEFAULT)",
+            "INSERT INTO c (id, code_id, label, s) SELECT * FROM unnest($1::int[], $2::int[], $3::text[], $4::bigint[])",
+        )
+        .unwrap();
+        let LSource::Values(rows) = &p.a.src else { panic!() };
+        assert_eq!(rows[0], [LCell::P(1), LCell::Comp(vec![2, 3]), LCell::Comp(vec![]), LCell::Gen(GenKind::Default)]);
+        assert_eq!(rows[1], [LCell::P(4), LCell::Null, LCell::P(5), LCell::Gen(GenKind::Default)]);
+        let s = p.computed.as_ref().expect("a computed pair");
+        assert_eq!(s.columns, ["code_id", "label"]);
+        assert_eq!((s.cells, s.parameters, s.subquery, s.clock, s.mixed), (2, 2, true, false, true));
+        assert!(gen(&p).sequence);
+
+        // No computed cell, no summary: the pair is `checkGather`'s or `checkGatherGen`'s as before.
+        assert!(cpair_in(CDDL, "INSERT INTO c (id, code_id) VALUES ($1, $2)", CB_CODE).unwrap().computed.is_none());
+    }
+
+    #[test]
+    fn computed_cells_that_are_not_their_value_are_refused() {
+        let r = |a: &str, b: &str| crefused_in(CDDL, a, b);
+        // A GENERATED ALWAYS column takes no value, computed or not.
+        let al = "INSERT INTO c (id, al) SELECT * FROM unnest($1::int[], $2::int[])";
+        assert!(r("INSERT INTO c (id, al) VALUES ($1, 1 + $2)", al).contains("GENERATED ALWAYS"));
+        // A subquery that reads a relation the DDL does not declare.
+        assert!(r("INSERT INTO c (id, code_id) VALUES ($1, (SELECT id FROM elsewhere WHERE k = $2))", CB_CODE)
+            .contains("reads elsewhere"));
+        // A column that holds a computed cell and a generated one.
+        assert!(r("INSERT INTO c (id, expires_at) VALUES ($1, now()), ($2, now() + make_interval(days := $3))", CB)
+            .contains("holds a computed cell and a generated one"));
+        // A parameter a computed cell shares with another cell, parameters numbered as if a computed
+        // cell's took no number, and a gap.
+        for a in [
+            "INSERT INTO c (id, code_id) VALUES ($1, $1 + 1)",
+            "INSERT INTO c (id, code_id) VALUES ($1, abs($2)), ($3, abs($2))",
+            "INSERT INTO c (id, code_id) VALUES ($1, abs($3)), ($2, abs($4))",
+            "INSERT INTO c (id, code_id) VALUES ($1, abs($3))",
+        ] {
+            assert!(r(a, CB_CODE).contains("reading order"), "{a}");
+        }
+        // The computed column's array is of another type, or missing.
+        assert!(r(CA, "INSERT INTO c (id, expires_at) SELECT * FROM unnest($1::int[], $2::text[])")
+            .contains("not the type of column expires_at"));
+        assert!(r(CA, "INSERT INTO c (id, expires_at) SELECT * FROM unnest($1::int[])").contains("1 arrays for 2 target columns"));
+    }
+
+    /// What a computed cell runs is read off its text, and the text says what runs only beside a DDL
+    /// that declares nothing but tables, indexes, schemas, sequences and enums. Each statement
+    /// here makes Postgres run something the cell does not show: a function behind `c.f` or
+    /// `ceil(x)`, an aggregate or an operator under a built-in's name, a cast an assignment goes
+    /// through, a domain's `CHECK`, a view under a table's name, a rule, a policy.
+    #[test]
+    fn a_computed_cell_is_read_only_beside_a_plain_ddl() {
+        let sub = "INSERT INTO c (id, code_id) VALUES ($1, (SELECT id FROM codes WHERE code = $2))";
+        let abs = "INSERT INTO c (id, code_id) VALUES ($1, abs($2))";
+        for (extra, a, what) in [
+            ("CREATE FUNCTION audit(codes) RETURNS int AS 'select 1' LANGUAGE sql;", sub, "a CREATE FUNCTION"),
+            ("CREATE OR REPLACE FUNCTION ceil(text) RETURNS int AS 'select 1' LANGUAGE sql;", abs, "a CREATE FUNCTION"),
+            ("CREATE AGGREGATE sum(text) (SFUNC = acc, STYPE = int);", sub, "a CREATE AGGREGATE"),
+            ("CREATE OPERATOR + (LEFTARG = text, RIGHTARG = text, FUNCTION = f);", abs, "a CREATE OPERATOR"),
+            ("CREATE OPERATOR+ (LEFTARG = text, RIGHTARG = text, FUNCTION = f);", abs, "a CREATE OPERATOR"),
+            ("CREATE CAST (text AS int) WITH FUNCTION f(text) AS ASSIGNMENT;", abs, "could not read"),
+            ("CREATE /**/ CAST (text AS int) WITH INOUT;", abs, "could not read"),
+            ("CREATE DOMAIN d AS int CHECK (VALUE > 0);", abs, "a CREATE DOMAIN"),
+            ("CREATE VIEW recent AS SELECT id FROM codes;", abs, "a CREATE VIEW"),
+            ("CREATE RULE r AS ON INSERT TO c DO ALSO NOTHING;", abs, "a CREATE RULE"),
+            ("CREATE /* x */ POLICY p ON codes USING (true);", sub, "a CREATE POLICY"),
+            ("CREATE TRIGGER tr BEFORE INSERT ON c FOR EACH ROW EXECUTE FUNCTION f();", abs, "a CREATE TRIGGER"),
+            ("CREATE TYPE pt AS (a int, b int);", abs, "a CREATE TYPE that is not an enum"),
+            ("CREATE EXTENSION citext;", abs, "a CREATE EXTENSION"),
+            ("ALTER TABLE codes ENABLE ROW LEVEL SECURITY;", sub, "an ALTER TABLE"),
+            ("ALTER TABLE codes FROBNICATE;", sub, "could not read"),
+            ("COMMENT ON TABLE codes IS 'x';", abs, "a statement that is not"),
+            ("BEGIN; CREATE TABLE other (id int); ROLLBACK TO x;", abs, "a transaction the reader does not follow"),
+        ] {
+            let ddl = format!("{CDDL} {extra}");
+            let got = crefused_in(&ddl, a, CB_CODE);
+            assert!(got.contains("the DDL has") && got.contains(what), "{extra}: {got}");
+            // Without that statement the pair translates.
+            cpair_in(CDDL, a, CB_CODE).unwrap_or_else(|e| panic!("{a}: {e:?}"));
+            // And with it, a pair that has no computed cell is read as it was.
+            let plain = cpair_in(&ddl, "INSERT INTO c (id, code_id) VALUES ($1, $2)", CB_CODE);
+            assert!(plain.map_or_else(|e| !e.reason().contains("the DDL has"), |_| true), "{extra}");
+        }
+        // The statements a computed cell is read beside.
+        let ddl = format!(
+            "CREATE SCHEMA app; CREATE SEQUENCE c_s; CREATE TYPE mood AS ENUM ('ok', 'no'); {CDDL} \
+             CREATE UNIQUE INDEX codes_code ON codes (code); INSERT INTO codes VALUES (1, 'a');"
+        );
+        cpair_in(&ddl, sub, CB_CODE).unwrap();
+        // Read from statements, as a pair file's DDL is, the same statements refuse.
+        let parse = |sql: &str| Parser::parse_sql(&crate::internals::DIALECT, sql).unwrap();
+        let p = |s: &str| parse(s).remove(0);
+        for extra in [
+            "CREATE FUNCTION audit(codes) RETURNS int AS 'select 1' LANGUAGE sql;",
+            "CREATE OPERATOR + (LEFTARG = text, RIGHTARG = text, FUNCTION = f);",
+            "CREATE DOMAIN d AS int CHECK (VALUE > 0);",
+            "CREATE VIEW recent AS SELECT id FROM codes;",
+            "CREATE RULE r AS ON INSERT TO c DO ALSO NOTHING;",
+            "CREATE POLICY p ON codes USING (true);",
+        ] {
+            let ddl = parse(&format!("{CDDL} {extra}"));
+            let schema = Schema::from_statements(ddl.iter().map(|s| (s, false)));
+            let got = translate(&p(sub), &p(CB_CODE), &schema).expect_err(extra).reason().to_string();
+            assert!(got.contains("the DDL has"), "{extra}: {got}");
+        }
+        // A pair file's two statements are among the ones its schema is read from.
+        let file = parse(&format!("{CDDL} {sub}; {CB_CODE};"));
+        let schema = Schema::from_statements(file.iter().map(|s| (s, false)));
+        translate(&p(sub), &p(CB_CODE), &schema).unwrap();
     }
 
     #[test]
