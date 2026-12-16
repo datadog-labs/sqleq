@@ -879,6 +879,15 @@ fn lower(a: &Parts, b: &Parts, schema: &Schema) -> Result<Lowered, Refusal> {
         return Err(unsupported("the two sides' alias, conflict clause or RETURNING differ"));
     }
     let table = schema.table(&a.target).map_err(|e| unsupported(format!("schema: {e}")))?;
+    // What runs is then the rule's statement, not the INSERT the pair shows, and where the rule
+    // says `NEW.column` it has the cell's expression, not its value: `nextval('s')` a second time
+    // on the VALUES side, the array's element on the other (#431).
+    if table.has_rule {
+        return Err(unsupported(format!(
+            "schema: table {} has a rule, which rewrites the INSERT, and the model has no rules",
+            table.name
+        )));
+    }
     if a.string_casts && schema.user_casts {
         return Err(unsupported(
             "a VALUES cell casts a parameter through a string type, and the DDL declares a cast of its \
@@ -917,6 +926,14 @@ fn lower(a: &Parts, b: &Parts, schema: &Schema) -> Result<Lowered, Refusal> {
         // so no gather produces it.
         if ty.array {
             return Err(unsupported(format!("column {c} has an array type")));
+        }
+        // Nor is a row: `unnest` in FROM returns one column for each field of a composite element,
+        // so the `unnest` side has more columns than the target list and never prepares (#431).
+        if schema.row_type(ty) {
+            return Err(unsupported(format!(
+                "column {c} has a row type ({}): unnest in FROM returns one column for each of its fields",
+                ty.name
+            )));
         }
         tys.push(interner.ty(ty));
         col_tys.push(ty.name.as_str());
@@ -1315,7 +1332,7 @@ mod tests {
             ("CREATE /**/ CAST (text AS int) WITH INOUT;", abs, "could not read"),
             ("CREATE DOMAIN d AS int CHECK (VALUE > 0);", abs, "a CREATE DOMAIN"),
             ("CREATE VIEW recent AS SELECT id FROM codes;", abs, "a CREATE VIEW"),
-            ("CREATE RULE r AS ON INSERT TO c DO ALSO NOTHING;", abs, "a CREATE RULE"),
+            ("CREATE RULE r AS ON INSERT TO codes DO ALSO NOTHING;", abs, "a CREATE RULE"),
             ("CREATE /* x */ POLICY p ON codes USING (true);", sub, "a CREATE POLICY"),
             ("CREATE TRIGGER tr BEFORE INSERT ON c FOR EACH ROW EXECUTE FUNCTION f();", abs, "a CREATE TRIGGER"),
             ("CREATE TYPE pt AS (a int, b int);", abs, "a CREATE TYPE that is not an enum"),
@@ -1348,7 +1365,7 @@ mod tests {
             "CREATE OPERATOR + (LEFTARG = text, RIGHTARG = text, FUNCTION = f);",
             "CREATE DOMAIN d AS int CHECK (VALUE > 0);",
             "CREATE VIEW recent AS SELECT id FROM codes;",
-            "CREATE RULE r AS ON INSERT TO c DO ALSO NOTHING;",
+            "CREATE RULE r AS ON INSERT TO codes DO ALSO NOTHING;",
             "CREATE POLICY p ON codes USING (true);",
         ] {
             let ddl = parse(&format!("{CDDL} {extra}"));
@@ -1508,6 +1525,58 @@ mod tests {
         // More expressions than the table has columns.
         let r = tr("INSERT INTO w VALUES ($1, $2, $3, $4)", "INSERT INTO w SELECT * FROM unnest($1::text[], $2::int[], $3::int[], $4::int[])");
         assert!(matches!(r, Err(Refusal::InvalidSql(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_rule_on_the_target_is_refused_whatever_the_cells() {
+        let table = "CREATE SEQUENCE s; CREATE TABLE t (id int PRIMARY KEY, n int, label text); CREATE TABLE log (id int);";
+        let rule = "CREATE RULE r AS ON INSERT TO t DO ALSO UPDATE t SET n = NEW.id WHERE label = NEW.label;";
+        let b = "INSERT INTO t (id, n, label) SELECT * FROM unnest($1::int[], $2::int[], $3::text[])";
+        let generated = "INSERT INTO t (id, n, label) VALUES (nextval('s'), $1, $2)";
+        let plain = "INSERT INTO t (id, n, label) VALUES ($1, $2, $3)";
+        assert!(cpair_in(table, generated, b).is_ok() && cpair_in(table, plain, b).is_ok());
+        for a in [generated, plain] {
+            assert!(crefused_in(&format!("{table} {rule}"), a, b).contains("has a rule"), "{a}");
+        }
+        // A rule on another table rewrites no INSERT into this one.
+        let elsewhere = "CREATE RULE r AS ON INSERT TO log DO NOTHING;";
+        assert!(cpair_in(&format!("{table} {elsewhere}"), plain, b).is_ok());
+        // One the parser cannot read (two actions) is a rule on the table it names all the same.
+        let unread = "CREATE RULE r AS ON INSERT TO t DO ALSO (UPDATE t SET n = 0; UPDATE t SET n = 1);";
+        assert!(crefused_in(&format!("{table} {unread}"), plain, b).contains("has a rule"));
+    }
+
+    #[test]
+    fn a_column_of_a_row_type_is_refused() {
+        let a = "INSERT INTO t (id, p) VALUES ($1, $2)";
+        let pair_of = |ty: &str| format!("INSERT INTO t (id, p) SELECT * FROM unnest($1::int[], $2::{ty}[])");
+        for (ddl, ty) in [
+            // A composite type, a table's row type, a view's, and a domain over a domain over one.
+            ("CREATE TYPE pair AS (a int, b int); CREATE TABLE t (id int PRIMARY KEY, p pair);", "pair"),
+            ("CREATE TABLE point (x int, y int); CREATE TABLE t (id int PRIMARY KEY, p point);", "point"),
+            ("CREATE VIEW v AS SELECT 1 AS x, 2 AS y; CREATE TABLE t (id int PRIMARY KEY, p v);", "v"),
+            ("CREATE TABLE t (id int PRIMARY KEY, p dd); CREATE DOMAIN dd AS d; CREATE DOMAIN d AS pair; \
+              CREATE TYPE pair AS (a int, b int);", "dd"),
+            // However the name is written, and through a schema.
+            (r#"CREATE TYPE app."Pair" AS (a int, b int); CREATE TABLE t (id int PRIMARY KEY, p app."Pair");"#, r#"app."Pair""#),
+            // A catalog's row type, which no DDL declares.
+            ("CREATE TABLE t (id int PRIMARY KEY, p pg_class);", "pg_class"),
+            // A type or a table the parser cannot read, and a domain it cannot read over one.
+            ("CREATE TYPE pair AS (a int, b int COLLATE \"C\" NOT NULL); CREATE TABLE t (id int PRIMARY KEY, p pair);", "pair"),
+            ("CREATE TYPE pair AS (a int, b int); CREATE DOMAIN d AS pair NOT NULL; \
+              CREATE TABLE t (id int PRIMARY KEY, p d);", "d"),
+        ] {
+            assert!(crefused_in(ddl, a, &pair_of(ty)).contains("has a row type"), "{ddl}");
+        }
+        // An enum, a range and a domain over a scalar are one column each.
+        for (ddl, ty) in [
+            ("CREATE TYPE e AS ENUM ('x', 'y'); CREATE TABLE t (id int PRIMARY KEY, p e);", "e"),
+            ("CREATE TYPE r AS RANGE (subtype = int); CREATE TABLE t (id int PRIMARY KEY, p r);", "r"),
+            ("CREATE DOMAIN d AS int; CREATE TABLE t (id int PRIMARY KEY, p d);", "d"),
+            ("CREATE TABLE t (id int PRIMARY KEY, p pg_lsn);", "pg_lsn"),
+        ] {
+            assert!(cpair_in(ddl, a, &pair_of(ty)).is_ok(), "{ddl}");
+        }
     }
 
     #[test]

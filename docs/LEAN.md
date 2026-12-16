@@ -98,6 +98,12 @@ reports such a pair as `witness-disagrees`, where no subquery could be the reaso
 The checker enforces the conditions that make "typed rows" the same on both sides, and refuses
 everything else:
 
+- **The target.** A table with a rule on it (`CREATE RULE … TO t`) is refused, whatever the cells.
+  A rule rewrites the `INSERT`, so what runs is not the statement the pair shows, and where the
+  rule says `NEW.column` it has the cell's expression, not the value the row got: a `nextval` cell
+  is drawn a second time on the `VALUES` side, where the `unnest` side reads its array's element
+  (`tests/pairs/insert_unnest/rule_draws_the_sequence_again.sql`). The model has no rules. A
+  `CREATE RULE` the reader cannot parse counts as one on every table it names.
 - **Columns.** Both sides target the same table and the same columns, in the same order. A side
   without a column list targets the table's columns in declared order, or the first `n` of them when
   its source supplies `n`, as Postgres reads it; the list is taken from the DDL, and refused where
@@ -129,6 +135,14 @@ everything else:
   - Array-typed columns are refused, because `unnest` flattens every dimension. `T ARRAY` counts
     as an array type, as `T[]` does, and an `unnest` argument spelled `$j::T ARRAY` is refused, as
     the frontend refuses that spelling.
+  - Columns of a row type are refused: a composite type (`CREATE TYPE … AS (…)`), the row type
+    every table and view has under its own name, a domain over one of those, and a system
+    catalog's (`pg_class`). `unnest` in `FROM` returns one column for each field of such an
+    element, not one column holding the row, so `SELECT * FROM unnest($1::int[], $2::pair[])` has
+    three columns for two targets and Postgres will not prepare it
+    (`tests/pairs/insert_unnest/composite_column.sql`). The types are the ones the DDL declares,
+    by their last name without regard to case, one in a statement the reader cannot parse
+    included; a type the DDL does not declare is taken to be a scalar.
   - With a mismatched type the two sides apply different coercions. `text[]` into a `uuid` column
     always errors, and `int4[]` into `bigint` differs on overflow. `sqleq-fuzz` refutes such pairs
     under the gather rule ([its README](fuzz.md#the-gather-rule)).
@@ -202,8 +216,10 @@ what runs only where the DDL declares nothing that something in it could resolve
 - a cast, which an assignment to the column or a comparison in a subquery goes through with no
   cast written;
 - a domain, whose `CHECK` a cast to it runs;
-- a view under the name a subquery reads, a rule or a row-security policy on a table it reads;
-- a rule on the target, which evaluates the cell again, in a later snapshot.
+- a view under the name a subquery reads, a rule or a row-security policy on a table it reads.
+
+A rule on the target evaluates the cell again, in a later snapshot; it refuses any pair, as
+[above](#what-a-proof-assumes).
 
 Each of these made a pair differ on PostgreSQL 17 while the cell's own text was unremarkable
 (`tests/pairs/insert_unnest/computed_beside_a_*.sql` pin three of them). Beside a plain DDL, the

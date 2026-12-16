@@ -294,6 +294,17 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-lean` refuses a target with a rule on it, and a target column of a row type** (#431).
+  Two pairs were proved whose sides PostgreSQL 17 tells apart. A rule on the target
+  (`CREATE RULE … ON INSERT TO t DO ALSO …`) rewrites the `INSERT`, and its `NEW.column` is the
+  cell's expression, not the value the row got: beside a `nextval` or `DEFAULT` cell the `VALUES`
+  side draws the sequence a second time, and stores a different row than the `unnest` side given
+  the same ids. `CREATE RULE` parses, so the table counted as read in full and nothing looked for
+  the rule. And a column whose type is a composite, a table's or a view's row type, or a domain
+  over one, passed the comparison of element types (`pair[]` against `pair`), though `unnest` in
+  `FROM` returns one column for each field of such an element and Postgres will not prepare that
+  side. Both are now `unsupported`: the first whatever the cells are, and where the rule could
+  not be parsed too.
 - **`sqleq-solver` keeps NOT NULL and keys through a slice both sides hold** (#416). The same
   `ORDER BY … LIMIT` of equal sources on the two sides is replaced by one fresh table, and that
   table was declared with every column nullable and no key. A slice returns rows of its source,
