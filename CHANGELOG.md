@@ -169,6 +169,19 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **A table the DDL declares bare and names through a schema is one table** (#91). A pair that
+  reads `t` on one side and `s.t` on the other was refused as `unknown table s.t (the catalog has
+  t)`: a bare name beside its qualified form may be two tables, and nothing says which schema a
+  bare name lands in. The DDL can say it. Where it declares `t` with no schema and then names
+  that table `s.t` itself (`CREATE INDEX … ON s.t`, `ALTER TABLE s.t`, `REFERENCES s.t`), it runs
+  only where a bare name lands in `s`, so the two spellings are one table and the pair lowers.
+  This is the shape of captured DDL whose tables lost their schema and whose indexes kept it, and
+  the reading `sqleq-fuzz` already loads it under. Still refused: a qualifier only the queries
+  write, a second qualifier on either side, and a DDL that names the table through two schemas,
+  declares another relation of the name, or sets a search path. A `CREATE INDEX` the parser rejects (`ON
+  ONLY`) names its table too, and gives no key as before. `Catalog` has a new public field,
+  `also`, and a method, `also_named`.
+
 - **`sqleq-fuzz` binds a parameter to NULL** (#382). An equivalence is claimed for every binding
   of the parameters, and NULL is one, which is how the provers read a parameter already. Every
   draw for a parameter was of a value, so a rewrite that holds for every value and not for NULL

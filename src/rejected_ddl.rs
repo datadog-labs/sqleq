@@ -42,6 +42,9 @@ pub enum Rejection {
     Trigger(ObjectName),
     /// `ALTER INDEX`: the index's key may be gone.
     Index(ObjectName),
+    /// `CREATE [UNIQUE] INDEX … ON [ONLY] t`: no loss, and no key either, but the statement names
+    /// its table, by a qualified name where it wrote one (`Catalog::also`).
+    IndexOn(ObjectName),
     /// `ALTER DOMAIN`: the domain's default may have changed.
     Domain(ObjectName),
     /// A statement of one of these kinds whose name is not readable: every table, index, domain or
@@ -414,6 +417,22 @@ impl Reader<'_> {
         None
     }
 
+    /// `CREATE [UNIQUE] INDEX [CONCURRENTLY] [[IF NOT EXISTS] name] ON [ONLY] table`, after `INDEX`:
+    /// the table. `None` for one whose table is not readable.
+    fn index_table(&mut self) -> Option<ObjectName> {
+        self.skip(&["CONCURRENTLY"]);
+        self.skip(&["IF", "NOT", "EXISTS"]);
+        // An index needs no name, and `ON` is reserved: unquoted here, it is the keyword.
+        if !self.at("ON") {
+            self.name()?;
+        }
+        if !self.words(&["ON"]) {
+            return None;
+        }
+        self.skip(&["ONLY"]);
+        self.name()
+    }
+
     /// `CREATE RULE name AS ON event TO table`, after `RULE`. A rule `ON SELECT` makes the table a
     /// view, whose columns are not known; any other rewrites the DML statements on it. `None` for a
     /// rule whose table is not readable.
@@ -509,6 +528,9 @@ impl Reader<'_> {
         if self.words(&["RULE"]) {
             return self.rule();
         }
+        if self.words(&["INDEX"]) || self.words(&["UNIQUE", "INDEX"]) {
+            return Some(self.index_table().map(Rejection::IndexOn).into_iter().collect());
+        }
         if !(self.words(&["TABLE"]) || self.words(&["VIEW"])) {
             return Some(Vec::new());
         }
@@ -545,6 +567,23 @@ mod tests {
 
     fn name(s: &str) -> ObjectName {
         ObjectName(s.split('.').map(|p| ObjectNamePart::Identifier(Ident::new(p))).collect())
+    }
+
+    /// A `CREATE INDEX` the parser rejects costs nothing and names its table (#91).
+    #[test]
+    fn a_rejected_index_names_its_table() {
+        for (sql, table) in [
+            ("CREATE INDEX i ON ONLY s.t USING btree (a)", "s.t"),
+            ("CREATE UNIQUE INDEX i ON ONLY s.t USING btree (a)", "s.t"),
+            ("CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON ONLY t (a) TABLESPACE fast", "t"),
+            ("CREATE INDEX ON ONLY db.s.t (a)", "db.s.t"),
+            ("create unique index i on only s.t (a)", "s.t"),
+        ] {
+            assert_eq!(read(sql), [Rejection::IndexOn(name(table))], "{sql}");
+        }
+        for sql in ["CREATE INDEX i ON ONLY (a)", "CREATE INDEX i USING btree (a)", "CREATE INDEX 42 ON t (a)"] {
+            assert_eq!(read(sql), [], "{sql}");
+        }
     }
 
     #[test]

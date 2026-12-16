@@ -194,6 +194,13 @@ pub struct Catalog {
     /// of the DDL, for a caller that only reports on it; a pair over such a catalog is refused
     /// ([`Catalog::check_supported`]).
     pub unsupported: Option<String>,
+    /// The qualified names the DDL itself gave a table it declared bare: `["s", "t"]` where it
+    /// creates `t` and then indexes, alters or references `s.t`. Such a DDL runs only where a bare
+    /// name lands in `s`, and there a query's bare `t` is `s.t` too, so a pair that reads `t` on one
+    /// side and `s.t` on the other reads one table ([`Catalog::also_named`]). Each path is folded
+    /// as a table's is. Empty for a catalog built without DDL to read, and for a DDL that sets a
+    /// search path anywhere.
+    pub also: Vec<Vec<String>>,
 }
 
 /// A function declared by the `declare ... function` DSL: its return type, and whether it is an
@@ -247,6 +254,23 @@ impl Catalog {
     /// is not `public`, and a one-part `"s.t"` is no table named `t`.
     pub fn resolve_bare(&self, bare: &str) -> Option<usize> {
         resolve_bare(self.paths(), bare).filter(|&i| i < self.tables.len())
+    }
+
+    /// Whether the DDL says a reference `qualifier.bare` and a reference `bare` are one table: it
+    /// declares that table bare, declares no other relation of the name (a table in another
+    /// schema, a view), and itself names the table through that qualifier and no other
+    /// ([`Catalog::also`]). `bare` and `qualifier` are folded as Postgres folds an identifier.
+    ///
+    /// Direction matters for soundness. Reading two tables as one would prove a pair over two
+    /// tables equivalent. So the DDL's own statement is required: a qualifier only the queries
+    /// write is not enough, since nothing says which schema a bare name lands in.
+    pub fn also_named(&self, bare: &str, qualifier: &[String]) -> bool {
+        let mut of_name = self.paths().filter(|p| p.last().is_some_and(|l| l == bare));
+        let (Some(only), None) = (of_name.next(), of_name.next()) else { return false };
+        // A DDL that names its `t` through two schemas runs nowhere, and says nothing.
+        let mut given = self.also.iter().filter_map(|a| a.split_last()).filter(|(l, _)| *l == bare);
+        let (Some((_, given)), None) = (given.next(), given.next()) else { return false };
+        only.len() == 1 && self.find(only).is_some() && given == qualifier
     }
 
     /// Refuse a catalog in which two tables, or two columns of one table, have names that differ
@@ -863,7 +887,13 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     // Asked of every statement, one a `ROLLBACK` undid included: the reader does not say which
     // of them Postgres ran before it refuses the DDL for one.
     if let Some(why) = ddl.iter().find_map(unsupported_ddl) {
-        return Catalog { tables: Vec::new(), unread: Vec::new(), row_types: Default::default(), unsupported: Some(why) };
+        return Catalog {
+            tables: Vec::new(),
+            unread: Vec::new(),
+            row_types: Default::default(),
+            unsupported: Some(why),
+            also: Vec::new(),
+        };
     }
     // A transaction statement, or one the parser rejected, is not one the reader follows whole.
     let modelled = ddl.iter().all(|d| matches!(d, Ddl::Parsed(st) if modelled(st)) && transaction(d).is_none());
@@ -904,6 +934,7 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
         domains,
         rows,
         clashed: Vec::new(),
+        also: Vec::new(),
         search_path: false,
         search_path_at: 0,
         unsupported: None,
@@ -1108,6 +1139,8 @@ struct Builder {
     /// about, and which a query reads, is the session's to say (the temporary one, in the session
     /// that made it). So nothing at such a path is read ([`Builder::finish`]).
     clashed: Vec<Vec<String>>,
+    /// The qualified names the DDL gave a table it declared bare ([`Catalog::also`]).
+    also: Vec<Vec<String>>,
     /// The DDL has set a search path (`Rejection::SearchPath`). Postgres then looks a bare name up
     /// along that path, which this reader does not follow: so from that statement on, a name that
     /// more than one relation answers to is no relation's ([`Builder::resolve`],
@@ -1152,6 +1185,22 @@ impl Builder {
             }
         }
         resolve(self.paths(), &path)
+    }
+
+    /// Records that a statement named relation `i`, which the DDL declared bare, by the qualified
+    /// `name` ([`Catalog::also`]). Not for a system schema, whose relations are the catalog's, nor
+    /// once the DDL has set a search path, which decides what a qualified and a bare name mean
+    /// from then on and which this reader does not follow ([`Builder::finish`] drops what was
+    /// recorded before one, too).
+    fn named_as(&mut self, i: usize, name: &ObjectName) {
+        let Some(path) = rel_path(name) else { return };
+        if path.len() < 2 || self.search_path || crate::normalize::system_relation(name) {
+            return;
+        }
+        let declared = &self.rels[i].path;
+        if declared.len() == 1 && declared.last() == path.last() && !self.also.contains(&path) {
+            self.also.push(path);
+        }
     }
 
     /// The relations a statement about `name` may have touched: the one it resolves to, else each of
@@ -1357,9 +1406,11 @@ impl Builder {
     fn resolve_references(&mut self) {
         self.number_keys();
         let mut resolved = Vec::new();
+        let mut named = Vec::new();
         for (i, r) in self.rels.iter().enumerate() {
             for (k, pending) in r.table.iter().flat_map(|t| t.references.iter().enumerate()) {
                 if let Parent::Named(name) = &pending.parent {
+                    named.extend(self.resolve(name).map(|j| (j, name.clone())));
                     let found = self.resolve(name).and_then(|j| {
                         let (to, keys) = self.rels[j].table.as_ref()?.referenced(&pending.to)?;
                         Some((Parent::Rel { id: self.rels[j].id, keys }, to))
@@ -1367,6 +1418,9 @@ impl Builder {
                     resolved.push((i, k, found));
                 }
             }
+        }
+        for (j, name) in named {
+            self.named_as(j, &name);
         }
         for (i, k, found) in resolved.into_iter().rev() {
             let Some(t) = self.rels[i].table.as_mut() else { continue };
@@ -1483,6 +1537,10 @@ impl Builder {
     /// relation of that name, which the reader need not know of, may already be there, and then
     /// Postgres creates nothing. A non-unique index is nothing here.
     fn create_index(&mut self, ci: &CreateIndex) {
+        // Whatever the index is, the statement names its table.
+        if let Some(i) = self.resolve(&ci.table_name) {
+            self.named_as(i, &ci.table_name);
+        }
         // A partial index is unique only over the rows it covers, and Postgres ties no foreign key
         // to one.
         if !ci.unique || ci.predicate.is_some() {
@@ -1533,6 +1591,9 @@ impl Builder {
             if let Op::Inherit { parent } = op {
                 self.inherited_from(parent);
             }
+        }
+        if let Some(i) = self.resolve(&at.name) {
+            self.named_as(i, &at.name);
         }
         let Some(i) = self.resolve(&at.name) else {
             // Not one the reader follows: it may have been about any relation of the name.
@@ -1649,6 +1710,11 @@ impl Builder {
             Rejection::Trigger(n) => self.triggered(&n),
             Rejection::AnyTrigger => self.tables().for_each(|t| t.table.has_trigger = true),
             Rejection::Index(n) => self.drop_index(&n),
+            Rejection::IndexOn(n) => {
+                if let Some(i) = self.resolve(&n) {
+                    self.named_as(i, &n);
+                }
+            }
             Rejection::AnyTable => (0..self.rels.len()).for_each(|i| self.unread(i)),
             // A constraint's index is dropped only with the constraint.
             Rejection::AnyIndex => self.tables().for_each(|t| t.drop_keys(|k| k.index)),
@@ -1724,7 +1790,10 @@ impl Builder {
                 None => unread.push(r.path),
             }
         }
-        Catalog { tables, unread, row_types: self.rows, unsupported: None }
+        // A search path set anywhere in the DDL, after the statement that named the table too,
+        // leaves no reading of where a bare name lands.
+        let also = if self.search_path { Vec::new() } else { self.also };
+        Catalog { tables, unread, row_types: self.rows, unsupported: None, also }
     }
 }
 
@@ -2426,6 +2495,45 @@ mod tests {
         assert_eq!(c.resolve_bare("u"), None, r#""PUBLIC" is not public, so two schemas declare u"#);
         let c = cat("create table public.u (a int); create table y.u (a int);");
         assert_eq!(c.resolve_bare("u"), Some(0));
+    }
+
+    /// The qualified name the DDL gives a table it declared bare is recorded, once, and answers for
+    /// that qualifier alone (#91). A table declared under a schema is found as written or through
+    /// the bare fallback, and records nothing; nor does a name in a system schema.
+    #[test]
+    fn the_qualified_name_the_ddl_gives_a_bare_table_is_recorded() {
+        let c = cat("create table t (a int); create index i on s.t (a); create index j on S.t (a);");
+        assert_eq!(c.also, vec![path(&["s", "t"])]);
+        assert!(c.also_named("t", &path(&["s"])));
+        assert!(!c.also_named("t", &path(&["other"])));
+        assert!(!c.also_named("t", &path(&["S"])), r#"the schema "S" is not s"#);
+        assert!(!c.also_named("t", &path(&["db", "s"])));
+        assert!(!c.also_named("T", &path(&["s"])));
+        assert!(!c.also_named("u", &path(&["s"])));
+        let c = cat("create table t (a int); create index i on db.s.t (a);");
+        assert!(c.also_named("t", &path(&["db", "s"])));
+        assert!(!c.also_named("t", &path(&["s"])));
+        // An index the parser rejects names its table all the same, and gives no key.
+        let c = cat("create table t (a int not null); create unique index i on only s.t using btree (a);");
+        assert!(c.also_named("t", &path(&["s"])));
+        assert!(c.tables[0].keys.is_empty());
+        for ddl in [
+            "create table t (a int); create index i on t (a);",
+            "create table t (a int); create index i on pg_catalog.t (a);",
+            "create table s.t (a int); create index i on s.t (a); create index j on x.t (a);",
+            "create table public.t (a int); create index i on s.t (a);",
+            r#"create table "T" (a int); create index i on s.t (a);"#,
+        ] {
+            assert!(cat(ddl).also.is_empty(), "{ddl}");
+        }
+        // So does a second qualifier: the table is in one schema.
+        let c = cat("create table t (a int); create index i on s.t (a); create index j on s2.t (a);");
+        assert_eq!(c.also, vec![path(&["s", "t"]), path(&["s2", "t"])]);
+        assert!(!c.also_named("t", &path(&["s"])) && !c.also_named("t", &path(&["s2"])));
+        // A second relation of the name, declared before or after, takes the answer back.
+        let c = cat("create table t (a int); create index i on s.t (a); create table x.t (a int);");
+        assert_eq!(c.also, vec![path(&["s", "t"])]);
+        assert!(!c.also_named("t", &path(&["s"])));
     }
 
     /// A statement about `"T"` does not touch a declared `t`: neither a key `ALTER TABLE` adds nor a

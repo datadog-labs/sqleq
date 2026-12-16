@@ -1892,7 +1892,14 @@ pub fn strip_schema(queries: &mut [Query]) {
 /// its queries read, as the raw-DDL reader always has: `create table s.t` with `FROM t` on both sides
 /// assumes the session's search path finds `s.t`. A bare name two schemas declare, and no bare or
 /// `public` one, stays unresolved, and lowering refuses it. A reference the guards keep qualified is
-/// left as written, so a bare `t` against `s.t` reads two tables or is refused, as before.
+/// left as written, so a bare `t` against `s.t` reads two tables or is refused.
+///
+/// One case of a bare name beside its qualified form is not a collision here: the DDL declares the
+/// table bare, declares no other relation of that name, and itself names the table through that
+/// qualifier (`CREATE INDEX … ON s.t`; [`Catalog::also_named`][crate::catalog::Catalog::also_named]).
+/// The pair is then stripped as any other and both spellings resolve to the one table (#91). A
+/// qualifier only the queries write keeps the pair refused: which schema a bare name lands in is
+/// the session's search path, which no input states.
 pub fn resolve_tables(queries: &mut [Query], cat: &crate::catalog::Catalog) {
     let mut names = CollectTableNames(Vec::new());
     let mut bound = CollectCteNames(Vec::new());
@@ -1900,7 +1907,7 @@ pub fn resolve_tables(queries: &mut [Query], cat: &crate::catalog::Catalog) {
         let _ = Visit::visit(q, &mut names);
         let _ = Visit::visit(q, &mut bound);
     }
-    let strip = safe_to_strip(&names.0);
+    let strip = safe_to_strip_where(&names.0, &|bare, qualifier| cat.also_named(bare, qualifier));
     for q in queries {
         let _ = q.visit(&mut ResolveTable { cat, strip, bound: &bound.0 });
     }
@@ -1987,7 +1994,14 @@ impl VisitorMut for StripQualifier {
 /// they are two bare names here. The qualifier, because nothing downstream sees it once it is
 /// stripped: `"S1"` and `s1` are two schemas, and only this check can keep them apart.
 pub(crate) fn safe_to_strip(names: &[ObjectName]) -> bool {
-    let mut seen: HashMap<String, Vec<String>> = HashMap::new();
+    safe_to_strip_where(names, &|_, _| false)
+}
+
+/// [`safe_to_strip`], but for a bare name written bare and through one qualifier where `one_table`
+/// says the two are one table. It is given the folded bare name and the qualifier's folded parts.
+fn safe_to_strip_where(names: &[ObjectName], one_table: &dyn Fn(&str, &[String]) -> bool) -> bool {
+    // Per bare name, the qualifiers it was written with, each once.
+    let mut seen: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     for n in names {
         let Some(bare) = n.0.last().and_then(|p| p.as_ident()).map(crate::dml::fold_ident) else {
             return false;
@@ -2007,16 +2021,20 @@ pub(crate) fn safe_to_strip(names: &[ObjectName]) -> bool {
         if qualifier.iter().any(|q| system_schema(q) || q.eq_ignore_ascii_case("sys")) {
             return false;
         }
-        // Two spellings of one bare name are two tables until proven otherwise.
-        match seen.entry(bare) {
-            Entry::Occupied(e) if *e.get() != qualifier => return false,
-            Entry::Occupied(_) => {}
-            Entry::Vacant(e) => {
-                e.insert(qualifier);
-            }
+        let spellings = seen.entry(bare).or_default();
+        if !spellings.contains(&qualifier) {
+            spellings.push(qualifier);
         }
     }
-    true
+    // Two spellings of one bare name are two tables until proven otherwise.
+    seen.iter().all(|(bare, spellings)| match spellings.as_slice() {
+        [_] => true,
+        [a, b] => {
+            let (bare_one, qualified) = if a.is_empty() { (a, b) } else { (b, a) };
+            bare_one.is_empty() && one_table(bare, qualified)
+        }
+        _ => false,
+    })
 }
 
 /// The output column each `ORDER BY` key of this query sorts by, as a position in its select list,
@@ -2845,6 +2863,62 @@ mod tests {
         let st = r#"create table s."T" (a int);"#;
         assert_eq!(resolved(st, r#"SELECT a FROM "T""#, r#"SELECT a FROM "T""#).0, r#"SELECT a FROM s."T""#);
         assert_eq!(resolved(st, "SELECT a FROM t", "SELECT a FROM t").0, "SELECT a FROM t");
+    }
+
+    /// A bare name beside the qualified form the DDL itself wrote for that table is one table
+    /// (#91): the DDL declares `t` bare and indexes, alters or references `s.t`, which runs only
+    /// where a bare name lands in `s`. Without that statement, through any other qualifier, or
+    /// with another relation of the name, the two spellings stay two.
+    #[test]
+    fn a_bare_name_beside_the_qualified_form_the_ddl_wrote_is_one_table() {
+        let resolved = |ddl: &str, a: &str, b: &str| {
+            let cat = crate::pgddl::parse_provided_schema(ddl);
+            let mut qs = parse_queries(a, b);
+            resolve_tables(&mut qs, &cat);
+            (qs[0].to_string(), qs[1].to_string())
+        };
+        let (bare, qualified) = ("SELECT a FROM t", "SELECT a FROM s.t");
+        let one = (bare.to_string(), bare.to_string());
+        for ddl in [
+            "create table t (a int); create index i on s.t (a);",
+            "create table t (a int); create unique index i on s.t (a) where a > 0;",
+            "create table t (a int); create index i on S.T (a);",
+            "create table t (a int); create index i on only s.t using btree (a);",
+            "create table t (a int not null); alter table s.t add primary key (a);",
+            "create table t (a int primary key); create table u (b int references s.t (a));",
+        ] {
+            assert_eq!(resolved(ddl, bare, qualified), one, "{ddl}");
+            assert_eq!(resolved(ddl, qualified, bare), one, "{ddl}");
+            // One side may write both.
+            let both = "SELECT x.a FROM t AS x JOIN s.t AS y ON x.a = y.a";
+            assert_eq!(resolved(ddl, both, bare).0, "SELECT x.a FROM t AS x JOIN t AS y ON x.a = y.a", "{ddl}");
+        }
+        let two = (bare.to_string(), qualified.to_string());
+        for ddl in [
+            // Nothing in the DDL names the table through a schema.
+            "create table t (a int); create index i on t (a);",
+            // It names it through another schema, or through one spelled another way.
+            "create table t (a int); create index i on other.t (a);",
+            r#"create table t (a int); create index i on "S".t (a);"#,
+            // The qualified name is a table of its own.
+            "create table t (a int); create table s.t (a int); create index i on s.t (a);",
+            // Another relation has the bare name: a table in a third schema, a view.
+            "create table t (a int); create index i on s.t (a); create table x.t (a int);",
+            "create table t (a int); create index i on s.t (a); create view x.t as select 1 as a;",
+            // A search path, set before or after, decides what both names mean.
+            "create table t (a int); set search_path = s; create index i on s.t (a);",
+            "create table t (a int); create index i on s.t (a); set search_path = other;",
+        ] {
+            assert_eq!(resolved(ddl, bare, qualified), two, "{ddl}");
+        }
+        // The DDL's word is for one qualifier: a second one in the pair is a second table.
+        let ddl = "create table t (a int); create index i on s.t (a);";
+        let (three_a, three_b) = ("SELECT x.a FROM t AS x, s.t AS y", "SELECT a FROM s2.t");
+        assert_eq!(resolved(ddl, three_a, three_b), (three_a.into(), three_b.into()));
+        assert_eq!(resolved(ddl, qualified, three_b), (qualified.into(), three_b.into()));
+        // Without a catalog nothing vouches for the qualifier.
+        let pair = "SELECT a FROM t WHERE a IN (SELECT a FROM s.t)";
+        assert_eq!(unschemad(pair), pair);
     }
 
     /// The same qualifier repeated is one table, not a collision.

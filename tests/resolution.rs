@@ -66,6 +66,11 @@ create table "m" ("id" INTEGER, "A" INTEGER);"#;
 /// One table `t`, declared without a schema, for the schema-qualifier operators.
 const BARE_T: &str = r#"create table "t" ("id" INTEGER, "a" INTEGER);"#;
 
+/// One table `t`, declared without a schema, which the DDL then indexes as `s1.t`: the DDL runs only
+/// where a bare name lands in `s1`.
+const BARE_T_INDEXED_AS_S1: &str = r#"create table "t" ("id" INTEGER, "a" INTEGER);
+create index "t_a" on "s1"."t" ("a");"#;
+
 /// Two tables of one name in two schemas.
 const TWO_SCHEMAS: &str = r#"create table "s1"."t" ("id" INTEGER, "a" INTEGER);
 create table "s2"."t" ("id" INTEGER, "a" INTEGER);"#;
@@ -255,6 +260,24 @@ const MUTANTS: &[Mutant] = &[
             "SELECT a FROM s1.t",
             "SELECT a FROM s2.t",
             "s1.t = {(1, 1)}; s2.t = {}: A returns 1, B no rows",
+        )
+    },
+    Mutant {
+        ddl: BARE_T,
+        ..mutant(
+            "from/a-bare-name-against-a-schema-the-ddl-never-names",
+            "SELECT a FROM t",
+            "SELECT a FROM s1.t",
+            "search_path = public; public.t = {(1, 1)}; s1.t = {}: A returns 1, B no rows",
+        )
+    },
+    Mutant {
+        ddl: BARE_T_INDEXED_AS_S1,
+        ..mutant(
+            "from/a-bare-name-against-a-schema-other-than-the-one-the-ddl-names",
+            "SELECT a FROM t",
+            "SELECT a FROM s2.t",
+            "search_path = s1; s1.t = {(1, 1)}; s2.t = {}: A returns 1, B no rows",
         )
     },
     // --- A quoted name keeps its case; an unquoted one folds to lower case. ---
@@ -462,6 +485,12 @@ const CONTROLS: &[Control] = &[
     Control {
         ddl: BARE_T,
         ..control("from/a-schema-against-its-folded-spelling", "SELECT a FROM public.t", "SELECT a FROM PUBLIC.t", Expect::Identical)
+    },
+    // A bare `t` against `s1.t` is one table where the DDL itself declares `t` bare and names it
+    // `s1.t` (#91): such a DDL runs only where a bare name lands in `s1`.
+    Control {
+        ddl: BARE_T_INDEXED_AS_S1,
+        ..control("from/a-bare-name-against-the-schema-the-ddl-names-it-by", "SELECT a FROM t", "SELECT a FROM s1.t", Expect::Identical)
     },
     control(
         "select/a-quoted-lower-case-name-against-the-folded-name",
