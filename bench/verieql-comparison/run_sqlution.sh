@@ -12,6 +12,14 @@
 set -eu
 BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
 SET=$1
+# setup.sh leaves a checkout that is already there as it is, so one made before the pin moved would
+# run another SQLution here: it is refused, as make_cases_sqlution.py refuses it, by the same pin.
+PIN=$(sed -n 's/^COMMIT = "\(.*\)"$/\1/p' "$BENCH/make_cases_sqlution.py")
+AT=$([ -e "$SQLUTION_DIR/.git" ] && git -C "$SQLUTION_DIR" rev-parse HEAD 2>/dev/null || true)
+if [ -n "$AT" ] && [ "$AT" != "$PIN" ]; then
+  echo "run_sqlution.sh: $SQLUTION_DIR is at $AT, not SQLution's pin $PIN: remove it and run setup.sh again" >&2
+  exit 1
+fi
 if [ -n "$SQLUTION_JAVA_HOME" ]; then export JAVA_HOME=$SQLUTION_JAVA_HOME; fi
 mkdir -p "$RUNS/$SET"
 s=$(date +%s)
