@@ -323,6 +323,17 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-fuzz` no longer refutes a pair with PostgreSQL 17's wrong rows over grouping sets**
+  (#433). PostgreSQL 16 and 17 take a grouping column that a `WHERE` holds to one value for that
+  value in the rows a grouping set leaves it out of, where it is NULL: `SELECT DISTINCT a FROM t
+  WHERE a = 7 GROUP BY CUBE (a)` loses the total's row, which PostgreSQL 18 keeps, and the fuzz
+  reported a counterexample for a pair `sqleq-solver` rightly proves. The same goes for `DISTINCT
+  ON`, an `ORDER BY` under a `LIMIT` and a window function at that level. A pair with such a level
+  is now `NOT-COMPARABLE` on the Postgres engine: grouping sets, something that reads their rows
+  by value, and a `WHERE`, a join condition or a `FROM` entry that is no declared table, any of
+  which may pin a column. Grouping sets with nothing filtered, or with nothing but a `HAVING`,
+  are compared as before. See `docs/fuzz.md`.
+
 - **Two false proofs off the parser's reading of a keyword** (#420). `and`, `or`, `like` and
   `ilike` may be bare column labels, so Postgres reads `SELECT true and FROM t` as `SELECT true
   AS "and" FROM t`; the parser read the operator, with `FROM` for a column and no `FROM` clause,

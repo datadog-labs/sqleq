@@ -1361,6 +1361,145 @@ fn order_column(e: &Expr, sel: &Select, insts: &[Inst]) -> Option<Col> {
     }
 }
 
+/// Whether `sql` has a query level that PostgreSQL 16 and 17 compute wrongly (issue #433), so that
+/// what the server returns there is no evidence about the statement.
+///
+/// Those versions take a grouping column that the level's conditions hold to one value (`WHERE a
+/// = 7`, a join's `ON t.a = 7`, `a IN (7)`, `a = $1`) for that value in every row the level
+/// returns. Under `CUBE`, `ROLLUP` or `GROUPING SETS` it is NULL in the rows of the sets that
+/// leave it out, and whatever reads those rows by value at the same level is planned as though
+/// the column were constant: `DISTINCT` and `DISTINCT ON` drop the NULL row or keep the wrong
+/// one, an `ORDER BY` loses the key, so a count under it keeps other rows, and a window function
+/// partitions and orders without it. PostgreSQL 18 marks the column as nulled by the grouping
+/// and returns the rows the standard says.
+///
+/// Which condition pins a column is the planner's to find (an equality with a constant, with a
+/// parameter, through another equality, inside a subquery or a view it pulls up), so no attempt
+/// is made to repeat it. A level is taken for misread when all three hold:
+///
+/// 1. its `GROUP BY` has a `CUBE`, a `ROLLUP` or a `GROUPING SETS`;
+/// 2. something at that level reads the grouped rows by value: `DISTINCT` or `DISTINCT ON`, a
+///    window function, or an `ORDER BY` beside a `LIMIT`, an `OFFSET` or a `FETCH` (an `ORDER BY`
+///    alone changes no set of rows, which is all the comparison reads);
+/// 3. something there can hold a column to one value: a `WHERE`, a join with a condition, or a
+///    `FROM` entry that is not a table the DDL declares, since a filter inside a subquery, a CTE
+///    or a view is pulled up to the level that reads it.
+///
+/// Each of the shapes replayed on 16.15, 17.11 and 18.7 that came out differently meets all
+/// three. The ones that came out alike and still meet them are the margin: a `WHERE` that pins
+/// nothing or another column, a range, a join on two grouped columns. Without the third, a
+/// `DISTINCT` over grouping sets with nothing filtered is compared as before; a `HAVING` pins
+/// nothing, because those versions keep it above the grouping when there are grouping sets; and
+/// a reader one level up, over a derived table that groups, sees plain columns.
+///
+/// A statement the parser does not read is taken for misread as soon as it spells one of the
+/// three words.
+pub fn grouping_sets_misread(sql: &str, schema: &Schema) -> bool {
+    let Ok(stmts) = crate::parse::sql(&PostgreSqlDialect {}, sql) else {
+        return significant(sql).map_or_else(
+            || {
+                let l = sql.to_lowercase();
+                l.contains("cube") || l.contains("rollup") || l.contains("grouping")
+            },
+            |toks| {
+                toks.iter().any(|t| {
+                    matches!(&t.token, Token::Word(w)
+                        if w.quote_style.is_none()
+                            && matches!(w.keyword, Keyword::CUBE | Keyword::ROLLUP | Keyword::GROUPING))
+                })
+            },
+        );
+    };
+    let mut ctes = CteNames::default();
+    for st in &stmts {
+        let _ = Statement::visit(st, &mut ctes);
+    }
+    let mut finder = Misread {
+        schema,
+        ctes: ctes.0,
+    };
+    stmts.iter().any(|st| Statement::visit(st, &mut finder).is_break())
+}
+
+struct Misread<'a> {
+    schema: &'a Schema,
+    ctes: HashSet<String>,
+}
+
+impl Misread<'_> {
+    /// Whether a condition of this level, or of something its `FROM` reads that is not a declared
+    /// table, can hold a column to one value.
+    fn can_pin(&self, sel: &Select) -> bool {
+        let unconditional = |op: &JoinOperator| {
+            matches!(
+                op,
+                JoinOperator::CrossJoin(JoinConstraint::None)
+                    | JoinOperator::Join(JoinConstraint::None)
+                    | JoinOperator::Inner(JoinConstraint::None)
+            )
+        };
+        sel.selection.is_some()
+            || sel.from.iter().any(|twj| {
+                instance(&twj.relation, self.schema, &self.ctes).is_none()
+                    || twj.joins.iter().any(|j| {
+                        !unconditional(&j.join_operator) || instance(&j.relation, self.schema, &self.ctes).is_none()
+                    })
+            })
+    }
+}
+
+/// Whether the level's `GROUP BY` has grouping sets: a `CUBE`, a `ROLLUP` or a `GROUPING SETS`
+/// among its items, however the parser hands them over.
+fn has_grouping_sets(sel: &Select) -> bool {
+    let (GroupByExpr::Expressions(_, mods) | GroupByExpr::All(mods)) = &sel.group_by;
+    if !mods.is_empty() {
+        return true;
+    }
+    let GroupByExpr::Expressions(items, _) = &sel.group_by else {
+        return false;
+    };
+    items.iter().any(|e| match strip(e) {
+        Expr::Cube(_) | Expr::Rollup(_) | Expr::GroupingSets(_) => true,
+        Expr::Function(f) => f.name.0.last().is_some_and(|p| {
+            matches!(p, ObjectNamePart::Identifier(id)
+                if id.quote_style.is_none() && matches!(id.value.to_lowercase().as_str(), "cube" | "rollup"))
+        }),
+        _ => false,
+    })
+}
+
+impl Visitor for Misread<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        // Parentheses make no level: Postgres hands the `ORDER BY` and the count written after
+        // `(SELECT …)` to the `SELECT` inside.
+        let (mut keys, mut ordered, mut cut) = (Vec::new(), false, false);
+        let mut level = q;
+        let sel = loop {
+            if let Some(order) = &level.order_by {
+                ordered = true;
+                if let OrderByKind::Expressions(items) = &order.kind {
+                    keys.extend(items.iter().map(|i| i.expr.clone()));
+                }
+            }
+            cut |= level.limit_clause.is_some() || level.fetch.is_some();
+            match &*level.body {
+                SetExpr::Select(sel) => break sel,
+                SetExpr::Query(inner) => level = inner,
+                _ => return ControlFlow::Continue(()),
+            }
+        };
+        let read_by_value = sel.distinct.as_ref().is_some_and(|d| !matches!(d, Distinct::All))
+            || (ordered && cut)
+            || !level_windows(sel, &keys).is_empty();
+        if has_grouping_sets(sel) && read_by_value && self.can_pin(sel) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1372,6 +1511,86 @@ mod tests {
 
     const TU: &str = "create table t (id int primary key, x int not null unique, n int, \
                       w int unique); create table u (id int primary key, y int not null unique)";
+
+    /// Issue #433: each shape here was replayed on PostgreSQL 16.15, 17.11 and 18.7.
+    #[test]
+    fn a_level_postgres_17_misreads_is_one_with_grouping_sets_a_reader_and_a_pin() {
+        let schema = parse_schema("create table t (a int, b int); create table w (a int);");
+        let misread = |sql: &str| grouping_sets_misread(sql, &schema);
+        // 17 returns other rows than 18.
+        for sql in [
+            "SELECT DISTINCT a FROM t WHERE a = 7 GROUP BY CUBE (a)",
+            "SELECT DISTINCT a FROM t WHERE a = 7 GROUP BY CUBE (a) ORDER BY 1",
+            "SELECT DISTINCT a, count(*) FROM t WHERE a = 7 GROUP BY CUBE (a)",
+            "SELECT DISTINCT a FROM t WHERE a = 7 GROUP BY ROLLUP (a)",
+            "SELECT DISTINCT a FROM t WHERE a = 7 GROUP BY GROUPING SETS ((a), ())",
+            "SELECT DISTINCT b FROM t WHERE b = 1 GROUP BY CUBE (a, b)",
+            "SELECT DISTINCT b FROM t WHERE b = 1 GROUP BY a, ROLLUP (b)",
+            "SELECT DISTINCT t.a FROM t JOIN w ON t.a = 7 GROUP BY CUBE (t.a)",
+            "SELECT DISTINCT a FROM t WHERE a IN (7) GROUP BY CUBE (a)",
+            "SELECT DISTINCT a FROM t WHERE a = $1 GROUP BY CUBE (a)",
+            "SELECT DISTINCT ON (a) a, b FROM t WHERE a = 7 GROUP BY CUBE (a, b) ORDER BY a NULLS FIRST, b NULLS FIRST",
+            "SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a) ORDER BY a NULLS FIRST LIMIT 1",
+            "SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a) ORDER BY a OFFSET 1",
+            "SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a) ORDER BY a FETCH FIRST 1 ROW ONLY",
+            "(SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)) ORDER BY a LIMIT 1",
+            "SELECT a, row_number() OVER (ORDER BY a NULLS FIRST) FROM t WHERE a = 7 GROUP BY CUBE (a)",
+            "SELECT a, count(*) OVER (PARTITION BY a) FROM t WHERE a = 7 GROUP BY CUBE (a)",
+            "SELECT a, count(*) OVER win FROM t WHERE a = 7 GROUP BY CUBE (a) WINDOW win AS (PARTITION BY a)",
+            // In a subquery, a CTE and a data-changing statement's source.
+            "SELECT 1 FROM w WHERE EXISTS (SELECT DISTINCT a FROM t WHERE a = w.a GROUP BY CUBE (a))",
+            "WITH c AS (SELECT DISTINCT a FROM t WHERE a = 7 GROUP BY CUBE (a)) SELECT a FROM c",
+            "INSERT INTO w SELECT DISTINCT a FROM t WHERE a = 7 GROUP BY CUBE (a)",
+        ] {
+            assert!(misread(sql), "{sql}");
+        }
+        // 17 returns 18's rows, and the level is within the margin all the same: a filter that
+        // pins nothing or a column of no grouping set, a join on two grouped columns, a `FROM`
+        // entry that is not a declared table.
+        for sql in [
+            "SELECT DISTINCT a FROM t WHERE a IS NOT NULL GROUP BY CUBE (a)",
+            "SELECT DISTINCT a FROM t WHERE a > 6 AND a < 8 GROUP BY CUBE (a)",
+            "SELECT DISTINCT a FROM t WHERE b = 1 GROUP BY CUBE (a)",
+            "SELECT DISTINCT t.a, w.a FROM t JOIN w ON t.a = w.a GROUP BY GROUPING SETS ((t.a), (w.a))",
+            "SELECT DISTINCT a FROM (SELECT 7 AS a FROM t) s GROUP BY CUBE (a)",
+            "WITH c AS (SELECT a FROM t WHERE a = 7) SELECT DISTINCT a FROM c GROUP BY CUBE (a)",
+        ] {
+            assert!(misread(sql), "{sql}");
+        }
+        // 17 returns 18's rows, or the same rows in another order, and the level is compared.
+        for sql in [
+            // Nothing can pin a column.
+            "SELECT DISTINCT a FROM t GROUP BY CUBE (a)",
+            "SELECT DISTINCT a, b FROM t GROUP BY ROLLUP (a, b) ORDER BY 1, 2",
+            "SELECT DISTINCT t.a FROM t CROSS JOIN w GROUP BY CUBE (t.a)",
+            "SELECT DISTINCT t.a FROM t, w GROUP BY CUBE (t.a)",
+            "SELECT a FROM t GROUP BY CUBE (a) HAVING a = 7 OR a IS NULL ORDER BY a NULLS FIRST LIMIT 1",
+            // Nothing reads the grouped rows by value at their level.
+            "SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)",
+            "SELECT a, b, count(*) FROM t WHERE a = 7 GROUP BY CUBE (a, b) ORDER BY a NULLS FIRST, b NULLS FIRST",
+            "SELECT a, count(DISTINCT b) FROM t WHERE a = 7 GROUP BY ROLLUP (a) ORDER BY 1 NULLS FIRST",
+            "SELECT a, count(*) FROM t WHERE a = 7 GROUP BY CUBE (a) HAVING a IS NULL",
+            "SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a) LIMIT 5",
+            // The reader is a level up, or a set operation.
+            "SELECT DISTINCT a FROM (SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)) s",
+            "SELECT a FROM (SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)) s GROUP BY a",
+            "SELECT a FROM (SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)) s ORDER BY a NULLS FIRST LIMIT 1",
+            "SELECT count(DISTINCT a), count(*) FROM (SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)) s",
+            "SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a) UNION SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)",
+            "SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a) UNION SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a) \
+             ORDER BY 1 LIMIT 1",
+            // No grouping sets.
+            "SELECT DISTINCT a FROM t WHERE a = 7 GROUP BY a",
+            "SELECT DISTINCT a FROM t WHERE a = 7",
+            "SELECT a, row_number() OVER (ORDER BY a) FROM t WHERE a = 7 GROUP BY a, b ORDER BY a LIMIT 1",
+        ] {
+            assert!(!misread(sql), "{sql}");
+        }
+        // What the parser does not read is not compared once it spells grouping sets.
+        assert!(misread("SELECT DISTINCT a FROM t GROUP BY CUBE (a) ???"));
+        assert!(!misread("SELECT DISTINCT a FROM t GROUP BY a ???"));
+        assert!(!misread(r#"SELECT DISTINCT "cube" FROM t ???"#));
+    }
 
     #[test]
     fn every_spelling_of_a_cut_is_found() {
