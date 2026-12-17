@@ -634,13 +634,18 @@ fn nothing_is_left_on_the_server() {
     drop(my);
 
     let mut conn = outside();
-    // Every database of this engine's naming belongs to a session that is alive (another test's).
+    // Every database of this process's sessions belongs to one that is alive (another test's). Of
+    // this process's only: a session's lock, and with it the names of its databases, begins with
+    // the process that opened it. Another process's session may be between losing its connection
+    // and dropping the database it was on, which is what `a_batch_outlives_its_connection` does to
+    // its child, or may be another run's on a server this one shares (#436).
     let orphans: Vec<String> = conn
-        .query(
+        .query(format!(
             "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA \
-             WHERE SCHEMA_NAME LIKE 'sqleq\\_fz\\_%' \
+             WHERE SCHEMA_NAME LIKE 'sqleq\\_fz\\_{:x}x%' \
                AND IS_FREE_LOCK(SUBSTRING_INDEX(SCHEMA_NAME, '_', 3)) = 1",
-        )
+            std::process::id()
+        ))
         .expect("list");
     assert_eq!(orphans, Vec::<String>::new());
 
