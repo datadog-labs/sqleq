@@ -18,11 +18,18 @@
 # than mix them. For another sample, or the full set after a sample, use another WORK.
 #
 # Solvers run one at a time: every limit is wall clock, so two at once would cost each other answers.
+#
+# STEPS names the steps to run, all four by default: cases (the case files, and the sample), solvers
+# (sqleq-fuzz and every solver), replay (the counterexamples on the set's engine), tables.
+# run_slots.sh uses it: the solvers run there, a slot of cores each, and the rest here.
+#   STEPS="replay tables" sh run.sh
 set -eu
 BENCH=$(cd "$(dirname "$0")" && pwd); . "$BENCH/config.sh"
 stamp() { echo "$(date '+%H:%M:%S') $*"; }
 NEW_TOOLS="polygon sqlution sqlwitness parseval"   # each with its run_TOOL.sh
 mkdir -p "$RUNS" "$DATA"
+STEPS=${STEPS:-cases solvers replay tables}
+step() { case " $STEPS " in *" $1 "*) return 0 ;; esac; return 1; }
 # more pairs at once than cores: a pair then takes longer than alone, and an answer past $T is a timeout
 cores=$(case "$(uname -s)" in
   Darwin) sysctl -n hw.physicalcpu 2>/dev/null ;;
@@ -30,18 +37,18 @@ cores=$(case "$(uname -s)" in
 esac) || cores=
 case "$cores" in
   ''|0) ;;
-  *) [ "$J" -le "$cores" ] || echo "run.sh: J=$J pairs at once on $cores cores: answers will be lost to the load (README, Settings)" >&2 ;;
+  *) ! step solvers || [ "$J" -le "$cores" ] || echo "run.sh: J=$J pairs at once on $cores cores: answers will be lost to the load (README, Settings)" >&2 ;;
 esac
 
 # 1. the pairs as sqleq case files: VeriEQL's published ones (downloaded), SQLution's (from its
 #    checkout); never committed
 verieql_set() { case $1 in literature|calcite|leetcode) return 0 ;; *) return 1 ;; esac; }
-for set in $SETS; do
+if step cases; then for set in $SETS; do
   if verieql_set "$set"; then conv=make_cases.py; else conv=make_cases_sqlution.py; fi
   [ -s "$CASES_ROOT/$set/manifest.jsonl" ] || python3 -I "$BENCH/$conv" "$set"
-done
+done; fi
 # 2. the LeetCode sample, if asked for; never mixed with another sample or the full set
-if echo " $SETS " | grep -q " leetcode "; then
+if step cases && echo " $SETS " | grep -q " leetcode "; then
   L=$RUNS/leetcode
   start_over="use another WORK, or delete $L to start over"
   want=${SAMPLE:+a sample of $SAMPLE (seed $SEED)}; want=${want:-the full set}
@@ -72,6 +79,7 @@ for set in $SETS; do
   export CASES=$C
   # the engine that judges the set, and the case files in its spelling
   E=$(engine_of "$set"); CE=$(dirname "$C")/$(rendering_of "$set")
+  if step solvers; then
   # 3. the truth's counterexamples: sqleq-fuzz, on that engine
   stamp "fuzz $set"; sh "$BENCH/run_sqleq.sh" "$set" fuzz
   # 4. the solvers
@@ -80,6 +88,9 @@ for set in $SETS; do
   stamp "qed_original $set"; python3 -I "$BENCH/qed_original.py" "$set" "$T" "$J" > "$RUNS/$set/qed_original.log" 2>&1
   stamp "verieql $set"; sh "$BENCH/verieql_run.sh" "$set"
   for t in $NEW_TOOLS; do stamp "$t $set"; sh "$BENCH/run_$t.sh" "$set"; done
+  fi
+  step replay || continue
+  stamp "replays $set"
   # 5. every counterexample replayed on the set's engine, under the pair's schema and constraints
   replay() {   # replay KIND SOURCE NAME: witnesses.py writes the rows, bench/compare replays them
     python3 -I "$BENCH/witnesses.py" "$set" "$1" "$2" "$RUNS/$set/witnesses-$3.jsonl"
@@ -99,6 +110,7 @@ done
 unset CASES REPLAY_CASES
 
 # 6. tables, cactus plots, the page: every set with results under $RUNS
+step tables || exit 0
 python3 -I "$BENCH/compare.py" "$T" > "$DATA/summary.txt"
 python3 -I "$BENCH/gen_report.py"
 cat "$DATA/summary.txt"

@@ -38,9 +38,16 @@ class Jvm:
                                   start_new_session=True)
         self.buf = b""
         t0 = time.monotonic()
-        if self.line(START) != "READY":
-            self.kill()
-            raise RuntimeError("bin/sqleq-sqlution did not start")
+        # What comes before READY is the JVM's own: two JVMs that start at the same moment can meet
+        # over /tmp/hsperfdata_USER, and the one that finds a file locked says so on stdout first.
+        while True:
+            said = self.line(START - (time.monotonic() - t0))
+            if said == "READY":
+                break
+            if said is None:
+                self.kill()
+                raise RuntimeError("bin/sqleq-sqlution did not start")
+            print(f"jvm {self.p.pid} before READY: {said}", file=sys.stderr, flush=True)
         print(f"jvm {self.p.pid} ready in {time.monotonic() - t0:.1f}s", file=sys.stderr, flush=True)
 
     def line(self, secs):
@@ -133,16 +140,20 @@ def main():
     print(f"sqlution {SET}: {len(cases)} pairs, {len(done)} done, {len(left)} to run, T={T:g}s, J={J}",
           file=sys.stderr, flush=True)
     lock = threading.Lock()
+    written = []
     with open(OUT, "a") as out:
         def write(row):
             with lock:
                 out.write(json.dumps(row) + "\n")
                 out.flush()
+                written.append(row["case"])
         threads = [threading.Thread(target=worker, args=(todo, write), daemon=True) for _ in range(min(J, len(left)))]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
+    if len(written) < len(left):   # a worker that died took its pair, and with J=1 every pair after it
+        sys.exit(f"sqlution {SET}: {len(left) - len(written)} of {len(left)} pairs have no row; run it again")
 
 
 if __name__ == "__main__":

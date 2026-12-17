@@ -202,7 +202,7 @@ Keep `J` at or below the number of cores, counting a core with two hyperthreads 
 is wall clock, and with more pairs at once than cores a pair takes longer than it does alone,
 several times longer for the solvers that start a JVM a pair. An answer that comes after `T` is
 counted as a timeout, so a tool's row then says how loaded the machine was. `run.sh` warns when
-`J` is above the cores it counts.
+`J` is above the cores it counts. For a machine with tens of cores, see [On many cores](#on-many-cores).
 
 A `WORK` holds one LeetCode run: the full set, or one sample. `run.sh` stops rather than mix
 them, so a new sample, or the full set after a sample, needs another `WORK`. SQLution's sets can
@@ -229,7 +229,8 @@ curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 docker run -d --name mysql84 -e MYSQL_ROOT_PASSWORD=secret -p 127.0.0.1:3306:3306 mysql:8.4
 ```
 
-and in `config.local.sh`:
+`sh bootstrap_ubuntu.sh` does these three (with a password it makes and keeps in a file of your
+own) and prints the lines below. In `config.local.sh`:
 
 ```sh
 PATH=$HOME/.cargo/bin:$PATH; export PATH
@@ -237,8 +238,11 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64; export JAVA_HOME     # QED's parse
 QED_JAVA_HOME=$JAVA_HOME
 SQLEQ_PG_BIN=/usr/lib/postgresql/17/bin                            # see below
 SQLEQ_MYSQL_URL=mysql://root:secret@127.0.0.1:3306
-J=7                                                                # 8 cores, 16 hyperthreads
+J=${J:-7}                                                          # 8 cores, 16 hyperthreads
 ```
+
+`config.local.sh` is read before the environment, so a plain `J=7` there would win over
+`J=4 sh run.sh`: write it as above.
 
 - **PostgreSQL.** The PostgreSQL 17 that sqleq's build fetches needs `libxml2.so.2`, which Ubuntu
   26.04 no longer has. The build says so in a warning and goes on, and nothing that starts a
@@ -248,6 +252,40 @@ J=7                                                                # 8 cores, 16
   `/etc/postgresql-common/createcluster.d/` first. The page names the version that judged.
 - **SQLution's z3.** On Linux `config.sh` takes the `libz3` and `libz3java` that SQLution ships
   in `sqlution/lib`; `setup.sh` downloads them only for macOS.
+
+### On many cores
+
+On a machine with tens of cores `run.sh` is the wrong tool. `J` pairs at once share whatever cores
+are free, and a JVM sizes its compiler and collector threads for the whole machine, so the solvers
+that start one for every pair lose answers to each other. `run_slots.sh` gives every pair cores of
+its own:
+
+```sh
+SETS="literature calcite spider sparksql sparksql_eq leetcode" sh run_slots.sh ~/runs/pass1
+```
+
+- **Slots.** `slots.py table` cuts the machine into slots of `SLOT_CORES` physical cores (2) with
+  their hyperthreads, each on one NUMA node, and keeps `SLOT_RESERVE` cores (2) of each node for the
+  system, the MySQL server and the script. A slot is a cgroup: its CPUs, `SLOT_MEM` of memory (16G),
+  no swap. While the slots run, everything else on the machine is confined to the reserved cores.
+  This needs cgroup v2 and sudo; `SLOT_PIN=taskset` pins the cores only.
+- **Slices.** Each set's pairs are dealt to the slots at random (`SLOT_SEED`), so the slots finish
+  together. With `SAMPLE`, LeetCode's sample is what is dealt.
+- **Steps.** sqleq-fuzz, then each solver: every slot runs the step on its slice, one pair at a
+  time, with the runner `run.sh` uses, and the next step starts when every slot is done. A solver's
+  neighbours are then the same solver.
+- **The rest, once.** `merge_slots.py` joins the slots' results and checks that every pair has one
+  row for every solver. `run.sh` (`STEPS="replay tables"`) replays the counterexamples and writes
+  the tables and the page under `PASS/merged`. `provenance.py` writes `PASS/provenance.json`: the
+  machine, the slots, every pin, and for each step its seconds and each slot's peak memory and OOM
+  kills.
+
+It resumes where it stopped. A machine that was paused in the middle of a step spoils that step's
+timings: the script stops and names the step, and `REDO="calcite.cvc5" sh run_slots.sh PASS` runs
+it afresh. `sh run_slots.sh --release` gives the machine its cores back after a crash.
+`stability.py PASS PASS...` compares passes: the pairs a solver answers in one and not in another.
+
+Each slot runs with `J=1`, which a plain `J=...` in `config.local.sh` would override (see above).
 
 ## Outputs, under `$WORK` (default `target/verieql-comparison`)
 
