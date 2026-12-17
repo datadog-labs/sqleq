@@ -14,9 +14,8 @@ SQLution's answer for a pair depends on the pairs the same JVM ran before it (#4
 finds two plans identical follows the identity hash codes the JVM hands out, which every pair
 before uses up: the same pair is `EQ` at one place in a sequence and, the plans not found
 identical, refused for its ORDER BY at another. So a row is what a JVM started on that pair alone
-answers, whatever $J and the order of the pairs. A JVM need not hand out the same hash codes at
-every start, so config.sh starts this one with a counter for them ($SQLUTION_JVM_OPTS,
--XX:hashCode=3): a pair then has one answer on every machine (#446).
+answers, whatever $J and the order of the pairs. That is one answer where a JVM hands out the
+same hash codes at every start; where it does not, such a pair can still answer either way.
 The JVM steps the bound 1, 2, ... and answers at $T seconds at the latest (one second more if Z3
 is slow to stop); a pair with no answer at T + 5 s is a TIMEOUT.
 One line a pair, appended as it finishes; cases already in the file are skipped:
