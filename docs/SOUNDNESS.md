@@ -174,7 +174,9 @@ one constraint and one index in Postgres.
 `SERIAL` and an identity column are `NOT NULL`. And a key reaches a prover
 only when every one of its columns is `NOT NULL`: a prover reads a key as "two rows agreeing on these
 columns are one row", and Postgres admits any number of rows whose `UNIQUE` column is NULL, so
-`SELECT u` and `SELECT DISTINCT u` over a nullable unique `u` are not one query. Nor is a key read
+`SELECT u` and `SELECT DISTINCT u` over a nullable unique `u` are not one query. Such a `UNIQUE`
+reaches `sqleq-cvc5` alone, as what it is: no two rows agree on it where none of its columns is
+NULL (`Schema::unique`, [CVC5.md](CVC5.md#the-encoding)). Nor is a key read
 from a `DEFERRABLE` constraint (`INITIALLY DEFERRED`, which implies it, included): Postgres checks
 it when the transaction commits, or once a transaction defers it, so a query inside the
 transaction can see two rows that agree on it. The `NOT NULL` a deferrable `PRIMARY KEY` implies is

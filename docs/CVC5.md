@@ -14,8 +14,9 @@ proof of equivalence under the encoding: `proved`. `sat` comes with a model, a d
 cvc5's encodings of the two queries differ: `model`. The second refutes **the plan**, not the pair:
 it is a database under the encoding's readings of the types ([below](#what-the-encoding-approximates))
 and under the plan's constraints alone, and the frontend drops the constraints it cannot carry (an
-expression or opclass unique index, `UNIQUE NULLS NOT DISTINCT`, a `DEFERRABLE` or `NOT VALID`
-`CHECK` or foreign key, see [SOUNDNESS.md](SOUNDNESS.md#check-and-foreign-key-constraints)), so the
+expression or opclass unique index, the NULLs a `UNIQUE NULLS NOT DISTINCT` keeps apart, a
+`DEFERRABLE` or `NOT VALID` `CHECK` or foreign key, see
+[SOUNDNESS.md](SOUNDNESS.md#check-and-foreign-key-constraints)), so the
 database may be one the DDL forbids. The driver checks it against the assertions, by the value cvc5
 gives each of them in the model ([Known limits](#known-limits)), but it is not
 an executed counterexample as `sqleq-fuzz`'s is, and the harness keeps the two words apart: a
@@ -172,7 +173,16 @@ proof. Each table the queries read is a bag of exactly so many symbolic rows, ea
 ```
 
 Its `CHECK`s and foreign keys are asserted of that bag as of an unbounded table (below), so a
-bounded model breaks none of the constraints a cvc5 proof over the same plan may use.
+bounded model breaks none of the constraints a cvc5 proof over the same plan may use. A table no
+query reads that a foreign key reaches ([below](#the-encoding)) is a bag of symbolic rows too, as
+many as the rows that may refer to it (two rows of `c` give `p` two), and two of its rows may be
+one: its key says that two rows that agree on it are equal, and the model shows each row once.
+
+```smt2
+; p, reached from c's 2 rows: at most 2 rows
+(assert (and (nullable.is_some ((_ tuple.select 0) p__r2))
+             (=> (= ((_ tuple.project 0) p__r2) ((_ tuple.project 0) p__r1)) (= p__r2 p__r1))))
+```
 
 Each size from 0 to `N` rows a table is tried, the smaller databases first (all empty, then one
 table at 1 row, ...), until one is `sat`. The multiplicities are constants, so cvc5's rewriter
@@ -210,9 +220,22 @@ into intermediate results everywhere (an outer join pads with them, an aggregate
 one) and a column sort that tracked declared nullability would not match the terms flowing through
 it. A `NOT NULL` column is instead a constraint, `(= (bag.count (tuple null) ((_ table.project i)
 T)) 0)`, and a key one too: `(= (bag.setof ((_ table.project K) T)) ((_ table.project K) T))` says
-the key's values form a set, so no two rows agree on it. The keys are the frontend's (`UNIQUE` over
-`NOT NULL` columns only, see `docs/SQLSOLVER.md`); under set semantics no key is asserted, since a
-set cannot repeat a row and the rest of the constraint would need cardinalities.
+the key's values form a set, so no two rows agree on it. A key is a `PRIMARY KEY`, or a `UNIQUE` or
+unique index over `NOT NULL` columns, the plan's `key` that every prover reads (`docs/SQLSOLVER.md`).
+A `UNIQUE` over a column that may be NULL is `Schema::unique`, which only this axis reads: the same
+constraint over the rows with no NULL in it, since any number of rows may hold one.
+
+```smt2
+; t: unique (1): no two rows with no NULL in it agree on it
+(assert (let ((u ((_ table.project 1)
+                   (bag.filter (lambda ((u__0 (Tuple (Nullable Int) (Nullable Int) (Nullable Int))))
+                                 (nullable.is_some ((_ tuple.select 1) u__0)))
+                               t))))
+          (= (bag.setof u) u)))
+```
+
+Under set semantics a row cannot repeat, and a key says that two rows that agree on it and differ
+elsewhere are none: the `set.filter` of `(rel.product T T)` to such pairs is empty.
 
 A `CHECK` is a constraint as well. The plan carries `CHECK (a > 0)` as the condition no row meets,
 `NOT (a > 0)` as the frontend lowers it, `a <= 0` (`Schema::violations`), and the rows passing it are
@@ -231,8 +254,8 @@ none (the printed problem's `let`s inlined):
            (as bag.empty (Bag (Tuple (Nullable Int) (Nullable Int))))))
 ```
 
-So is a `FOREIGN KEY` (`Schema::references`), once the queries read both its tables: the values of
-the referencing columns, on the rows where none is NULL, are among the referenced ones.
+So is a `FOREIGN KEY` (`Schema::references`): the values of the referencing columns, on the rows
+where none is NULL, are among the referenced ones.
 
 ```smt2
 ; orders: columns (1) reference customers (0): every non-null value is the parent's
@@ -247,13 +270,46 @@ the referencing columns, on the rows where none is NULL, are among the reference
 Under set semantics the two are `set.filter` and `set.subset`. A constraint the encoding cannot read
 is left out of the problem, which only widens the databases it ranges over.
 
-A model lists the tables the queries read and no others, so it is not always a database Postgres
-would load as printed (#414). A foreign key is asserted once both its tables are read: where the
-queries read the referencing table alone, the model's rows of it name parents the model does not
-show, and the database is one the DDL accepts only with those parent rows added. And a `UNIQUE`
-over a column that may be NULL is not in the plan, which carries a key only where no column of it
-can be NULL, so a model may hold one value of such a column twice. Both are reasons a model alone
-decides nothing: it refutes the plan, and whether it refutes the pair is for an engine to say.
+The problem holds every table the queries read and every table a foreign key reaches from them, and
+from those in turn, each with its `NOT NULL` columns, keys, `CHECK`s and foreign keys (#414). So a row
+of a table read that refers to a parent has one, whose own constraints it meets, and a model is a
+database the DDL accepts. Every other table may be empty, and an empty table meets every
+constraint, so no other table is declared. The queries read `c` alone here, and `p` is in the
+problem:
+
+```sql
+CREATE TABLE p (id INT PRIMARY KEY);
+CREATE TABLE c (id INT PRIMARY KEY, p_id INT NOT NULL REFERENCES p (id), v INT);
+SELECT v FROM c;
+SELECT DISTINCT v FROM c;
+```
+
+```smt2
+(declare-const c (Bag (Tuple (Nullable Int) (Nullable Int) (Nullable Int))))
+(declare-const p (Bag (Tuple (Nullable Int))))
+; c: columns 0 and 1 are NOT NULL, and its key (0), as above
+; p: column 0 is NOT NULL, and its key (0)
+; c: columns (1) reference p (0): every non-null value is the parent's
+(assert (bag.subbag
+  (bag.setof ((_ table.project 1)
+    (bag.filter (lambda ((f__0 (Tuple (Nullable Int) (Nullable Int) (Nullable Int))))
+                  (nullable.is_some ((_ tuple.select 1) f__0)))
+                c)))
+  (bag.setof ((_ table.project 0) p))))
+; the two queries differ
+(assert (not (= ((_ table.project 2) c) (bag.setof ((_ table.project 0) ((_ table.project 2) c))))))
+```
+
+The model lists the tables the queries read, then the others that hold a row:
+`c=[(0,3,1); (-1,-3,1)] p=[(3); (-3)]`. A parent's `CHECK` reaches its children too: with
+`CHECK (id < 0)` on `p` and `CHECK (p_id >= 0)` on `c`, no database has a row of `c`, and a pair
+that differs only on one is proved. The cost is a larger problem: a chain of five references
+(Spider's `car_1`) can take cvc5 past its limit where the tables read alone answer at once.
+
+A constraint the plan does not carry is still not in the problem: a reference between columns of
+two types, a `CHECK` that does not lower, an expression or partial unique index; a `UNIQUE NULLS NOT
+DISTINCT` is read as a plain `UNIQUE`. A model may break one of them, which is one reason a model
+alone decides nothing: it refutes the plan, and whether it refutes the pair is for an engine to say.
 
 Each relational operator is one term over its inputs:
 

@@ -1321,6 +1321,40 @@ fn a_check_is_carried_only_where_the_plan_has_the_declared_columns_and_scans_the
 }
 
 #[test]
+fn a_check_is_carried_on_a_table_a_reference_reaches_from_a_scanned_one() {
+    // `t` refers to `p`, which refers to `g`: a model of `t` holds rows of both, which must meet
+    // their CHECKs (#414). `u` is reached from nothing the queries scan.
+    let ddl = "CREATE TABLE g (id INTEGER PRIMARY KEY CHECK (id > 0));
+               CREATE TABLE p (id INTEGER PRIMARY KEY CHECK (id > 0), g_id INTEGER REFERENCES g (id));
+               CREATE TABLE t (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p (id));
+               CREATE TABLE u (id INTEGER PRIMARY KEY, b INTEGER CHECK (b > 0));";
+    let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE p_id > 1");
+    for v in [v, w] {
+        assert_eq!(schema(&v, "p")["violations"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(schema(&v, "g")["violations"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(schema(&v, "u")["violations"], Value::Null, "{v}");
+    }
+}
+
+#[test]
+fn a_unique_that_may_be_null_reaches_the_plan_beside_the_keys() {
+    // `key` holds the keys no column of which may be NULL, which every prover reads; `unique` the
+    // rest, which only sqleq-cvc5 reads (#414).
+    for (ddl, key, unique) in [
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER UNIQUE);", json!([[0]]), json!([[1]])),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL UNIQUE);", json!([[0], [1]]), Value::Null),
+        ("CREATE TABLE t (id INTEGER NOT NULL, a INTEGER, UNIQUE (id, a));", json!([]), json!([[0, 1]])),
+        ("CREATE TABLE t (id INTEGER, a INTEGER); CREATE UNIQUE INDEX ta ON t (a);", json!([]), json!([[1]])),
+    ] {
+        let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
+        for v in [v, w] {
+            assert_eq!(schema(&v, "t")["key"], key, "{ddl}");
+            assert_eq!(schema(&v, "t")["unique"], unique, "{ddl}");
+        }
+    }
+}
+
+#[test]
 fn a_foreign_key_reaches_the_plan_as_columns_of_the_parent() {
     // `p` is the schema at index 0: `t(id, a)`'s column 1 references `p`'s column 0
     let reference = json!([{ "columns": [1], "table": 0, "to": [0] }]);

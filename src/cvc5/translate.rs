@@ -169,7 +169,8 @@ pub struct TableModel {
     pub rows: Vec<(Vec<Option<String>>, u64)>,
 }
 
-/// The database a `sat` answer is: the tables the two queries read, as cvc5 valued them.
+/// The database a `sat` answer is: the tables the two queries read, as cvc5 valued them, then the
+/// tables their `FOREIGN KEY`s reach that hold a row.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Model {
     pub tables: Vec<TableModel>,
@@ -250,13 +251,14 @@ pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
     let t0 = std::time::Instant::now();
     let n = opts.bound.unwrap_or(1).max(1);
     // The tables the queries read, from an encoding with every table empty: a size is chosen for
-    // each of them, and for no other table of the schema.
+    // each of them. The tables a reference reaches from them take their sizes from those
+    // (`Encoder::size_parents`), and the rest of the schema is empty.
     let mut probe = Encoder::new(&Options { timeout_ms: None, ..opts.clone() })?;
     probe.sizes = vec![0; input.schemas.len()];
     if let Some(note) = probe.problem(input)? {
         return Ok(Bounded::Incomparable(note));
     }
-    let read: Vec<usize> = probe.tables.iter().enumerate().filter(|(_, t)| t.is_some()).map(|(i, _)| i).collect();
+    let read = probe.queried.clone();
     drop(probe);
     let (mut unknown, mut checked) = (None, None);
     for k in 0..=n {
@@ -392,6 +394,14 @@ struct Encoder {
     sem: Semantics,
     /// Table constants by schema index, once scanned, with their names.
     tables: Vec<Option<(String, Term)>>,
+    /// The tables the two queries scan, by schema index: the others in `tables` are there because a
+    /// `FOREIGN KEY` reaches them ([`Encoder::close_references`]).
+    queried: Vec<usize>,
+    /// Whether [`Encoder::close_references`] is declaring the tables a reference reaches.
+    closing: bool,
+    /// Under bounded model finding, the tables a reference reached, whose rows may coincide
+    /// ([`Encoder::bounded_table`]): the model shows each of their rows once.
+    collapsed: BTreeSet<usize>,
     /// Uninterpreted functions and constants by name, and the uninterpreted sorts, as declared.
     funs: HashMap<String, Term>,
     sorts: HashMap<&'static str, Sort>,
@@ -454,6 +464,9 @@ impl Encoder {
             solver,
             sem: opts.semantics,
             tables: Vec::new(),
+            queried: Vec::new(),
+            closing: false,
+            collapsed: BTreeSet::new(),
             funs: HashMap::new(),
             sorts: HashMap::new(),
             constraints: Vec::new(),
@@ -479,6 +492,8 @@ impl Encoder {
         self.tables = vec![None; input.schemas.len()];
         let q1 = self.rel(&input.queries[0], 0, &input.schemas)?;
         let q2 = self.rel(&input.queries[1], 0, &input.schemas)?;
+        self.queried = (0..self.tables.len()).filter(|&i| self.tables[i].is_some()).collect();
+        self.close_references(&input.schemas)?;
         let (q1, q2) =
             self.coerce_null_columns(q1.term, &input.queries[0], q2.term, &input.queries[1], &input.schemas)?;
         let (q1, q2) = self.widen(q1, q2)?;
@@ -1255,7 +1270,11 @@ impl Encoder {
         let table_sort = self.table_sort(row.clone())?;
         let name = s.name.clone();
         if let Some(&n) = self.sizes.get(i) {
-            let t = self.bounded_table(&name, &row, table_sort, n, s)?;
+            let collapse = self.closing;
+            let t = self.bounded_table(&name, &row, table_sort, n, s, collapse)?;
+            if collapse {
+                self.collapsed.insert(i);
+            }
             self.tables[i] = Some((name.clone(), t.clone()));
             // A bounded table keeps its constraints as an unbounded one does: a bounded model that
             // broke one would be an alarm against a proof that used it.
@@ -1274,30 +1293,149 @@ impl Encoder {
                 self.constraints.push((format!("{name}: column {j} is NOT NULL"), no_null));
             }
         }
-        // A key: no two rows agree on it, so its values form a set. Under set semantics a table
-        // cannot repeat a row in the first place, and the rest of the constraint would need
-        // cardinalities; Java asserts nothing there either. Only the keys Postgres enforces on
-        // every row: a unique key over a nullable column admits any number of rows holding NULL
-        // in it, which the set constraint would forbid.
-        if self.sem == Semantics::Bags {
-            for key in s.enforced_keys() {
-                if key.iter().any(|c| *c >= s.types.len()) {
-                    continue;
-                }
-                let idx: Vec<u32> = key.iter().map(|c| *c as u32).collect();
-                let projection = self.project(&idx, t.clone())?;
-                let set = self.distinct(projection.clone())?;
-                let distinct = self.tm.mk_term(Kind::Equal, &[set, projection])?;
-                let cols: Vec<String> = key.iter().map(|c| c.to_string()).collect();
-                self.constraints.push((
-                    format!("{name}: key ({}): no two rows agree on it, so its values form a set", cols.join(", ")),
-                    distinct,
-                ));
+        // A key: no two rows agree on it. Only the keys Postgres enforces on every row; a `UNIQUE`
+        // over a column that may be NULL holds of the rows with no NULL in it alone (`unique`).
+        for key in s.enforced_keys() {
+            if key.iter().any(|c| *c >= s.types.len()) {
+                continue;
             }
+            let distinct = self.no_two_rows_agree(&t, key, false)?;
+            let cols: Vec<String> = key.iter().map(|c| c.to_string()).collect();
+            self.constraints.push((format!("{name}: key ({}): no two rows agree on it", cols.join(", ")), distinct));
+        }
+        for cols in &s.unique {
+            let distinct = self.no_two_rows_agree(&t, cols, true)?;
+            let cols: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
+            self.constraints.push((
+                format!("{name}: unique ({}): no two rows with no NULL in it agree on it", cols.join(", ")),
+                distinct,
+            ));
         }
         self.assert_checks(&name, &t, s, schemas);
         self.assert_references(schemas);
         Ok(Rel { term: t })
+    }
+
+    /// No two rows of `t` agree on the columns `cols`; with `non_null`, no two of the rows that hold a
+    /// value in every one of them, which is a `UNIQUE` over a column that may be NULL. Under bags,
+    /// the values form a set:
+    ///   `(= (bag.setof ((_ table.project cols) t)) ((_ table.project cols) t))`,
+    /// over `(bag.filter (lambda (x) (and (nullable.is_some x.c) ..)) t)` with `non_null`. Under sets
+    /// a row cannot repeat, and two rows that agree on `cols` and differ elsewhere are none:
+    ///   `(= (set.filter (lambda (p) (and (= p.c p.(w+c)) .. (not (= p.0 p.w) ..))) (rel.product t t))
+    ///       (as set.empty ..))`.
+    fn no_two_rows_agree(&mut self, t: &Term, cols: &[usize], non_null: bool) -> R<Term> {
+        let filled = |e: &mut Encoder, x: &Term, base: usize| -> R<Vec<Term>> {
+            let mut some = Vec::new();
+            if non_null {
+                for &c in cols {
+                    let cell = e.select(x.clone(), base + c)?;
+                    some.push(e.is_some(cell)?);
+                }
+            }
+            Ok(some)
+        };
+        match self.sem {
+            Semantics::Bags => {
+                let rows = if non_null {
+                    let elem = self.elem_of(t)?;
+                    let x = self.var(elem, "u")?;
+                    let some = filled(self, &x, 0)?;
+                    let body = self.and(some)?;
+                    let p = self.lambda(&[x], body)?;
+                    self.tm.mk_term(self.filter_kind(), &[p, t.clone()])?
+                } else {
+                    t.clone()
+                };
+                let idx: Vec<u32> = cols.iter().map(|c| *c as u32).collect();
+                let projection = self.project(&idx, rows)?;
+                let set = self.distinct(projection.clone())?;
+                Ok(self.tm.mk_term(Kind::Equal, &[set, projection])?)
+            }
+            Semantics::Sets => {
+                let width = self.width(&t.sort())?;
+                let pairs = self.tm.mk_term(self.product_kind(), &[t.clone(), t.clone()])?;
+                let elem = self.elem_of(&pairs)?;
+                let x = self.var(elem, "u")?;
+                let mut agree = filled(self, &x, 0)?;
+                for &c in cols {
+                    let (a, b) = (self.select(x.clone(), c)?, self.select(x.clone(), width + c)?);
+                    agree.push(self.tm.mk_term(Kind::Equal, &[a, b])?);
+                }
+                let mut same = Vec::with_capacity(width);
+                for c in 0..width {
+                    let (a, b) = (self.select(x.clone(), c)?, self.select(x.clone(), width + c)?);
+                    same.push(self.tm.mk_term(Kind::Equal, &[a, b])?);
+                }
+                let same = self.and(same)?;
+                agree.push(self.not(same)?);
+                let body = self.and(agree)?;
+                let p = self.lambda(&[x], body)?;
+                let clash = self.tm.mk_term(self.filter_kind(), &[p, pairs])?;
+                self.is_empty(clash)
+            }
+        }
+    }
+
+    /// Every table a `FOREIGN KEY` reaches from the tables the queries scan, and from those in turn,
+    /// declared as [`Self::scan`] declares a table the queries read, with its `NOT NULL` columns,
+    /// keys, `CHECK`s and references (#414). The schema is then encoded honestly: a row of a table
+    /// read that refers to a parent has one, whose own constraints it meets, and a model is a
+    /// database the DDL accepts. Every other table may be empty, and an empty table meets every
+    /// constraint, so none of them is declared. Under bounded model finding each of these tables
+    /// takes the rows its children need at most ([`Self::size_parents`]).
+    fn close_references(&mut self, schemas: &[Schema]) -> R<()> {
+        let mut order: Vec<usize> = Vec::new();
+        let mut queue: std::collections::VecDeque<usize> = self.queried.iter().copied().collect();
+        while let Some(j) = queue.pop_front() {
+            for r in &schemas[j].references {
+                if self.tables[r.table].is_none() && !order.contains(&r.table) {
+                    order.push(r.table);
+                    queue.push_back(r.table);
+                }
+            }
+        }
+        if order.is_empty() {
+            return Ok(());
+        }
+        if !self.sizes.is_empty() {
+            self.size_parents(&order, schemas);
+        }
+        self.closing = true;
+        let declared = order.iter().try_for_each(|&p| self.scan(p, schemas).map(drop));
+        self.closing = false;
+        declared
+    }
+
+    /// The rows each of `parents` holds at most under bounded model finding: one for each row of
+    /// each table whose references reach it, the tables read at their sizes and the parents at
+    /// theirs, which a row of a child may share with another. A cycle of references stops growing
+    /// at the rows of the tables read times the parents.
+    fn size_parents(&mut self, parents: &[usize], schemas: &[Schema]) {
+        let rows: u64 = self.queried.iter().map(|&i| u64::from(self.sizes[i])).sum();
+        let most = rows * parents.len() as u64;
+        let tables: Vec<usize> = self.queried.iter().chain(parents).copied().collect();
+        for _ in 0..=parents.len() {
+            let mut changed = false;
+            for &p in parents {
+                let need: u64 = tables
+                    .iter()
+                    .filter(|&&c| c != p)
+                    .map(|&c| {
+                        let refs = schemas[c].references.iter().filter(|r| r.table == p).count() as u64;
+                        refs * u64::from(self.sizes[c])
+                    })
+                    .sum();
+                let need = u32::try_from(need.min(most)).unwrap_or(u32::MAX);
+                if self.sizes[p] != need {
+                    self.sizes[p] = need;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// A CHECK: no row of `t` meets its violation, the condition of `WHERE NOT (c)`
@@ -1319,9 +1457,9 @@ impl Encoder {
         }
     }
 
-    /// Each `FOREIGN KEY` (`Schema::references`) both of whose tables are scanned, once. A reference
-    /// to a table no query reads constrains nothing the queries see: any rows of the referencing
-    /// table have a parent that holds them.
+    /// Each `FOREIGN KEY` (`Schema::references`) both of whose tables are scanned, once. The tables a
+    /// reference reaches from those the queries read are scanned too ([`Self::close_references`]),
+    /// so every reference of a table in the problem is asserted.
     fn assert_references(&mut self, schemas: &[Schema]) {
         for (j, s) in schemas.iter().enumerate() {
             let Some((child_name, child)) = self.tables.get(j).cloned().flatten() else { continue };
@@ -1384,9 +1522,30 @@ impl Encoder {
     /// holds a value in every row, and no two rows agree on a key. The multiplicities are
     /// constants, which lets the rewriter evaluate the operators over the table: with a symbolic
     /// multiplicity, even one row of `GROUP BY .. HAVING COUNT(*) >= 3` runs out of time.
-    fn bounded_table(&mut self, name: &str, row: &Sort, table_sort: Sort, n: u32, s: &Schema) -> R<Term> {
+    ///
+    /// With `collapse`, for a table a reference reached ([`Self::close_references`]), the `n` rows
+    /// are the most it holds, and two of them may be one row: a key then says that two rows that
+    /// agree on it are equal, and the model shows each row once. Its rows are only parents of
+    /// others', which may share one.
+    ///
+    /// A `UNIQUE` over a column that may be NULL (`Schema::unique`) holds of two rows that both
+    /// hold a value in each of its columns, as a key holds of any two.
+    fn bounded_table(
+        &mut self,
+        name: &str,
+        row: &Sort,
+        table_sort: Sort,
+        n: u32,
+        s: &Schema,
+        collapse: bool,
+    ) -> R<Term> {
         let width = s.types.len();
-        let keys: Vec<Vec<usize>> = s.enforced_keys().filter(|k| k.iter().all(|c| *c < width)).cloned().collect();
+        let keys: Vec<(Vec<usize>, bool)> = s
+            .enforced_keys()
+            .map(|k| (k.clone(), false))
+            .chain(s.unique.iter().map(|u| (u.clone(), true)))
+            .filter(|(k, _)| k.iter().all(|c| *c < width))
+            .collect();
         let one = self.tm.mk_integer(1);
         let mut rows: Vec<Term> = Vec::new();
         let mut table = self.empty_table(table_sort)?;
@@ -1401,13 +1560,25 @@ impl Encoder {
                 }
             }
             for r0 in &rows {
-                for key in &keys {
+                for (key, non_null) in &keys {
                     let idx: Vec<u32> = key.iter().map(|c| *c as u32).collect();
                     let op = self.tm.mk_op(Kind::TupleProject, &idx)?;
                     let a = self.tm.mk_term_from_op(op.clone(), std::slice::from_ref(&r))?;
                     let b = self.tm.mk_term_from_op(op, std::slice::from_ref(r0))?;
-                    let same = self.tm.mk_term(Kind::Equal, &[a, b])?;
-                    c.push(self.not(same)?);
+                    let mut same = vec![self.tm.mk_term(Kind::Equal, &[a, b])?];
+                    if *non_null {
+                        for &k in key {
+                            let cell = self.select(r.clone(), k)?;
+                            same.push(self.is_some(cell)?);
+                        }
+                    }
+                    let same = self.and(same)?;
+                    c.push(if collapse {
+                        let equal = self.tm.mk_term(Kind::Equal, &[r.clone(), r0.clone()])?;
+                        self.tm.mk_term(Kind::Implies, &[same, equal])?
+                    } else {
+                        self.not(same)?
+                    });
                 }
             }
             if !c.is_empty() {
@@ -2909,14 +3080,29 @@ impl Encoder {
 
     // ── Models ────────────────────────────────────────────────────────────────────────────────────
 
-    /// The tables as the model values them.
+    /// The tables as the model values them: those the queries read, then those a reference reached
+    /// that hold a row ([`Self::close_references`]), each row of a collapsed one once.
     fn model(&mut self) -> R<Model> {
-        let scanned: Vec<(String, Term)> = self.tables.iter().flatten().cloned().collect();
-        let mut tables = Vec::with_capacity(scanned.len());
-        for (name, t) in scanned {
+        let reached = (0..self.tables.len()).filter(|i| !self.queried.contains(i));
+        let order: Vec<usize> = self.queried.iter().copied().chain(reached).collect();
+        let mut tables = Vec::with_capacity(order.len());
+        for i in order {
+            let Some((name, t)) = self.tables[i].clone() else { continue };
             let value = self.solver.get_value(t)?;
             let mut rows = Vec::new();
             self.rows_of(&value, &mut rows)?;
+            if self.collapsed.contains(&i) {
+                let mut once: Vec<(Vec<Option<String>>, u64)> = Vec::new();
+                for (cells, _) in rows {
+                    if !once.iter().any(|(c, _)| *c == cells) {
+                        once.push((cells, 1));
+                    }
+                }
+                rows = once;
+            }
+            if rows.is_empty() && !self.queried.contains(&i) {
+                continue;
+            }
             tables.push(TableModel { name, rows });
         }
         Ok(Model { tables })
