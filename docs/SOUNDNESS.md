@@ -874,6 +874,30 @@ what it is or refused:
   the same level of Postgres's grammar, so it is read wherever Postgres reads it. An alias spelled
   as any of the 39 with no `AS` before it is refused: the text is something the parser did not
   read.
+- **A reserved word is never a name** (#420). `AND`, `OR`, `LIKE` and `ILIKE` may be bare labels,
+  so Postgres reads `SELECT true and FROM t` as `SELECT true AS "and" FROM t`. The parser read the
+  word as the operator and `FROM` as its right operand, a column, with `t` for the item's alias
+  and no `FROM` clause at all; where an enclosing query has a column `"from"` the subquery
+  lowered, over no table, and `EXISTS` of it was true on an empty `t`. Postgres never reads one
+  of its reserved words as a column (the 101 its keyword list marks reserved, those that may name
+  a function or a type among them), so the text it accepted has the word as something else. An
+  unquoted one that the parser hands over as a name, alone or as the first part of a reference,
+  is refused, in a query and in a data-changing statement. After a bare label Postgres's grammar
+  goes on with punctuation or with a reserved word, so the rule covers the misreading whatever
+  the parser takes the label for, and not for those four words alone. Sixteen of the reserved
+  words are a value by themselves (`null`, `true`, `false`, `default`, `current_date`, `user` and
+  the other values of the session and the clock): the parser does not make a name up there, and
+  each is left to the rule it has. In quotes the word is a name, and after a `.` any word is one
+  (`x.from`).
+- **The text is read to its end** (#420). The parser's own statement loop stops at an unquoted
+  `END` that stands where a statement should have ended, and returns the statements before it
+  with no error. `end` may be a bare label, so `SELECT 1 end FROM t` is `SELECT 1 AS "end" FROM
+  t` to Postgres, a row for each row of `t`; the frontend read `SELECT 1`, one plan with a
+  `SELECT 1` on the other side, and dropped every statement after the word. Every text that is
+  parsed, by the frontend, by the fuzz and by `sqleq-lean`, in either dialect, now goes through
+  one loop (`src/parse.rs`) in which a statement ends at a `;` or at the end of the text and
+  anything else there is an error; the two parser methods that have the cut are disallowed by
+  the lints (`clippy.toml`).
 - **A regular-expression match binds as tightly as `||`.** Postgres gives `~`, `~*`, `!~` and `!~*`
   the precedence of any other operator, above `LIKE` and the comparisons. The parser gives them the
   comparisons', so it read `s ~ r || 'a'` as `s ~ (r || 'a')`, where Postgres reads the text
@@ -1715,6 +1739,7 @@ compared with a date (the first table below).
 | `HAVING` in a query with no `GROUP BY` and no aggregate | a filter on the rows, as `WHERE` is | one group of all the rows |
 | `LIMIT` in the subquery of `IN` | an error | run |
 | a reserved word of MySQL 8.4 as a name, outside backticks | a syntax error, except right after a `.` | often a name |
+| `end` where a statement should have ended (`SELECT 1 end FROM staff`) | a name: here the item's label, and the statement goes on | a label too. The parser's own loop took the word for the end of the text and dropped the rest with no error; read to its end, the text is one the parser does not read, and the pair is refused as a parse error (#420) |
 | a name longer than 64 characters | an error | a name, cut at 63 bytes |
 | a window, `INTERVAL` other than as above, `CAST` | read by MySQL | not read here yet |
 

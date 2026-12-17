@@ -36,7 +36,6 @@ use sqlparser::ast::{
     TableFactor, TableWithJoins, UpdateTableFromKind, Value, Visit, Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 use crate::fuzz::schema::{resolve, Schema};
 
@@ -64,7 +63,7 @@ pub struct Link {
 pub fn row_links(a: &str, b: &str, schema: &Schema) -> Vec<Link> {
     let mut links = Links { schema, frames: Vec::new(), ctes: Vec::new(), out: BTreeSet::new() };
     for sql in [a, b] {
-        if let Ok(parsed) = Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        if let Ok(parsed) = crate::parse::sql(&PostgreSqlDialect {}, sql) {
             for st in &parsed {
                 let _ = st.visit(&mut links);
             }

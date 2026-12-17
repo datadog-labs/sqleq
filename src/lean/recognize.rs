@@ -25,7 +25,6 @@ use sqlparser::ast::{
     CastKind, DataType, Expr, Insert, ObjectName, OnInsert, Query, SelectItem, SetExpr, Statement,
     TableAliasWithoutColumns, TableFactor, TableObject, Value,
 };
-use sqlparser::parser::Parser;
 
 use crate::lean::schema::{fold, last_name, type_key};
 
@@ -842,7 +841,7 @@ pub fn recognize(original: &Statement) -> Result<Parts, Refusal> {
     let parts = extract(i)?;
     // The exhaustiveness check described in the module docs.
     let rendered = parts.render();
-    let reparsed = Parser::parse_sql(&crate::internals::DIALECT, &rendered)
+    let reparsed = crate::parse::sql(&crate::internals::DIALECT, &rendered)
         .map_err(|e| unsupported(format!("re-render did not parse ({e})")))?;
     let [again] = reparsed.as_slice() else {
         return Err(unsupported("re-render is not one statement"));
@@ -998,7 +997,7 @@ mod tests {
     use super::*;
 
     fn parse(sql: &str) -> Statement {
-        let mut v = Parser::parse_sql(&crate::internals::DIALECT, sql).unwrap();
+        let mut v = crate::parse::sql(&crate::internals::DIALECT, sql).unwrap();
         v.remove(0)
     }
 

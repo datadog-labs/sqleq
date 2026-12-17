@@ -1751,10 +1751,9 @@ pub fn build_inferred(
 mod tests {
     use super::*;
     use sqlparser::ast::Statement;
-    use sqlparser::parser::Parser;
 
     fn parse(sql: &str) -> Vec<Query> {
-        Parser::parse_sql(&crate::DIALECT, sql)
+        crate::parse::sql(&crate::DIALECT, sql)
             .expect("parses")
             .into_iter()
             .map(|s| match s {

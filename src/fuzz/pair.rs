@@ -10,7 +10,6 @@ use rand::RngExt;
 
 use sqlparser::ast::{SetExpr, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 // DuckDB's test loop, `test_pair`, below: the rest of this module is shared with the Postgres engine.
 #[cfg(feature = "duckdb")]
@@ -173,7 +172,7 @@ pub(crate) fn is_query(stmt: &str) -> bool {
     if verb != "WITH" {
         return false;
     }
-    match Parser::parse_sql(&PostgreSqlDialect {}, stmt).as_deref() {
+    match crate::parse::sql(&PostgreSqlDialect {}, stmt).as_deref() {
         Ok([Statement::Query(q)]) => !matches!(
             &*q.body,
             SetExpr::Delete(_) | SetExpr::Insert(_) | SetExpr::Update(_)

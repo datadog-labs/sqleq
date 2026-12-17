@@ -1457,11 +1457,10 @@ mod tests {
     use super::*;
     use crate::infer::infer;
     use sqlparser::ast::Statement;
-    use sqlparser::parser::Parser;
 
     /// Parse, infer, rewrite — and hand back the rendered queries plus what the rewrite produced.
     fn run(sql: &str) -> Result<(Vec<String>, Rewrite)> {
-        let mut queries: Vec<Query> = Parser::parse_sql(&crate::DIALECT, sql)
+        let mut queries: Vec<Query> = crate::parse::sql(&crate::DIALECT, sql)
             .expect("parses")
             .into_iter()
             .map(|s| match s {
@@ -1637,7 +1636,7 @@ mod tests {
         // `(operand, inner slot)` before `(inner slot, outer slot)` and `rewrite_casts` replays them
         // in that order, so the `col` entry follows the chain. Push order *is* the argument -- swap
         // the two and the binding is dropped instead of moved.
-        let mut queries: Vec<Query> = Parser::parse_sql(
+        let mut queries: Vec<Query> = crate::parse::sql(
             &crate::DIALECT,
             "SELECT t.user_id::integer::integer FROM t",
         )
@@ -1810,7 +1809,7 @@ mod tests {
 
     /// Parse, infer, rewrite, substitute and synthesize — the whole tail of the preprocessor.
     fn decls(sql: &str) -> Result<HashMap<String, FnDecl>> {
-        let mut queries: Vec<Query> = Parser::parse_sql(&crate::DIALECT, sql)
+        let mut queries: Vec<Query> = crate::parse::sql(&crate::DIALECT, sql)
             .expect("parses")
             .into_iter()
             .map(|s| match s {
@@ -1874,7 +1873,7 @@ mod tests {
         // into the cast's slot; if its entry were not moved with it, the signature synthesis that
         // runs next would type the column Opaque instead of VARCHAR.
         let sql = "SELECT q_op_f(t.name::varchar) FROM t";
-        let mut queries: Vec<Query> = Parser::parse_sql(&crate::DIALECT, sql)
+        let mut queries: Vec<Query> = crate::parse::sql(&crate::DIALECT, sql)
             .expect("parses")
             .into_iter()
             .map(|s| match s {

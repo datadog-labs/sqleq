@@ -43,7 +43,6 @@ use sqlparser::ast::{
     TableConstraint,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
 /// A column's value domain, mapped to how it is generated and rendered for DuckDB.
@@ -2061,7 +2060,7 @@ pub fn parse_schema_stats(ddl: &str) -> (Schema, usize) {
     // DDL the tokenizer rejects is no schema at all: where its statements end is not known, and a
     // table read without a statement after it that adds a key would be filled with rows no
     // database holds.
-    match Parser::parse_sql(&dialect, &cleaned) {
+    match crate::parse::sql(&dialect, &cleaned) {
         Ok(stmts) => {
             for st in &stmts {
                 r.statement(st);
@@ -2072,7 +2071,7 @@ pub fn parse_schema_stats(ddl: &str) -> (Schema, usize) {
                 return (Schema::new(), 0);
             };
             for chunk in chunks {
-                match Parser::parse_sql(&dialect, chunk) {
+                match crate::parse::sql(&dialect, chunk) {
                     Ok(stmts) => {
                         for st in &stmts {
                             r.statement(st);

@@ -12,7 +12,6 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{visit_relations, ObjectName, ObjectNamePart};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 use crate::fuzz::gen::Val;
 use crate::fuzz::schema::{resolve, Schema};
@@ -37,8 +36,8 @@ fn name_parts(n: &ObjectName) -> Vec<String> {
 pub fn table_forms(a: &str, b: &str, schema: &Schema) -> Forms {
     let dialect = PostgreSqlDialect {};
     let mut forms: Forms = BTreeMap::new();
-    let parsed_a = Parser::parse_sql(&dialect, a).ok();
-    let parsed_b = Parser::parse_sql(&dialect, b).ok();
+    let parsed_a = crate::parse::sql(&dialect, a).ok();
+    let parsed_b = crate::parse::sql(&dialect, b).ok();
     if let (Some(sa), Some(sb)) = (&parsed_a, &parsed_b) {
         for st in sa.iter().chain(sb.iter()) {
             let _ = visit_relations(st, |name: &ObjectName| {

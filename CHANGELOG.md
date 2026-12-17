@@ -323,6 +323,18 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **Two false proofs off the parser's reading of a keyword** (#420). `and`, `or`, `like` and
+  `ilike` may be bare column labels, so Postgres reads `SELECT true and FROM t` as `SELECT true
+  AS "and" FROM t`; the parser read the operator, with `FROM` for a column and no `FROM` clause,
+  and under `EXISTS`, in a query that has a column `"from"`, the pair with the plain query was
+  proved. An unquoted reserved word of Postgres that the parser hands over as a name is now
+  refused: Postgres never reads one there. And `SELECT 1 end FROM t`, a row for each row of `t`
+  to Postgres and to MySQL, was `SELECT 1` to both dialects: sqlparser's statement loop stops at
+  an unquoted `END` where a statement should have ended and returns what came before, with no
+  error and without the statements after it. Every text is now parsed by a loop that reads to
+  the end or fails (`src/parse.rs`), in the frontend, the fuzz and `sqleq-lean`, and `clippy.toml`
+  disallows the two parser methods that cut. See `docs/SOUNDNESS.md`.
+
 - **`IN (SELECT unnest(A))` is no longer `= ANY(A)` where `A` holds an aggregate** (#434). The
   rewrite of that subquery in a filter kept `A` and dropped the subquery around it, and with it
   the query an aggregate in `A` is computed in: `HAVING g IN (SELECT unnest(ARRAY[count(*)]))`

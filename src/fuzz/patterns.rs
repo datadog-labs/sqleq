@@ -27,7 +27,6 @@ use regex::Regex;
 
 use sqlparser::ast::{SetExpr, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 use crate::fuzz::gen::{lit, Val};
 use crate::fuzz::lex::{lex, mask, significant, Tok};
@@ -766,7 +765,7 @@ pub fn has_returning(stmt: &str) -> bool {
     if !RETURNING_WORD.is_match(stmt) {
         return false;
     }
-    match Parser::parse_sql(&PostgreSqlDialect {}, stmt) {
+    match crate::parse::sql(&PostgreSqlDialect {}, stmt) {
         Ok(stmts) => stmts.iter().any(stmt_returns),
         Err(_) => false,
     }

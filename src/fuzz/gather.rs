@@ -29,7 +29,6 @@ use sqlparser::ast::{
     TableFactor, TableObject, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 /// A `VALUES` cell the binding can gather: a parameter, cast or not, or `NULL`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,7 +338,7 @@ pub fn recognize_for_probe(a: &str, b: &str) -> Option<Gather> {
 
 fn recognize_with(a: &str, b: &str, lenient: bool) -> Option<Result<Gather, String>> {
     let parse = |sql: &str| {
-        let mut v = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+        let mut v = crate::parse::sql(&PostgreSqlDialect {}, sql).ok()?;
         (v.len() == 1).then(|| v.remove(0))
     };
     let (sa, sb) = (parse(a)?, parse(b)?);

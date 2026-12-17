@@ -1226,10 +1226,9 @@ fn read_query(sql: &str) -> Result<Side, Verdict> {
             _ => t.with_span(),
         })
         .collect();
-    let mut stmts = Parser::new(&MySqlDialect {})
-        .with_tokens_with_locations(as_mysql_reads)
-        .parse_statements()
-        .map_err(|e| Verdict::NotComparable(format!("parse: {e}")))?;
+    let mut parser = Parser::new(&MySqlDialect {}).with_tokens_with_locations(as_mysql_reads);
+    let mut stmts =
+        crate::parse::to_the_end(&mut parser).map_err(|e| Verdict::NotComparable(format!("parse: {e}")))?;
     // Before anything walks the tree: a long chain of one operator parses, by a loop, into a
     // tree deeper than the stack a walk of it has.
     crate::depth::check(&mut stmts).map_err(|e| Verdict::NotComparable(e.to_string()))?;
@@ -1360,7 +1359,7 @@ fn read_ddl(ddl: &str) -> Result<Vec<String>, Verdict> {
             };
             return Err(refuse(why.to_string()));
         }
-        let mut stmts = Parser::parse_sql(&MySqlDialect {}, piece).map_err(|e| refuse(format!("parse: {e}")))?;
+        let mut stmts = crate::parse::sql(&MySqlDialect {}, piece).map_err(|e| refuse(format!("parse: {e}")))?;
         crate::depth::check(&mut stmts).map_err(|e| refuse(e.to_string()))?;
         if stmts.len() != 1 {
             return Err(refuse("a statement that is not one statement".to_string()));

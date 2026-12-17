@@ -21,7 +21,6 @@ use sqlparser::ast::{
     Expr, ObjectName, Select, SelectItem, SelectItemQualifiedWildcardKind, Spanned, Visit, Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Span, Token};
 
 use crate::fuzz::lex::{significant, Tok};
@@ -125,7 +124,7 @@ impl Visitor for Stars {
 ///
 /// The last part's *original bytes* are what get spliced in, so its quoting and case survive verbatim.
 pub fn unqualify_stars(sql: &str) -> String {
-    let Ok(stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+    let Ok(stmts) = crate::parse::sql(&PostgreSqlDialect {}, sql) else {
         return sql.to_string();
     };
     let mut stars = Stars::default();
@@ -202,7 +201,7 @@ pub fn strip_public(sql: &str) -> String {
             cuts.push((toks[i].start, toks[i + 1].end));
         }
     }
-    if cuts.is_empty() || Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err() {
+    if cuts.is_empty() || crate::parse::sql(&PostgreSqlDialect {}, sql).is_err() {
         return sql.to_string();
     }
     let mut out = String::with_capacity(sql.len());
@@ -212,7 +211,7 @@ pub fn strip_public(sql: &str) -> String {
         cur = e;
     }
     out.push_str(&sql[cur..]);
-    match Parser::parse_sql(&PostgreSqlDialect {}, &out) {
+    match crate::parse::sql(&PostgreSqlDialect {}, &out) {
         Ok(_) => out,
         Err(_) => sql.to_string(),
     }

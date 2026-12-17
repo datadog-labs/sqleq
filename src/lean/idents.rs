@@ -34,28 +34,11 @@ use sqlparser::ast::{
     OnConflictAction, OnInsert, SelectItem, SelectItemQualifiedWildcardKind, TableAliasWithoutColumns,
 };
 
-/// The keywords Postgres's `ColId` does not take as a name: its reserved and `type_func_name`
-/// keywords, `pg_get_keywords()` categories R and T, as of Postgres 17. The `col_name` keywords
-/// (`timestamp`, `time`, `values`, …) are names there, which Postgres 17 bears out in every position
-/// this module quotes. Treating a word as a keyword when it is not can only keep two spellings
-/// apart. Sorted, for the binary search.
-const KEYWORDS: &[&str] = &[
-    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
-    "binary", "both", "case", "cast", "check", "collate", "collation", "column", "concurrently",
-    "constraint", "create", "cross", "current_catalog", "current_date", "current_role",
-    "current_schema", "current_time", "current_timestamp", "current_user", "default", "deferrable",
-    "desc", "distinct", "do", "else", "end", "except", "false", "fetch", "for", "foreign", "freeze",
-    "from", "full", "grant", "group", "having", "ilike", "in", "initially", "inner", "intersect",
-    "into", "is", "isnull", "join", "lateral", "leading", "left", "like", "limit", "localtime",
-    "localtimestamp", "natural", "not", "notnull", "null", "offset", "on", "only", "or", "order",
-    "outer", "overlaps", "placing", "primary", "references", "returning", "right", "select",
-    "session_user", "similar", "some", "symmetric", "system_user", "table", "tablesample", "then",
-    "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "verbose", "when",
-    "where", "window", "with",
-];
-
+/// Whether `word` is a keyword Postgres's `ColId` does not take as a name
+/// ([`crate::keywords::reserved`]): Postgres 17 bears the list out in every position this module
+/// quotes.
 pub(crate) fn keyword(word: &str) -> bool {
-    KEYWORDS.binary_search(&word).is_ok()
+    crate::keywords::reserved(word)
 }
 
 /// Fold an unquoted identifier as Postgres does.
@@ -156,12 +139,10 @@ pub fn resolve(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::lean::recognize::{recognize, Tail};
-    use sqlparser::parser::Parser;
 
     fn key(sql: &str) -> Tail {
-        let st = Parser::parse_sql(&crate::internals::DIALECT, sql).unwrap().remove(0);
+        let st = crate::parse::sql(&crate::internals::DIALECT, sql).unwrap().remove(0);
         recognize(&st).unwrap_or_else(|e| panic!("{sql}: {e:?}")).key
     }
 
@@ -173,12 +154,6 @@ mod tests {
     fn same_alias(alias_a: &str, alias_b: &str, tail: &str) -> bool {
         let ins = |a: &str| format!("INSERT INTO t {a} (id, name) VALUES ($1, $2) {tail}");
         key(&ins(alias_a)) == key(&ins(alias_b))
-    }
-
-    #[test]
-    fn the_keywords_are_sorted_and_lower_case() {
-        assert!(KEYWORDS.windows(2).all(|w| w[0] < w[1]));
-        assert!(KEYWORDS.iter().all(|k| k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')));
     }
 
     #[test]
@@ -249,7 +224,7 @@ mod tests {
 
     #[test]
     fn the_original_spelling_is_kept_for_the_re_render() {
-        let st = Parser::parse_sql(
+        let st = crate::parse::sql(
             &crate::internals::DIALECT,
             "INSERT INTO t AS X (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id RETURNING X.id",
         )

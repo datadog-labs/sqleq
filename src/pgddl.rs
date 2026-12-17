@@ -31,7 +31,6 @@
 
 use sqlparser::ast::Statement;
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
 use crate::catalog::{Catalog, Ddl};
@@ -398,10 +397,10 @@ fn parse_in_order(raw: &str) -> Vec<Parsed> {
     };
     let mut out = Vec::new();
     for s in stmts {
-        match Parser::parse_sql(&PostgreSqlDialect {}, s) {
+        match crate::parse::sql(&PostgreSqlDialect {}, s) {
             Ok(st) => out.extend(st.into_iter().map(|st| Parsed::Statement(Box::new(st), false))),
             Err(e) => {
-                match simplify_for_retry(s).and_then(|r| Parser::parse_sql(&PostgreSqlDialect {}, &r).ok()) {
+                match simplify_for_retry(s).and_then(|r| crate::parse::sql(&PostgreSqlDialect {}, &r).ok()) {
                     Some(st) => out.extend(st.into_iter().map(|st| Parsed::Statement(Box::new(st), true))),
                     None => out.push(Parsed::Rejected(Rejected {
                         message: e.to_string(),

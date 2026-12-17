@@ -319,6 +319,144 @@ fn a_keyword_postgres_does_not_take_for_a_label_is_never_an_alias() {
     }
 }
 
+/// The guard's refusal (#420), or `None` for any other answer.
+fn reserved_name_refusal(src: &str, mode: CatalogSource) -> Option<String> {
+    match lower_with(src, mode) {
+        Err(FrontendError::Unsupported(m)) if m.contains("where the frontend's parser reads a name") => Some(m),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_reserved_word_is_never_a_name() {
+    // `and`, `or`, `like` and `ilike` may be bare column labels, so Postgres reads
+    // `SELECT true and FROM t` as `SELECT true AS "and" FROM t`. sqlparser read the label as the
+    // operator and `FROM` as its right operand, a column, which an enclosing query can supply; the
+    // subquery then lowered over no table, and `EXISTS` of it was true on an empty `t` (#420).
+    let ddl = r#"create table "t" ("a" INTEGER); create table "u" ("k" INTEGER, "from" BOOLEAN, "where" TEXT);"#;
+    let plain = r#"SELECT "k" FROM "u""#;
+    for q in [
+        r#"SELECT "k" FROM "u" WHERE EXISTS (SELECT true and FROM "t")"#,
+        r#"SELECT "k" FROM "u" WHERE EXISTS (SELECT true or FROM "t")"#,
+        r#"SELECT "k" FROM "u" WHERE EXISTS (SELECT 'a' like FROM "t")"#,
+        r#"SELECT "k" FROM "u" WHERE EXISTS (SELECT 'a' ilike FROM "t")"#,
+        r#"SELECT "k" FROM "u" WHERE EXISTS (SELECT TRUE AND FROM "t")"#,
+        r#"SELECT true and FROM "t""#,
+        r#"SELECT from FROM "u""#,
+        r#"SELECT "k" FROM "u" WHERE from"#,
+        r#"SELECT "k" FROM "u" WHERE from.x = 1"#,
+        r#"UPDATE "u" SET "k" = 1 WHERE from"#,
+        r#"DELETE FROM "u" WHERE where = 'a'"#,
+    ] {
+        for (a, b) in [(q, plain), (plain, q)] {
+            let src = format!("{ddl}\n{a};\n{b};");
+            for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred] {
+                assert!(lower_with(&src, mode).is_err(), "{q} ({mode:?}) lowered");
+            }
+            assert!(!sqleq::reflexive(&src), "{q}: reflexive");
+        }
+    }
+    // The four that lowered are refused by name.
+    for item in ["true and", "true or", "'a' like", "'a' ilike"] {
+        let src = format!("{ddl}\nSELECT \"k\" FROM \"u\" WHERE EXISTS (SELECT {item} FROM \"t\");\n{plain};");
+        let m = reserved_name_refusal(&src, CatalogSource::InferredSeeded);
+        assert!(m.as_deref().is_some_and(|m| m.contains("an unquoted `from`")), "{item}: {m:?}");
+    }
+
+    // No reserved word but the ones that are a value by themselves is read as a column, in the
+    // select list or in a condition, whatever the table calls its columns.
+    const VALUES: [&str; 16] = [
+        "current_catalog", "current_date", "current_role", "current_schema", "current_time", "current_timestamp",
+        "current_user", "default", "false", "localtime", "localtimestamp", "null", "session_user", "system_user",
+        "true", "user",
+    ];
+    const RESERVED: [&str; 101] = [
+        "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization", "binary",
+        "both", "case", "cast", "check", "collate", "collation", "column", "concurrently", "constraint", "create",
+        "cross", "current_catalog", "current_date", "current_role", "current_schema", "current_time",
+        "current_timestamp", "current_user", "default", "deferrable", "desc", "distinct", "do", "else", "end",
+        "except", "false", "fetch", "for", "foreign", "freeze", "from", "full", "grant", "group", "having", "ilike",
+        "in", "initially", "inner", "intersect", "into", "is", "isnull", "join", "lateral", "leading", "left", "like",
+        "limit", "localtime", "localtimestamp", "natural", "not", "notnull", "null", "offset", "on", "only", "or",
+        "order", "outer", "overlaps", "placing", "primary", "references", "returning", "right", "select",
+        "session_user", "similar", "some", "symmetric", "system_user", "table", "tablesample", "then", "to",
+        "trailing", "true", "union", "unique", "user", "using", "variadic", "verbose", "when", "where", "window",
+        "with",
+    ];
+    for word in RESERVED.iter().filter(|w| !VALUES.contains(w)) {
+        let ddl = format!(r#"create table "t" ("a" INTEGER, "{word}" INTEGER);"#);
+        for q in [format!(r#"SELECT {word} FROM "t""#), format!(r#"SELECT "a" FROM "t" WHERE {word} = 1"#)] {
+            // `SELECT ALL FROM t` and `SELECT DISTINCT FROM t` are selects of no column, to both.
+            if q.starts_with("SELECT all FROM") || q.starts_with("SELECT distinct FROM") {
+                continue;
+            }
+            let src = format!("{ddl}\n{q};\nSELECT \"a\" FROM \"t\";");
+            assert!(lower_with(&src, CatalogSource::Declared).is_err(), "{q} lowered");
+        }
+    }
+    // A value word is not a name the parser made up, and this guard leaves it to its own rules.
+    for word in VALUES {
+        let ddl = format!(r#"create table "t" ("a" INTEGER, "{word}" INTEGER);"#);
+        let src = format!("{ddl}\nSELECT {word} FROM \"t\";\nSELECT {word} FROM \"t\";");
+        assert_eq!(reserved_name_refusal(&src, CatalogSource::Declared), None, "{word}");
+    }
+
+    // Controls: in quotes the word is a name, after a `.` any word is one, and a keyword in its
+    // own place is no name at all.
+    let ddl = r#"create table "u" ("k" INTEGER, "from" BOOLEAN, "end" INTEGER);"#;
+    for q in [
+        r#"SELECT "from" FROM "u""#,
+        r#"SELECT "u"."from" FROM "u""#,
+        r#"SELECT x.from FROM "u" AS x"#,
+        r#"SELECT "k" FROM "u" WHERE "from" AND "k" IN (1, 2) OR "k" IS NOT NULL"#,
+        r#"SELECT CASE WHEN "k" > 0 THEN 1 ELSE 2 END FROM "u""#,
+        r#"SELECT "end" FROM "u""#,
+        r#"SELECT "k" AS "end" FROM "u""#,
+        r#"SELECT ALL "k" FROM "u""#,
+        r#"SELECT CAST("k" AS TEXT) FROM "u" WHERE "k" BETWEEN 1 AND 2 ORDER BY 1 DESC LIMIT 3"#,
+    ] {
+        let src = format!("{ddl}\n{q};\n{q};");
+        for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded] {
+            assert!(lower_with(&src, mode).is_ok(), "{q} ({mode:?}): {:?}", lower_with(&src, mode));
+        }
+    }
+}
+
+#[test]
+fn the_text_is_read_to_its_end() {
+    // Postgres takes `end` for a column label: `SELECT 1 end FROM t` is `SELECT 1 AS "end" FROM t`,
+    // a row for each row of `t`. sqlparser's statement loop stopped at the word and returned
+    // `SELECT 1`, which is one plan with the other side, and dropped whatever came after (#420).
+    let ddl = r#"create table "t" ("a" INTEGER);"#;
+    for (a, b) in [
+        ("SELECT 1", r#"SELECT 1 end FROM "t""#),
+        (r#"SELECT 1 end FROM "t""#, "SELECT 1"),
+        ("SELECT 1", r#"SELECT 1 END FROM "t""#),
+    ] {
+        let src = format!("{ddl}\n{a};\n{b};");
+        for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred] {
+            assert!(lower_with(&src, mode).is_err(), "{a} / {b} ({mode:?}) lowered");
+        }
+        assert!(!sqleq::reflexive(&src), "{a} / {b}: reflexive");
+    }
+    // The refusal names the word, and a statement after it is not lost on the way.
+    let src = format!("{ddl}\nSELECT 1;\nSELECT 1 end FROM \"t\";\nSELECT 2;\nSELECT 3;");
+    match lower_with(&src, CatalogSource::Declared) {
+        Err(FrontendError::Unsupported(m)) => assert!(m.contains("end of statement, found: end"), "{m}"),
+        other => panic!("expected the parser's refusal, got {other:?}"),
+    }
+    // Controls: the label after `AS` or in quotes, and the `END` that closes a `CASE`.
+    for q in [
+        r#"SELECT 1 AS "end" FROM "t""#,
+        r#"SELECT 1 "end" FROM "t""#,
+        r#"SELECT CASE WHEN "a" > 0 THEN 1 END FROM "t""#,
+    ] {
+        let src = format!("{ddl}\n{q};\n{q};");
+        let got = lower_with(&src, CatalogSource::Declared);
+        assert!(got.is_ok(), "{q}: {got:?}");
+    }
+}
+
 #[test]
 fn a_regex_match_is_never_regrouped_around_the_operator_beside_it() {
     // sqlparser ranks `~` with the comparisons and Postgres with `||`, so `s ~ r || 'a'`, which is
