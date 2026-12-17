@@ -108,7 +108,9 @@ The page states these among its caveats; the tables do not carry them.
   that has parsed other pairs its answer depends on which they were; the classes it loads for
   the parse are then inside its time, as SQLSolver's are. SQLution answers each pair in a JVM of
   its own for the same reason (whether it finds two plans identical follows the JVM's identity
-  hash codes, which the pairs before use up); its JVM's start and warm-up are outside its time. `sqleq_qed` leaves QED's limit per SMT call at its
+  hash codes, which the pairs before use up), and that JVM hands the hash codes out from a counter
+  (`-XX:hashCode=3`, `SQLUTION_JVM_OPTS` in `config.sh`), so that a pair has one answer on every
+  machine; its JVM's start and warm-up are outside its time. `sqleq_qed` leaves QED's limit per SMT call at its
   default 10 s, where `qed_original` sets it to `T`. cvc5's own limit is `T` only up to `T` = 16 s.
   SQLWitness and ParSEval each run all their workers on one PostgreSQL server. Only SQLution's JVM
   has a memory limit, and nothing records CPU time.
