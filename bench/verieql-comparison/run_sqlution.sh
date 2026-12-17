@@ -5,7 +5,7 @@
 # Copyright 2026-Present Datadog, Inc.
 
 # run_sqlution.sh SET: SQLution (bounded verification, bound 1, 2, ... until $T s) on one set, into
-# $RUNS/SET/sqlution.jsonl (resumes). $J JVMs, one a worker, from the checkout that
+# $RUNS/SET/sqlution.jsonl (resumes). $J workers, a JVM for each pair, from the checkout that
 # patches/sqlution-sqleq-input.patch patched; a pair with no answer at T + 5 s is a TIMEOUT.
 #
 #   sh run_sqlution.sh literature
