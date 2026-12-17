@@ -37,7 +37,9 @@ For a query pair `(A, B)` under a schema, it repeatedly:
 
 Any difference on a valid, deterministic instance is a **sound counterexample** ⇒ the pair is
 **non-equivalent**. This is a disprover: it can show non-equivalence (with a witness), never prove
-equivalence.
+equivalence. The rows are the server's, so a statement the server itself is known to compute
+wrongly is not run for a verdict ([the rules below](#soundness-rules-a-false-positive-is-a-bug)
+name the one such shape).
 
 ## Engines
 
@@ -352,6 +354,26 @@ deterministic, on either engine. The rules:
   with no backslash sequence unescaped first, and a `CREATE TABLE` the parser rejects is read over
   the same tokens, so a key or `NOT NULL` after a dollar-quoted or `E'…'` default is still seen; one
   in text that does not lex is a table read as unreadable.
+- **Do not take the server's mistake for the statement's meaning** (#433). PostgreSQL 16 and 17
+  treat a grouping column that the level's conditions hold to one value (`WHERE a = 7`, a join's
+  `ON`, `a IN (7)`, `a = $1`) as that value in every row the level returns. Under `CUBE`, `ROLLUP`
+  or `GROUPING SETS` the column is NULL in the rows of the sets that leave it out, and what reads
+  those rows by value at the same level is planned as though it were constant: `SELECT DISTINCT a
+  FROM t WHERE a = 7 GROUP BY CUBE (a)` loses the total's row, a `DISTINCT ON` keeps another row,
+  an `ORDER BY` under a `LIMIT` sorts without the column, and a window function partitions and
+  orders without it. PostgreSQL 18 returns the rows the standard says, and 17's rows were
+  a counterexample against a right proof. A verdict here is a claim about
+  PostgreSQL 17, so such a level gets none, on the Postgres engine: the pair is `NOT-COMPARABLE`
+  when a `SELECT` of either side has, at one level, (1) a `CUBE`, `ROLLUP` or `GROUPING SETS` in
+  its `GROUP BY`, (2) a `DISTINCT`, a `DISTINCT ON`, a window function, or an `ORDER BY` beside a
+  `LIMIT`, `OFFSET` or `FETCH`, and (3) something that can pin a column: a `WHERE`, a join with a
+  condition, or a `FROM` entry that is not a table of the DDL (a filter inside a subquery, a CTE
+  or a view is pulled up). Which condition pins a column is the planner's to find, so the third
+  test is whether there is one at all: a filter that pins nothing costs the pair its verdict
+  too. What is still compared: grouping sets with nothing filtered, a `HAVING` (those versions
+  keep it above the grouping), a level that only returns or sorts its rows, and a reader one
+  level up, over a derived table that groups. The shapes were replayed on 16.15, 17.11 and 18.7;
+  the rule goes when the engine moves to 18.
 - **Don't invent a parameter correspondence.** See the next section.
 
 The frontend faces the same question from the proving side, where the consequence is a false *proof*
@@ -590,8 +612,9 @@ Verdicts: `NOT-EQUIVALENT`, `NO-COUNTEREXAMPLE`, `NOT-EQUIVALENT-GATHER`,
 carry a message after a `:` still bucket correctly for a consumer that splits on the first one.
 `NOT-COMPARABLE` is a withheld verdict: the two sides share no observable, a `$N` is an array on one
 side and a scalar on the other, a pair of the gather rule's shape cannot be bound by it, no value
-drawn for one of its parameters is of the type Postgres gives it, a pair needs an ICU collation, or
-the generated instances cannot stand for the DDL.
+drawn for one of its parameters is of the type Postgres gives it, a pair needs an ICU collation, a
+side has a level over grouping sets that PostgreSQL 17 computes wrongly, or the generated instances
+cannot stand for the DDL.
 
 The exit code is `0` whatever the verdict, `NOT-EQUIVALENT` included; `1` when the input cannot be
 read or an argument is missing (a missing file, a row out of range, a file that does not lex or

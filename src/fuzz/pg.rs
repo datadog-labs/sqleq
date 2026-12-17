@@ -2130,6 +2130,15 @@ fn run_pair(
     if schema.is_empty() {
         return Verdict::NoSchema;
     }
+    // A verdict is a claim about PostgreSQL 17 ([`MAJOR`]), and here 17 does not return what the
+    // statement means (#433): its rows would refute a pair that is equivalent, or agree on one
+    // that is not. To go when `MAJOR` is 18, which computes these right.
+    if limits::grouping_sets_misread(a, &schema) || limits::grouping_sets_misread(b, &schema) {
+        return Verdict::NotComparable(
+            "grouping-sets: PostgreSQL 17 misreads a grouping column its WHERE holds to one value (right in 18)"
+                .to_string(),
+        );
+    }
     let forms = table_forms(a, b, &schema);
     if forms.is_empty() {
         return Verdict::NoTables;

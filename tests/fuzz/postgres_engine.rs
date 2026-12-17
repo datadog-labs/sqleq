@@ -1621,3 +1621,49 @@ fn a_literal_drawn_into_a_column_refutes_nothing_equivalent() {
         assert_kind!(a, b, ddl, "NO-COUNTEREXAMPLE");
     }
 }
+
+/// Issue #433. PostgreSQL 16 and 17 take a grouping column that the `WHERE` holds to one value for
+/// that value in the rows a grouping set leaves it out of, where it is NULL: `DISTINCT` drops
+/// the NULL row, and an `ORDER BY` under a `LIMIT` sorts without the column. Their rows refuted
+/// the first two pairs, which are equivalent, and which 18 agrees on. Such a level gets no verdict;
+/// the same queries with nothing to pin the column, or with nothing that reads the grouped rows
+/// by value at their level, are compared as before.
+#[test]
+fn a_grouping_column_postgres_17_misreads_is_not_compared() {
+    let ddl = r#"create table "t" ("a" INTEGER NOT NULL, "b" INTEGER)"#;
+    for (a, b) in [
+        (
+            r#"SELECT "a" FROM "t" WHERE "a" = 7 GROUP BY CUBE ("a")"#,
+            r#"SELECT DISTINCT "a" FROM "t" WHERE "a" = 7 GROUP BY CUBE ("a")"#,
+        ),
+        (
+            r#"SELECT "a" FROM "t" WHERE "a" = 7 GROUP BY ROLLUP ("a") ORDER BY "a" NULLS FIRST LIMIT 1"#,
+            r#"SELECT "a" FROM (SELECT "a" FROM "t" WHERE "a" = 7 GROUP BY ROLLUP ("a")) AS "s" ORDER BY "a" NULLS FIRST LIMIT 1"#,
+        ),
+    ] {
+        assert_kind!(a, b, ddl, "NOT-COMPARABLE");
+        assert_kind!(b, a, ddl, "NOT-COMPARABLE");
+    }
+    for (a, b) in [
+        // No `WHERE`: over a column that is never NULL the total's row is the only NULL one.
+        (r#"SELECT "a" FROM "t" GROUP BY CUBE ("a")"#, r#"SELECT DISTINCT "a" FROM "t" GROUP BY CUBE ("a")"#),
+        // No reader at the level of the grouping sets: the rows are 17's and 18's alike.
+        (
+            r#"SELECT "a" FROM "t" WHERE "a" = 7 GROUP BY CUBE ("a")"#,
+            r#"SELECT "a" FROM "t" WHERE 7 = "a" GROUP BY CUBE ("a")"#,
+        ),
+        (
+            r#"SELECT DISTINCT "a" FROM (SELECT "a" FROM "t" WHERE "a" = 7 GROUP BY CUBE ("a")) AS "s""#,
+            r#"SELECT "a" FROM "t" WHERE "a" = 7 GROUP BY CUBE ("a")"#,
+        ),
+    ] {
+        assert_kind!(a, b, ddl, "NO-COUNTEREXAMPLE");
+    }
+    // And a difference there is still found.
+    assert_kind!(
+        r#"SELECT "a" FROM "t" WHERE "a" = 7 GROUP BY CUBE ("a")"#,
+        r#"SELECT "a" FROM "t" WHERE "a" = 7 GROUP BY "a""#,
+        ddl,
+        "NOT-EQUIVALENT"
+    );
+}
