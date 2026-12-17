@@ -9,14 +9,12 @@
     python3 -I sqlution_run.py literature      # run_sqlution.sh sets the environment
 
 $J workers, each of which starts a JVM (`bin/sqleq-sqlution` of the patched checkout) for every
-pair, hands it that pair's case path, and ends it once it has answered. A JVM a pair because
-SQLution's answer for a pair depends on the pairs the same JVM ran before it (#440). Whether it
-finds two plans identical follows the identity hash codes the JVM hands out, which every pair
-before uses up: the same pair is `EQ` at one place in a sequence and, the plans not found
-identical, refused for its ORDER BY at another. So a row is what a JVM started on that pair alone
-answers, whatever $J and the order of the pairs. A JVM need not hand out the same hash codes at
-every start, so config.sh starts this one with a counter for them ($SQLUTION_JVM_OPTS,
--XX:hashCode=3): a pair then has one answer on every machine (#446).
+pair, hands it that pair's case path, and ends it once it has answered, so that a row is what a
+JVM started on that pair alone answers, whatever $J and the order of the pairs. At SQLution's
+earlier pin it was not (#440): the order of the `x IS NOT NULL` conjuncts SQLution adds to a
+query followed the JVM's identity hash codes, which every pair before uses up, and with it
+whether the two plans were found identical (#446). SQLution fixes that order at the commit pinned
+now. A JVM a pair stays, as what keeps one pair's JVM from reaching the next.
 The JVM steps the bound 1, 2, ... and answers at $T seconds at the latest (one second more if Z3
 is slow to stop); a pair with no answer at T + 5 s is a TIMEOUT.
 One line a pair, appended as it finishes; cases already in the file are skipped:

@@ -1,6 +1,6 @@
 SQLution on sqleq case files: bin/sqleq-sqlution
 
-For SQLution (https://github.com/haoran-ding/SQLution, Apache-2.0) at 504c0b8. Apply with
+For SQLution (https://github.com/haoran-ding/SQLution, Apache-2.0) at ba2f99a. Apply with
 `git apply` in the checkout's root, build with `cd sqlution && ./gradlew :api:sqleqLibs`.
 
     echo /abs/path/00012.sql | sqlution/bin/sqleq-sqlution --timeout=10
@@ -56,10 +56,10 @@ index 81f62dd..2731b35 100644
  }
 \ No newline at end of file
 diff --git a/sqlution/superopt/src/main/java/sqlsolver/superopt/boundedverification/BoundedVerifier.java b/sqlution/superopt/src/main/java/sqlsolver/superopt/boundedverification/BoundedVerifier.java
-index d3c5716..d69b804 100644
+index f6e4a33..c4e101f 100644
 --- a/sqlution/superopt/src/main/java/sqlsolver/superopt/boundedverification/BoundedVerifier.java
 +++ b/sqlution/superopt/src/main/java/sqlsolver/superopt/boundedverification/BoundedVerifier.java
-@@ -1772,7 +1772,9 @@ public class BoundedVerifier {
+@@ -1782,7 +1782,9 @@ public class BoundedVerifier {
                  return new BoundedVerificationResult(VerificationResult.EQ);
              }
              default -> {

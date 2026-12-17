@@ -107,10 +107,8 @@ The page states these among its caveats; the tables do not carry them.
   has `T` to parse and then `T` to prove. Its parser starts anew for every pair, since in a JVM
   that has parsed other pairs its answer depends on which they were; the classes it loads for
   the parse are then inside its time, as SQLSolver's are. SQLution answers each pair in a JVM of
-  its own for the same reason (whether it finds two plans identical follows the JVM's identity
-  hash codes, which the pairs before use up), and that JVM hands the hash codes out from a counter
-  (`-XX:hashCode=3`, `SQLUTION_JVM_OPTS` in `config.sh`), so that a pair has one answer on every
-  machine; its JVM's start and warm-up are outside its time. `sqleq_qed` leaves QED's limit per SMT call at its
+  its own too, so that no pair's answer rests on the pairs before it (at its earlier pin it did,
+  through the JVM's identity hash codes); its JVM's start and warm-up are outside its time. `sqleq_qed` leaves QED's limit per SMT call at its
   default 10 s, where `qed_original` sets it to `T`. cvc5's own limit is `T` only up to `T` = 16 s.
   SQLWitness and ParSEval each run all their workers on one PostgreSQL server. Only SQLution's JVM
   has a memory limit, and nothing records CPU time.
@@ -256,6 +254,10 @@ J=${J:-7}                                                          # 8 cores, 16
   `/etc/postgresql-common/createcluster.d/` first. The page names the version that judged.
 - **SQLution's z3.** On Linux `config.sh` takes the `libz3` and `libz3java` that SQLution ships
   in `sqlution/lib`; `setup.sh` downloads them only for macOS.
+- **A SQLution checkout from before its pin moved.** `setup.sh` leaves a tool's directory that is
+  already there as it is, and says so when it is at another commit. `run_sqlution.sh` and
+  `make_cases_sqlution.py` refuse such a checkout: remove `$TOOLS/SQLution` and run `setup.sh`
+  again, which clones the pinned commit, applies the patch and builds it.
 
 ### On many cores
 

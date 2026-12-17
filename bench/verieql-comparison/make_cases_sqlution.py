@@ -83,7 +83,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))   # the sqleq checkout
-COMMIT = "504c0b8a951435c94512b0b7fc9e3547910c6743"
+COMMIT = "ba2f99af6ac974406c13539ba172791101d74fc7"
 
 _spec = importlib.util.spec_from_file_location("make_cases", os.path.join(HERE, "make_cases.py"))
 mc = importlib.util.module_from_spec(_spec)
@@ -96,9 +96,9 @@ INPUTS = {
     "spider": (["sqlution/sqlsolver_data/spider/query0.sql", "sqlution/sqlsolver_data/spider/query1.sql",
                 "sqlution/sqlsolver_data/spider/db_ids.txt", "sqlution/sqlsolver_data/spider/schemas/*.sql",
                 "scripts/benchmark_case_ids.py"],
-               "d75e83eff9f727082450411a5eee86e6e2fe1ddd34300a8ee0c4b044283bd846"),
+               "842b196235704fcbc832efbb878a7e57eed3a2190097c7b01c6bae6b7fea36c6"),
     "sparksql": ([SPARK + "schema.sql", SPARK + "queries.sql.pre_tmo", "scripts/benchmark_case_ids.py"],
-                 "8f557d541cb89af1a1eeae1bd99a35656ccf8058b9e8d8bce49ffc3c6dfc12ed"),
+                 "63afe481a4240b73b66475e3d296d94470c1b7709f1af5e505970788b7faad30"),
     "sparksql_eq": ([SPARK + "schema.sql", SPARK + "sqlsolver-sparksql-benchmark.sql"],
                     "690d67e614e9c123fbd17ee0ee84e0e50c33e20fc050537d7471f59752f40259"),
 }

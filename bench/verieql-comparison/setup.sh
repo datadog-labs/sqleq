@@ -165,7 +165,7 @@ fi
 # ---- SQLution (Apache-2.0): a reader for sqleq's case files (patches/), built with its Gradle wrapper;
 # z3 4.15.4, the one it ships for Linux (lib/), downloaded for macOS
 step "SQLution"
-clone https://github.com/haoran-ding/SQLution "$SQLUTION_DIR" 504c0b8a951435c94512b0b7fc9e3547910c6743
+clone https://github.com/haoran-ding/SQLution "$SQLUTION_DIR" ba2f99af6ac974406c13539ba172791101d74fc7
 if [ ! -x "$SQLUTION_DIR/sqlution/bin/sqleq-sqlution" ]; then
   git -C "$SQLUTION_DIR" apply "$BENCH/patches/sqlution-sqleq-input.patch"
   (cd "$SQLUTION_DIR/sqlution" && JAVA_HOME=${SQLUTION_JAVA_HOME:-${JAVA_HOME:-}} ./gradlew --no-daemon -q :api:sqleqLibs)
