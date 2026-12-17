@@ -206,6 +206,22 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **The first row of a sorted column is lowered as its minimum or maximum** (#415). A scalar
+  subquery that reads the first row of its own sorted column, `(SELECT e FROM … ORDER BY e LIMIT
+  1)`, was a `Sort` with a count, which no prover reads, so it was never proved equal to
+  `(SELECT min(e) FROM …)`, the same value. It is now lowered as that aggregate, and `ORDER BY e
+  DESC` as `max(e)`: under a scalar subquery only, for a literal `LIMIT 1` with no `OFFSET`, where
+  the first key written is the one output column (after the keys that order nothing, so `WHERE
+  tenant = $1 … ORDER BY tenant, e` counts), and where NULLs sort last or there are none: `ASC`,
+  `DESC NULLS LAST`, or any order under a conjunct `e IS NOT NULL` or over a column declared `NOT
+  NULL`. Beside it, a `FROM`-less row of scalar subqueries that each aggregate the same source
+  with no `GROUP BY` is lowered as the one aggregation: `SELECT (SELECT min(a) FROM t WHERE p),
+  (SELECT max(b) FROM t WHERE p)` is `SELECT min(a), max(b) FROM t WHERE p`. The plan of such a
+  subquery and of such a row changes; nothing else does. Left as written: `NULLS FIRST` (and
+  plain `DESC`) over a column that may be NULL, a key before the column that orders rows, any
+  other count or an `OFFSET`, and the same slice under `EXISTS`, `IN` or in a `FROM`. PostgreSQL
+  only. See `docs/SOUNDNESS.md`.
+
 - **`sqleq-fuzz` compares a slice whose tied rows return alike** (#415). A `LIMIT`, `OFFSET` or
   `FETCH` was taken for determined only under an `ORDER BY` that is a total order on the rows;
   any other made the pair nondeterministic, and `NONDET-SKIP` wherever a level above could read

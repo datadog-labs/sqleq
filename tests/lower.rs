@@ -390,6 +390,142 @@ fn a_sort_key_that_is_not_written_still_covers_its_column() {
     }
 }
 
+/// Two whole statements over [`JOB`], with parameters.
+fn job_pair(a: &str, b: &str) -> serde_json::Value {
+    let sql = format!("{JOB}\n{a};\n{b};");
+    lower_with(&sql, CatalogSource::InferredSeeded).unwrap_or_else(|e| panic!("expected Ok, got {e}: {sql}"))
+}
+
+/// #415: a scalar subquery that reads the first row of its own sorted column is the column's
+/// least value, or its greatest, and is lowered as that aggregate: no `Sort` is left in it.
+#[test]
+fn the_first_row_of_a_sorted_column_is_its_extremum() {
+    for (slice, aggregate) in [
+        // NULLs last, which is what `ASC` says: over a column that may be NULL too.
+        ("SELECT u FROM job WHERE tenant = $1 ORDER BY u LIMIT 1", "SELECT min(u) FROM job WHERE tenant = $1"),
+        (
+            "SELECT u FROM job WHERE tenant = $1 ORDER BY u DESC NULLS LAST LIMIT 1",
+            "SELECT max(u) FROM job WHERE tenant = $1",
+        ),
+        // The key by alias and by position, and an item that is no column.
+        ("SELECT u AS w FROM job ORDER BY w LIMIT 1", "SELECT min(u) FROM job"),
+        ("SELECT u + 1 FROM job ORDER BY 1 LIMIT 1", "SELECT min(u + 1) FROM job"),
+        // Keys the filter pins before it order nothing; keys after it choose among equal values.
+        (
+            "SELECT u FROM job WHERE tenant = $1 AND queue = $2 ORDER BY tenant, queue, u LIMIT 1",
+            "SELECT min(u) FROM job WHERE tenant = $1 AND queue = $2",
+        ),
+        (
+            "SELECT u FROM job WHERE tenant = $1 ORDER BY u, payload DESC, id LIMIT 1",
+            "SELECT min(u) FROM job WHERE tenant = $1",
+        ),
+        // NULLs first, where there is none: the filter says so, and the aggregate needs no such
+        // filter; or the column is declared `NOT NULL`.
+        (
+            "SELECT u FROM job WHERE tenant = $1 AND u IS NOT NULL ORDER BY u DESC LIMIT 1",
+            "SELECT max(u) FROM job WHERE tenant = $1",
+        ),
+        ("SELECT u FROM job WHERE u IS NOT NULL ORDER BY u NULLS FIRST LIMIT 1", "SELECT min(u) FROM job"),
+        (
+            "SELECT ready_at FROM job WHERE tenant = $1 ORDER BY ready_at DESC LIMIT 1",
+            "SELECT max(ready_at) FROM job WHERE tenant = $1",
+        ),
+        ("SELECT ready_at FROM job ORDER BY ready_at NULLS FIRST LIMIT 1", "SELECT min(ready_at) FROM job"),
+    ] {
+        let v = job_pair(&format!("SELECT ({slice}) AS v"), &format!("SELECT ({aggregate}) AS v"));
+        assert_eq!(v["queries"][0], v["queries"][1], "{slice}");
+        assert!(find_with_field(&v["queries"][0], "collation").is_none(), "{slice}");
+    }
+    // Under a row of an enclosing query, in its select list and in its filter.
+    for (slice, aggregate) in [
+        (
+            "SELECT o.x, (SELECT j.u FROM job j WHERE j.tenant = o.x ORDER BY j.u LIMIT 1) FROM other o",
+            "SELECT o.x, (SELECT min(j.u) FROM job j WHERE j.tenant = o.x) FROM other o",
+        ),
+        (
+            "SELECT o.x FROM other o WHERE o.x > (SELECT j.ready_at FROM job j WHERE j.tenant = o.x ORDER BY 1 DESC LIMIT 1)",
+            "SELECT o.x FROM other o WHERE o.x > (SELECT max(j.ready_at) FROM job j WHERE j.tenant = o.x)",
+        ),
+    ] {
+        let v = job_pair(slice, aggregate);
+        assert_eq!(v["queries"][0], v["queries"][1], "{slice}");
+    }
+}
+
+/// A first row that is not the extremum, or is not known to be, stays the slice it is: the
+/// `Sort` is still there and no aggregate stands in for it.
+#[test]
+fn a_first_row_that_may_not_be_the_extremum_stays_a_slice() {
+    for slice in [
+        // A NULL sorts first and is the row read, where the aggregate skips it.
+        "SELECT u FROM job WHERE tenant = $1 ORDER BY u DESC LIMIT 1",
+        "SELECT u FROM job WHERE tenant = $1 ORDER BY u NULLS FIRST LIMIT 1",
+        // `IS NOT NULL` under an `OR` holds of no row in particular.
+        "SELECT u FROM job WHERE u IS NOT NULL OR tenant = $1 ORDER BY u DESC LIMIT 1",
+        // A `NOT NULL` column an outer join pads with NULLs.
+        "SELECT j.ready_at FROM other o LEFT JOIN job j ON j.id = o.job_id ORDER BY j.ready_at DESC LIMIT 1",
+        // A key before the column that does order rows, and the order of another column.
+        "SELECT u FROM job WHERE tenant = $1 ORDER BY queue, u LIMIT 1",
+        "SELECT u FROM job ORDER BY ready_at LIMIT 1",
+        // More rows than one, a row that is not the first, a count that is not written.
+        "SELECT u FROM job ORDER BY u LIMIT 2",
+        "SELECT u FROM job ORDER BY u LIMIT 1 OFFSET 1",
+        "SELECT u FROM job ORDER BY u LIMIT $1",
+    ] {
+        let v = job_pair(&format!("SELECT ({slice}) AS v"), "SELECT 1");
+        let q = &v["queries"][0];
+        assert!(find_with_field(q, "collation").is_some(), "{slice}");
+        assert!(find_with_field(q, "group").is_none(), "{slice}");
+    }
+    // Only a scalar subquery reads no row and a NULL alike: the same slice is left alone under
+    // `EXISTS`, under `IN`, and in a `FROM`.
+    for q in [
+        "SELECT o.x FROM other o WHERE EXISTS (SELECT u FROM job WHERE tenant = o.x ORDER BY u LIMIT 1)",
+        "SELECT o.x FROM other o WHERE o.x IN (SELECT u FROM job ORDER BY u LIMIT 1)",
+        "SELECT s.u FROM (SELECT u FROM job ORDER BY u LIMIT 1) s",
+    ] {
+        let v = job_pair(q, "SELECT 1");
+        assert!(find_with_field(&v["queries"][0], "group").is_none(), "{q}");
+    }
+}
+
+/// #415: a `FROM`-less row of scalar subqueries that each aggregate the same source with no
+/// `GROUP BY` is the one aggregation with the functions side by side.
+#[test]
+fn a_row_of_aggregates_over_one_source_is_one_aggregation() {
+    for (row, one) in [
+        (
+            "SELECT (SELECT min(u) FROM job WHERE tenant = $1) AS a, (SELECT max(ready_at) FROM job WHERE tenant = $1) AS b",
+            "SELECT min(u) AS a, max(ready_at) AS b FROM job WHERE tenant = $1",
+        ),
+        ("SELECT (SELECT min(u) FROM job) AS a", "SELECT min(u) AS a FROM job"),
+        // One column read by two functions is carried twice, as the select list carries it.
+        (
+            "SELECT (SELECT min(u) FROM job) AS a, (SELECT max(u) FROM job) AS b",
+            "SELECT min(u) AS a, max(u) AS b FROM job",
+        ),
+        // And the first rows of two sorted columns are that row.
+        (
+            "SELECT (SELECT u FROM job WHERE tenant = $1 ORDER BY u LIMIT 1) AS a, \
+             (SELECT ready_at FROM job WHERE tenant = $1 ORDER BY ready_at DESC LIMIT 1) AS b",
+            "SELECT min(u) AS a, max(ready_at) AS b FROM job WHERE tenant = $1",
+        ),
+    ] {
+        let v = job_pair(row, one);
+        assert_eq!(v["queries"][0], v["queries"][1], "{row}");
+    }
+    // Two sources, an item that is no aggregate, an aggregation with keys: the row stays a row.
+    for row in [
+        "SELECT (SELECT min(u) FROM job WHERE tenant = $1) AS a, (SELECT max(u) FROM job WHERE tenant = $2) AS b",
+        "SELECT (SELECT min(u) FROM job) AS a, (SELECT max(x) FROM other) AS b",
+        "SELECT (SELECT min(u) FROM job) AS a, 1 AS b",
+        "SELECT (SELECT min(u) FROM job GROUP BY tenant) AS a",
+    ] {
+        let v = job_pair(row, "SELECT 1");
+        assert_eq!(v["queries"][0]["project"]["source"], "singleton", "{row}");
+    }
+}
+
 /// `ORDER BY 2` is a 1-based position in the select list.
 #[test]
 fn order_by_position_resolves_to_a_column() {
