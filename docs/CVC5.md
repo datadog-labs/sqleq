@@ -16,7 +16,8 @@ it is a database under the encoding's readings of the types ([below](#what-the-e
 and under the plan's constraints alone, and the frontend drops the constraints it cannot carry (an
 expression or opclass unique index, `UNIQUE NULLS NOT DISTINCT`, a `DEFERRABLE` or `NOT VALID`
 `CHECK` or foreign key, see [SOUNDNESS.md](SOUNDNESS.md#check-and-foreign-key-constraints)), so the
-database may be one the DDL forbids. cvc5 checks it against its own assertions (`check-models`), but it is not
+database may be one the DDL forbids. The driver checks it against the assertions, by the value cvc5
+gives each of them in the model ([Known limits](#known-limits)), but it is not
 an executed counterexample as `sqleq-fuzz`'s is, and the harness keeps the two words apart: a
 `model` contradicts a proof over the same plan -- that is an alarm, and the cross-check this axis
 adds -- and decides no portfolio verdict on its own. It is claimed only from an **exact** problem,
@@ -246,6 +247,14 @@ the referencing columns, on the rows where none is NULL, are among the reference
 Under set semantics the two are `set.filter` and `set.subset`. A constraint the encoding cannot read
 is left out of the problem, which only widens the databases it ranges over.
 
+A model lists the tables the queries read and no others, so it is not always a database Postgres
+would load as printed (#414). A foreign key is asserted once both its tables are read: where the
+queries read the referencing table alone, the model's rows of it name parents the model does not
+show, and the database is one the DDL accepts only with those parent rows added. And a `UNIQUE`
+over a column that may be NULL is not in the plan, which carries a key only where no column of it
+can be NULL, so a model may hold one value of such a column twice. Both are reasons a model alone
+decides nothing: it refutes the plan, and whether it refutes the pair is for an engine to say.
+
 Each relational operator is one term over its inputs:
 
 | IR | bags | sets |
@@ -425,11 +434,20 @@ Any other text, and the conversion of a value that is not a literal, stays unint
   rewrite or model construction can overrun it by seconds; the harness's process kill at the case's
   deadline is the real cap, and the standalone driver writes `HANG` and exits 3 after `--grace-ms`,
   as `sqleq-solver` does, for a caller to resume.
-* **A model that fails `check-models` aborts cvc5**, and the driver with it (cvc5 raises an
-  internal error through the C API). The harness records the case as an `error`; what it says is
-  that cvc5 found a model its own checker rejects, which is the checker doing its job. It has
-  been seen on `set.filter` lambdas under set semantics. Two causes under bags are gone from the
-  pinned commit:
+* **A model is checked by the driver, not by cvc5's `check-models`** (#419). cvc5 can answer `sat`
+  with a model that does not satisfy what was asserted. Its own check reports that by an internal
+  error raised through the C API, which ends the process and the driver with it: the case was an
+  `error` with no answer. The driver never sets the option. After `sat` it asks cvc5 for the value
+  of each assertion in the model, as written and with the substitutions cvc5 learned in
+  preprocessing applied, and a model in which one of them is `false` is not reported: the answer
+  is `unknown`, `cvc5's model does not satisfy the problem: <the assertion>`, and bounded model
+  finding goes on to the next size. As in cvc5's own check, an assertion cvc5 gives no constant
+  for rejects nothing. `--no-check-models` hands the model on unchecked. Under bags at the pinned
+  commit this happens on `MIN(DISTINCT s)` against `MIN(s)` over strings, at two rows a table,
+  and on `abs` of a `CASE` whose branches the encoding leaves uninterpreted; under set semantics
+  it has been seen on `set.filter` lambdas. A driver that cvc5 does end, on any other internal
+  error, is noted as `sqleq-cvc5 died (signal N)` with the first line cvc5 wrote. Two causes
+  under bags are gone from the pinned commit:
   - lambda lifting defined a skolem as `true`, which left it free in the model, in cvc5's main
     too (fixed by cvc5/cvc5#13186): `types/string_order_under_database_default`, which compares
     two strings under a collation, now gets a model;
@@ -444,7 +462,9 @@ Any other text, and the conversion of a value that is not a literal, stays unint
   of the rows among the `ORDER BY` keys), of a computed size, whose `OFFSET + LIMIT` overflows an
   i64, or under set semantics, `INTERSECT ALL` and `EXCEPT ALL` under set semantics, a string
   literal with a character above U+2FFFF, a set operation over branches of different row sorts,
-  arithmetic or an order comparison over an opaque sort.
+  arithmetic or an order comparison over an opaque sort, and `SUM` or `AVG` over a sort cvc5 has
+  no addition for (an interval, an amount of money, the result of a function the encoding leaves
+  uninterpreted such as `abs(n)` or `round(n)`; #418).
 * **Bag semantics is hard.** Under bags cvc5 proves far less than under sets within a budget, and
   what it proves depends on the shape of the plan more than on the size of the pair: a projection
   that drops a column is a non-injective `bag.map`, which the bags solver reasons about weakly.

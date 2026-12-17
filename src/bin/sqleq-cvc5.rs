@@ -31,6 +31,11 @@
 //! `--opt` is a further cvc5 `set-option`, `--opt=bags-deq-decompose=false` say; `--smt2=DIR` also
 //! writes each row's problem as `DIR/<name>.smt2`, for re-checking with the `cvc5` binary.
 //!
+//! A model is checked before it is written: cvc5 is asked for the value of each assertion in it,
+//! and a model in which one is `false` makes the row `UNKNOWN` (`cvc5's model does not satisfy the
+//! problem: …`), where cvc5's own `check-models`, which is never set, would end the process.
+//! `--no-check-models` writes the model unchecked.
+//!
 //! `--bound=N` finds models instead of proofs: each table is a bag of exactly so many symbolic rows,
 //! every size from 0 to `N`, smaller databases first, and the first `sat` is the row's `NEQ`, its
 //! `bound` the most rows a table holds in it. `unsat` for them all is `BOUNDED`, with `bound: N`:

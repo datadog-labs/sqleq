@@ -13,7 +13,7 @@
 //!
 //! Unlike the SQLSolver axes, this one can refute, and unlike the fuzz axis its refutation is not
 //! an executed counterexample: it is a database under the encoding's readings of the types, which
-//! cvc5 checked against its own assertions (`check-models`), and under the plan's constraints
+//! the driver checked against the assertions (by the value cvc5 gives each), and under the plan's constraints
 //! alone -- the frontend drops those it cannot carry, so the database may be one the DDL forbids.
 //! The bucket is therefore `model`, a word of its own, so that a reader never confuses it with
 //! sqleq-fuzz's `counterexample`; the suite reads it as a refutation under the plan's own binding
@@ -258,8 +258,25 @@ pub fn cvc5_one(driver: &Cvc5Driver, name: &str, job: &Path, out: &Path, cap_ms:
     if r.timed_out {
         return Answer::CutOff;
     }
-    let why = tail(&r.err);
-    Answer::Failed(if why.is_empty() { format!("sqleq-cvc5 exit {}", r.rc) } else { why })
+    Answer::Failed(died(r.rc, &r.err))
+}
+
+/// Why a driver that wrote no row stopped. One that a signal ended is cvc5 aborting on an internal
+/// error: the note is the signal and the first line cvc5 wrote, which names what failed, where
+/// the last line of such a report is advice (#419 was noted as ``Run with `--check-models -v' for
+/// additional diagnostics.``). Any other is the last line of its stderr, or its exit code.
+fn died(rc: i32, err: &str) -> String {
+    if rc < 0 {
+        let first: String = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect();
+        let sep = if first.is_empty() { "" } else { ": " };
+        return format!("sqleq-cvc5 died (signal {}){sep}{first}", -rc);
+    }
+    let why = tail(err);
+    if why.is_empty() {
+        format!("sqleq-cvc5 exit {rc}")
+    } else {
+        why
+    }
 }
 
 /// An answer onto its case, into the fields of the axis `driver` is: cvc5-bounded's when it
@@ -346,6 +363,23 @@ pub fn run_cvc5(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_driver_a_signal_ended_is_noted_by_the_signal_and_cvc5s_first_line() {
+        let report = "\nFatal failure within void cvc5::internal::smt::CheckModels::checkModel() at check_models.cpp:251\n\
+                      Internal error detected SolverEngine::checkModel(): ERRORS SATISFYING ASSERTIONS WITH MODEL\n\
+                      Run with `--check-models -v' for additional diagnostics.\n";
+        assert_eq!(
+            died(-6, report),
+            "sqleq-cvc5 died (signal 6): Fatal failure within void cvc5::internal::smt::CheckModels::checkModel() at \
+             check_models.cpp:251"
+        );
+        assert_eq!(died(-9, ""), "sqleq-cvc5 died (signal 9)");
+        assert_eq!(died(-11, &"x".repeat(500)), format!("sqleq-cvc5 died (signal 11): {}", "x".repeat(200)));
+        // An exit is noted as it was: the last line it wrote, or the code.
+        assert_eq!(died(2, "usage: sqleq-cvc5 ...\nerror: no such file\n"), "error: no such file");
+        assert_eq!(died(1, " \n"), "sqleq-cvc5 exit 1");
+    }
 
     #[test]
     fn rows_bucket_and_only_a_model_refutes() {

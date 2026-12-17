@@ -89,8 +89,10 @@ pub struct Options {
     /// Further `set-option`s, applied after the defaults, so they can override them:
     /// `("bags-deq-decompose", "false")`, say.
     pub cvc5_options: Vec<(String, String)>,
-    /// `check-models`: have cvc5 verify every model against the assertions before it is reported.
-    /// On by default, because a model is a claim the harness acts on.
+    /// Check every model against the assertions before it is reported: on by default, because a
+    /// model is a claim the harness acts on. The encoder makes the check itself, with the value
+    /// cvc5 gives each assertion in the model. cvc5's own `check-models` is never set: it reports
+    /// a model that fails by aborting the process (#419).
     pub check_models: bool,
     /// Bounded model finding ([`check_bounded`]): the most rows a table holds. `None` leaves the
     /// tables unbounded, the encoding [`check`] proves under.
@@ -123,8 +125,7 @@ impl fmt::Display for Refusal {
 }
 
 /// A row of the problem that did not get an answer: a refusal, or a cvc5 API call that failed (an
-/// option this cvc5 has not got, a sort mismatch the encoding did not foresee, a model that failed
-/// `check-models`).
+/// option this cvc5 has not got, a sort mismatch the encoding did not foresee).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     Refused(Refusal),
@@ -407,6 +408,8 @@ struct Encoder {
     vars: Vec<(Sort, &'static str, usize, Term)>,
     /// The two sides, once encoded, and the disequality asserted between them.
     sides: Option<(Term, Term)>,
+    /// [`Options::check_models`].
+    check_models: bool,
     /// Whether no uninterpreted symbol has been declared: see [`Outcome::Different`].
     exact: bool,
     /// Under bounded model finding, the rows each table holds, by schema index: a table of `n` rows
@@ -430,7 +433,9 @@ impl Encoder {
         solver.set_logic(LOGIC)?;
         let mut options: Vec<(String, String)> = vec![
             ("produce-models".into(), "true".into()),
-            ("check-models".into(), opts.check_models.to_string()),
+            // Never cvc5's own check, which aborts the process on a model it rejects: the encoder
+            // asks for the value of each assertion (`unsatisfied`).
+            ("check-models".into(), "false".into()),
             // The settings the Java translator has always run with.
             ("uf-lazy-ll".into(), "true".into()),
             ("fmf-bound".into(), "true".into()),
@@ -457,6 +462,7 @@ impl Encoder {
             declarations: Vec::new(),
             vars: Vec::new(),
             sides: None,
+            check_models: opts.check_models,
             exact: true,
             sizes: Vec::new(),
             outer: Vec::new(),
@@ -509,10 +515,55 @@ impl Encoder {
             return Ok(Outcome::Equivalent);
         }
         if r.is_sat() {
+            if self.check_models {
+                if let Some(broken) = self.unsatisfied()? {
+                    return Ok(Outcome::Unknown(format!("cvc5's model does not satisfy the problem: {broken}")));
+                }
+            }
             let model = self.model()?;
             return Ok(Outcome::Different { model, exact: self.exact });
         }
         Ok(Outcome::Unknown(cvc5::unknown_explanation_to_string(r.unknown_explanation())))
+    }
+
+    /// The first assertion that is false in the model cvc5 just gave, by its comment, or `None`
+    /// when none is.
+    ///
+    /// This is cvc5's `check-models` made here (#419). cvc5 can answer `sat` with a model that
+    /// does not satisfy what was asserted (seen under bags on `MIN(DISTINCT s)` over strings, and
+    /// on `abs` of a `CASE`), and its own check reports that by an internal error that ends the
+    /// process, so the row was an `error` with no answer. Asked for the value of the assertion,
+    /// it says `false` and goes on; the answer is then that cvc5 does not know.
+    ///
+    /// As in cvc5's check, only an assertion whose value is the constant `false` rejects the
+    /// model. One cvc5 gives no constant for (a quantifier it cannot evaluate), or no value at
+    /// all, is one that check could not make either, and the model stands as it did. The two do
+    /// not always agree: on the unbounded `abs` of a `CASE` cvc5's check fails and every value
+    /// asked for here is `true`. That model is over uninterpreted symbols, so it was a candidate
+    /// and no more before this check, and it stays one.
+    fn unsatisfied(&mut self) -> R<Option<String>> {
+        let Some((a, b)) = self.sides.clone() else {
+            return Ok(None);
+        };
+        let eq = self.tm.mk_term(Kind::Equal, &[a, b])?;
+        let differ = self.tm.mk_term(Kind::Not, &[eq])?;
+        let asserted = self.constraints.iter().map(|(why, c)| (why.as_str(), c.clone()));
+        let asserted: Vec<(String, Term)> =
+            asserted.map(|(why, c)| (why.to_string(), c)).chain([("the two queries differ".to_string(), differ)]).collect();
+        for (why, assertion) in asserted {
+            // As written, and as cvc5's check reads it: with the substitutions cvc5 learned while
+            // preprocessing applied first. Either one saying `false` rejects the model.
+            let substituted = self.solver.simplify(assertion.clone(), true).ok();
+            for term in std::iter::once(assertion).chain(substituted) {
+                let Ok(value) = self.solver.get_value(term) else {
+                    continue;
+                };
+                if value.is_boolean_value() && !value.boolean_value()? {
+                    return Ok(Some(why));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// The problem as SMT-LIB: the preamble, every declaration, every assertion with its comment.
@@ -1943,7 +1994,17 @@ impl Encoder {
         let va = self.val(arg.clone())?;
         let vb = self.val(acc.clone())?;
         let combined = match op {
+            // A sum is arithmetic like the binary operators: over a sort cvc5 has no addition for
+            // -- an interval, an amount of money, the result of a function the encoding leaves
+            // uninterpreted -- it is refused as they are, and not handed to cvc5 as a term it
+            // rejects (#418). `AVG` sums through here too.
             "SUM" => {
+                if !self.numeric(&arg)? {
+                    return Err(unsupported(format!(
+                        "SUM over values of sort {}",
+                        arg.sort().nullable_element_sort()?
+                    )));
+                }
                 let s = self.tm.mk_term(Kind::Add, &[va, vb])?;
                 self.some(s)?
             }

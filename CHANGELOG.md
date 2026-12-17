@@ -323,6 +323,21 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-cvc5` answers where cvc5 raised an error or ended the process** (#418, #419). `SUM` and
+  `AVG` over a sort cvc5 has no addition for (an interval, `money`, the result of `abs(n)` or
+  `round(n)`, which the encoding leaves uninterpreted) were handed to cvc5, which answered
+  `expecting an arithmetic subterm`: an `error` on both cvc5 axes. They are refused,
+  `unsupported:SUM over values of sort …`, as unary minus over such a value is. And cvc5 can answer
+  `sat` with a model that does not satisfy what was asserted (`MIN(DISTINCT s)` against `MIN(s)`
+  over strings at two rows a table, `abs` of a `CASE`); its `check-models` reports that by ending
+  the process, so the driver died with no row. The driver no longer sets that option: it asks
+  cvc5 for the value of each assertion in the model, and one that comes out `false` makes the
+  answer `unknown` (`cvc5's model does not satisfy the problem: …`), after which bounded model
+  finding goes on to the next size. A driver that a signal does end is noted by the signal and
+  the first line cvc5 wrote. `docs/CVC5.md` also says why a model can be a database Postgres
+  refuses as printed (#414): it lists only the tables the queries read, and a `UNIQUE` over a
+  nullable column is not in the plan.
+
 - **`sqleq-fuzz` no longer refutes a pair with PostgreSQL 17's wrong rows over grouping sets**
   (#433). PostgreSQL 16 and 17 take a grouping column that a `WHERE` holds to one value for that
   value in the rows a grouping set leaves it out of, where it is NULL: `SELECT DISTINCT a FROM t
