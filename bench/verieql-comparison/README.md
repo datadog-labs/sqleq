@@ -56,7 +56,7 @@ packages come from its `*-requirements.txt`, with hashes: the versions the origi
 | `sqleq_cvc5_bounded` | cvc5 looking for a counterexample of at most k rows a table, k = 0, 1, 2, … until the time is up |
 | `verieql` | VeriEQL in its own timeout mode: bound 1, 2, 3, … until the time is up |
 | `polygon` | Polygon (PLDI 2025), counterexamples up to a fixed bound, with its authors' bounds per set |
-| `sqlution` | SQLution (VLDB 2027), bounded verification: bound 1, 2, 3, … until the time is up, behind `patches/sqlution-sqleq-input.patch`: not SQLution as shipped ([below](#what-the-patches-change)) |
+| `sqlution` | SQLution (VLDB 2027), bounded verification: bound 1, 2, 3, … until the time is up, each pair in a JVM of its own, behind `patches/sqlution-sqleq-input.patch`: not SQLution as shipped ([below](#what-the-patches-change)) |
 | `sqlwitness` | SQLWitness (SIGMOD 2027), counterexamples it generates and confirms on PostgreSQL 17 |
 | `parseval` | ParSEval (PVLDB 2025), test databases from the queries' plans, run on PostgreSQL 17 |
 
@@ -106,7 +106,9 @@ The page states these among its caveats; the tables do not carry them.
   claim past `T` is turned into a timeout afterwards from each tool's own clock. `qed_original`
   has `T` to parse and then `T` to prove. Its parser starts anew for every pair, since in a JVM
   that has parsed other pairs its answer depends on which they were; the classes it loads for
-  the parse are then inside its time, as SQLSolver's are. `sqleq_qed` leaves QED's limit per SMT call at its
+  the parse are then inside its time, as SQLSolver's are. SQLution answers each pair in a JVM of
+  its own for the same reason (whether it finds two plans identical follows the JVM's identity
+  hash codes, which the pairs before use up); its JVM's start and warm-up are outside its time. `sqleq_qed` leaves QED's limit per SMT call at its
   default 10 s, where `qed_original` sets it to `T`. cvc5's own limit is `T` only up to `T` = 16 s.
   SQLWitness and ParSEval each run all their workers on one PostgreSQL server. Only SQLution's JVM
   has a memory limit, and nothing records CPU time.

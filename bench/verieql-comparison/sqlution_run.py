@@ -8,16 +8,22 @@
 
     python3 -I sqlution_run.py literature      # run_sqlution.sh sets the environment
 
-$J workers, each with one JVM (`bin/sqleq-sqlution` of the patched checkout), hand it a case path
-at a time. The JVM steps the bound 1, 2, ... and answers at $T seconds at the latest (one second
-more if Z3 is slow to stop); a pair with no answer at T + 5 s is killed with its JVM, and is a
-TIMEOUT. A JVM that had to give up a running bound exits after answering, and is started again.
+$J workers, each of which starts a JVM (`bin/sqleq-sqlution` of the patched checkout) for every
+pair, hands it that pair's case path, and ends it once it has answered. A JVM a pair because
+SQLution's answer for a pair depends on the pairs the same JVM ran before it (#440). Whether it
+finds two plans identical follows the identity hash codes the JVM hands out, which every pair
+before uses up: the same pair is `EQ` at one place in a sequence and, the plans not found
+identical, refused for its ORDER BY at another. So a row is what a JVM started on that pair alone
+answers, whatever $J and the order of the pairs. That is one answer where a JVM hands out the
+same hash codes at every start; where it does not, such a pair can still answer either way.
+The JVM steps the bound 1, 2, ... and answers at $T seconds at the latest (one second more if Z3
+is slow to stop); a pair with no answer at T + 5 s is a TIMEOUT.
 One line a pair, appended as it finishes; cases already in the file are skipped:
 
     {"case": "all/00012.sql", "verdict": "BOUNDED", "k": 3, "seconds": 10.02, "cex": null, "note": ""}
 
 `seconds` runs from handing the JVM the path to its answer: the JVM's start and warm-up, once a
-worker, are not in it. `k` is null unless the verdict is NEQ or BOUNDED.
+pair, are not in it. `k` is null unless the verdict is NEQ or BOUNDED.
 """
 import json, os, queue, select, signal, subprocess, sys, threading, time
 
@@ -72,47 +78,36 @@ class Jvm:
         self.p.wait()
 
 
-def run_one(jvm, case):
-    """(row, what becomes of the JVM: "reuse", "exit" (it exits by itself) or "kill")"""
-    t0 = time.monotonic()
+def run_one(case):
+    """The row of one case, from a JVM that is started for it and ended after it."""
+    jvm = Jvm()
     try:
-        jvm.p.stdin.write(f"{ROOT}/{SET}/cases/{case}\n".encode())
-        line = jvm.line(T + GRACE)
-    except BrokenPipeError:
-        line = None
-    secs = round(time.monotonic() - t0, 3)
-    row = {"case": case, "verdict": "TIMEOUT", "k": None, "seconds": secs, "cex": None, "note": ""}
-    if line is None:
-        if jvm.p.poll() is not None:
-            row.update(verdict="ERROR", note=f"the JVM exited ({jvm.p.returncode})")
-        return row, "kill"
-    d = json.loads(line)
-    k = d["k"] if d["verdict"] in ("NEQ", "BOUNDED") else None
-    row.update(verdict=d["verdict"], k=k, cex=d["cex"], note=d["note"])
-    return row, "exit" if d.get("exit") else "reuse"
+        t0 = time.monotonic()
+        try:
+            jvm.p.stdin.write(f"{ROOT}/{SET}/cases/{case}\n".encode())
+            line = jvm.line(T + GRACE)
+        except BrokenPipeError:
+            line = None
+        secs = round(time.monotonic() - t0, 3)
+        row = {"case": case, "verdict": "TIMEOUT", "k": None, "seconds": secs, "cex": None, "note": ""}
+        if line is None:
+            if jvm.p.poll() is not None:
+                row.update(verdict="ERROR", note=f"the JVM exited ({jvm.p.returncode})")
+            return row
+        d = json.loads(line)
+        k = d["k"] if d["verdict"] in ("NEQ", "BOUNDED") else None
+        row.update(verdict=d["verdict"], k=k, cex=d["cex"], note=d["note"])
+        return row
+    finally:
+        jvm.kill()   # answered or not: a bound still running in it cannot be stopped any other way
 
 
 def worker(todo, write):
-    jvm = None
     while True:
         case = todo.get()
         if case is None:
             break
-        if jvm is None:
-            jvm = Jvm()
-        row, then = run_one(jvm, case)
-        write(row)
-        if then != "reuse":
-            if then == "exit":
-                try:
-                    jvm.p.wait(10)
-                except subprocess.TimeoutExpired:
-                    pass
-            jvm.kill()
-            jvm = None
-    if jvm is not None:
-        jvm.p.stdin.close()
-        jvm.kill()
+        write(run_one(case))
 
 
 def main():
