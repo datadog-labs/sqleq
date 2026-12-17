@@ -26,7 +26,6 @@ use sqlparser::ast::{
     BinaryOperator, Expr, InTarget, Query, Statement, UnaryOperator, Value, Visit, Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 use crate::fuzz::gather::{kind, Kind};
 use crate::fuzz::gen::Val;
@@ -49,7 +48,7 @@ pub enum Lit {
 pub fn harvest(a: &str, b: &str) -> BTreeMap<String, Vec<Lit>> {
     let mut h = Harvest(BTreeMap::new());
     for sql in [a, b] {
-        if let Ok(parsed) = Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        if let Ok(parsed) = crate::parse::sql(&PostgreSqlDialect {}, sql) {
             for st in &parsed {
                 let _ = st.visit(&mut h);
             }
@@ -95,7 +94,7 @@ pub enum Side {
 pub fn harvest_wide(a: &str, b: &str) -> BTreeMap<String, Vec<Side>> {
     let mut h = Wide(BTreeMap::new());
     for sql in [a, b] {
-        if let Ok(parsed) = Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        if let Ok(parsed) = crate::parse::sql(&PostgreSqlDialect {}, sql) {
             for st in &parsed {
                 let _ = st.visit(&mut h);
             }

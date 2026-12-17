@@ -36,7 +36,6 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
 use crate::fuzz::lex::significant;
@@ -72,7 +71,7 @@ pub struct Cut {
 
 /// The cuts in `sql`, one per query level that has one, subqueries and CTEs included.
 pub fn cuts(sql: &str, schema: &Schema) -> Vec<Cut> {
-    let Ok(stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+    let Ok(stmts) = crate::parse::sql(&PostgreSqlDialect {}, sql) else {
         return unparsed(sql);
     };
     cuts_parsed(&stmts, schema, Equality::Typed)
@@ -834,7 +833,7 @@ pub enum Choice {
 /// A statement that does not parse is scanned for `DISTINCT ON` and `OVER` instead, and either makes
 /// it [`Choice::Unbounded`].
 pub fn choices(sql: &str, schema: &Schema) -> Choice {
-    let Ok(stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+    let Ok(stmts) = crate::parse::sql(&PostgreSqlDialect {}, sql) else {
         return unparsed_choices(sql);
     };
     choices_parsed(&stmts, schema, Equality::Typed)
@@ -1484,7 +1483,7 @@ mod tests {
              create table u (id int primary key, s text not null unique, k int not null unique)",
         );
         let total = |sql: &str, eq: Equality| -> Vec<bool> {
-            let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
+            let stmts = crate::parse::sql(&PostgreSqlDialect {}, sql).unwrap();
             cuts_parsed(&stmts, &schema, eq).iter().map(|c| c.total).collect()
         };
         for (sql, coercing) in [
@@ -1509,7 +1508,7 @@ mod tests {
         }
         // A choice among tied rows is read by the same closure.
         let choice = |sql: &str, eq: Equality| {
-            let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
+            let stmts = crate::parse::sql(&PostgreSqlDialect {}, sql).unwrap();
             choices_parsed(&stmts, &schema, eq)
         };
         let ranked = "SELECT id, row_number() OVER (ORDER BY n) FROM t WHERE s = 1";

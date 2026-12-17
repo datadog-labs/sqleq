@@ -216,7 +216,6 @@ use sqlparser::ast::{
     SetExpr, Statement, TableFactor, TableObject, TableWithJoins, Update, UpdateTableFromKind,
     Visit, Visitor, WildcardAdditionalOptions,
 };
-use sqlparser::parser::Parser;
 
 use serde_json::Value;
 
@@ -1211,7 +1210,7 @@ fn project(cols: &[String], types: &[String], sets: &[(String, &Expr)], pred: Op
 /// The skeleton is parsed from a constant for the reason [`select`] gives, and already carries the
 /// two tag items, so nothing here hand-builds a numeric literal either.
 fn two_goals(proj: Vec<SelectItem>, from: &TableWithJoins, pred: Option<&Expr>) -> Query {
-    let mut parsed = Parser::parse_sql(
+    let mut parsed = crate::parse::sql(
         &crate::DIALECT,
         "SELECT 0 AS q_goal FROM t UNION ALL SELECT 1 AS q_goal FROM t",
     )
@@ -1654,7 +1653,7 @@ fn type_is_evident(e: &Expr) -> bool {
 /// parser whose precedence handling [has had to be guarded][crate::normalize] in the first place.
 fn select(projection: Vec<SelectItem>, from: TableWithJoins, selection: Option<Expr>) -> Query {
     let mut parsed =
-        Parser::parse_sql(&crate::DIALECT, "SELECT 1 FROM t").expect("the skeleton is a constant");
+        crate::parse::sql(&crate::DIALECT, "SELECT 1 FROM t").expect("the skeleton is a constant");
     let Some(Statement::Query(mut q)) = parsed.pop() else {
         unreachable!("the skeleton is one query")
     };
@@ -1669,7 +1668,7 @@ fn select(projection: Vec<SelectItem>, from: TableWithJoins, selection: Option<E
 /// [`select`] and for the same reasons.
 fn exists(from: Vec<TableWithJoins>, selection: Option<Expr>) -> Expr {
     let mut parsed =
-        Parser::parse_sql(&crate::DIALECT, "SELECT 1 FROM t").expect("the skeleton is a constant");
+        crate::parse::sql(&crate::DIALECT, "SELECT 1 FROM t").expect("the skeleton is a constant");
     let Some(Statement::Query(mut q)) = parsed.pop() else {
         unreachable!("the skeleton is one query")
     };
@@ -1725,7 +1724,7 @@ mod tests {
 
     /// Reduce a `;`-separated input and render whatever queries come out.
     fn reduced(cat: &Catalog, sql: &str) -> std::result::Result<Vec<String>, String> {
-        let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+        let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
         reduce(cat, &mut st).map_err(|e| e.to_string())?;
         Ok(st
             .iter()

@@ -38,7 +38,6 @@ use sqlparser::ast::{
     SelectItem, SetExpr, Statement, Value, Visit, Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 use crate::fuzz::gen::{cast_target, CastTarget};
 use crate::fuzz::schema::VType;
@@ -93,7 +92,7 @@ pub fn param_needs(a: &str, b: &str, cols: &HashMap<String, VType>) -> HashMap<u
     };
     let mut stmts = Vec::new();
     for sql in [a, b] {
-        if let Ok(parsed) = Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        if let Ok(parsed) = crate::parse::sql(&PostgreSqlDialect {}, sql) {
             stmts.extend(parsed);
         }
     }

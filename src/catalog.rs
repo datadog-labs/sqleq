@@ -2437,7 +2437,7 @@ mod tests {
     #[test]
     fn an_alter_table_operation_with_no_arm_is_asked_by_its_first_words() {
         let ask = |dialect: &dyn sqlparser::dialect::Dialect, sql: &str| {
-            let st = Parser::parse_sql(dialect, sql).unwrap().remove(0);
+            let st = crate::parse::sql(dialect, sql).unwrap().remove(0);
             unsupported_ddl(&Ddl::Parsed(&st))
         };
         let why = ask(&sqlparser::dialect::SnowflakeDialect {}, "ALTER TABLE t SWAP WITH u").expect("a swap is a rename");

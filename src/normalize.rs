@@ -2998,20 +2998,19 @@ fn order_positions(q: &Query) -> Option<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use sqlparser::parser::Parser;
 
     use super::*;
 
     /// Parse one expression, fix it, and render it back with explicit parentheses implied by shape.
     fn fixed(sql: &str) -> String {
-        let mut st = Parser::parse_sql(&crate::DIALECT, &format!("SELECT 1 WHERE {sql}"))
+        let mut st = crate::parse::sql(&crate::DIALECT, &format!("SELECT 1 WHERE {sql}"))
             .expect("parses");
         fix_precedence(&mut st).expect("no refusal");
         shape(selection(&st))
     }
 
     fn err(sql: &str) -> String {
-        let mut st = Parser::parse_sql(&crate::DIALECT, &format!("SELECT 1 WHERE {sql}"))
+        let mut st = crate::parse::sql(&crate::DIALECT, &format!("SELECT 1 WHERE {sql}"))
             .expect("parses");
         match fix_precedence(&mut st) {
             Err(e) => e.to_string(),
@@ -3125,7 +3124,7 @@ mod tests {
         }
         // Inside a larger tree, and in a select list.
         assert!(err("a = 1 AND s ~ r || 'a'").contains("regular-expression operator"));
-        let mut st = Parser::parse_sql(&crate::DIALECT, "SELECT s ~ r || 'a' FROM t").expect("parses");
+        let mut st = crate::parse::sql(&crate::DIALECT, "SELECT s ~ r || 'a' FROM t").expect("parses");
         assert!(fix_precedence(&mut st).is_err());
     }
 
@@ -3153,7 +3152,7 @@ mod tests {
     #[test]
     fn the_old_mis_parse_tree_is_refused() {
         let mut st =
-            Parser::parse_sql(&crate::DIALECT, "SELECT 1 WHERE a IS DISTINCT FROM (1 AND b)")
+            crate::parse::sql(&crate::DIALECT, "SELECT 1 WHERE a IS DISTINCT FROM (1 AND b)")
                 .expect("parses");
         let Statement::Query(q) = &mut st[0] else { panic!("query") };
         let sqlparser::ast::SetExpr::Select(s) = &mut *q.body else { panic!("select") };
@@ -3169,7 +3168,7 @@ mod tests {
     /// Round-trip one statement through the strip. The cases below are this rewrite's
     /// specification.
     fn stripped(sql: &str) -> String {
-        let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+        let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
         strip_in_exists_distinct(&mut st);
         st[0].to_string()
     }
@@ -3261,7 +3260,7 @@ mod tests {
 
     /// Round-trip one statement through the `IN (SELECT unnest(A))` -> `= ANY(A)` rewrite.
     fn anyed(sql: &str) -> String {
-        let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+        let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
         unnest_in_to_any(&mut st, &HashMap::new());
         st[0].to_string()
     }
@@ -3310,7 +3309,7 @@ mod tests {
 
     /// The pipeline's order: the operators are calls by the time the pass runs.
     fn arrayed(sql: &str) -> String {
-        let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+        let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
         demote_operators(&mut st);
         unnest_in_to_any(&mut st, &HashMap::new());
         st[0].to_string()
@@ -3418,7 +3417,7 @@ mod tests {
         let declared = |aggregate| {
             let fns = HashMap::from([("TOTAL".to_string(), FnDecl { ret: "INTEGER".into(), aggregate })]);
             let sql = "SELECT g FROM t WHERE g IN (SELECT unnest(ARRAY[total(1)]))";
-            let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+            let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
             unnest_in_to_any(&mut st, &fns);
             st[0].to_string()
         };
@@ -3577,7 +3576,7 @@ mod tests {
         [a, b]
             .iter()
             .map(|sql| {
-                let st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+                let st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
                 match st.into_iter().next().expect("one statement") {
                     Statement::Query(q) => *q,
                     other => panic!("not a query: {other}"),
@@ -4298,7 +4297,7 @@ mod tests {
     }
 
     fn demoted_sql(sql: &str) -> String {
-        let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+        let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
         demote_operators(&mut st);
         st[0].to_string()
     }
@@ -4451,7 +4450,7 @@ mod tests {
     /// unescape it, `'{a\,b}'` (the one element `a,b`) would reach the reader as `{a,b}`, two elements.
     #[test]
     fn a_backslash_reaches_the_path_reader() {
-        let st = Parser::parse_sql(&crate::DIALECT, r"SELECT '{a\,b}'").expect("parses");
+        let st = crate::parse::sql(&crate::DIALECT, r"SELECT '{a\,b}'").expect("parses");
         assert!(st[0].to_string().contains(r"'{a\,b}'"), "{}", st[0]);
         assert_eq!(path_elements(r"{a\,b}"), None);
     }
@@ -4701,7 +4700,7 @@ mod tests {
 
     /// Round-trip one statement through the `CAST(CAST(e AS T) AS T)` -> `CAST(e AS T)` rewrite.
     fn collapsed(sql: &str) -> String {
-        let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+        let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
         collapse_repeated_casts(&mut st);
         st[0].to_string()
     }
@@ -4741,7 +4740,7 @@ mod tests {
 
     /// Round-trip one statement through the `ARRAY[..]::T[]` -> `ARRAY[..::T]` rewrite.
     fn distributed(sql: &str) -> String {
-        let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+        let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
         distribute_array_casts(&mut st);
         st[0].to_string()
     }
@@ -5148,12 +5147,11 @@ fn obj_name_is(name: &ObjectName, want: &str) -> bool {
 
 #[cfg(test)]
 mod rank_tests {
-    use sqlparser::parser::Parser;
 
     use super::*;
 
     fn ranked(sql: &str) -> String {
-        let mut st = Parser::parse_sql(&crate::DIALECT, sql).expect("parses");
+        let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
         let Statement::Query(q) = &mut st[0] else { panic!("query") };
         lower_rank_windows(std::slice::from_mut(&mut **q));
         st[0].to_string()
@@ -5193,7 +5191,7 @@ mod rank_tests {
             "SELECT \"RANK\"() OVER (ORDER BY b) FROM t",
             "SELECT RANK() OVER (ORDER BY b + 1) FROM t",
         ] {
-            assert_eq!(ranked(sql), Parser::parse_sql(&crate::DIALECT, sql).unwrap()[0].to_string(), "{sql}");
+            assert_eq!(ranked(sql), crate::parse::sql(&crate::DIALECT, sql).unwrap()[0].to_string(), "{sql}");
         }
     }
 }

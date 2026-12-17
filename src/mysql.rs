@@ -368,11 +368,12 @@ pub(crate) fn is_own_text() -> bool {
 pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
     DECLARED.with(|d| d.set(Declared::NONE));
     let tokens = guard(src)?;
-    let mut statements = Parser::new(&MySqlDialect {})
+    // Read to the end: the parser's own loop stops at an unquoted `END`, which MySQL takes for a
+    // column label as it takes any word that is not reserved ([`crate::parse`]).
+    let mut parser = Parser::new(&MySqlDialect {})
         .with_recursion_limit(crate::depth::MAX_DEPTH)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
-        .map_err(|e| FrontendError::Parse(e.to_string()))?;
+        .with_tokens_with_locations(tokens);
+    let mut statements = crate::parse::to_the_end(&mut parser).map_err(|e| FrontendError::Parse(e.to_string()))?;
     // Before the walk below, which recurses on the tree.
     crate::depth::check(&mut statements)?;
     let mut tables = BTreeSet::new();
@@ -847,7 +848,7 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>, created: &mu
         parts.push(format!("CHECK ({check})"));
     }
     let text = format!("CREATE TABLE {} ({})", quoted(&name.value), parts.join(", "));
-    let read = Parser::parse_sql(&PostgreSqlDialect {}, &text)
+    let read = crate::parse::sql(&PostgreSqlDialect {}, &text)
         .map_err(|e| unsupported(format!("internal: the table as read does not parse: {e}")))?;
     let [Statement::CreateTable(read)] = read.as_slice() else {
         return Err(unsupported("internal: the table as read is not one CREATE TABLE"));

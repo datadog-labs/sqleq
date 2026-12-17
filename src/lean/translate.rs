@@ -1070,12 +1070,11 @@ struct Lowered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::parser::Parser;
 
     const DDL: &str = "CREATE TABLE t (a int NOT NULL, b text, c varchar(10), d bigint, e text[]);";
 
     fn pair(a: &str, b: &str) -> Result<LeanPair, Refusal> {
-        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        let p = |s: &str| crate::parse::sql(&crate::internals::DIALECT, s).unwrap().remove(0);
         translate(&p(a), &p(b), &Schema::from_ddl(DDL))
     }
 
@@ -1161,7 +1160,7 @@ mod tests {
         CREATE TABLE qs (id bigint PRIMARY KEY, name text, n serial);";
 
     fn gpair(a: &str, b: &str) -> Result<LeanPair, Refusal> {
-        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        let p = |s: &str| crate::parse::sql(&crate::internals::DIALECT, s).unwrap().remove(0);
         translate(&p(a), &p(b), &Schema::from_ddl(GDDL))
     }
 
@@ -1237,7 +1236,7 @@ mod tests {
           al int GENERATED ALWAYS AS IDENTITY, s bigint DEFAULT nextval('c_s'));";
 
     fn cpair_in(ddl: &str, a: &str, b: &str) -> Result<LeanPair, Refusal> {
-        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        let p = |s: &str| crate::parse::sql(&crate::internals::DIALECT, s).unwrap().remove(0);
         translate(&p(a), &p(b), &Schema::from_ddl(ddl))
     }
 
@@ -1358,7 +1357,7 @@ mod tests {
         );
         cpair_in(&ddl, sub, CB_CODE).unwrap();
         // Read from statements, as a pair file's DDL is, the same statements refuse.
-        let parse = |sql: &str| Parser::parse_sql(&crate::internals::DIALECT, sql).unwrap();
+        let parse = |sql: &str| crate::parse::sql(&crate::internals::DIALECT, sql).unwrap();
         let p = |s: &str| parse(s).remove(0);
         for extra in [
             "CREATE FUNCTION audit(codes) RETURNS int AS 'select 1' LANGUAGE sql;",
@@ -1507,7 +1506,7 @@ mod tests {
     fn an_insert_without_a_column_list_takes_the_tables_columns_in_order() {
         let ddl = "CREATE TABLE w (a text, b int, c int);\
             CREATE TABLE wa (a text, b int); ALTER TABLE wa ADD COLUMN c int;";
-        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        let p = |s: &str| crate::parse::sql(&crate::internals::DIALECT, s).unwrap().remove(0);
         let tr = |a: &str, b: &str| translate(&p(a), &p(b), &Schema::from_ddl(ddl));
         let w3 = "INSERT INTO w SELECT * FROM unnest($1::text[], $2::int[], $3::int[])";
         // Both sides without a list: every column, in declared order.
@@ -1586,7 +1585,7 @@ mod tests {
 
     #[test]
     fn a_string_cast_cell_is_refused_where_the_ddl_declares_a_cast() {
-        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        let p = |s: &str| crate::parse::sql(&crate::internals::DIALECT, s).unwrap().remove(0);
         let a = "INSERT INTO u (id, n) VALUES (CAST($1::varchar AS uuid), $2), (CAST($3::varchar AS uuid), $4)";
         let b = "INSERT INTO u (id, n) SELECT * FROM unnest($1::uuid[], $2::int[])";
         let ddl = "CREATE TABLE u (id uuid PRIMARY KEY, n int);";
@@ -1598,7 +1597,7 @@ mod tests {
 
     /// The pair `INSERT INTO t (id, a) … <tail>` over `ddl`, translated.
     fn pair_of(ddl: &str, tail: &str) -> LeanPair {
-        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        let p = |s: &str| crate::parse::sql(&crate::internals::DIALECT, s).unwrap().remove(0);
         let a = format!("INSERT INTO t (id, a) VALUES ($1, $2), ($3, $4){tail}");
         let b = format!("INSERT INTO t (id, a) SELECT * FROM unnest($1::int[], $2::int[]){tail}");
         translate(&p(&a), &p(&b), &Schema::from_ddl(ddl)).unwrap()

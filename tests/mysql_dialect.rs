@@ -2482,6 +2482,38 @@ fn a_token_mysql_reads_otherwise_is_refused() {
     }
 }
 
+/// MySQL takes `end` for a column label, as it does for a name: `SELECT 1 end FROM Emp` is a row for
+/// each row of `Emp`. The parser's statement loop stopped at the word and returned `SELECT 1`, one
+/// plan with the other side, and dropped whatever came after (#420).
+#[test]
+fn the_text_is_read_to_its_end() {
+    for (a, b) in [
+        ("SELECT 1", "SELECT 1 end FROM Emp"),
+        ("SELECT 1 end FROM Emp", "SELECT 1"),
+        ("SELECT 1", "SELECT 1 END FROM Emp"),
+        ("SELECT id FROM Emp", "SELECT id FROM Emp WHERE id > 0 end"),
+    ] {
+        let (kind, why) = refusal(a, b);
+        assert!(why.contains("end of statement, found: "), "{a} / {b}: {kind}: {why}");
+    }
+    // A statement after the word is not lost on the way: the refusal is of the word.
+    let src = format!("{MY_DDL}\nSELECT 1;\nSELECT 1 end FROM Emp;\nSELECT 2;\nSELECT 3;\n");
+    let (_, why) = refusal_of(lower_with_dialect(&src, CatalogSource::Declared, Dialect::MySql), "SELECT 1 end");
+    assert!(why.contains("end of statement, found: end"), "{why}");
+    // Where the parser reads the word as MySQL does, nothing changes: a label after `AS`, a name
+    // in backticks, the `END` of a `CASE`.
+    let ddl = "CREATE TABLE t (id INT NOT NULL, `end` INT);";
+    for q in [
+        "SELECT 1 AS end FROM t",
+        "SELECT 1 AS `end` FROM t",
+        "SELECT `end` FROM t",
+        "SELECT CASE WHEN id > 0 THEN 1 END AS c FROM t",
+    ] {
+        let got = mysql_over(ddl, q, q);
+        assert!(got.is_ok(), "{q}: {got:?}");
+    }
+}
+
 /// `CREATE TABLE`: a few column types, each read as the PostgreSQL type that holds the same values,
 /// and the keys MySQL enforces. A clause that is not read is not dropped: the table is refused.
 #[test]

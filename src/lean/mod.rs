@@ -519,14 +519,13 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::parser::Parser;
 
     /// `INSERT INTO w (id, a) … <tail>` as a `VALUES` and an `unnest` statement, over a table with
     /// a primary key on `id` (unique 0) and a partial unique index on `a` (unique 1).
     fn pair(tail: &str) -> LeanPair {
         let ddl = "CREATE TABLE w (id int PRIMARY KEY, a int NOT NULL, deleted_at timestamp); \
                    CREATE UNIQUE INDEX w_a_live ON w (a) WHERE deleted_at IS NULL;";
-        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        let p = |s: &str| crate::parse::sql(&crate::internals::DIALECT, s).unwrap().remove(0);
         let a = format!("INSERT INTO w (id, a) VALUES ($1, $2), ($1, $2){tail}");
         let b = format!("INSERT INTO w (id, a) SELECT * FROM unnest($1::int[], $2::int[]){tail}");
         translate(&p(&a), &p(&b), &Schema::from_ddl(ddl)).unwrap()
@@ -566,7 +565,7 @@ mod tests {
     #[test]
     fn a_collision_on_a_computed_column_is_the_witnesss() {
         let ddl = "CREATE TABLE k (id int PRIMARY KEY, slug text UNIQUE, n int);";
-        let p = |s: &str| Parser::parse_sql(&crate::internals::DIALECT, s).unwrap().remove(0);
+        let p = |s: &str| crate::parse::sql(&crate::internals::DIALECT, s).unwrap().remove(0);
         let a = "INSERT INTO k (id, slug, n) VALUES ($1, lower($2), 1), ($3, lower($4), 1)";
         let b = "INSERT INTO k (id, slug, n) SELECT * FROM unnest($1::int[], $2::text[], $3::int[])";
         let pair = translate(&p(a), &p(b), &Schema::from_ddl(ddl)).unwrap();

@@ -52,6 +52,7 @@ mod equality;
 mod error;
 /// Selected on the shipping path by [`CatalogSource`], off by default.
 mod infer;
+mod keywords;
 mod lower;
 // Public for `mysql::RESERVED`, which `tests/fuzz/mysql_engine.rs` holds against a server's own
 // list. What the MySQL dialect reads and what it refuses is the module's own documentation; a doc
@@ -61,6 +62,7 @@ mod normalize;
 /// Where the parameter assumption is checked: `$N` on one side is `$N` on the other.
 mod params;
 mod param_types;
+mod parse;
 /// Public because it is an entry point: it reads raw Postgres DDL -- possibly malformed, since a
 /// captured schema is not a schema anyone wrote by hand -- into a `Catalog`, and reports per
 /// statement what it could not read rather than dropping it silently.
@@ -850,16 +852,16 @@ fn parse_statements(src: &str) -> Result<(HashMap<String, FnDecl>, Vec<sqlparser
     refuse_double_equals(&tokens)?;
     // The default nesting limit (50) is below what generated SQL reaches; the parser's own recursion
     // is stack-protected, and the lowering walks an `AND`/`OR` chain iteratively.
-    let mut statements = Parser::new(&DIALECT)
-        .with_recursion_limit(depth::MAX_DEPTH)
-        .with_tokens_with_locations(tokens.clone())
-        .parse_statements()
-        .map_err(|e| FrontendError::Parse(e.to_string()))?;
+    // Read to the end: the parser's own loop stops at an unquoted `END` and says nothing ([`parse`]).
+    let mut parser =
+        Parser::new(&DIALECT).with_recursion_limit(depth::MAX_DEPTH).with_tokens_with_locations(tokens.clone());
+    let mut statements = parse::to_the_end(&mut parser).map_err(|e| FrontendError::Parse(e.to_string()))?;
     // Before any pass that recurses on the tree: a loop in the parser can build one deeper than its
     // recursion limit.
     depth::check(&mut statements)?;
     refuse_only_as_a_table_name(&statements)?;
     refuse_unread_labels(&statements, &tokens)?;
+    refuse_reserved_names(&statements)?;
     Ok((fns, statements))
 }
 
@@ -990,6 +992,61 @@ fn refuse_unread_labels(
             return Err(error::unsupported(format!(
                 "`{word}` after a select item with no AS before it: the frontend's parser reads an alias there, and \
                  Postgres never does, since the word is a keyword that cannot be a bare column label"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// SOUNDNESS GUARD (#420): refuse an unquoted reserved word that the parser read as a name.
+///
+/// PostgreSQL never reads one of its reserved words ([`keywords::reserved`]) as a column: the text
+/// it accepted, which is every text that gets here, has the word as something else. sqlparser takes
+/// most of them for a name where it expects an operand, and that is how it reads past a label.
+/// `and`, `or`, `like` and `ilike` may be bare column labels, so `SELECT true and FROM t` is
+/// `SELECT true AS "and" FROM t` to PostgreSQL; the parser reads `and` as the operator and `FROM`
+/// as its right operand, a column, with `t` for the item's alias and no `FROM` clause at all. Where
+/// an enclosing query has a column of that name the subquery lowered, over no table, and
+/// `EXISTS (SELECT true and FROM t)` was true on an empty `t`.
+///
+/// After a bare label PostgreSQL's grammar goes on with punctuation or a reserved word, and only
+/// the word can be read as an operand, so the guard covers the misreading for whatever the parser
+/// takes the label for, not for those four words alone. The words that are a value by themselves
+/// ([`keywords::a_value`]) are not names the parser made up, and have their own rules where they
+/// need one ([`lower::refuse_session_value_keywords`], `DEFAULT` in [`dml`]). After a `.` any word
+/// is a column to PostgreSQL, so only a reference's first part is looked at.
+///
+/// Queries and data-changing statements only, which is where a select list is read: a setting's
+/// value (`SET … = on`) is a word and no expression, and the catalog reads no view body.
+fn refuse_reserved_names(statements: &[sqlparser::ast::Statement]) -> Result<()> {
+    use sqlparser::ast::{visit_expressions, Expr, Statement};
+    use std::ops::ControlFlow;
+    for st in statements {
+        if !matches!(
+            st,
+            Statement::Query(_)
+                | Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge(_)
+        ) {
+            continue;
+        }
+        let misread = visit_expressions(st, |e| {
+            let first = match e {
+                Expr::Identifier(id) => Some(id),
+                Expr::CompoundIdentifier(parts) => parts.first(),
+                _ => None,
+            };
+            match first.filter(|id| id.quote_style.is_none()).map(|id| id.value.to_ascii_lowercase()) {
+                Some(word) if keywords::reserved(&word) && !keywords::a_value(&word) => ControlFlow::Break(word),
+                _ => ControlFlow::Continue(()),
+            }
+        });
+        if let ControlFlow::Break(word) = misread {
+            return Err(error::unsupported(format!(
+                "an unquoted `{word}` where the frontend's parser reads a name: Postgres reserves the word and \
+                 never reads a name there, so it read the text another way"
             )));
         }
     }

@@ -1,0 +1,12 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the
+# Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-Present Datadog, Inc.
+
+# sqlparser's statement loop stops at an unquoted `END` that stands where a statement should have
+# ended, and returns what it read before it with no error: text dropped without a word (#420).
+# `crate::parse` reads to the end.
+disallowed-methods = [
+    { path = "sqlparser::parser::Parser::parse_statements", reason = "stops at an unquoted END and drops the rest of the text; use crate::parse::to_the_end" },
+    { path = "sqlparser::parser::Parser::parse_sql", reason = "stops at an unquoted END and drops the rest of the text; use crate::parse::sql" },
+]

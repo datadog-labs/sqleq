@@ -1060,7 +1060,7 @@ fn repair_on_only(stmt: &str) -> Option<Vec<Statement>> {
     }
     let at = up.find(" ON ONLY ")?;
     let fixed = format!("{}{}", &stmt[..at + 4], &stmt[at + 9..]);
-    sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &fixed).ok()
+    crate::parse::sql(&sqlparser::dialect::PostgreSqlDialect {}, &fixed).ok()
 }
 
 /// Whether `stmt` names the table `name` as a whole word, ignoring case and quotes. Generous on
@@ -1080,11 +1080,10 @@ fn mentions(stmt: &str, name: &str) -> bool {
 mod tests {
     use super::*;
     use sqlparser::dialect::PostgreSqlDialect;
-    use sqlparser::parser::Parser;
 
     fn key(sql_type: &str) -> TypeKey {
         let sql = format!("CREATE TABLE t (c {sql_type})");
-        let Statement::CreateTable(ct) = &Parser::parse_sql(&PostgreSqlDialect {}, &sql).unwrap()[0] else {
+        let Statement::CreateTable(ct) = &crate::parse::sql(&PostgreSqlDialect {}, &sql).unwrap()[0] else {
             unreachable!()
         };
         type_key(&ct.columns[0].data_type)
@@ -1128,7 +1127,7 @@ mod tests {
     fn the_public_schema_qualifier_is_dropped_from_a_type() {
         let key = |t: &str| {
             let st = format!("CREATE TABLE x (c {t})");
-            let Statement::CreateTable(ct) = &Parser::parse_sql(&crate::internals::DIALECT, &st).unwrap()[0] else {
+            let Statement::CreateTable(ct) = &crate::parse::sql(&crate::internals::DIALECT, &st).unwrap()[0] else {
                 panic!()
             };
             type_key(&ct.columns[0].data_type)
