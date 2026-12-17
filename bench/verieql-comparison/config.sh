@@ -90,6 +90,13 @@ case "$(uname -s)" in
   *) SQLUTION_Z3_LIB=${SQLUTION_Z3_LIB:-$SQLUTION_DIR/sqlution/lib} ;;
 esac
 SQLUTION_BOUND=${SQLUTION_BOUND:-$CVC5_BOUND}                 # the bound's cap, as cvc5-bounded's
+# SQLution's JVM: its heap, and identity hash codes from a counter. At its pin SQLution adds a
+# query's `x IS NOT NULL` conjuncts in the order a HashSet of Calcite identifiers iterates. Those
+# have no hashCode of their own, so the order follows Object.hashCode(), and with it whether the
+# pair's two plans are found identical (#446). With -XX:hashCode=3 a JVM hands the codes out from a
+# counter, the same at every start. SQLution's main keeps that set in insertion order (ba2f99a):
+# with a pin there, this option can go.
+SQLUTION_JVM_OPTS=${SQLUTION_JVM_OPTS:-"-Xmx4g -XX:+UnlockExperimentalVMOptions -XX:hashCode=3"}
 
 [ -n "$SQLEQ_MYSQL_URL" ] && export SQLEQ_MYSQL_URL
 [ -n "$SQLEQ_PG_BIN" ] && export SQLEQ_PG_BIN
@@ -99,4 +106,4 @@ export SQLEQ WORK TOOLS T J SETS SAMPLE SEED CVC5_BOUND FUZZ_T CASES_ROOT RUNS D
   VERIEQL_COMMIT VERIEQL_DIR VERIEQL_PY QED_PROVER QED_PARSER_JAR QED_DRIVER QED_JAVA QED_SOLVERS \
   SQLSOLVER_DIR SQLSOLVER_JAVA_HOME SQLSOLVER_Z3_LIB SQLSOLVER_Z3_JAR \
   PYTHON POLYGON_DIR POLYGON_PY SQLWITNESS_DIR SQLWITNESS_PY PARSEVAL_DIR PARSEVAL_PY \
-  SQLUTION_DIR SQLUTION_JAVA_HOME SQLUTION_Z3_LIB SQLUTION_BOUND
+  SQLUTION_DIR SQLUTION_JAVA_HOME SQLUTION_Z3_LIB SQLUTION_BOUND SQLUTION_JVM_OPTS
