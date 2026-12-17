@@ -602,6 +602,85 @@ fn negating_an_opaque_value_is_refused_like_any_arithmetic_on_one() {
 }
 
 #[test]
+fn a_sum_over_a_sort_with_no_addition_is_refused_like_any_arithmetic_on_one() {
+    // Issue #418. `sum(i)` over an interval, and `sum(abs(n))`, whose `ABS` the frontend carries
+    // as VARBINARY: a sum adds, and cvc5 has no addition for either sort. Refused, as the minus
+    // above is, where cvc5 was handed the term and answered "expecting an arithmetic subterm".
+    // `AVG` sums through the same step.
+    let one = |a: Value, b: Value| pred("=", vec![a, b]);
+    let side = |ty: &str, item: Value, op: &str, flipped: bool| {
+        let (g, k) = (col(1, "INTEGER"), lit("1", "INTEGER"));
+        let kept = filter(scan(0), if flipped { one(k, g) } else { one(g, k) });
+        group(project(kept, vec![item]), vec![], vec![agg(op, ty, vec![col(0, ty)])])
+    };
+    let interval = vec![table("t", &["INTERVAL", "INTEGER"], &[true, true], &[])];
+    let real = vec![table("t", &["REAL", "INTEGER"], &[true, true], &[])];
+    let abs = call("ABS", "VARBINARY", vec![col(0, "REAL")]);
+    for (schemas, ty, item, op) in [
+        (&interval, "INTERVAL", col(0, "INTERVAL"), "SUM"),
+        (&real, "VARBINARY", abs.clone(), "SUM"),
+        (&real, "VARBINARY", abs.clone(), "AVG"),
+    ] {
+        for r in both(schemas.clone(), side(ty, item.clone(), op, false), side(ty, item.clone(), op, true)) {
+            match r {
+                Err(Failure::Refused(Refusal::Unsupported(what))) => {
+                    assert!(what.contains("SUM over values of sort"), "{op} over {ty}: {what}")
+                }
+                other => panic!("{op} over {ty}: {other:?}"),
+            }
+        }
+    }
+    // A sum of numbers is a sum as before.
+    let integer = vec![table("t", &["INTEGER", "INTEGER"], &[true, true], &[])];
+    for (schemas, ty) in [(&integer, "INTEGER"), (&real, "REAL")] {
+        let (a, b) = (side(ty, col(0, ty), "SUM", false), side(ty, col(0, ty), "SUM", true));
+        assert_eq!(run(Semantics::Bags, schemas.clone(), a, b), Ok(Outcome::Equivalent), "SUM over {ty}");
+    }
+}
+
+#[test]
+fn a_model_that_fails_the_assertions_is_an_unknown_and_not_the_end_of_the_process() {
+    // Issue #419. `MIN(DISTINCT s)` against `MIN(s)` over a string column: with two rows in the
+    // table, cvc5 at the pinned commit answers `sat` with a model in which the two sides are
+    // equal. Its own `check-models` reported that by an internal error that ended the process,
+    // so the test binary would have died here. The encoder asks cvc5 for the value of what it
+    // asserted, and the answer is that cvc5 does not know. (If a later cvc5 no longer gives that
+    // model, the second assertion below is the one to revisit, not the mechanism.)
+    let min = |distinct: bool| {
+        let mut f = agg("MIN", "VARCHAR", vec![col(0, "VARCHAR")]);
+        f["distinct"] = json!(distinct);
+        group(project(scan(0), vec![col(0, "VARCHAR")]), vec![], vec![f])
+    };
+    let schemas = vec![table("t", &["VARCHAR"], &[true], &[])];
+    let input = Input::parse(&json!({ "schemas": schemas, "queries": [min(true), min(false)] })).expect("well-formed");
+    let bounded = |rows: u32, check_models: bool| {
+        solo(|| check_bounded(&input, &Options { bound: Some(rows), check_models, ..opts(Semantics::Bags) }))
+    };
+    assert_eq!(bounded(1, true), Ok(Bounded::NoModel { rows: 1 }));
+    match bounded(2, true) {
+        Ok(Bounded::Unknown { why, checked }) => {
+            assert_eq!(why, "cvc5's model does not satisfy the problem: the two queries differ");
+            assert_eq!(checked, Some(1));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Unchecked, that model is handed on. It is a candidate and no more, under the uninterpreted
+    // order of strings, so nothing was claimed from it either way.
+    match bounded(2, false) {
+        Ok(Bounded::Different { exact, rows, .. }) => assert!(!exact && rows == 2),
+        other => panic!("{other:?}"),
+    }
+    // A model that does satisfy them is reported as it was, checked or not.
+    let kept = project(filter(scan(0), pred("=", vec![col(0, "INTEGER"), lit("1", "INTEGER")])), vec![col(0, "INTEGER")]);
+    for check_models in [true, false] {
+        let o = Options { check_models, ..opts(Semantics::Bags) };
+        let input = Input::parse(&json!({ "schemas": t(), "queries": [kept.clone(), project(scan(0), vec![col(0, "INTEGER")])] }))
+            .expect("well-formed");
+        assert!(matches!(solo(|| check(&input, &o)), Ok(Outcome::Different { exact: true, .. })));
+    }
+}
+
+#[test]
 fn a_check_is_asserted_as_the_rows_it_rejects() {
     // `t(id, a)` with `CHECK (a > 0)`, which the frontend writes as the condition no row meets,
     // `a <= 0` (`Schema::violations`)
