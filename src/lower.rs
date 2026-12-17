@@ -2316,7 +2316,256 @@ fn lower_fromless_select(cat: &Catalog, fns: &Fns, s: &Select, outer: &[Binding]
     };
     let targets = items.iter().map(|(e, _)| lower_expr(cat, &scope, fns, e)).collect::<Result<Vec<_>>>()?;
     let out_cols: OutCols = items.iter().zip(&targets).map(|((_, n), v)| (n.clone(), ty_of(v))).collect();
+    if outer.is_empty() {
+        if let Some(group) = row_of_aggregates(&targets) {
+            return Ok((group, out_cols));
+        }
+    }
     Ok((json!({ "project": { "target": targets, "source": "singleton" } }), out_cols))
+}
+
+/// A row of scalar subqueries that each aggregate one source with no `GROUP BY`, as the one
+/// aggregation it is (issue #415): `SELECT (SELECT min(a) FROM t WHERE p), (SELECT max(b) FROM t
+/// WHERE p)` is `SELECT min(a), max(b) FROM t WHERE p`. `None` for any other row.
+///
+/// An aggregation with no keys returns exactly one row, whatever its source holds, so each
+/// subquery is the value of that row and never the NULL of no row, and the `FROM`-less `SELECT`
+/// around them is one row of those values. The one aggregation returns one row too, of the same
+/// functions over the same bag of rows: every subquery's source is the same relation under its
+/// own projection of the arguments, and the projections are put side by side. It is the plan the
+/// frontend writes for the aggregates in one select list, argument for argument, so the two
+/// spellings are one node to every prover.
+///
+/// Only where no enclosing row is in scope (the statement itself, a CTE, a derived table that is
+/// not `LATERAL`): the relation then means the same thing under the subquery and in its place. And only where each function reads plain columns of its
+/// own projection, which is all an aggregate's arguments are ([`AggCtx`]), so that moving them is
+/// renumbering them. PostgreSQL only, as [`first_row_as_extremum`] is.
+fn row_of_aggregates(targets: &[Value]) -> Option<Value> {
+    if crate::dialect::current().is_mysql() {
+        return None;
+    }
+    let mut source: Option<&Value> = None;
+    let mut args: Vec<Value> = Vec::new();
+    let mut functions: Vec<Value> = Vec::new();
+    for t in targets {
+        if t.get("operator")?.as_str()? != "$SCALAR_QUERY" || !t.get("operand")?.as_array()?.is_empty() {
+            return None;
+        }
+        let group = t.get("query")?.get("group")?;
+        if !group.get("keys")?.as_array()?.is_empty() {
+            return None;
+        }
+        let [function] = group.get("function")?.as_array()?.as_slice() else {
+            return None;
+        };
+        let project = group.get("source")?.get("project")?;
+        let own = project.get("target")?.as_array()?;
+        let from = project.get("source")?;
+        if **source.get_or_insert(from) != *from {
+            return None;
+        }
+        // The function, with its arguments numbered from where its projection now starts.
+        let mut function = function.clone();
+        for operand in function.get_mut("operand")?.as_array_mut()? {
+            let o = operand.as_object_mut()?;
+            if o.len() != 2 || !o.contains_key("type") {
+                return None;
+            }
+            let at = o.get("column")?.as_u64()?;
+            if at >= own.len() as u64 {
+                return None;
+            }
+            o.insert("column".into(), json!(at + args.len() as u64));
+        }
+        args.extend(own.iter().cloned());
+        functions.push(function);
+    }
+    let source = source?;
+    Some(json!({
+        "group": { "keys": [], "function": functions, "source": { "project": { "target": args, "source": source } } }
+    }))
+}
+
+/// The scalar subquery `q`, lowered to `rel`, as the aggregate it is when it reads the first row
+/// of its own sorted column (issue #415); `None` when it is not that, or when the frontend does
+/// not lower the aggregate.
+///
+/// `(SELECT e FROM … ORDER BY e LIMIT 1)` is the least `e` of the rows it sorts, and `ORDER BY e
+/// DESC` the greatest, which is what `(SELECT min(e) FROM …)` and `max(e)` say. The two are
+/// lowered to one plan, the aggregate's, since no prover reads a `Sort` with a count. What makes
+/// them one value:
+///
+/// * **Only under a scalar subquery.** A slice of no row and an aggregate's one row of NULL are
+///   different relations, and the same scalar: NULL.
+/// * **The slice is one row, from the top:** a literal `LIMIT 1` and no `OFFSET`.
+/// * **The first key written is the one output column,** read off the lowered `Sort`, so by
+///   name, alias or position alike, and after the keys that order nothing are gone
+///   ([`DeadKeys`]): `ORDER BY tenant, e` under `WHERE tenant = $1` is `ORDER BY e`. Keys after
+///   it choose among rows with one `e`, which is one value whichever is chosen. A key before it
+///   that does order rows is another query: its first row is not the least `e`.
+/// * **`NULLS LAST`, or no NULL to sort.** `min` and `max` skip NULLs, and so does a slice that
+///   sorts them last: it reads a NULL only when there is nothing else, where the aggregate is
+///   NULL too. Sorted first (`NULLS FIRST`, and `DESC` with nothing said), a NULL is the first
+///   row, so that order is taken only where no row sorted has one: a top-level conjunct of the
+///   `WHERE` says `e IS NOT NULL`, or `e` is a column declared `NOT NULL` of the one table the
+///   select reads ([`sorts_a_not_null_column`]).
+/// * **`e` is computed row by row:** no aggregate, window function or set-returning function,
+///   and the level has no `DISTINCT`, `GROUP BY` or `HAVING`.
+///
+/// The ordering `ORDER BY` sorts by is the default one of the type, which is the one `min` and
+/// `max` compare by: a key with a `COLLATE` or a `USING` is refused before a `Sort` is written.
+/// The conjunct `e IS NOT NULL` is dropped from the aggregate's `WHERE`, where it filters
+/// nothing the aggregate reads, so that the plan is the one `min(e)` has without it.
+///
+/// The aggregate is lowered from the statement itself, with its select item and its clauses
+/// changed, and not built here, so it is the plan the frontend writes for `min(e)` or it is
+/// nothing: what the frontend refuses of an aggregate leaves the slice as it was. PostgreSQL
+/// only: MySQL sorts NULLs the other way round and has its own reader of the clause.
+fn first_row_as_extremum(
+    cat: &Catalog,
+    fns: &Fns,
+    q: &Query,
+    outer: &[Binding],
+    rel: &Value,
+    ty: &str,
+) -> Option<Value> {
+    if crate::dialect::current().is_mysql() {
+        return None;
+    }
+    // The plan: a `Sort` over the one output column, or one whose later keys were appended to
+    // the select list and trimmed off again ([`sort_sandwich`]).
+    let sort = match rel.get("sort") {
+        Some(sort) => sort,
+        None => {
+            let trim = rel.get("project")?;
+            let [only] = trim.get("target")?.as_array()?.as_slice() else {
+                return None;
+            };
+            if only.get("column")?.as_u64()? != Scope::outer_width(outer) as u64 {
+                return None;
+            }
+            trim.get("source")?.get("sort")?
+        }
+    };
+    let limit = sort.get("limit")?;
+    if !sort.get("offset")?.is_null()
+        || limit.get("operator")?.as_str()? != "1"
+        || !limit.get("operand")?.as_array()?.is_empty()
+    {
+        return None;
+    }
+    let first = sort.get("collation")?.as_array()?.first()?.as_array()?;
+    if first.first()?.as_u64()? != 0 {
+        return None;
+    }
+    let (aggregate, nulls_first) = match first.get(2)?.as_str()? {
+        "ASCENDING NULLS LAST" => ("min", false),
+        "ASCENDING NULLS FIRST" => ("min", true),
+        "DESCENDING NULLS LAST" => ("max", false),
+        "DESCENDING NULLS FIRST" => ("max", true),
+        _ => return None,
+    };
+
+    // The statement: one item computed row by row, and nothing else that makes rows.
+    if q.with.is_some() || q.fetch.is_some() || !q.locks.is_empty() || set_returning_call(q).is_some() {
+        return None;
+    }
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return None;
+    };
+    if s.distinct.is_some() || !group_by_empty(s) || s.having.is_some() || s.from.is_empty() {
+        return None;
+    }
+    let [SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }] = s.projection.as_slice() else {
+        return None;
+    };
+    let windowed = visit_expressions(e, |x| match x {
+        Expr::Function(f) if f.over.is_some() => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    if contains_agg(fns, e) || windowed.is_break() {
+        return None;
+    }
+    let not_null = Expr::IsNotNull(Box::new(e.clone()));
+    let held = s.selection.as_ref().is_some_and(|w| has_conjunct(w, &not_null));
+    if nulls_first && !held && !sorts_a_not_null_column(cat, Scope::outer_width(outer), sort) {
+        return None;
+    }
+
+    // `SELECT min(e) FROM … WHERE …`, the rest of the statement as it was.
+    let mut call =
+        crate::parse::sql(&sqlparser::dialect::PostgreSqlDialect {}, &format!("SELECT {aggregate}(x)")).ok()?;
+    let Some(sqlparser::ast::Statement::Query(shell)) = call.pop() else {
+        return None;
+    };
+    let SetExpr::Select(mut shell) = *shell.body else {
+        return None;
+    };
+    let Some(SelectItem::UnnamedExpr(Expr::Function(mut f))) = shell.projection.pop() else {
+        return None;
+    };
+    let FunctionArguments::List(list) = &mut f.args else {
+        return None;
+    };
+    let [arg] = list.args.as_mut_slice() else {
+        return None;
+    };
+    *arg = FunctionArg::Unnamed(FunctionArgExpr::Expr(e.clone()));
+    let mut select = (**s).clone();
+    select.projection = vec![SelectItem::UnnamedExpr(Expr::Function(f))];
+    select.selection = s.selection.as_ref().and_then(|w| without_conjunct(w, &not_null));
+    let mut aggregated = q.clone();
+    *aggregated.body = SetExpr::Select(Box::new(select));
+    aggregated.order_by = None;
+    aggregated.limit_clause = None;
+    let (plan, cols) = lower_query_ctx(cat, fns, &aggregated, outer).ok()?;
+    (cols.len() == 1 && cols[0].1 == ty && plan.get("group").is_some()).then_some(plan)
+}
+
+/// Whether the first column the slice `sort` returns is a column its table's DDL declares `NOT
+/// NULL`, read straight off the one table the select scans, filtered or not: a value that is NULL
+/// in no row sorted. The shape [`DeadKeys::of`] reads a select's source in. Anything else (a
+/// join, whose outer side can pad a `NOT NULL` column with NULLs; a derived table; an enclosing
+/// query's column) is not known to be that.
+fn sorts_a_not_null_column(cat: &Catalog, base: usize, sort: &Value) -> bool {
+    let read = || {
+        let project = sort.get("source")?.get("project")?;
+        let level = column_level(project.get("target")?.as_array()?.first()?)?;
+        let source = project.get("source")?;
+        let table = source.get("filter").and_then(|f| f.get("source")).unwrap_or(source);
+        let table = cat.tables.get(table.get("scan")?.as_u64()? as usize)?;
+        let at = usize::try_from(level).ok()?.checked_sub(base)?;
+        Some(table.nullable.get(at) == Some(&false))
+    };
+    read().unwrap_or(false)
+}
+
+/// Whether `c` is a conjunct of `w`: `w` itself, or a conjunct of either side of an `AND`,
+/// through parentheses.
+fn has_conjunct(w: &Expr, c: &Expr) -> bool {
+    match w {
+        Expr::Nested(inner) => has_conjunct(inner, c),
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => has_conjunct(left, c) || has_conjunct(right, c),
+        _ => w == c,
+    }
+}
+
+/// `w` without the conjunct `c` wherever it stands unparenthesized in the `AND`s at the top of
+/// it; `None` when nothing is left. What is left is written as it was: `a AND c AND b` is `a AND
+/// b`, the tree the parser builds for those two.
+fn without_conjunct(w: &Expr, c: &Expr) -> Option<Expr> {
+    match w {
+        _ if w == c => None,
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+            match (without_conjunct(left, c), without_conjunct(right, c)) {
+                (Some(l), Some(r)) => {
+                    Some(Expr::BinaryOp { left: Box::new(l), op: BinaryOperator::And, right: Box::new(r) })
+                }
+                (l, r) => l.or(r),
+            }
+        }
+        _ => Some(w.clone()),
+    }
 }
 
 fn lower_select_ctx(
@@ -5968,6 +6217,7 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
                     cols.len()
                 )));
             }
+            let rel = first_row_as_extremum(cat, fns, q, &scope.binds, &rel, &cols[0].1).unwrap_or(rel);
             Ok(json!({
                 "operator": "$SCALAR_QUERY", "operand": [], "query": rel, "type": cols[0].1
             }))

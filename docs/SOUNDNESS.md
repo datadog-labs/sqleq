@@ -1257,6 +1257,53 @@ second is one of the answers the first may give, not the same slice), a unique c
 NULL, and any key over a join, a grouping, a `DISTINCT` or a derived table. A pair in MySQL is not
 read this way.
 
+### The first row of a sorted column is its extremum
+
+One slice is not written as a slice at all (issue #415). A scalar subquery that reads the first
+row of its own sorted column, `(SELECT e FROM … ORDER BY e LIMIT 1)`, is the least `e` of the rows
+it sorts, and is lowered as `(SELECT min(e) FROM …)`; under `ORDER BY e DESC` it is the greatest,
+and is lowered as `max(e)` (`lower::first_row_as_extremum`). No prover reads a `Sort` with a count,
+and the aggregate says the same value without one. This asks nothing of how ties are settled, as
+the reading above does: the rows that tie on `e` are equal in it under the type's `=`, which is as
+far as any plan tells two values apart
+([above](#values-that--calls-equal-and-that-are-still-two-values)), so whichever of them the
+database keeps, the value is the same. It holds under these conditions, and the slice stays a
+slice without them:
+
+- **Only under a scalar subquery.** A slice of no row and an aggregation's one row of NULL are two
+  relations and one scalar, NULL. Under `EXISTS` or `IN`, or in a `FROM`, nothing is changed.
+- **One row, from the top:** a literal `LIMIT 1` and no `OFFSET`; no `FETCH`, and no count that is
+  a parameter.
+- **The first key written is the one output column,** by name, alias or position, after the keys
+  that order nothing are gone (above): `WHERE tenant = $1 … ORDER BY tenant, e` is `ORDER BY e`.
+  Keys after it choose among rows with one `e`. A key before it that does order rows makes another
+  query, whose first row need not hold the least `e`.
+- **NULLs sort last, or there are none.** `min` and `max` skip NULLs. A slice that sorts them last
+  reads one only when there is nothing else to read, where the aggregate is NULL too. Sorted first
+  (`NULLS FIRST`, and `DESC` with nothing said) a NULL is the row read, so that order is taken only
+  when no row sorted has one: a top-level conjunct of the `WHERE` is `e IS NOT NULL`, or `e` is a
+  column declared `NOT NULL` of the one table the select reads (not of a join, whose outer side
+  pads it). The aggregate is lowered without that `IS NOT NULL`, which filters nothing it reads.
+- **`e` is computed row by row,** at a level with no `DISTINCT`, `GROUP BY`, `HAVING`, aggregate,
+  window function or set-returning function.
+
+The order `ORDER BY` sorts by is the type's default one, the one `min` and `max` compare by: a key
+with a `COLLATE` or a `USING` is refused before this. The aggregate is not built from parts. It is
+lowered from the statement itself with its select item and clauses changed, so it is the plan the
+frontend writes for `min(e)`, or the slice is left as it was: a type the frontend takes no `min`
+over is not rewritten.
+
+Beside it, a `FROM`-less row of scalar subqueries that each aggregate one and the same source with
+no `GROUP BY` is lowered as the one aggregation with the functions side by side
+(`lower::row_of_aggregates`): `SELECT (SELECT min(a) FROM t WHERE p), (SELECT max(b) FROM t WHERE
+p)` is `SELECT min(a), max(b) FROM t WHERE p`. An aggregation with no keys returns exactly one row
+whatever its source holds, so each subquery is that row's value and never the NULL of no row, and
+the row around them is one row of those values; the one aggregation computes the same functions
+over the same rows. It is taken only where no enclosing row is in scope (the statement itself, a
+CTE, a derived table that is not `LATERAL`), and only where the sources are one lowered relation,
+node for node: two filters that differ in a parameter are two sources. Both rules are PostgreSQL's alone; a pair in MySQL is not read this
+way.
+
 ## A row lock is part of the query, and its place is part of the lock
 
 The provers evaluate one query on one database state, with no other transaction running. There a
