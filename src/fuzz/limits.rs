@@ -18,7 +18,9 @@
 //!   `LIMIT`, an `OFFSET` of 0 -- and a literal `OFFSET 0`, `LIMIT ALL` or `LIMIT NULL` cuts nothing
 //!   either;
 //! * a cut whose `ORDER BY` is a *total* order on the rows it orders keeps a determined set of rows,
-//!   so the bag it returns is a function of the instance and can be compared whole ([`Cut::total`]).
+//!   so the bag it returns is a function of the instance and can be compared whole ([`Cut::total`]);
+//!   and so is the bag of a cut whose tied rows are the same row in everything the level returns,
+//!   whichever of them it keeps ([`is_determined`]).
 //!
 //! Everything is read off the Postgres parse, so `LIMIT (1)`, `FETCH FIRST ROW ONLY` and
 //! `LIMIT ($1)` are seen for what they are. A statement that does not parse is scanned for the
@@ -29,7 +31,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, JoinConstraint, JoinOperator, LimitClause, NamedWindowExpr, ObjectName,
+    GroupByExpr, Ident, JoinConstraint, JoinOperator, LimitClause, NamedWindowExpr, ObjectName,
     ObjectNamePart, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
     SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, Value, Visit, Visitor,
     WindowFrameUnits, WindowSpec, WindowType,
@@ -58,8 +60,9 @@ pub struct Cut {
     /// A count that cuts whatever is bound: any literal or expression other than `0`, `ALL` or
     /// `NULL`, and `FETCH FIRST ROW ONLY`, whose count is an implicit 1.
     pub fixed: bool,
-    /// Whether this level's `ORDER BY` is a total order on its rows, so the rows any count keeps are
-    /// determined ([`is_total`]).
+    /// Whether the rows any count keeps at this level are determined: its `ORDER BY` is a total
+    /// order on its rows ([`is_total`]), or the rows that tie under it are one row to everything
+    /// that reads the level ([`is_determined`]).
     pub total: bool,
     /// Whether the levels above this one see no more of its rows than how many there are, so the
     /// choice among tied rows can change which rows the statement returns but not how many: it sits
@@ -541,7 +544,7 @@ impl Visitor for Finder<'_> {
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
         let mut cut = clauses(q);
         if cut.fixed || !cut.params.is_empty() {
-            cut.total = is_total_under(q, self.schema, &self.ctes, self.eq);
+            cut.total = is_determined_under(q, self.schema, &self.ctes, self.eq);
             cut.counted = self.counted.contains(&(q as *const Query as usize));
             self.out.push(cut);
         }
@@ -649,10 +652,61 @@ fn is_total_under(q: &Query, schema: &Schema, ctes: &HashSet<String>, eq: Equali
     closure(sel, schema, ctes, eq, |insts| {
         items
             .iter()
-            .filter_map(|item| order_column(&item.expr, sel, insts))
+            .filter_map(|item| order_column(&item.expr, sel, insts, eq))
             .collect()
     })
     .is_some_and(|c| c.total(sel))
+}
+
+/// Whether the rows a cut at `q` keeps are determined, as a bag of the rows the level returns:
+/// [`Cut::total`].
+///
+/// They are when the `ORDER BY` is a total order ([`is_total`]). They also are when it is not,
+/// or when there is none, as long as the rows that tie cannot be told apart in what the level
+/// returns (issue #415). The closure of [`is_total`] is taken from the same seeds: the `ORDER BY`
+/// columns, none of them where there is no `ORDER BY` and every row ties with every other, and
+/// the columns a conjunct pins. Two rows that tie agree on every column in it. So when the select
+/// list reads no other column (`indistinct`, which also wants no `GROUP BY`, no `HAVING` and no
+/// subquery there) and calls no window function, which would number the tied rows apart, the
+/// tied rows are one output row. The level's rows in order are then one sequence of output rows
+/// however the ties fall, and a count cuts that sequence at the same place:
+///
+/// ```sql
+/// SELECT ts FROM t WHERE k = $1 ORDER BY k, ts LIMIT 1   -- the least ts, whichever row has it
+/// SELECT 1 FROM t WHERE k = $1 LIMIT 1                   -- 1, if any row has that k
+/// ```
+///
+/// "Agree" is "are equal", and two equal values are one value in the result only because no
+/// column is given two values that are equal and not the same (the generator's domains: no `A`
+/// beside `a` in a `citext`, one spelling of a number), which is what [`choices`] rests on too.
+/// That is said of a column, and of nothing computed: `coalesce(a, b)` ties on `a` from one
+/// `citext` column and `A` from the other, and `s::citext` on two strings of one column. So a
+/// select item the `ORDER BY` sorts by is asked what it reads like any other, and `SELECT
+/// lower(s) AS l FROM t ORDER BY l LIMIT 1` is not taken for determined, though its tied rows are
+/// equal in `l`.
+pub fn is_determined(q: &Query, schema: &Schema, ctes: &HashSet<String>) -> bool {
+    is_determined_under(q, schema, ctes, Equality::Typed)
+}
+
+/// [`is_determined`], with what an equality says about its operands ([`Equality`]).
+fn is_determined_under(q: &Query, schema: &Schema, ctes: &HashSet<String>, eq: Equality) -> bool {
+    let order_by: Vec<Expr> = match q.order_by.as_ref().map(|o| &o.kind) {
+        Some(OrderByKind::Expressions(items)) => items.iter().map(|i| i.expr.clone()).collect(),
+        Some(OrderByKind::All(_)) => return false,
+        None => Vec::new(),
+    };
+    let SetExpr::Select(sel) = &*q.body else {
+        return false;
+    };
+    if matches!(sel.distinct, Some(Distinct::On(_))) {
+        return false;
+    }
+    closure(sel, schema, ctes, eq, |insts| {
+        order_by.iter().filter_map(|e| order_column(e, sel, insts, eq)).collect()
+    })
+    .is_some_and(|c| {
+        c.total(sel) || (level_windows(sel, &order_by).is_empty() && indistinct(sel, &c))
+    })
 }
 
 /// The columns of one `SELECT` level that two of its rows agree on once they agree on some `seeds`,
@@ -987,7 +1041,7 @@ impl Visitor for Choices<'_> {
             let seeds = |insts: &[Inst]| -> Vec<Col> {
                 keys.iter()
                     .chain(order_by)
-                    .filter_map(|e| order_column(e, sel, insts))
+                    .filter_map(|e| order_column(e, sel, insts, self.eq))
                     .collect()
             };
             let determined = closure(sel, self.schema, &self.ctes, self.eq, seeds).is_some_and(|c| {
@@ -1330,34 +1384,144 @@ fn is_constant(e: &Expr, insts: &[Inst]) -> bool {
     }
 }
 
-/// The column an `ORDER BY` item sorts by. Postgres reads a bare name as an output column first and a
-/// number as a position in the select list, so both are looked up there before the `FROM` tables.
-fn order_column(e: &Expr, sel: &Select, insts: &[Inst]) -> Option<Col> {
-    let projected = |item: &SelectItem| match item {
-        SelectItem::UnnamedExpr(x) | SelectItem::ExprWithAlias { expr: x, .. } => Some(x.clone()),
-        _ => None,
-    };
+/// The column an `ORDER BY` item sorts by, or `None` where it is not one column of the `FROM`
+/// tables. A bare name is an output column before it is an input one ([`named`]), and a number
+/// is a position in the select list ([`positioned`]); anything else is read against the tables.
+fn order_column(e: &Expr, sel: &Select, insts: &[Inst], eq: Equality) -> Option<Col> {
     match strip(e) {
-        Expr::Identifier(id) => {
-            let name = id.value.to_lowercase();
-            for item in &sel.projection {
-                if let SelectItem::ExprWithAlias { expr, alias } = item {
-                    if alias.value.to_lowercase() == name {
-                        return column(expr, insts);
-                    }
-                }
-            }
-            column(e, insts)
-        }
-        Expr::Value(v) => match &v.value {
-            Value::Number(n, _) => {
-                let k: usize = n.parse().ok()?;
-                let item = sel.projection.get(k.checked_sub(1)?)?;
-                column(&projected(item)?, insts)
-            }
-            _ => None,
+        Expr::Identifier(id) => match named(id, sel, eq) {
+            Named::Input => column(e, insts),
+            Named::Item(item) => column(item, insts),
+            Named::Unsettled => None,
         },
+        Expr::Value(_) => column(positioned(e, sel)?, insts),
         _ => column(e, insts),
+    }
+}
+
+/// The select item at the position an `ORDER BY` number gives. A `*` stands for as many output
+/// columns as its tables have, so a position at or after one is not read.
+fn positioned<'a>(e: &Expr, sel: &'a Select) -> Option<&'a Expr> {
+    let Expr::Value(v) = strip(e) else {
+        return None;
+    };
+    let Value::Number(n, _) = &v.value else {
+        return None;
+    };
+    let at = n.parse::<usize>().ok()?.checked_sub(1)?;
+    let mut found = None;
+    for (i, item) in sel.projection.iter().enumerate().take(at + 1) {
+        match item {
+            SelectItem::UnnamedExpr(x) | SelectItem::ExprWithAlias { expr: x, .. } => found = Some((i, x)),
+            _ => return None,
+        }
+    }
+    found.filter(|(i, _)| *i == at).map(|(_, x)| x)
+}
+
+/// What a bare name in an `ORDER BY` is, among the select items.
+enum Named<'a> {
+    /// No output column has the name: it is an input column's, if it is anything.
+    Input,
+    /// This one item.
+    Item(&'a Expr),
+    /// Two items have the name, or one may have it: its name is not read here, or is the name but
+    /// for its case.
+    Unsettled,
+}
+
+/// The output column a bare `ORDER BY` name is, by the engine's rule for output names.
+///
+/// * Postgres ([`Equality::Typed`]): an alias, compared as Postgres compares names, an unquoted
+///   one folded to lower case and a quoted one as written, so `ORDER BY A` is not the alias
+///   `"A"`. An item with no alias has the name Postgres derives for it ([`output_name`]): `SELECT
+///   x::text FROM t ORDER BY x` sorts by the text, not by the column.
+/// * MySQL ([`Equality::Coercing`]): an alias, compared without case. An item with no alias is
+///   named by its text there, which is no bare name.
+///
+/// A name that differs from an output name only by case is settled by neither rule for every
+/// engine this runs under (DuckDB compares names without case), and is left unsettled.
+fn named<'a>(id: &Ident, sel: &'a Select, eq: Equality) -> Named<'a> {
+    let folded = |id: &Ident| match id.quote_style {
+        Some(_) => id.value.clone(),
+        None => id.value.to_lowercase(),
+    };
+    let mut hit = None;
+    for item in &sel.projection {
+        let (expr, name) = match item {
+            SelectItem::ExprWithAlias { expr, alias } => (expr, OutputName::Is(alias.clone())),
+            SelectItem::UnnamedExpr(expr) if eq == Equality::Typed => (expr, output_name(expr)),
+            // A `*` returns input columns under their own names.
+            _ => continue,
+        };
+        let name = match name {
+            OutputName::Is(name) => name,
+            OutputName::Nameless => continue,
+            OutputName::Unread => return Named::Unsettled,
+        };
+        let loosely = name.value.to_lowercase() == id.value.to_lowercase();
+        if folded(&name) == folded(id) || (loosely && eq == Equality::Coercing) {
+            if hit.is_some() {
+                return Named::Unsettled;
+            }
+            hit = Some(expr);
+        } else if loosely {
+            return Named::Unsettled;
+        }
+    }
+    hit.map_or(Named::Input, Named::Item)
+}
+
+/// The name of a select item that has no alias.
+enum OutputName {
+    Is(Ident),
+    /// Postgres's `?column?`, which no bare name is.
+    Nameless,
+    /// One this module does not derive.
+    Unread,
+}
+
+/// The name Postgres gives a select item with no alias (`FigureColname`), for the items whose
+/// name could be a column's: a column's own name, through parentheses, a cast or a `COLLATE`; a
+/// function's name; `case`, or the name of its `ELSE`; and no name for the result of an operator,
+/// a test or a literal. Everything else is unread.
+fn output_name(e: &Expr) -> OutputName {
+    let word = |w: &str| OutputName::Is(Ident::new(w));
+    match e {
+        Expr::Identifier(id) => OutputName::Is(id.clone()),
+        Expr::CompoundIdentifier(parts) => parts.last().map_or(OutputName::Unread, |id| OutputName::Is(id.clone())),
+        Expr::Nested(inner) => output_name(inner),
+        // A cast of something with no name of its own is named after the type.
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => match output_name(expr) {
+            OutputName::Is(name) => OutputName::Is(name),
+            _ => OutputName::Unread,
+        },
+        Expr::Function(f) => match f.name.0.last() {
+            Some(ObjectNamePart::Identifier(id)) => OutputName::Is(id.clone()),
+            _ => OutputName::Unread,
+        },
+        Expr::Case { else_result, .. } => match else_result.as_deref().map(output_name) {
+            Some(OutputName::Is(name)) => OutputName::Is(name),
+            Some(OutputName::Unread) => OutputName::Unread,
+            Some(OutputName::Nameless) | None => word("case"),
+        },
+        Expr::Exists { .. } => word("exists"),
+        Expr::Value(_)
+        | Expr::BinaryOp { .. }
+        | Expr::UnaryOp { .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..)
+        | Expr::In { .. }
+        | Expr::Between { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. } => OutputName::Nameless,
+        _ => OutputName::Unread,
     }
 }
 
@@ -1668,14 +1832,59 @@ mod tests {
         );
     }
 
+    /// A bare name in an ORDER BY is an output column before it is an input one, by Postgres's
+    /// rule for which, and a number is a position among the columns returned.
+    #[test]
+    fn an_order_by_name_is_the_output_column_postgres_reads() {
+        // `id` is the key, `n` is not: the cut is determined when the key is what is sorted by.
+        for (sql, determined) in [
+            ("SELECT w, id AS k FROM t ORDER BY k LIMIT 1", true),
+            // An unquoted name is folded, a quoted one is not: `K` is not the alias "K", and
+            // Postgres then looks for an input column `k`. Which a name that differs by case
+            // alone means is another engine's to say otherwise, so it is no key here.
+            ("SELECT w, id AS \"K\" FROM t ORDER BY K LIMIT 1", false),
+            ("SELECT w, id AS \"K\" FROM t ORDER BY \"K\" LIMIT 1", true),
+            ("SELECT w, n AS id FROM t ORDER BY id LIMIT 1", false),
+            // An item with no alias is named after its column, through a cast too, so `id` here
+            // is the text and not the key.
+            ("SELECT w, id::text FROM t ORDER BY id LIMIT 1", false),
+            ("SELECT w, (id) FROM t ORDER BY id LIMIT 1", true),
+            ("SELECT w, t.id FROM t ORDER BY id LIMIT 1", true),
+            // A function is named after itself, an operator's result has no name.
+            ("SELECT w, abs(n) FROM t ORDER BY id LIMIT 1", true),
+            ("SELECT w, n + 1 FROM t ORDER BY id LIMIT 1", true),
+            ("SELECT w, CASE WHEN n > 0 THEN n END FROM t ORDER BY id LIMIT 1", true),
+            ("SELECT w, CASE WHEN n > 0 THEN 1 ELSE n END AS id FROM t ORDER BY id LIMIT 1", false),
+            // One whose name is not derived here may be the name.
+            ("SELECT w, ARRAY[n] FROM t ORDER BY id LIMIT 1", false),
+            // Two output columns of the name.
+            ("SELECT id, n AS id FROM t ORDER BY id LIMIT 1", false),
+            // A position counts the columns returned, and a `*` is several.
+            ("SELECT w, id FROM t ORDER BY 2 LIMIT 1", true),
+            ("SELECT t.*, id FROM t ORDER BY 2 LIMIT 1", false),
+            ("SELECT id, t.* FROM t ORDER BY 1 LIMIT 1", true),
+            ("SELECT w FROM t ORDER BY 2 LIMIT 1", false),
+        ] {
+            assert_eq!(total(sql, TU), [determined], "{sql}");
+        }
+        // MySQL compares names without case, and names an item with no alias by its text.
+        let schema = parse_schema(TU);
+        let mysql = |sql: &str| -> Vec<bool> {
+            let stmts = crate::parse::sql(&PostgreSqlDialect {}, sql).unwrap();
+            cuts_parsed(&stmts, &schema, Equality::Coercing).iter().map(|c| c.total).collect()
+        };
+        assert_eq!(mysql("SELECT w, id AS \"K\" FROM t ORDER BY K LIMIT 1"), [true]);
+        assert_eq!(mysql("SELECT w, CAST(id AS char) FROM t ORDER BY id LIMIT 1"), [true]);
+    }
+
     #[test]
     fn anything_short_of_a_key_is_not() {
         for sql in [
-            "SELECT n FROM t ORDER BY n LIMIT 1",
+            "SELECT id FROM t ORDER BY n LIMIT 1",
             // A nullable unique column: two NULLs tie.
             "SELECT n FROM t ORDER BY w LIMIT 1",
             // Only one side of a join keyed, with nothing tying the other to it.
-            "SELECT t.id FROM t, u ORDER BY t.id LIMIT 1",
+            "SELECT t.id, u.id FROM t, u ORDER BY t.id LIMIT 1",
             "SELECT t.id FROM t LEFT JOIN u ON t.x = u.y ORDER BY t.id LIMIT 1",
             // A set-returning function repeats the key.
             "SELECT id, unnest(ARRAY[1, 2]) FROM t ORDER BY id LIMIT 1",
@@ -1692,6 +1901,91 @@ mod tests {
         }
     }
 
+    /// Issue #415: the order need not be total where the rows that tie are one row to whatever
+    /// reads the level.
+    #[test]
+    fn a_cut_whose_tied_rows_return_alike_is_determined() {
+        for sql in [
+            // The first row of a sorted column is its least value, whichever row holds it.
+            "SELECT n FROM t ORDER BY n LIMIT 1",
+            "SELECT n FROM t ORDER BY n DESC NULLS LAST LIMIT 2 OFFSET 1",
+            "SELECT n AS m FROM t ORDER BY m FETCH FIRST ROW ONLY",
+            "SELECT n + 1, 'k' FROM t ORDER BY n LIMIT 1",
+            "SELECT DISTINCT n FROM t ORDER BY n LIMIT 1",
+            // A key the select list does not read, after the column or ahead of it: the rows that
+            // tie on both are alike in what is read, though the first is no longer the least `n`.
+            "SELECT n FROM t ORDER BY n, w LIMIT 1",
+            "SELECT n FROM t ORDER BY w, n LIMIT 1",
+            // A pinned column is one value in every row, sorted by or not.
+            "SELECT n, w FROM t WHERE w = $1 ORDER BY n LIMIT 1",
+            "SELECT w FROM t WHERE w = 3 ORDER BY n LIMIT 1",
+            // One side of a cross join read, the other only multiplying it.
+            "SELECT t.id FROM t, u ORDER BY t.id LIMIT 1",
+            "SELECT u.y FROM t JOIN u ON t.x = u.y ORDER BY t.x LIMIT 1",
+            // No ORDER BY: every row ties, and every row is the same row.
+            "SELECT 1 FROM t WHERE n = $1 LIMIT 1",
+            "SELECT n FROM t WHERE n = $1 LIMIT 1",
+            "SELECT count(*) FROM t LIMIT 1",
+            // No ORDER BY, and at most one row to keep.
+            "SELECT n FROM t WHERE id = $1 LIMIT 1",
+            "SELECT n, count(*) FROM t WHERE n = 1 GROUP BY n LIMIT 1",
+        ] {
+            assert_eq!(total(sql, TU), [true], "{sql}");
+        }
+        for sql in [
+            // A column the tied rows differ on.
+            "SELECT n, w FROM t ORDER BY n LIMIT 1",
+            "SELECT * FROM t ORDER BY n LIMIT 1",
+            "SELECT t.* FROM t ORDER BY n LIMIT 1",
+            "SELECT n FROM t LIMIT 1",
+            "SELECT n FROM t WHERE w > 1 LIMIT 1",
+            // A window function numbers the tied rows apart.
+            "SELECT n, row_number() OVER (ORDER BY n) FROM t ORDER BY n LIMIT 1",
+            "SELECT n FROM t ORDER BY n, row_number() OVER (ORDER BY n) LIMIT 1",
+            // A subquery in the select list may read the row.
+            "SELECT n, (SELECT count(*) FROM u WHERE u.id = t.id) FROM t ORDER BY n LIMIT 1",
+            // A group is a row of its own: the grouping columns say which, not the sort key.
+            "SELECT count(*) FROM t GROUP BY n ORDER BY 1 LIMIT 1",
+            "SELECT max(w) FROM t GROUP BY n HAVING max(w) > 0 LIMIT 1",
+            // Outside the closure's shape.
+            "SELECT s.n FROM (SELECT n FROM t) s ORDER BY s.n LIMIT 1",
+            "SELECT n FROM t UNION ALL SELECT n FROM t ORDER BY n LIMIT 1",
+            "SELECT DISTINCT ON (n) n FROM t ORDER BY n LIMIT 1",
+            "SELECT n, unnest(ARRAY[1, 2]) FROM t ORDER BY n LIMIT 1",
+        ] {
+            assert_eq!(total(sql, TU), [false], "{sql}");
+        }
+        // A column the ORDER BY sorts by through the select list is that column: by its alias
+        // (above), by its position.
+        assert_eq!(total("SELECT n FROM t ORDER BY 1 LIMIT 1", TU), [true]);
+        // A computed item the ORDER BY sorts by is not a column, by its alias, by its position
+        // or by the name Postgres derives for it: its tied rows are equal in it, which for a
+        // computed value is not yet being the same value.
+        for sql in [
+            "SELECT n + 1 AS m FROM t ORDER BY m LIMIT 1",
+            "SELECT n + 1 FROM t ORDER BY 1 LIMIT 1",
+            "SELECT n::text FROM t ORDER BY n LIMIT 1",
+            "SELECT abs(n) FROM t ORDER BY abs LIMIT 1",
+            "SELECT n + 1 AS m, n FROM t ORDER BY m LIMIT 1",
+            "SELECT n::text, n AS z FROM t ORDER BY n LIMIT 1",
+            "SELECT n + 1 FROM t ORDER BY n + 1 LIMIT 1",
+        ] {
+            assert_eq!(total(sql, TU), [false], "{sql}");
+        }
+        // The total order is the narrower test, and the one the name says.
+        let schema = parse_schema(TU);
+        let of = |sql: &str| -> (bool, bool) {
+            let stmts = crate::parse::sql(&PostgreSqlDialect {}, sql).unwrap();
+            let Statement::Query(q) = &stmts[0] else {
+                panic!("{sql}");
+            };
+            (is_total(q, &schema, &HashSet::new()), is_determined(q, &schema, &HashSet::new()))
+        };
+        assert_eq!(of("SELECT n FROM t ORDER BY n LIMIT 1"), (false, true));
+        assert_eq!(of("SELECT n FROM t ORDER BY id LIMIT 1"), (true, true));
+        assert_eq!(of("SELECT w FROM t ORDER BY n LIMIT 1"), (false, false));
+    }
+
     /// MySQL's `=` converts its operands, so a string equal to a number is one of many strings
     /// (`'1'`, `'01'`, `'1.0'`): such an equality fixes no column there.
     #[test]
@@ -1705,22 +1999,23 @@ mod tests {
             let stmts = crate::parse::sql(&PostgreSqlDialect {}, sql).unwrap();
             cuts_parsed(&stmts, &schema, eq).iter().map(|c| c.total).collect()
         };
+        // Each reads a column its sort key does not hold, so only a key makes the cut determined.
         for (sql, coercing) in [
             // A string key held to a number, and a number key to a string.
-            ("SELECT n FROM t WHERE s = 1 ORDER BY n LIMIT 1", false),
-            ("SELECT n FROM t WHERE 1 = s ORDER BY n LIMIT 1", false),
-            ("SELECT n FROM t WHERE k = '1' ORDER BY n LIMIT 1", false),
+            ("SELECT id FROM t WHERE s = 1 ORDER BY n LIMIT 1", false),
+            ("SELECT id FROM t WHERE 1 = s ORDER BY n LIMIT 1", false),
+            ("SELECT id FROM t WHERE k = '1' ORDER BY n LIMIT 1", false),
             // Held to a constant of its own kind, a key is one row.
-            ("SELECT n FROM t WHERE s = 'a' ORDER BY n LIMIT 1", true),
-            ("SELECT n FROM t WHERE k = 1 ORDER BY n LIMIT 1", true),
-            ("SELECT n FROM t WHERE d = '2020-01-01' ORDER BY n LIMIT 1", true),
+            ("SELECT id FROM t WHERE s = 'a' ORDER BY n LIMIT 1", true),
+            ("SELECT id FROM t WHERE k = 1 ORDER BY n LIMIT 1", true),
+            ("SELECT id FROM t WHERE d = '2020-01-01' ORDER BY n LIMIT 1", true),
             // A join of a number to a string: t's row does not say which row of u.
-            ("SELECT t.n FROM t JOIN u ON t.k = u.s ORDER BY t.id LIMIT 1", false),
-            ("SELECT t.n FROM t, u WHERE u.s = t.k ORDER BY t.id LIMIT 1", false),
-            ("SELECT t.n FROM t JOIN u ON t.d = u.s ORDER BY t.id LIMIT 1", false),
+            ("SELECT u.id FROM t JOIN u ON t.k = u.s ORDER BY t.id LIMIT 1", false),
+            ("SELECT u.id FROM t, u WHERE u.s = t.k ORDER BY t.id LIMIT 1", false),
+            ("SELECT u.id FROM t JOIN u ON t.d = u.s ORDER BY t.id LIMIT 1", false),
             // Of two strings, or of two numbers, it does.
-            ("SELECT t.n FROM t JOIN u ON t.s = u.s ORDER BY t.id LIMIT 1", true),
-            ("SELECT t.n FROM t JOIN u USING (k) ORDER BY t.id LIMIT 1", true),
+            ("SELECT u.id FROM t JOIN u ON t.s = u.s ORDER BY t.id LIMIT 1", true),
+            ("SELECT u.id FROM t JOIN u USING (k) ORDER BY t.id LIMIT 1", true),
         ] {
             assert_eq!(total(sql, Equality::Typed), [true], "{sql}");
             assert_eq!(total(sql, Equality::Coercing), [coercing], "{sql}");
@@ -1842,7 +2137,9 @@ mod tests {
         const T: &str = "create table t (id int primary key, g int, v int); \
                          create table u (id int primary key, x int)";
 
-        /// Whether each open cut in `sql` is counted, in the order the visitor finds them.
+        /// Whether each open cut in `sql` is counted, in the order the visitor finds them. Each
+        /// cut here returns a column its tied rows differ on: one that returned only its sort key,
+        /// or only constants, would be determined and not open at all.
         fn counted(sql: &str) -> Vec<bool> {
             cuts(sql, &parse_schema(T))
                 .iter()
@@ -1871,17 +2168,17 @@ mod tests {
                 "SELECT s.id FROM (SELECT * FROM t ORDER BY g LIMIT 1) AS s JOIN u ON u.x = 1",
                 "SELECT s.id FROM u LEFT JOIN (SELECT id FROM t ORDER BY g LIMIT 1) AS s ON u.x > 0",
                 "SELECT * FROM (SELECT * FROM t ORDER BY g LIMIT 1) AS s, u WHERE u.x = 1",
-                "SELECT u.id, l.v FROM u CROSS JOIN LATERAL \
-                 (SELECT v FROM t WHERE t.g = u.x ORDER BY v DESC LIMIT 1) AS l",
-                "SELECT u.id, l.v FROM u LEFT JOIN LATERAL \
-                 (SELECT v FROM t WHERE t.g = u.x ORDER BY v DESC LIMIT 1) AS l ON true WHERE u.x = $1",
+                "SELECT u.id, l.id FROM u CROSS JOIN LATERAL \
+                 (SELECT id FROM t WHERE t.g = u.x ORDER BY v DESC LIMIT 1) AS l",
+                "SELECT u.id, l.id FROM u LEFT JOIN LATERAL \
+                 (SELECT id FROM t WHERE t.g = u.x ORDER BY v DESC LIMIT 1) AS l ON true WHERE u.x = $1",
                 "SELECT i.k, l.w FROM unnest($1::int[]) AS i(k) CROSS JOIN LATERAL \
-                 (SELECT v AS w FROM t WHERE t.g = i.k ORDER BY v DESC LIMIT 1) AS l",
+                 (SELECT id AS w FROM t WHERE t.g = i.k ORDER BY v DESC LIMIT 1) AS l",
                 // One row whatever it is handed.
                 "SELECT count(*) FROM (SELECT * FROM t ORDER BY g LIMIT 2) AS s",
                 // `EXISTS` reads only whether there is a row.
-                "SELECT id FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.g = u.x LIMIT 1)",
-                "DELETE FROM u WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.g = u.x ORDER BY v LIMIT 1)",
+                "SELECT id FROM u WHERE EXISTS (SELECT id FROM t WHERE t.g = u.x LIMIT 1)",
+                "DELETE FROM u WHERE NOT EXISTS (SELECT id FROM t WHERE t.g = u.x ORDER BY v LIMIT 1)",
                 // An `INSERT` without `ON CONFLICT` writes each row of its source.
                 "INSERT INTO u SELECT id, g FROM t ORDER BY g LIMIT 1",
             ] {
@@ -1909,7 +2206,7 @@ mod tests {
                 "SELECT k FROM (SELECT id AS k FROM t ORDER BY g LIMIT 1) AS s, u WHERE k = u.x",
                 "SELECT 1 FROM (SELECT * FROM t ORDER BY g LIMIT 1) AS s, u WHERE x = 1",
                 "SELECT u.id FROM u LEFT JOIN LATERAL \
-                 (SELECT v FROM t WHERE t.g = u.x ORDER BY v LIMIT 1) AS l ON true WHERE v IS NULL",
+                 (SELECT id AS v FROM t WHERE t.g = u.x ORDER BY t.v LIMIT 1) AS l ON true WHERE v IS NULL",
                 "SELECT v, count(*) FROM (SELECT * FROM t ORDER BY g LIMIT 2) AS s GROUP BY v",
                 "SELECT count(*) FROM (SELECT * FROM t ORDER BY g LIMIT 2) AS s HAVING max(v) = 1",
                 "SELECT DISTINCT v FROM (SELECT * FROM t ORDER BY g LIMIT 2) AS s",

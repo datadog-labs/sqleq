@@ -312,12 +312,25 @@ deterministic, on either engine. The rules:
   string-flattening aggregate, marks the pair *nondeterministic*, after which only **cardinality**
   differences (which stay deterministic) are trusted — unless the cut's `ORDER BY` is provably a
   total order (it determines a row of every table through a NOT NULL key, the join's equalities and
-  the columns `WHERE` pins), in which case the rows it keeps are determined and are compared whole.
+  the columns `WHERE` pins), or the rows that tie under it are one row in everything the level
+  returns: its select list reads no column but those the `ORDER BY` columns and the pinned ones
+  determine, and there is no window function, `GROUP BY` or subquery in it. `SELECT ts FROM t WHERE
+  k = $1 ORDER BY ts LIMIT 1` is the least `ts` whichever row holds it, and `SELECT 1 FROM t WHERE
+  k = $1 LIMIT 1` is `1` if any row has that `k`. In both cases the rows the cut keeps are
+  determined and are compared whole. The rule is about columns, where the generated values make
+  equal mean the same; a computed item the `ORDER BY` sorts by (`SELECT lower(s) AS l … ORDER BY
+  l`) ties on values that are equal and may still be two, and is not taken this way.
+  A bare name in the `ORDER BY` is read as the engine reads it, an output column before an input
+  one. On PostgreSQL that is an alias, compared with its quoting (`ORDER BY A` is not the alias
+  `"A"`), or the name PostgreSQL gives an item with no alias (`x::text` is `x`, a function call is
+  its function, a `CASE` is its `ELSE`'s name or `case`); on MySQL it is an alias, compared without
+  case. A name that is an output column's only up to case, or beside an item whose name is not
+  derived here, is no known column, and the cut is not taken for determined.
   The cardinality stays deterministic only while nothing above the cut can tell which tied rows it
   kept. Postgres keeps the tied rows that come first in the order it reads them, so two equivalent
   sides that read the same rows in different orders (through a join, a `DISTINCT`, a `UNION ALL`)
-  keep different ones, and a `WHERE` above lets a different number of them through. So a cut whose
-  order is not total is compared by cardinality only where how many rows it keeps fixes how many the
+  keep different ones, and a `WHERE` above lets a different number of them through. So a cut that
+  is not determined is compared by cardinality only where how many rows it keeps fixes how many the
   result has, whichever rows they are: every level above it is parentheses, a `UNION ALL` branch,
   an `ORDER BY`, or a `SELECT` that reads the cut's rows only in its select list (no `WHERE`, join
   condition or `LATERAL` entry that reads them, no `GROUP BY`, `HAVING`, `DISTINCT` or

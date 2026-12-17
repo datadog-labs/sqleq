@@ -206,6 +206,22 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **`sqleq-fuzz` compares a slice whose tied rows return alike** (#415). A `LIMIT`, `OFFSET` or
+  `FETCH` was taken for determined only under an `ORDER BY` that is a total order on the rows;
+  any other made the pair nondeterministic, and `NONDET-SKIP` wherever a level above could read
+  the kept rows, such as under a scalar subquery. The rows a slice keeps are also determined when
+  the rows that tie under its `ORDER BY` are one row in what the level returns: its select list
+  reads no column but those the `ORDER BY` columns and the columns the `WHERE` pins determine,
+  with no window function, `GROUP BY` or subquery in it. So `(SELECT ts FROM t WHERE k = $1 ORDER
+  BY k, ts LIMIT 1)`, the least `ts` whichever row holds it, is run against `min(ts)`, and the
+  same slice sorted by an unpinned column first is refuted; with no `ORDER BY` at all, `SELECT 1
+  FROM t WHERE k = $1 LIMIT 1` is determined too, and so is `SELECT n FROM t WHERE id = $1 LIMIT
+  1` by the key. With more cuts compared whole, the reader of a bare `ORDER BY` name is now
+  PostgreSQL's own: an alias is matched with its quoting (`ORDER BY A` was taken for the alias
+  `"A"`, where PostgreSQL sorts by the column `a`), an item with no alias by the name PostgreSQL
+  gives it (`x::text` is `x`, so `ORDER BY x` beside it sorts by the text), and a position after
+  a `*` is not read. See `docs/fuzz.md`.
+
 - **A quantified comparison over the rows of a set-returning function is read** (#315). A
   set-returning function in an expression was refused wherever it stood (`set-returning function …
   in scalar position`), also where only the set of its rows is asked: `x IN (SELECT
