@@ -361,14 +361,18 @@ the command line, the IR or the library's API.
   `c=[(0,1,-1); (2,-2,-1)]` for `c(id, p_id NOT NULL REFERENCES p, v)`. The problem now declares
   every table a reference reaches from the tables read, and from those in turn, with its `NOT
   NULL` columns, keys, `CHECK`s and references, unbounded and under `--bound` alike, and the model
-  lists their rows after the tables read: `c=[(0,3,1); (-1,-3,1)] p=[(3); (-3)]`. A parent's
-  `CHECK` then reaches the rows that refer to it, which can prove a pair. Under `--bound` such a
-  table holds as many rows as may refer to it, two of which may be one. A `UNIQUE` over a column
-  that may be NULL reaches `sqleq-cvc5` too, as a new field of the plan, `unique`, which only it
-  reads: no two rows agree on it where none of its columns is NULL. And under set semantics a key
-  is asserted at all, as no two rows that agree on it and differ elsewhere. The cost is a larger
-  problem: over a chain of references the unbounded cvc5 axis can run out of time where the tables
-  read alone gave a model at once. See `docs/CVC5.md`.
+  lists their rows after the tables read: `c=[(0,1,-1); (2,-2,-1)] p=[(1); (-2)]`. A parent's
+  `CHECK` then reaches the rows that refer to it, which can prove a pair. Under `--bound=N` such a
+  table holds an optional row for each reference into it from a row of another table, so it may be
+  empty, and may hold more than `N` rows: `N` bounds the tables the queries read; a reference
+  between two such tables is asserted row by row, which cvc5 decides far faster. A `UNIQUE` over a
+  column that may be NULL reaches `sqleq-cvc5` too, as a new field of the plan, `unique`, which
+  only it reads: no two rows agree on it where none of its columns is NULL. And under set semantics
+  a key is asserted at all, as no two rows that agree on it and differ elsewhere. A reference the
+  plan does not carry, over `NUMERIC` say, or over text with a stated collation, is still not in
+  the problem, so a model may still lack its parent. The cost is a larger problem: over a chain of
+  references, or several references into one table, the unbounded cvc5 axis can run out of time
+  where the tables read alone gave a model at once. See `docs/CVC5.md`.
 
 - **`sqleq-cvc5` answers where cvc5 raised an error or ended the process** (#418, #419). `SUM` and
   `AVG` over a sort cvc5 has no addition for (an interval, `money`, the result of `abs(n)` or

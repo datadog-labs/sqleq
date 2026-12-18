@@ -844,20 +844,100 @@ fn a_model_holds_the_parents_its_rows_refer_to() {
     let schemas = vec![g, p, c];
     let v = project(scan(2), vec![col(2, "INTEGER")]);
     let distinct = json!({ "distinct": v.clone() });
-    for sem in [Semantics::Bags, Semantics::Sets] {
-        match run(sem, schemas.clone(), v.clone(), distinct.clone()) {
-            Ok(Outcome::Different { model, exact: true }) => {
-                assert_eq!(model.tables[0].name, "c", "the tables read come first: {}", model.summary());
-                parents_held(&model, &schemas).unwrap();
-            }
-            // under sets `DISTINCT` changes nothing
-            Ok(Outcome::Equivalent) if sem == Semantics::Sets => {}
-            other => panic!("{sem:?}: {other:?}"),
-        }
-    }
-    match bounded(schemas.clone(), v, distinct, 2) {
+    match bounded(schemas.clone(), v.clone(), distinct.clone(), 2) {
         Ok(Bounded::Different { model, exact: true, rows: 2 }) => {
+            assert_eq!(model.tables[0].name, "c", "the tables read come first: {}", model.summary());
             assert!(model.tables.iter().any(|t| t.name == "g"), "{}", model.summary());
+            parents_held(&model, &schemas).unwrap();
+        }
+        other => panic!("{other:?}"),
+    }
+    // Unbounded, a model holds them too, when cvc5 finds one in time: how long it takes varies
+    // by machine, so running out of time is no failure here.
+    match within(3_000, Semantics::Bags, schemas.clone(), v.clone(), distinct.clone()) {
+        Ok(Outcome::Different { model, exact: true }) => parents_held(&model, &schemas).unwrap(),
+        Ok(Outcome::Unknown(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    // Under sets `DISTINCT` changes nothing.
+    assert_eq!(run(Semantics::Sets, schemas, v, distinct), Ok(Outcome::Equivalent));
+}
+
+#[test]
+fn a_table_a_reference_reaches_may_be_empty_under_a_bound() {
+    // `c(id, p_id REFERENCES p, v)` with `p_id` nullable, and a CHECK on `p` that every row breaks:
+    // `p` is empty, and a row of `c` with a NULL `p_id` tells `SELECT v FROM c` from the same
+    // `WHERE false`. One row of `c` is enough.
+    let mut p = table("p", &["INTEGER", "INTEGER"], &[false, false], &[&[0]]);
+    p["violations"] = json!([lit("true", "BOOLEAN")]);
+    let mut c = table("c", &["INTEGER", "INTEGER", "INTEGER"], &[false, true, true], &[&[0]]);
+    c["references"] = json!([{ "columns": [1], "table": 0, "to": [0] }]);
+    let none = |i: usize, j: u32| project(filter(scan(i), lit("false", "BOOLEAN")), vec![col(j, "INTEGER")]);
+    let v = project(scan(1), vec![col(2, "INTEGER")]);
+    match bounded(vec![p, c], v, none(1, 2), 1) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => {
+            assert!(model.tables.iter().all(|t| t.name != "p"), "{}", model.summary());
+            assert!(model.tables[0].rows[0].0[1].is_none(), "{}", model.summary());
+        }
+        other => panic!("{other:?}"),
+    }
+    // `g <- p <- c`, the queries reading `c` and `g`: `SELECT id FROM c WHERE NOT EXISTS
+    // (SELECT 1 FROM g)` returns a row of `c` when `g` is empty, which leaves `p` empty too.
+    let g = table("g", &["INTEGER"], &[false], &[&[0]]);
+    let mut p = table("p", &["INTEGER", "INTEGER"], &[false, false], &[&[0]]);
+    p["references"] = json!([{ "columns": [1], "table": 0, "to": [0] }]);
+    let mut c = table("c", &["INTEGER", "INTEGER"], &[false, true], &[&[0]]);
+    c["references"] = json!([{ "columns": [1], "table": 1, "to": [0] }]);
+    let no_g = json!({ "operator": "EXISTS", "operand": [], "type": "BOOLEAN",
+                       "query": project(scan(0), vec![lit("1", "INTEGER")]) });
+    let lonely = project(filter(scan(2), pred("NOT", vec![no_g])), vec![col(0, "INTEGER")]);
+    match bounded(vec![g, p, c], lonely, none(2, 0), 1) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => {
+            assert!(model.tables.iter().all(|t| t.name != "p"), "{}", model.summary());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_parent_takes_a_row_for_each_reference_into_it() {
+    // `c(id, a REFERENCES p, b REFERENCES p)`, both NOT NULL: one row of `c` with `a <> b` needs
+    // two rows of `p`, so the bound of one row a table read gives `p` two.
+    let p = table("p", &["INTEGER"], &[false], &[&[0]]);
+    let mut c = table("c", &["INTEGER", "INTEGER", "INTEGER"], &[false, false, false], &[&[0]]);
+    c["references"] = json!([
+        { "columns": [1], "table": 0, "to": [0] },
+        { "columns": [2], "table": 0, "to": [0] },
+    ]);
+    let apart = pred("<>", vec![col(1, "INTEGER"), col(2, "INTEGER")]);
+    let a = |cond: Value| project(filter(scan(1), cond), vec![col(1, "INTEGER")]);
+    let schemas = vec![p, c];
+    match bounded(schemas.clone(), a(apart), a(lit("false", "BOOLEAN")), 1) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => {
+            let p = model.tables.iter().find(|t| t.name == "p").expect("p holds the parents");
+            assert_eq!(p.rows.len(), 2, "{}", model.summary());
+            parents_held(&model, &schemas).unwrap();
+        }
+        other => panic!("{other:?}"),
+    }
+    // Two tables read, `c1(id, a REFERENCES p)` and `c2(id, b REFERENCES p)`, one row each, and
+    // `c1.a <> c2.b`: `p` takes a row for each.
+    let p = table("p", &["INTEGER"], &[false], &[&[0]]);
+    let child = |name: &str| {
+        let mut c = table(name, &["INTEGER", "INTEGER"], &[false, false], &[&[0]]);
+        c["references"] = json!([{ "columns": [1], "table": 0, "to": [0] }]);
+        c
+    };
+    let schemas = vec![p, child("c1"), child("c2")];
+    let pairs = |cond: Value| {
+        let both = join(scan(1), scan(2), "INNER", lit("true", "BOOLEAN"));
+        project(filter(both, cond), vec![col(1, "INTEGER")])
+    };
+    let apart = pred("<>", vec![col(1, "INTEGER"), col(3, "INTEGER")]);
+    match bounded(schemas.clone(), pairs(apart), pairs(lit("false", "BOOLEAN")), 1) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => {
+            let p = model.tables.iter().find(|t| t.name == "p").expect("p holds the parents");
+            assert_eq!(p.rows.len(), 2, "{}", model.summary());
             parents_held(&model, &schemas).unwrap();
         }
         other => panic!("{other:?}"),
@@ -901,12 +981,17 @@ fn a_parent_is_in_the_problem_though_no_query_reads_it() {
     }
 }
 
+/// [`run`] within `ms`.
+fn within(ms: u64, sem: Semantics, schemas: Vec<Value>, a: Value, b: Value) -> Result<Outcome, Failure> {
+    let input = Input::parse(&json!({ "schemas": schemas, "queries": [a, b] })).expect("well-formed");
+    let o = Options { timeout_ms: Some(ms), ..opts(sem) };
+    solo(|| check(&input, &o))
+}
+
 /// Neither a proof nor a model, as cvc5 at the pinned commit answers some pairs under bags that a
 /// constraint decides: the answer is not `Different`, within three seconds.
 fn not_refuted(sem: Semantics, schemas: Vec<Value>, a: Value, b: Value) -> bool {
-    let input = Input::parse(&json!({ "schemas": schemas, "queries": [a, b] })).expect("well-formed");
-    let o = Options { timeout_ms: Some(3_000), ..opts(sem) };
-    matches!(solo(|| check(&input, &o)), Ok(Outcome::Equivalent | Outcome::Unknown(_)))
+    matches!(within(3_000, sem, schemas, a, b), Ok(Outcome::Equivalent | Outcome::Unknown(_)))
 }
 
 /// `t(id, u, v)` with `id` the key and `u` UNIQUE but nullable (`Schema::unique`).

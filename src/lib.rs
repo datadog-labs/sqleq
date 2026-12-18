@@ -367,7 +367,7 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
     }
     // The `CHECK`s of the tables sqleq-cvc5 values only, since lowering each costs a pass of the
     // pipeline: those the two queries scan, and those a reference reaches from them, whose rows
-    // a model holds so that its database loads (#414).
+    // a model holds so that its database meets the constraints the plan carries (#414).
     let mut held = BTreeSet::new();
     scans(&input["queries"], &mut held);
     let mut todo: Vec<usize> = held.iter().copied().collect();

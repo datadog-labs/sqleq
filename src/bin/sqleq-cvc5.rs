@@ -36,10 +36,12 @@
 //! problem: …`), where cvc5's own `check-models`, which is never set, would end the process.
 //! `--no-check-models` writes the model unchecked.
 //!
-//! `--bound=N` finds models instead of proofs: each table is a bag of exactly so many symbolic rows,
-//! every size from 0 to `N`, smaller databases first, and the first `sat` is the row's `NEQ`, its
-//! `bound` the most rows a table holds in it. `unsat` for them all is `BOUNDED`, with `bound: N`:
-//! no database that small tells the two queries apart, which is no proof. `UNKNOWN`'s `bound` is the
+//! `--bound=N` finds models instead of proofs: each table the queries read is a bag of exactly so
+//! many symbolic rows, every size from 0 to `N`, smaller databases first, and the first `sat` is the
+//! row's `NEQ`, its `bound` the most rows a table read holds in it. A table only a reference reaches
+//! takes the rows the references into it need, which may be more. `unsat` for them all is
+//! `BOUNDED`, with `bound: N`: no database that small tells the two queries apart, which is no
+//! proof. `UNKNOWN`'s `bound` is the
 //! largest size every database up to which was `unsat`; one that ran out of `--timeout-ms` before
 //! the bound is `killed`, wherever the clock stopped. Bags only.
 //!
@@ -92,8 +94,8 @@ struct Row {
     /// answer is about the pair as that dialect reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     dialect: Option<&'static str>,
-    /// Under `--bound`: the rows a table held in the model (`NEQ`), the bound no model was found
-    /// within (`BOUNDED`), or the last bound with none (`UNKNOWN`).
+    /// Under `--bound`: the most rows a table the queries read held in the model (`NEQ`), the bound
+    /// no model was found within (`BOUNDED`), or the last bound with none (`UNKNOWN`).
     #[serde(skip_serializing_if = "Option::is_none")]
     bound: Option<u32>,
 }
