@@ -664,6 +664,12 @@ pub struct Schema {
     /// The table's `FOREIGN KEY`s, read by `sqleq-cvc5` alone. Absent means none; one naming a table
     /// or a column the input does not have is left out.
     pub references: Vec<Reference>,
+    /// The table's `UNIQUE` column sets that are not keys because a column of them may be NULL:
+    /// no two rows agree on one where none of its columns is NULL, and any number of rows may hold
+    /// a NULL in it. Read by `sqleq-cvc5` alone; `key` stays the keys every prover may read
+    /// (`enforced_keys`). Absent means none; one naming a column the table does not have is left
+    /// out.
+    pub unique: Vec<Vec<usize>>,
 }
 
 /// A `FOREIGN KEY` of a table: a row whose `columns` are all non-NULL has, in the schema at index
@@ -734,7 +740,17 @@ impl Schema {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Schema { name, types, key, nullable, opaque_identity, violations, references })
+        let unique = v
+            .get("unique")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|u| indices(Some(u)))
+                    .filter(|u| !u.is_empty() && u.iter().all(|&c| c < width))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Schema { name, types, key, nullable, opaque_identity, violations, references, unique })
     }
 
     /// The key groups Postgres enforces on every row: non-empty, with every column NOT NULL. A
