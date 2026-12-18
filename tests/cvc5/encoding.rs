@@ -973,10 +973,12 @@ fn a_parent_is_in_the_problem_though_no_query_reads_it() {
     c["references"] = json!([{ "columns": [1], "table": 0, "to": [0] }]);
     let all = project(scan(1), vec![col(0, "INTEGER")]);
     let input = Input::parse(&json!({ "schemas": [p, c], "queries": [all.clone(), all] })).unwrap();
-    // unbounded, and at two rows a table: `p` takes the rows of `c` it may need
-    for (bound, key) in [(None, "; p: key (0): no two rows agree on it"), (Some(2), "; p: row 2 of 2")] {
+    // unbounded, and at two rows a table: `p` has its key either way, and under the bound at most
+    // the rows of `c` it may need
+    for bound in [None, Some(2)] {
         let text = solo(|| smt2(&input, &Options { bound, ..opts(Semantics::Bags) })).unwrap();
-        assert!(text.contains("(declare-") && text.contains(key), "{text}");
+        assert!(text.contains("(declare-") && text.contains("; p: key (0): no two rows agree on it"), "{text}");
+        assert_eq!(text.contains("; p: at most 2 rows"), bound.is_some(), "{text}");
         assert!(text.contains("; c: columns (1) reference p (0): every non-null value is the parent's"), "{text}");
     }
 }

@@ -172,26 +172,23 @@ proof. Each table the queries read is a bag of exactly so many symbolic rows, ea
              (not (= ((_ tuple.project 0) emp__r2) ((_ tuple.project 0) emp__r1)))))   ; and a key
 ```
 
-Its `CHECK`s are asserted of that bag as of an unbounded table (below), and a foreign key between
-two such tables row by row, which says of so many rows what the inclusion of bags says, and which
-cvc5 decides far faster. So a bounded model breaks none of the constraints a cvc5 proof over the
-same plan may use. A table no query reads that a foreign key reaches ([below](#the-encoding)) is a
-bag of optional rows, one for each reference into it from a row of another table: two rows of `c`
-give `p` two, and so does one row of `c` with two references to `p`. Each row is in the table or
-not, so it may be empty, and a key holds of two rows that are both in it.
+Its `CHECK`s and foreign keys are asserted of that bag as of an unbounded table (below). So a
+bounded model breaks none of the constraints a cvc5 proof over the same plan may use. A table no
+query reads that a foreign key reaches ([below](#the-encoding)) is the unbounded table, with every
+constraint as below, within a bag of a row for each reference into it from a row of another
+table: two rows of `c` give `p` two, and so does one row of `c` with two references to `p`. It
+may hold fewer, or none.
 
 ```smt2
-; p, reached from c's 2 rows: 0 to 2 rows, p__r2 only after p__r1
-(bag.union_disjoint (bag p__r1 (ite p__in1 1 0)) (bag p__r2 (ite p__in2 1 0)))   ; stands for p
-(assert (and (=> p__in2 p__in1)
-             (nullable.is_some ((_ tuple.select 0) p__r2))
-             (=> (and p__in2 p__in1)
-                 (not (= ((_ tuple.project 0) p__r2) ((_ tuple.project 0) p__r1))))))
-; c: columns (1) reference p (0): each row of c agrees with a row of p in it (p_id is NOT NULL)
-(assert (and (or (and p__in1 (= ((_ tuple.select 1) c__r1) ((_ tuple.select 0) p__r1)))
-                 (and p__in2 (= ((_ tuple.select 1) c__r1) ((_ tuple.select 0) p__r2))))
-             (or (and p__in1 (= ((_ tuple.select 1) c__r2) ((_ tuple.select 0) p__r1)))
-                 (and p__in2 (= ((_ tuple.select 1) c__r2) ((_ tuple.select 0) p__r2))))))
+; p, reached from c's 2 rows: at most 2 rows
+(declare-const p (Bag (Tuple (Nullable Int))))
+(assert (bag.subbag p (bag.union_disjoint (bag p__r1 1) (bag p__r2 1))))
+; and as unbounded: column 0 is NOT NULL, a key, and c's reference
+(assert (= (bag.filter (lambda ((n (Tuple (Nullable Int)))) (= ((_ tuple.select 0) n) (as nullable.null (Nullable Int)))) p)
+           (as bag.empty (Bag (Tuple (Nullable Int))))))
+(assert (let ((k ((_ table.project 0) p))) (= (bag.setof k) k)))
+(assert (bag.subbag (bag.setof ((_ table.project 1) (bag.union_disjoint (bag c__r1 1) (bag c__r2 1))))
+                    (bag.setof ((_ table.project 0) p))))
 ```
 
 So `N` bounds the tables the queries read, and a table a reference reaches may hold more:

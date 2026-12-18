@@ -389,10 +389,6 @@ struct Rel {
     term: Term,
 }
 
-/// A row constant of a bounded table, with the flag that puts it in the table where its rows are
-/// optional ([`Encoder::bounded_table`]).
-type BoundedRow = (Term, Option<Term>);
-
 struct Encoder {
     tm: TermManager,
     solver: Solver,
@@ -402,8 +398,8 @@ struct Encoder {
     /// The tables the two queries scan, by schema index: the others in `tables` are there because a
     /// `FOREIGN KEY` reaches them ([`Encoder::close_references`]).
     queried: Vec<usize>,
-    /// Whether [`Encoder::close_references`] is declaring the tables a reference reaches, whose
-    /// rows are optional under bounded model finding ([`Encoder::bounded_table`]).
+    /// Whether [`Encoder::close_references`] is declaring the tables a reference reaches, each of
+    /// which bounded model finding bounds by a bag of so many rows ([`Encoder::within_rows`]).
     closing: bool,
     /// Uninterpreted functions and constants by name, and the uninterpreted sorts, as declared.
     funs: HashMap<String, Term>,
@@ -413,9 +409,6 @@ struct Encoder {
     /// The references (`FOREIGN KEY`s, by schema and position) asserted, once both their tables are
     /// scanned.
     referenced: BTreeSet<(usize, usize)>,
-    /// Under bounded model finding, each table's row constants by schema index, with the flag that
-    /// puts a row in a table a reference reached ([`Encoder::bounded_table`]).
-    rows: HashMap<usize, Vec<BoundedRow>>,
     /// The SMT-LIB preamble: logic and options, as set.
     prologue: Vec<String>,
     /// Declarations in order, as SMT-LIB text.
@@ -476,7 +469,6 @@ impl Encoder {
             sorts: HashMap::new(),
             constraints: Vec::new(),
             referenced: BTreeSet::new(),
-            rows: HashMap::new(),
             prologue,
             declarations: Vec::new(),
             vars: Vec::new(),
@@ -1275,9 +1267,9 @@ impl Encoder {
         let row = self.row_sort(&s.types)?;
         let table_sort = self.table_sort(row.clone())?;
         let name = s.name.clone();
-        if let Some(&n) = self.sizes.get(i) {
-            let (t, rows) = self.bounded_table(&name, &row, table_sort, n, s, self.closing)?;
-            self.rows.insert(i, rows);
+        let bound = self.sizes.get(i).copied();
+        if let (Some(n), false) = (bound, self.closing) {
+            let t = self.bounded_table(&name, &row, table_sort, n, s)?;
             self.tables[i] = Some((name.clone(), t.clone()));
             // A bounded table keeps its constraints as an unbounded one does: a bounded model that
             // broke one would be an alarm against a proof that used it.
@@ -1288,6 +1280,12 @@ impl Encoder {
         let t = self.tm.mk_const(table_sort.clone(), &name)?;
         self.declarations.push(format!("(declare-const {t} {table_sort})"));
         self.tables[i] = Some((name.clone(), t.clone()));
+        // Under bounded model finding, a table a reference reaches is the unbounded one within so
+        // many rows, its constraints as below.
+        if let Some(n) = bound {
+            let within = self.within_rows(&t, &name, &row, n)?;
+            self.constraints.push((format!("{name}: at most {n} rows"), within));
+        }
         let sorts = row.tuple_element_sorts()?;
         // A NOT NULL column holds no null: the bag of its values has no null in it.
         for (j, nullable) in s.nullable.iter().enumerate().take(s.types.len()) {
@@ -1413,7 +1411,7 @@ impl Encoder {
     /// The rows each of `parents` holds at most under bounded model finding: one for each reference
     /// into it from a row of another table, the tables read at their sizes and the parents at
     /// theirs; a self-reference adds none, since a row may refer to itself. Rows may share a
-    /// parent and a parent's rows may be absent ([`Self::bounded_table`]), so off a cycle of
+    /// parent and a parent may hold fewer ([`Self::within_rows`]), so off a cycle of
     /// references a parent holds the rows any database of the read tables' sizes needs, and the
     /// sizes settle in as many rounds as there are parents. On a cycle, and past one, they would
     /// grow without end, and stop at the rows of the tables read times the parents.
@@ -1479,13 +1477,7 @@ impl Encoder {
                 }
                 let Some((parent_name, parent)) = self.tables.get(r.table).cloned().flatten() else { continue };
                 self.referenced.insert((j, k));
-                let inclusion = match (self.rows.get(&j).cloned(), self.rows.get(&r.table).cloned()) {
-                    (Some(children), Some(parents)) => {
-                        self.reference_by_rows(&child, &parent, &children, &parents, r, &s.nullable)
-                    }
-                    _ => self.reference(&child, &parent, r, &s.nullable),
-                };
-                if let Ok(inclusion) = inclusion {
+                if let Ok(inclusion) = self.reference(&child, &parent, r, &s.nullable) {
                     let cols = |c: &[usize]| c.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
                     self.constraints.push((
                         format!(
@@ -1540,78 +1532,43 @@ impl Encoder {
         })
     }
 
-    /// [`Self::reference`] between two bounded tables, row by row: each row of the child in it whose
-    /// referencing columns that may be NULL hold a value agrees on them with a row of the parent
-    /// in it,
-    ///   `(=> (nullable.is_some ((_ tuple.select c) c__r1))
-    ///        (or (and p__in1 (= ((_ tuple.select c) c__r1) ((_ tuple.select t) p__r1))) ..))`.
-    /// Of so many rows it says what the inclusion of bags says, and cvc5 is far faster with it: the
-    /// inclusion has it reason about bags whose multiplicities are symbolic.
-    fn reference_by_rows(
-        &mut self,
-        child: &Term,
-        parent: &Term,
-        children: &[BoundedRow],
-        parents: &[BoundedRow],
-        r: &Reference,
-        nullable: &[bool],
-    ) -> R<Term> {
-        let (from, into) = (self.column_sorts(child)?, self.column_sorts(parent)?);
-        if r.columns.iter().zip(&r.to).any(|(&c, &t)| from.get(c) != into.get(t)) || r.columns.len() != r.to.len() {
-            return Err(unsupported("a reference between columns of two sorts"));
-        }
-        let mut each = Vec::with_capacity(children.len());
-        for (row, present) in children {
-            let mut given: Vec<Term> = present.iter().cloned().collect();
-            for &c in r.columns.iter().filter(|&&c| nullable.get(c).copied().unwrap_or(true)) {
-                let cell = self.select(row.clone(), c)?;
-                given.push(self.is_some(cell)?);
-            }
-            let mut found = Vec::with_capacity(parents.len());
-            for (p, in_it) in parents {
-                let mut agree: Vec<Term> = in_it.iter().cloned().collect();
-                for (&c, &t) in r.columns.iter().zip(&r.to) {
-                    let (a, b) = (self.select(row.clone(), c)?, self.select(p.clone(), t)?);
-                    agree.push(self.tm.mk_term(Kind::Equal, &[a, b])?);
-                }
-                found.push(self.and(agree)?);
-            }
-            let found = self.or(found)?;
-            each.push(if given.is_empty() {
-                found
+    /// A table a reference reaches, within `n` rows under bounded model finding: a subbag of `n` row
+    /// constants `T__r1 .. T__rn`,
+    ///   `(bag.subbag T (bag.union_disjoint (bag T__r1 1) .. (bag T__rn 1)))`,
+    /// or `set.subset` of their union under sets. `T` is otherwise the unbounded table, whose
+    /// constraints [`Self::scan`] asserts as for any other: it may be empty, and the row constants
+    /// carry none of them.
+    fn within_rows(&mut self, t: &Term, name: &str, row: &Sort, n: u32) -> R<Term> {
+        let mut rows = self.empty_table(t.sort())?;
+        for i in 1..=n {
+            let r = self.tm.mk_const(row.clone(), &format!("{name}__r{i}"))?;
+            self.declarations.push(format!("(declare-const {r} {row})"));
+            let part = self.singleton(r)?;
+            rows = if i == 1 {
+                part
             } else {
-                let given = self.and(given)?;
-                self.tm.mk_term(Kind::Implies, &[given, found])?
-            });
+                match self.sem {
+                    Semantics::Bags => self.tm.mk_term(Kind::BagUnionDisjoint, &[rows, part])?,
+                    Semantics::Sets => self.tm.mk_term(Kind::SetUnion, &[rows, part])?,
+                }
+            };
         }
-        self.and(each)
+        Ok(match self.sem {
+            Semantics::Bags => self.tm.mk_term(Kind::BagSubbag, &[t.clone(), rows])?,
+            Semantics::Sets => self.tm.mk_term(Kind::SetSubset, &[t.clone(), rows])?,
+        })
     }
 
     /// A table of exactly `n` rows, for bounded model finding: `n` row constants `T__r1 .. T__rn`,
     ///   `(bag.union_disjoint (bag T__r1 1) .. (bag T__rn 1))`,
     /// which may be equal, so a row may repeat. Its constraints hold row by row: a NOT NULL column
-    /// holds a value in every row, and no two rows agree on a key. The multiplicities of a table the
-    /// queries read are constants, which lets the rewriter evaluate the operators over the table:
-    /// with a symbolic multiplicity, even one row of `GROUP BY .. HAVING COUNT(*) >= 3` runs out of
-    /// time.
-    ///
-    /// With `optional`, for a table a reference reached ([`Self::close_references`]), the `n` rows
-    /// are the most it holds, from none: row `i` is in it when `T__in{i}` holds, and the rows in it
-    /// come first,
-    ///   `(bag.union_disjoint (bag T__r1 (ite T__in1 1 0)) .. (bag T__rn (ite T__inn 1 0)))`,
-    /// `(=> T__in2 T__in1)` and so on. A key holds of two rows that are both in it.
+    /// holds a value in every row, and no two rows agree on a key. The multiplicities are
+    /// constants, which lets the rewriter evaluate the operators over the table: with a symbolic
+    /// multiplicity, even one row of `GROUP BY .. HAVING COUNT(*) >= 3` runs out of time.
     ///
     /// A `UNIQUE` over a column that may be NULL (`Schema::unique`) holds of two rows that both
     /// hold a value in each of its columns, as a key holds of any two.
-    fn bounded_table(
-        &mut self,
-        name: &str,
-        row: &Sort,
-        table_sort: Sort,
-        n: u32,
-        s: &Schema,
-        optional: bool,
-    ) -> R<(Term, Vec<BoundedRow>)> {
+    fn bounded_table(&mut self, name: &str, row: &Sort, table_sort: Sort, n: u32, s: &Schema) -> R<Term> {
         let width = s.types.len();
         let keys: Vec<(Vec<usize>, bool)> = s
             .enforced_keys()
@@ -1619,31 +1576,20 @@ impl Encoder {
             .chain(s.unique.iter().map(|u| (u.clone(), true)))
             .filter(|(k, _)| k.iter().all(|c| *c < width))
             .collect();
-        let (zero, one) = (self.tm.mk_integer(0), self.tm.mk_integer(1));
-        let mut rows: Vec<BoundedRow> = Vec::new();
+        let one = self.tm.mk_integer(1);
+        let mut rows: Vec<Term> = Vec::new();
         let mut table = self.empty_table(table_sort)?;
         for i in 1..=n {
             let r = self.tm.mk_const(row.clone(), &format!("{name}__r{i}"))?;
             self.declarations.push(format!("(declare-const {r} {row})"));
             let mut c = Vec::new();
-            let present = if optional {
-                let bool = self.tm.boolean_sort();
-                let b = self.tm.mk_const(bool, &format!("{name}__in{i}"))?;
-                self.declarations.push(format!("(declare-const {b} Bool)"));
-                if let Some((_, Some(before))) = rows.last() {
-                    c.push(self.tm.mk_term(Kind::Implies, &[b.clone(), before.clone()])?);
-                }
-                Some(b)
-            } else {
-                None
-            };
             for (j, nullable) in s.nullable.iter().enumerate().take(width) {
                 if !nullable {
                     let cell = self.select(r.clone(), j)?;
                     c.push(self.is_some(cell)?);
                 }
             }
-            for (r0, present0) in &rows {
+            for r0 in &rows {
                 for (key, non_null) in &keys {
                     let idx: Vec<u32> = key.iter().map(|c| *c as u32).collect();
                     let op = self.tm.mk_op(Kind::TupleProject, &idx)?;
@@ -1657,29 +1603,18 @@ impl Encoder {
                         }
                     }
                     let same = self.and(same)?;
-                    let differ = self.not(same)?;
-                    c.push(match (&present, present0) {
-                        (Some(a), Some(b)) => {
-                            let both = self.and(vec![a.clone(), b.clone()])?;
-                            self.tm.mk_term(Kind::Implies, &[both, differ])?
-                        }
-                        _ => differ,
-                    });
+                    c.push(self.not(same)?);
                 }
             }
             if !c.is_empty() {
                 let c = self.and(c)?;
                 self.constraints.push((format!("{name}: row {i} of {n}"), c));
             }
-            let count = match &present {
-                Some(b) => self.ite(b.clone(), one.clone(), zero.clone())?,
-                None => one.clone(),
-            };
-            let part = self.tm.mk_term(Kind::BagMake, &[r.clone(), count])?;
+            let part = self.tm.mk_term(Kind::BagMake, &[r.clone(), one.clone()])?;
             table = if i == 1 { part } else { self.tm.mk_term(Kind::BagUnionDisjoint, &[table, part])? };
-            rows.push((r, present));
+            rows.push(r);
         }
-        Ok((table, rows))
+        Ok(table)
     }
 
     /// `(= (bag.count (tuple null) ((_ table.project j) T)) 0)`, or under sets that the null tuple
