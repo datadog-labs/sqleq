@@ -148,6 +148,13 @@ pub struct Args {
     #[arg(long, value_enum)]
     pub dialect: Option<Dialect>,
 
+    /// Read a pair file whose `-- dialect:` header names a dialect there is no reading of
+    /// (sqlite, spark, calcite, cockroach, tsql, standard) as this one. Without it such a pair is passed
+    /// over, with a note. The answers are then about the text as this dialect reads it, which is
+    /// not what its author wrote it for. Not with --expect pinned or --corpus.
+    #[arg(long, value_enum, value_name = "DIALECT")]
+    pub other_dialects_as: Option<Dialect>,
+
     /// Write each case to FILE as one JSON line the moment its last asked axis has answered: the
     /// same object `--json` holds, written as the run goes, so an interrupted run keeps what it had.
     /// FILE is started afresh unless --resume.

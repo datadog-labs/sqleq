@@ -9,6 +9,15 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`sqleq-check` takes a benchmark suite whose pairs are written in several dialects.** A case
+  whose `-- dialect:` header names `sqlite`, `spark`, `calcite`, `cockroach`, `tsql` or `standard`
+  is passed over, with one `note:` line that counts such cases by dialect, where it was a setup
+  error before. `--other-dialects-as postgres` (or `mysql`) reads them as that dialect instead:
+  the answers are then about the text as that dialect reads it. Under `--expect pinned` such a
+  case is still an error, and any other name still is one everywhere. A pair's header may carry a
+  suite's `-- id:` and `-- note:`; neither is read. `bench/compare`'s reader takes the same
+  dialect names.
+
 - **The MySQL dialect reads `ROUND`** (#402), to a whole number of digits from 0 to 3 written out.
   MySQL rounds a quotient off the digits it keeps, not off the four it shows:
   `ROUND(2499 / 20000, 2)` is `0.12`, of `0.124950000`, where the quotient is shown as `0.1250`,

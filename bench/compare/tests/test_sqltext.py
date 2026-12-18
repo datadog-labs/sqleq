@@ -106,6 +106,12 @@ class CaseFiles(unittest.TestCase):
         self.assertEqual(c.dialect, "postgres")
         self.assertEqual(casefile.parse("SELECT `a;b` FROM t; SELECT 1", lexer="sqlite").lexer, "sqlite")
 
+    def test_a_suite_s_other_dialects_are_cut_by_the_lexer_that_quotes_as_they_do(self):
+        for dialect, lexer in (("sqlite", "sqlite"), ("spark", "mysql"), ("calcite", "postgres"),
+                               ("cockroach", "postgres"), ("tsql", "sqlite"), ("standard", "postgres")):
+            c = casefile.parse(f"-- dialect: {dialect}\nSELECT 1; SELECT 2;")
+            self.assertEqual((c.dialect, c.lexer), (dialect, lexer))
+
     def test_what_is_no_case_is_refused(self):
         for text in ("SELECT 1;", "-- dialect: oracle\nSELECT 1; SELECT 2;", "SELECT 1; INSERT INTO t VALUES (1);",
                      "-- dialect: mysql\n-- dialect: mysql\nSELECT 1; SELECT 2;", "SELECT 'open; SELECT 2;"):

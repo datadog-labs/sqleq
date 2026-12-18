@@ -17,6 +17,7 @@ statements, and two queries. For a made-up pair:
 
     case = read("pair.sql")
     case.dialect      # "mysql": the header's, PostgreSQL when the file has none
+    case.lexer        # "mysql": how the text is cut into statements
     case.schema       # ["CREATE TABLE `shops` (...)"]
     case.queries      # ("SELECT city FROM shops", "SELECT DISTINCT city FROM shops")
 
@@ -31,6 +32,13 @@ import re
 from dataclasses import dataclass, field
 
 from . import sqltext
+
+# The dialects a case file can name, and the lexer that cuts each one's text into statements. The
+# first two are the ones `sqleq-check` reads; the others are a benchmark suite's, which it passes
+# over (docs/check.md). Spark SQL quotes like MySQL; Calcite, CockroachDB and SQL written for no
+# one engine (`standard`) like PostgreSQL; T-SQL's […] and "…" names are SQLite's.
+LEXER = {"postgres": "postgres", "mysql": "mysql", "sqlite": "sqlite", "spark": "mysql",
+         "calcite": "postgres", "cockroach": "postgres", "tsql": "sqlite", "standard": "postgres"}
 
 DIALECT_LINE = re.compile(r"^-- dialect: ([a-z]+)$")
 HEADER_LINE = re.compile(r"^--\s*([A-Za-z][A-Za-z0-9 _-]*?):\s*(.*)$")
@@ -77,9 +85,9 @@ def parse(text, path="<text>", lexer=None):
         if m:
             header.setdefault(m.group(1).strip().lower(), m.group(2).strip())
     dialect = dialect or "postgres"
-    if dialect not in ("postgres", "mysql"):
-        raise CaseError(f"{path}: dialect {dialect!r}: a case file is postgres or mysql")
-    lexer = lexer or dialect
+    if dialect not in LEXER:
+        raise CaseError(f"{path}: dialect {dialect!r}: one of {', '.join(LEXER)}")
+    lexer = lexer or LEXER[dialect]
     try:
         st = sqltext.statements(text, lexer)
     except ValueError as e:
