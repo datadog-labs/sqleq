@@ -87,6 +87,13 @@ line that names a dialect in a comment and is not that header (`-- Dialect: mysq
 first statement) is a setup error, exit 2, in every mode: read as a comment it would leave the pair
 to be lowered and judged as PostgreSQL.
 
+A benchmark suite can hold pairs in dialects `sqleq-check` has no reading of. A case whose header
+says `-- dialect:` `sqlite`, `spark`, `calcite`, `cockroach`, `tsql` or `standard` is **passed over**: it is
+not run, it has no record in the output, and one `note:` line on stderr counts such cases by
+dialect. `--other-dialects-as postgres` (or `mysql`) reads them as that dialect instead; the
+answers are then about the text as PostgreSQL reads it, which is a choice of the run and not a
+fact about the pair. Any other name is a setup error, as is such a case under `--expect pinned`.
+
 A `.json` plan is read in the dialect it names. A corpus row has no MySQL form, so `--corpus`
 refuses `--dialect mysql`. A case's record in `--json` and `--jsonl` says `"dialect": "mysql"`, and
 says nothing for PostgreSQL.
@@ -158,6 +165,7 @@ sqleq-check --keep ./work rewrites/
 | `--only FILE` | Run only the cases named in FILE, one per line. |
 | `--catalog C` | `declared` (default), `inferred` or `inferred-seeded`: the catalog every case is lowered against unless its own `-- catalog:` header names one. |
 | `--dialect D` | `postgres` (default) or `mysql`: the SQL every `.sql` case is written in unless its own `-- dialect:` header names one — see [A pair written in MySQL](#a-pair-written-in-mysql). Refused with `--expect pinned`, where a pin names its dialect in the file, and (`mysql`) with `--corpus`. |
+| `--other-dialects-as D` | Read a case whose `-- dialect:` header names `sqlite`, `spark`, `calcite`, `cockroach`, `tsql` or `standard` as `postgres` or `mysql`. Without it such a case is passed over with a note. Refused with `--expect pinned` and `--corpus`. |
 | `--jsonl FILE` / `--resume` | Write each case to FILE as one JSON line once its last axis has answered, starting FILE afresh; with `--resume`, keep FILE, skip the cases it already holds, and append the rest. |
 
 ## Status taxonomy

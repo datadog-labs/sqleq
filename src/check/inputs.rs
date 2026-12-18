@@ -70,17 +70,36 @@ pub struct Item {
     pub dialect: crate::Dialect,
 }
 
+/// Dialects a benchmark names in a pair's `-- dialect:` header that `sqleq-check` has no reading
+/// of. A pair written in one is passed over, not an error: a suite of pairs in several dialects
+/// is then one input, of which each tool reads its part.
+pub const OTHER_DIALECTS: [&str; 6] = ["sqlite", "spark", "calcite", "cockroach", "tsql", "standard"];
+
+/// What a pair file's dialect makes of it: read in a dialect, or passed over as written in one
+/// of [`OTHER_DIALECTS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    Read(crate::Dialect),
+    Other(&'static str),
+}
+
 /// The dialect a pair file is written in: the one its `-- dialect:` header names, else `default`
 /// (`--dialect`), else PostgreSQL. A header always wins, because it states what that one pair is.
 /// A name that is no dialect is an error, where reading the pair as PostgreSQL would be a guess.
+/// One of [`OTHER_DIALECTS`] is read as `other` (`--other-dialects-as`) when that is given, and
+/// is otherwise [`Written::Other`], for the caller to pass the pair over.
 /// So is a line that names a dialect and is not the header (`names_a_dialect`): the pair would
 /// be read, and judged, as the SQL of another server than the one its author wrote it for.
 ///
 /// A `.json` plan is not SQL: it names its dialect itself, and is read as it says
 /// ([`crate::ir::dialect`]).
-pub fn dialect_of(path: &Path, default: Option<crate::Dialect>) -> Result<crate::Dialect, String> {
+pub fn dialect_of(
+    path: &Path,
+    default: Option<crate::Dialect>,
+    other: Option<crate::Dialect>,
+) -> Result<Written, String> {
     if suffix(path) != ".sql" {
-        return Ok(crate::Dialect::Postgres);
+        return Ok(Written::Read(crate::Dialect::Postgres));
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let h = crate::check::suite::parse_header(&text);
@@ -94,11 +113,21 @@ pub fn dialect_of(path: &Path, default: Option<crate::Dialect>) -> Result<crate:
         ));
     }
     if header.is_none() {
-        return Ok(default.unwrap_or_default());
+        return Ok(Written::Read(default.unwrap_or_default()));
     }
-    crate::Dialect::parse(&h.dialect).ok_or_else(|| {
-        format!("{}: `dialect: {}` is not one of {}", path.display(), h.dialect, crate::Dialect::NAMES.join(", "))
-    })
+    if let Some(d) = crate::Dialect::parse(&h.dialect) {
+        return Ok(Written::Read(d));
+    }
+    if let Some(name) = OTHER_DIALECTS.iter().find(|n| **n == h.dialect) {
+        return Ok(other.map_or(Written::Other(name), Written::Read));
+    }
+    Err(format!(
+        "{}: `dialect: {}` is not one of {}, nor a dialect that is passed over ({})",
+        path.display(),
+        h.dialect,
+        crate::Dialect::NAMES.join(", "),
+        OTHER_DIALECTS.join(", ")
+    ))
 }
 
 /// Whether `line` says `dialect:` in a comment, as the header does: in any case, with any blanks,
