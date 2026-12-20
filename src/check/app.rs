@@ -16,7 +16,9 @@ use crate::check::axes::{cvc5, fuzz, lean, solver};
 use crate::check::case::{run_case, status_rank, Case, Stage, ERROR, LOWERED, PANIC, PROVABLE, TIMEOUT};
 use crate::check::cli::{primary_prover, resolve_axes, Args, Expect};
 use crate::check::discover::{self, Cvc5Driver, SsDriver};
-use crate::check::inputs::{collect_inputs, common_root, corpus_items, dialect_of, display_name, read_names, suffix, Item};
+use crate::check::inputs::{
+    collect_inputs, common_root, corpus_items, dialect_of, display_name, read_names, suffix, Item, Written,
+};
 use crate::check::pinned;
 use crate::check::portfolio;
 use crate::check::report::{self, Color, Cvc5Meta, Finding, FuzzMeta, LeanMeta, Meta, PinnedMeta, PortfolioMeta, SsMeta};
@@ -92,7 +94,13 @@ pub fn setup(args: &Args) -> Result<Env, String> {
                     run --dialect with --expect report-only"
             .into());
     }
+    if (pinned || args.corpus.is_some()) && args.other_dialects_as.is_some() {
+        return Err("error: --other-dialects-as reads pair files of a report-only run: a pin names the dialect \
+                    its answers are about, and a corpus row names none"
+            .into());
+    }
     let dialect = args.dialect.map(|d| d.get());
+    let other = args.other_dialects_as.map(|d| d.get());
     if args.corpus.is_some() && dialect.is_some_and(|d| d.is_mysql()) {
         return Err("error: --dialect mysql reads pair files; a corpus row is read by each backend's corpus \
                     mode, as PostgreSQL"
@@ -160,14 +168,41 @@ pub fn setup(args: &Args) -> Result<Env, String> {
             }
             let root = common_root(&files);
             let mut items = Vec::new();
+            // Pairs written in a dialect there is no reading of, by dialect.
+            let mut passed_over: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
             for f in &files {
                 let name = display_name(f, &root);
                 if only.as_ref().is_some_and(|o| !o.contains(&name)) {
                     continue;
                 }
                 // Read before a case runs: the dialect decides which engine judges the pair.
-                let dialect = dialect_of(f, dialect).map_err(|e| format!("error: {e}"))?;
+                let dialect = match dialect_of(f, dialect, other).map_err(|e| format!("error: {e}"))? {
+                    Written::Read(d) => d,
+                    Written::Other(written) if pinned => {
+                        return Err(format!(
+                            "error: {}: `dialect: {written}` is a dialect there is no reading of, and \
+                             --expect pinned judges every case it is given",
+                            f.display()
+                        ));
+                    }
+                    Written::Other(written) => {
+                        *passed_over.entry(written).or_default() += 1;
+                        continue;
+                    }
+                };
                 items.push(Item { path: f.clone(), name, row: None, dialect });
+            }
+            if !passed_over.is_empty() {
+                let by: Vec<String> = passed_over.iter().map(|(d, n)| format!("{d} {n}")).collect();
+                eprintln!(
+                    "note: {} case(s) are written in a dialect sqleq-check has no reading of and were passed \
+                     over ({}); --other-dialects-as postgres reads them as PostgreSQL",
+                    passed_over.values().sum::<usize>(),
+                    by.join(", ")
+                );
+                if items.is_empty() {
+                    return Err("error: every input is written in a dialect sqleq-check has no reading of.".into());
+                }
             }
             items
         }

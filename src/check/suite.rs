@@ -248,8 +248,8 @@ pub fn catalog_flags(name: &str) -> Option<&'static [&'static str]> {
 }
 
 pub const MARKER: &str = "!known-unsound";
-pub const TEXT_KEYS: [&str; 8] =
-    ["truth", "binding", "catalog", "dialect", "cvc5-bound", "origin", "witness", "argument"];
+pub const TEXT_KEYS: [&str; 10] =
+    ["truth", "binding", "catalog", "dialect", "cvc5-bound", "origin", "witness", "argument", "id", "note"];
 
 /// The header line that says at which bound the pair's `expect cvc5-bounded:` was blessed: a
 /// `no-model` is true of one bound only. `--bless` writes it beside the pin, and `--expect pinned`
@@ -811,7 +811,7 @@ mod tests {
             ("is not one of", vec!["-- truth: maybe", "-- origin: x", "-- argument: a"]),
             ("no `origin:` line", vec!["-- truth: equivalent", "-- argument: a"]),
             ("unknown axis `fuz`", with(&NEQ_OK, &["-- expect fuz: counterexample"])),
-            ("unknown directive `note:`", with(&NEQ_OK, &["-- note: hello"])),
+            ("unknown directive `remark:`", with(&NEQ_OK, &["-- remark: hello"])),
             ("duplicate `expect qed:`", with(&NEQ_OK, &["-- expect qed: no-proof", "-- expect qed: no-proof"])),
             ("`proven` is not one of", with(&NEQ_OK, &["-- expect qed: proven"])),
             ("never pinnable", with(&NEQ_OK, &["-- expect qed: timeout"])),

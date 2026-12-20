@@ -832,6 +832,50 @@ fn a_dialect_that_cannot_be_honoured_is_a_setup_error() {
     assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
 }
 
+/// A benchmark suite holds pairs in dialects there is no reading of. Such a pair is passed over
+/// with a note, and is read only when the run says as which dialect; a pin is never passed over.
+#[test]
+fn a_pair_in_a_dialect_there_is_no_reading_of_is_passed_over() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    let env = [("FAKE_ARGV", log.as_str())];
+    let spark = pair(&NEQ_OK, &["-- dialect: spark", "-- id: made/one", "-- note: a suite's own keys"]);
+    // Alone, nothing is left to run.
+    std::fs::write(&f.case, &spark).unwrap();
+    let (ran, _) = reported(&f, "frontend", &[], &env);
+    assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("1 case(s) are written in a dialect sqleq-check has no reading of"), "{}", ran.err);
+    assert!(ran.err.contains("(spark 1)") && ran.err.contains("every input"), "{}", ran.err);
+    assert!(!f.argv_log.exists(), "no case runs");
+    // Read as PostgreSQL when the run says so.
+    let (ran, report) = reported(&f, "frontend", &["--other-dialects-as", "postgres"], &env);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert_eq!(report["cases"].as_array().map(Vec::len), Some(1), "{report}");
+    assert!(f.argv_log.exists(), "the case runs");
+    // Beside a pair that is read, it is passed over and the other runs.
+    let go = |argv: &[&str]| run(f.path(), &argv.iter().map(|x| s(x)).collect::<Vec<_>>(), &env);
+    let suite = f.path().join("suite");
+    std::fs::create_dir(&suite).unwrap();
+    std::fs::write(suite.join("spark.sql"), &spark).unwrap();
+    std::fs::write(suite.join("plain.sql"), pair(&NEQ_OK, &[])).unwrap();
+    let fe = f.frontend.to_string_lossy().into_owned();
+    let dir = suite.to_string_lossy().into_owned();
+    let out = f.path().join("two.json").to_string_lossy().into_owned();
+    let ran = go(&["--expect", "report-only", "--axes", "frontend", "--frontend", &fe, "--json", &out, &dir]);
+    assert!(ran.err.contains("(spark 1)") && !ran.err.contains("every input"), "{}", ran.err);
+    let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(report["cases"].as_array().map(Vec::len), Some(1), "{report}");
+    // A pin is judged, never passed over, and a pinned run takes no reading from a flag.
+    let case = f.case.to_string_lossy().into_owned();
+    let ran = go(&["--expect", "pinned", "--axes", "frontend", "--frontend", &fe, &case]);
+    assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("`dialect: spark` is a dialect there is no reading of"), "{}", ran.err);
+    let ran =
+        go(&["--expect", "pinned", "--axes", "frontend", "--frontend", &fe, "--other-dialects-as", "postgres", &case]);
+    assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("--other-dialects-as reads pair files of a report-only run"), "{}", ran.err);
+}
+
 /// A line that names a dialect and is not the header the reader takes is not a comment to skip: the
 /// pair would be lowered as PostgreSQL and judged by PostgreSQL, whatever its author wrote it for.
 #[test]
