@@ -44,8 +44,11 @@ esac
 #    checkout); never committed
 verieql_set() { case $1 in literature|calcite|leetcode) return 0 ;; *) return 1 ;; esac; }
 if step cases; then for set in $SETS; do
-  if verieql_set "$set"; then conv=make_cases.py; else conv=make_cases_sqlution.py; fi
-  [ -s "$CASES_ROOT/$set/manifest.jsonl" ] || python3 -I "$BENCH/$conv" "$set"
+  [ ! -s "$CASES_ROOT/$set/manifest.jsonl" ] || continue
+  if ! verieql_set "$set"; then python3 -I "$BENCH/make_cases_sqlution.py" "$set"
+  # with VeriEQL's checkout there, checked too: the pairs are the ones VeriEQL itself is run on
+  elif [ -d "$VERIEQL_DIR/benchmarks" ]; then python3 -I "$BENCH/make_cases.py" "$set" --verieql "$VERIEQL_DIR"
+  else python3 -I "$BENCH/make_cases.py" "$set"; fi
 done; fi
 # 2. the LeetCode sample, if asked for; never mixed with another sample or the full set
 if step cases && echo " $SETS " | grep -q " leetcode "; then

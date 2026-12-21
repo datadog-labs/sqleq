@@ -149,9 +149,13 @@ PostgreSQL 17 for Calcite, literature and the Spark SQL sets. `suite_engine.py S
 
 1. `make_cases.py SET`: downloads VeriEQL's published results for the set (pinned commit, checked
    digest) and writes each pair as a case file, `cases/<problem>/<index>.sql`, and for LeetCode
-   `cases-mysql/<problem>/<index>.sql` too. For SQLution's sets, `make_cases_sqlution.py SET` reads
-   SQLution's checkout (checked digests) and writes `cases/all/<id>.sql`, and the same pairs as
-   VeriEQL's JSON lines for VeriEQL and Polygon.
+   `cases-mysql/<problem>/<index>.sql` too. VeriEQL itself is run on the benchmark files of its
+   checkout, so with the checkout there the script first checks that every pair's two queries are
+   the ones of that file; the one query of the published results that is not (literature's pair
+   11, where a `WHERE` reads `FROM`) is written as the benchmark file has it, for every solver.
+   For SQLution's sets, `make_cases_sqlution.py SET` reads SQLution's checkout (checked digests)
+   and writes `cases/all/<id>.sql`, and the same pairs as VeriEQL's JSON lines for VeriEQL and
+   Polygon.
 2. `make_sample.py leetcode N SEED`, if `SAMPLE=N`.
 3. `run_sqleq.sh SET fuzz`: sqleq-fuzz's counterexamples on the set's engine, for the truth.
 4. The solvers: `run_sqleq.sh SET <axis>`, `run_sqlsolver.sh`, `qed_original.py`, `verieql_run.sh`,

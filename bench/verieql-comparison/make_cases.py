@@ -33,6 +33,13 @@ The queries are copied as VeriEQL has them (upper-cased, MySQL's dialect), so a 
 function such as `IFNULL` is the frontend's to refuse. `manifest.jsonl` has one line per pair:
 its file, VeriEQL's answer and time, and the constraints that were dropped.
 
+VeriEQL itself is run on its benchmark files (`verieql_run.sh`), every other solver on what is
+written here. The two sources hold the same two queries on every line of the three sets but one,
+literature's line 11, where the record's first query is not SQL: a `WHERE` reads `FROM`. That
+query is written as the benchmark file has it (`CORRECTIONS`), and the pair's file and manifest
+line say so. With `--verieql DIR`, VeriEQL's checkout, every pair is checked against the benchmark
+file before anything is written, and the script stops at a difference.
+
 How the schema is written:
 
 | VeriEQL                    | here                                                          |
@@ -83,6 +90,15 @@ COMMIT = "493cbb81000205e33b0623cfd1c39106fa035fae"
 DIGESTS = {"leetcode": "3a0f67ed9225ea0f6455f8a455f799c21dde6693c1caa03d32bc602fb6ee56c6",
            "calcite": "55808f33238d7b9ec6387d6e537418a00fa26d51cda2b34a883ec28964209f7c",
            "literature": "d97935d48f89b070fadb6678b349f950e6e2b81616c461bc18388d4e5f22191f"}
+# The file VeriEQL is run on, in its checkout; and where the record's text is not that file's:
+# (set, index) -> (which query, the SHA-256 of the record's text, the character a word starts at,
+# the word, the word the benchmark file has there, the SHA-256 of the benchmark file's text).
+# Digests and a position, since nothing of VeriEQL's text is committed here.
+BENCHMARKS = {"leetcode": "benchmarks/leetcode/leetcode.jsonlines",
+              "calcite": "benchmarks/calcite/calcite2.jsonlines",
+              "literature": "benchmarks/literature/literature-rewrite.jsonlines"}
+CORRECTIONS = {("literature", 11): (0, "f693fa16848a2068301843d2d8dc579a7f94f27866ba127a85e9f51156df92dc", 69, "FROM", "WHERE",
+                                    "c2b57908985eebe8183e9266c4f758c2c2883c79fcce836ddcbe7778015b1bb8")}
 SET = "leetcode"   # set by main()
 PATH = URL = SHA256 = None
 
@@ -313,8 +329,46 @@ def statement(q):
     return q.strip().rstrip(";").rstrip() + ";"
 
 
+def text_sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def corrected(d):
+    """(the record's line `d` with its queries as the benchmark file has them, what was changed or None)."""
+    fix = CORRECTIONS.get((SET, d.get("index")))
+    if not fix:
+        return d, None
+    i, was, at, old, new, now = fix
+    q = d["pair"][i]
+    if text_sha256(q) != was or q[at:at + len(old)] != old:
+        return d, None   # not the text the correction was written for
+    q = q[:at] + new + q[at + len(old):]
+    if text_sha256(q) != now:
+        sys.exit(f"{SET} pair {d['index']}: the corrected query is not the benchmark file's")
+    pair = list(d["pair"])
+    pair[i] = q
+    return dict(d, pair=pair), (f"query {i + 1}: {old} at character {at} of the record's text is {new}, "
+                                f"as VeriEQL's {BENCHMARKS[SET]} has it")
+
+
+def check(lines, path):
+    """Stop unless every line's two queries are the ones of `path`, the file VeriEQL is run on."""
+    with open(path) as f:
+        bench = [json.loads(l) for l in f if l.strip()]
+    differ = [i for i, (d, b) in enumerate(zip(lines, bench))
+              if d.get("index") != b.get("index") or corrected(d)[0]["pair"] != b.get("pair")]
+    if len(bench) != len(lines):
+        sys.exit(f"{path} has {len(bench)} pairs, {SET}.out {len(lines)}")
+    if differ:
+        sys.exit(f"{path}: {len(differ)} pair(s) with other queries than {SET}.out, at line "
+                 + ", ".join(map(str, differ[:20])) + (", ..." if len(differ) > 20 else "")
+                 + " (counted from 0): VeriEQL would be run on other text than the case files hold")
+    print(f"the queries of all {len(lines)} pairs are the ones of {path}", file=sys.stderr)
+
+
 def convert(d, spelling="postgres"):
     """The pair file for one line, in one spelling, and its manifest entry."""
+    d, fixed = corrected(d)
     schema = Schema(d.get("schema") or {}, spelling)
     # Keys first: a reference is stated only to a key, which VeriEQL may list after it.
     for c in sorted(d.get("constraint") or [], key=lambda c: not (isinstance(c, dict) and "primary" in c)):
@@ -329,12 +383,16 @@ def convert(d, spelling="postgres"):
             f"-- VeriEQL answered {verdict} in {seconds:.2f}s."]
     if spelling == "mysql":
         head.insert(0, "-- dialect: mysql")
+    if fixed:
+        head.append(f"-- Corrected, {fixed}.")
     if schema.dropped:
         head.append("-- Constraints VeriEQL assumes that this schema does not state:")
         head += [f"--   {x}" for x in schema.dropped]
     body = "\n".join(head) + "\n\n" + ddl + "\n" + "\n".join(statement(q) for q in d["pair"]) + "\n"
     entry = {"index": d["index"], "problem": problem(d), "verieql": verdict,
              "verieql_seconds": round(seconds, 6), "dropped": schema.dropped}
+    if fixed:
+        entry["corrected"] = fixed
     return body, entry
 
 
@@ -343,6 +401,8 @@ def main():
     ap.add_argument("set", choices=sorted(DIGESTS))
     ap.add_argument("--input", help="a local SET.out to read instead of downloading one")
     ap.add_argument("--out", help="where cases/, manifest.jsonl and SET.out go (default: $CASES_ROOT/SET)")
+    ap.add_argument("--verieql", metavar="DIR", help="VeriEQL's checkout: first check that every pair's queries "
+                    "are the ones of the benchmark file VeriEQL is run on")
     args = ap.parse_args()
     choose(args.set)
     out = args.out or os.path.join(os.environ.get("CASES_ROOT", os.path.join(ROOT, "target", "verieql")), SET)
@@ -350,15 +410,18 @@ def main():
     src = args.input or fetch(os.path.join(out, f"{SET}.out"))
     if args.input and sha256(src) != SHA256:
         sys.exit(f"{src} is not {SET}.out at VeriEQL {COMMIT[:7]}")
+    with open(src) as f:
+        lines = [json.loads(line) for line in f]
+    if args.verieql:
+        check(lines, os.path.join(args.verieql, BENCHMARKS[SET]))
     cases = os.path.join(args.out, "cases")
     os.makedirs(args.out, exist_ok=True)
     # a set MySQL judges is written in MySQL's spelling too, for sqleq's MySQL mode and the replay
     second = suite_engine.rendering(suite_engine.engine_of(SET))
     spellings = {"cases": "postgres"} | ({second: "mysql"} if second != "cases" else {})
     n, dropped, digests = 0, collections.Counter(), {r: hashlib.sha256() for r in spellings}
-    with open(src) as f, open(os.path.join(args.out, "manifest.jsonl"), "w") as man:
-        for line in f:
-            d = json.loads(line)
+    with open(os.path.join(args.out, "manifest.jsonl"), "w") as man:
+        for d in lines:
             for rendering, spelling in spellings.items():
                 body, e = convert(d, spelling)
                 rel = os.path.join(e["problem"], f"{d['index']:05d}.sql")
