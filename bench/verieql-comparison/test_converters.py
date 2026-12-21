@@ -115,6 +115,41 @@ class VeriEQL(unittest.TestCase):
         self.assertTrue(body.startswith("-- VeriEQL pair 7, made-up/1999.csv.\n"))
 
 
+    def test_a_query_the_record_has_wrong_is_written_as_the_benchmark_file_has_it(self):
+        import hashlib
+        import json
+        mc = load("make_cases")
+        mc.choose("calcite")
+        wrong, right = "SELECT A FROM T FROM B = B", "SELECT A FROM T WHERE B = B"
+        sha = lambda q: hashlib.sha256(q.encode()).hexdigest()
+        mc.CORRECTIONS = {("calcite", 7): (1, sha(wrong), 16, "FROM", "WHERE", sha(right))}
+        line = dict(LINE, schema={"T": {"A": "INT", "B": "INT"}}, constraint=[], pair=["SELECT A FROM T", wrong])
+        for spelling in ("postgres", "mysql"):
+            body, entry = mc.convert(line, spelling)
+            self.assertTrue(body.endswith(f"SELECT A FROM T;\n{right};\n"))
+            self.assertIn("\n-- Corrected, query 2: FROM at character 16 of the record's text is WHERE, as VeriEQL's "
+                          "benchmarks/calcite/calcite2.jsonlines has it.\n", body)
+            self.assertEqual(entry["corrected"][:8], "query 2:")
+        self.assertEqual(line["pair"][1], wrong)   # the line it was given is as it was
+        # another text at that place is not the one the correction is for, and no other line has one
+        for other in (dict(line, pair=["SELECT A FROM T", "SELECT B FROM T FROM A = A"]), dict(line, index=8)):
+            body, entry = mc.convert(other)
+            self.assertTrue(body.endswith(other["pair"][1] + ";\n"))
+            self.assertNotIn("corrected", entry)
+            self.assertNotIn("Corrected", body)
+        # the check against the file VeriEQL is run on: the corrected text is what it compares
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "benchmark.jsonlines")
+            with open(path, "w") as f:
+                f.write(json.dumps({"index": 7, "pair": ["SELECT A FROM T", right]}) + "\n")
+            mc.check([line], path)
+            with self.assertRaises(SystemExit) as e:
+                mc.check([dict(line, pair=["SELECT A FROM T", "SELECT A FROM T"])], path)
+            self.assertIn("1 pair(s) with other queries", str(e.exception))
+            with self.assertRaises(SystemExit):
+                mc.check([line, line], path)   # another number of pairs
+
+
 class Engines(unittest.TestCase):
     """The set's engine, the case files in its spelling, and counterexamples in that spelling too."""
 

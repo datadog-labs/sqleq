@@ -21,7 +21,8 @@ PYTHONHASHSEED=0 (Polygon encodes a string as its Python hash), so -P -s instead
 would ignore that variable; both keep the script's and the current directory out of sys.path.
 
 Input: line i of $CASES_ROOT/SET/SET.out (manifest line i), VeriEQL's `schema`, `constraint` and
-`pair`, the queries unchanged (Polygon's runners pass the same jsonlines). A made-up line:
+`pair`, the queries unchanged (Polygon's runners pass the same jsonlines) but for the one query
+make_cases.py corrects, as the case file has it. A made-up line:
 
     schema {"SALES": {"ID": "INT", "SHOPID": "INT", "N": "INT"}}, constraint
     [{"primary": [{"value": "SALES__ID"}]}, {"foreign": [{"value": "SALES__SHOPID"}, {"value": "SHOPS__ID"}]},
@@ -310,7 +311,7 @@ def main():
     T, J = float(os.environ["T"]), int(os.environ["J"])
     conv = load_conv(set_)
     manifest = [json.loads(l) for l in open(f"{root}/{set_}/manifest.jsonl") if l.strip()]
-    lines = [json.loads(l) for l in open(f"{root}/{set_}/{set_}.out") if l.strip()]
+    lines = [conv.corrected(json.loads(l))[0] for l in open(f"{root}/{set_}/{set_}.out") if l.strip()]
     assert len(manifest) == len(lines)
     chosen = range(len(manifest))
     sample = f"{runs}/{set_}/sample.positions"   # a LeetCode sample: only these lines
