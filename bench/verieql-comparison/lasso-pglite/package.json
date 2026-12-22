@@ -1,0 +1,9 @@
+{
+  "name": "lasso-pglite-env",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@electric-sql/pglite": "0.3.3",
+    "@electric-sql/pglite-socket": "0.0.8"
+  }
+}

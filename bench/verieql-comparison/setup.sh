@@ -43,13 +43,32 @@ fetch() {  # fetch URL FILE SHA256: FILE, downloaded unless it is there with tha
   [ "$got" = "$3" ] || { echo "$1: SHA-256 $got, not $3" >&2; rm -f "$2.part"; exit 1; }
   mv "$2.part" "$2"
 }
-clone() {  # clone URL DIR COMMIT: a new clone at COMMIT; a directory already there is left as it is
+unpack_z3() {  # unpack_z3 ZIP DIR: the directory a z3 release zip holds, as DIR. A setting names DIR (config.sh), so
+  # nothing that is there is removed: a DIR without the files setup looks for in it stops the run.
+  if [ -e "$2" ]; then
+    echo "setup.sh: $2 is there, but not the z3 files setup looks for in it: move it away, or name another directory" >&2
+    exit 1
+  fi
+  rm -rf "$2.part" && mkdir -p "$2.part" && unzip -q "$1" -d "$2.part" && mv "$2.part"/z3-* "$2" && rmdir "$2.part"
+}
+clone() {  # clone URL DIR COMMIT [PATTERN...]: a new clone at COMMIT; a directory already there is left as it is.
+  # With PATTERNs (git sparse-checkout's, not its cone mode) only that commit is fetched, and of it only the paths they keep
   if [ -e "$2" ]; then
     h=$(git -C "$2" rev-parse HEAD 2>/dev/null || echo "not a git checkout")
     case $h in "$3"*) ;; *) echo "   $2 is at $h, not $3: left as it is" ;; esac
     return 0
   fi
-  rm -rf "$2.part"; git clone -q "$1" "$2.part" && git -C "$2.part" checkout -q "$3" && mv "$2.part" "$2"
+  url=$1; dir=$2; commit=$3; shift 3
+  rm -rf "$dir.part"
+  if [ $# -eq 0 ]; then
+    git clone -q "$url" "$dir.part" && git -C "$dir.part" checkout -q "$commit" || return 1
+  else
+    git init -q "$dir.part" && git -C "$dir.part" remote add origin "$url" &&
+      git -C "$dir.part" sparse-checkout set --no-cone "$@" &&
+      git -C "$dir.part" fetch -q --depth 1 --filter=blob:none origin "$commit" &&
+      git -C "$dir.part" checkout -q FETCH_HEAD || return 1
+  fi
+  mv "$dir.part" "$dir"
 }
 
 # ---- sqleq (this checkout): cvc5 at its pin, then the binaries; build.rs downloads PostgreSQL 17.11
@@ -122,8 +141,7 @@ fi
 ls "$SQLSOLVER_DIR"/build/libs/sqlsolver-*-all.jar >/dev/null 2>&1 || (cd "$SQLSOLVER_DIR" && ./gradlew -q fatJar)
 if [ ! -s "$SQLSOLVER_Z3_JAR" ]; then
   fetch "https://github.com/Z3Prover/z3/releases/download/z3-4.16.0/z3-4.16.0-$Z3_NEW.zip" "$TOOLS/dl/z3-4.16.0.zip" "$Z3_NEW_SHA"
-  Z=$(dirname "$SQLSOLVER_Z3_LIB")
-  rm -rf "$Z" && mkdir -p "$Z" && unzip -q "$TOOLS/dl/z3-4.16.0.zip" -d "$Z" && mv "$Z"/z3-4.16.0-*/* "$Z"/
+  unpack_z3 "$TOOLS/dl/z3-4.16.0.zip" "$(dirname "$SQLSOLVER_Z3_LIB")"
 fi
 
 # ---- Polygon: the authors' Zenodo artifact (CC BY 4.0; the GitHub repository has no licence), and
@@ -173,8 +191,49 @@ fi
 if [ "$(uname -s)" = Darwin ] && [ ! -d "$SQLUTION_Z3_LIB" ]; then
   fetch https://github.com/Z3Prover/z3/releases/download/z3-4.15.4/z3-4.15.4-arm64-osx-13.7.6.zip "$TOOLS/dl/z3-4.15.4.zip" \
     8bb3439772cafd75240d61abf255e89122850bab93563d1283b048359ab4e88f
-  Z=$(dirname "$SQLUTION_Z3_LIB")
-  rm -rf "$Z" && mkdir -p "$Z" && unzip -q "$TOOLS/dl/z3-4.15.4.zip" -d "$Z" && mv "$Z"/z3-4.15.4-*/* "$Z"/
+  unpack_z3 "$TOOLS/dl/z3-4.15.4.zip" "$(dirname "$SQLUTION_Z3_LIB")"
 fi   # on Linux config.sh names the libz3 and libz3java that SQLution ships (sqlution/lib)
+
+# ---- LASSO (Apache-2.0), installed and not yet run (README, Installed and not yet run). Its pin without
+# the 5 GB of published results and of other tools' copies it carries; what pip resolved its unpinned
+# requirements.txt to as of the pin's day, with pymysql, which its execution tester needs for MySQL
+# (lasso-requirements.txt); and PGlite, the PostgreSQL its tester runs queries on, at the versions npm
+# resolved that day (lasso-pglite/): left to itself the tester installs it with npm on first use
+step "LASSO"
+clone https://github.com/xdata-lasso/lasso "$LASSO_DIR" 473ab8af6b808ecb238f29f1979e8a717eb3b697 \
+  '/*' '!/polygon/' '!/web/' '!/results' '!/experiments/' '/experiments/*.py'
+if [ ! -x "$LASSO_PY" ]; then
+  python311; V=$(dirname "$(dirname "$LASSO_PY")")
+  "$PYTHON" -m venv "$V"
+  "$V/bin/pip" install -q --require-hashes --no-deps -r "$BENCH/lasso-requirements.txt"
+fi
+P=$LASSO_DIR/sql-execution-tester/.pglite_env    # where its tester looks for PGlite
+if [ ! -d "$P/node_modules/@electric-sql/pglite" ]; then
+  command -v npm >/dev/null 2>&1 || { echo "LASSO: PGlite needs Node.js 18 or later and npm" >&2; exit 1; }
+  mkdir -p "$P" && cp "$BENCH/lasso-pglite/package.json" "$BENCH/lasso-pglite/package-lock.json" "$P/"
+  (cd "$P" && npm ci --no-audit --no-fund --silent)
+fi
+
+# ---- SPES (Apache-2.0), installed and not yet run. Its pom.xml names no z3, so Maven gives the other
+# libraries and javac compiles it against the Java bindings of z3 4.6.0, the release its README asks
+# for: built for Linux x86_64, and for no arm64
+step "SPES"
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64)
+    clone https://github.com/georgia-tech-db/spes "$SPES_DIR" 8049f98d8e64a5c2c43d1ed581e7d5b6e0a006e2
+    if [ ! -s "$SPES_Z3/com.microsoft.z3.jar" ]; then
+      fetch https://github.com/Z3Prover/z3/releases/download/z3-4.6.0/z3-4.6.0-x64-ubuntu-16.04.zip "$TOOLS/dl/z3-4.6.0.zip" \
+        3bdb9e4cefc91e3901aa860472a3a7de61aea6fab225d59dbf425dbba79c3908
+      unpack_z3 "$TOOLS/dl/z3-4.6.0.zip" "$(dirname "$SPES_Z3")"
+    fi
+    if [ ! -s "$SPES_DIR/target/classpath.txt" ]; then
+      JH=${SPES_JAVA_HOME:-}
+      (cd "$SPES_DIR" && mkdir -p target/classes && find src -name '*.java' > target/sources.txt &&
+        env ${JH:+"JAVA_HOME=$JH"} mvn -q dependency:build-classpath -Dmdep.outputFile=target/classpath.part &&
+        "${JH:+$JH/bin/}javac" -nowarn --release 8 -cp "$(cat target/classpath.part):$SPES_Z3/com.microsoft.z3.jar" \
+          -d target/classes @target/sources.txt && mv target/classpath.part target/classpath.txt)
+    fi ;;
+  *) echo "   left out: z3 4.6.0 has no build for this machine" ;;
+esac
 
 step "done; now: SAMPLE=2000 sh $BENCH/run.sh"

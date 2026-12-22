@@ -91,6 +91,13 @@ case "$(uname -s)" in
 esac
 SQLUTION_BOUND=${SQLUTION_BOUND:-$CVC5_BOUND}                 # the bound's cap, as cvc5-bounded's
 
+# installed by setup.sh and not yet run: no runner reads these (README, Installed and not yet run)
+LASSO_DIR=${LASSO_DIR:-$TOOLS/lasso}                 # its pin, without its published results and other tools' copies
+LASSO_PY=${LASSO_PY:-$TOOLS/lasso-venv/bin/python}
+SPES_DIR=${SPES_DIR:-$TOOLS/spes}                    # Linux x86_64 only
+SPES_Z3=${SPES_Z3:-$TOOLS/z3-4.6.0/bin}              # z3 4.6.0: com.microsoft.z3.jar, libz3 and libz3java
+SPES_JAVA_HOME=${SPES_JAVA_HOME:-${JAVA_HOME:-}}     # a JDK that still compiles for Java 8 (21 does)
+
 [ -n "$SQLEQ_MYSQL_URL" ] && export SQLEQ_MYSQL_URL
 [ -n "$SQLEQ_PG_BIN" ] && export SQLEQ_PG_BIN
 [ -n "$BENCH_MYSQL_CLIENT" ] && export BENCH_MYSQL_CLIENT
@@ -99,4 +106,5 @@ export SQLEQ WORK TOOLS T J SETS SAMPLE SEED CVC5_BOUND FUZZ_T CASES_ROOT RUNS D
   VERIEQL_COMMIT VERIEQL_DIR VERIEQL_PY QED_PROVER QED_PARSER_JAR QED_DRIVER QED_JAVA QED_SOLVERS \
   SQLSOLVER_DIR SQLSOLVER_JAVA_HOME SQLSOLVER_Z3_LIB SQLSOLVER_Z3_JAR \
   PYTHON POLYGON_DIR POLYGON_PY SQLWITNESS_DIR SQLWITNESS_PY PARSEVAL_DIR PARSEVAL_PY \
-  SQLUTION_DIR SQLUTION_JAVA_HOME SQLUTION_Z3_LIB SQLUTION_BOUND
+  SQLUTION_DIR SQLUTION_JAVA_HOME SQLUTION_Z3_LIB SQLUTION_BOUND \
+  LASSO_DIR LASSO_PY SPES_DIR SPES_Z3 SPES_JAVA_HOME
