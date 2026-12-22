@@ -43,6 +43,14 @@ fetch() {  # fetch URL FILE SHA256: FILE, downloaded unless it is there with tha
   [ "$got" = "$3" ] || { echo "$1: SHA-256 $got, not $3" >&2; rm -f "$2.part"; exit 1; }
   mv "$2.part" "$2"
 }
+unpack_z3() {  # unpack_z3 ZIP DIR: the directory a z3 release zip holds, as DIR. A setting names DIR (config.sh), so
+  # nothing that is there is removed: a DIR without the files setup looks for in it stops the run.
+  if [ -e "$2" ]; then
+    echo "setup.sh: $2 is there, but not the z3 files setup looks for in it: move it away, or name another directory" >&2
+    exit 1
+  fi
+  rm -rf "$2.part" && mkdir -p "$2.part" && unzip -q "$1" -d "$2.part" && mv "$2.part"/z3-* "$2" && rmdir "$2.part"
+}
 clone() {  # clone URL DIR COMMIT [PATTERN...]: a new clone at COMMIT; a directory already there is left as it is.
   # With PATTERNs (git sparse-checkout's, not its cone mode) only that commit is fetched, and of it only the paths they keep
   if [ -e "$2" ]; then
@@ -133,8 +141,7 @@ fi
 ls "$SQLSOLVER_DIR"/build/libs/sqlsolver-*-all.jar >/dev/null 2>&1 || (cd "$SQLSOLVER_DIR" && ./gradlew -q fatJar)
 if [ ! -s "$SQLSOLVER_Z3_JAR" ]; then
   fetch "https://github.com/Z3Prover/z3/releases/download/z3-4.16.0/z3-4.16.0-$Z3_NEW.zip" "$TOOLS/dl/z3-4.16.0.zip" "$Z3_NEW_SHA"
-  Z=$(dirname "$SQLSOLVER_Z3_LIB")
-  rm -rf "$Z" && mkdir -p "$Z" && unzip -q "$TOOLS/dl/z3-4.16.0.zip" -d "$Z" && mv "$Z"/z3-4.16.0-*/* "$Z"/
+  unpack_z3 "$TOOLS/dl/z3-4.16.0.zip" "$(dirname "$SQLSOLVER_Z3_LIB")"
 fi
 
 # ---- Polygon: the authors' Zenodo artifact (CC BY 4.0; the GitHub repository has no licence), and
@@ -184,8 +191,7 @@ fi
 if [ "$(uname -s)" = Darwin ] && [ ! -d "$SQLUTION_Z3_LIB" ]; then
   fetch https://github.com/Z3Prover/z3/releases/download/z3-4.15.4/z3-4.15.4-arm64-osx-13.7.6.zip "$TOOLS/dl/z3-4.15.4.zip" \
     8bb3439772cafd75240d61abf255e89122850bab93563d1283b048359ab4e88f
-  Z=$(dirname "$SQLUTION_Z3_LIB")
-  rm -rf "$Z" && mkdir -p "$Z" && unzip -q "$TOOLS/dl/z3-4.15.4.zip" -d "$Z" && mv "$Z"/z3-4.15.4-*/* "$Z"/
+  unpack_z3 "$TOOLS/dl/z3-4.15.4.zip" "$(dirname "$SQLUTION_Z3_LIB")"
 fi   # on Linux config.sh names the libz3 and libz3java that SQLution ships (sqlution/lib)
 
 # ---- LASSO (Apache-2.0), installed and not yet run (README, Installed and not yet run). Its pin without
@@ -218,8 +224,7 @@ case "$(uname -s)-$(uname -m)" in
     if [ ! -s "$SPES_Z3/com.microsoft.z3.jar" ]; then
       fetch https://github.com/Z3Prover/z3/releases/download/z3-4.6.0/z3-4.6.0-x64-ubuntu-16.04.zip "$TOOLS/dl/z3-4.6.0.zip" \
         3bdb9e4cefc91e3901aa860472a3a7de61aea6fab225d59dbf425dbba79c3908
-      Z=$(dirname "$SPES_Z3")
-      rm -rf "$Z" && mkdir -p "$Z" && unzip -q "$TOOLS/dl/z3-4.6.0.zip" -d "$Z" && mv "$Z"/z3-4.6.0-*/* "$Z"/
+      unpack_z3 "$TOOLS/dl/z3-4.6.0.zip" "$(dirname "$SPES_Z3")"
     fi
     if [ ! -s "$SPES_DIR/target/classpath.txt" ]; then
       JH=${SPES_JAVA_HOME:-}
