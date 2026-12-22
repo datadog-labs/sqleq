@@ -19,7 +19,11 @@ nothing; a killed pair's statement, if one still runs, is ended by the worker's 
 line:
 
     {"case": "all/00012.sql", "verdict": "NEQ", "k": null, "seconds": 1.9,
-     "cex": ["INSERT INTO \"public\".\"shops\" (\"id\", \"city\") VALUES (1, 'a');"], "note": ""}
+     "cex": ["INSERT INTO \"shops\" (\"id\", \"city\") VALUES (1, 'a');"], "note": ""}
+
+ParSEval names a table of PostgreSQL's with its schema, `"public"."shops"`. The row has it without,
+as every runner here writes a table: the replay loads the rows on the engine that judges the set,
+which for LeetCode is MySQL, and respells the names for it (witnesses.py).
 
 Its verdicts, here:
 
@@ -63,6 +67,11 @@ def split(text, comments=True):
     return [s for s in out if s]
 
 
+def unqualified(insert):
+    """An INSERT of ParSEval's with its table named without PostgreSQL's default schema; values are not read."""
+    return re.sub(r'^(INSERT\s+INTO\s+)"?public"?\.', r"\1", insert, flags=re.I)
+
+
 def first(s):
     s = str(s).strip()
     return s.splitlines()[0][:300] if s else ""
@@ -87,7 +96,7 @@ def one(case, url):
         # both queries order their rows, so it compares lists: ties in the sort key can order rows two ways
         rows = r.proof.results
         same_bag = rows is not None and sorted(map(repr, rows[0])) == sorted(map(repr, rows[1]))
-        return {"verdict": "NEQ", "cex": [i + ";" for i in split(r.proof.inserts, comments=False)],
+        return {"verdict": "NEQ", "cex": [unqualified(i) + ";" for i in split(r.proof.inserts, comments=False)],
                 "note": "the results differ only in row order" if same_bag else ""}
     if r.verdict == "SYNTAX_ERROR" or reason.startswith("not translated"):
         return {"verdict": "UNSUPPORTED", "cex": None, "note": reason}

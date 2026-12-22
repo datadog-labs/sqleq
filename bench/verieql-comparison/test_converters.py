@@ -249,5 +249,20 @@ class SQLution(unittest.TestCase):
         self.assertEqual((q, n), ('SELECT "year", "Other" FROM t WHERE x = \'"YEAR"\'', 1))
 
 
+class ParSEval(unittest.TestCase):
+    def test_its_inserts_are_split_outside_quotes_and_name_no_schema(self):
+        pv = load("parseval_run")
+        script = ('INSERT INTO "public"."t" ("a", "b") VALUES (1, \'x;\'\'y -- z\');\n'
+                  'INSERT INTO "public"."public" ("a") VALUES (\'INSERT INTO "public"."t"\');')
+        self.assertEqual([pv.unqualified(i) + ";" for i in pv.split(script, comments=False)],
+                         ['INSERT INTO "t" ("a", "b") VALUES (1, \'x;\'\'y -- z\');',
+                          'INSERT INTO "public" ("a") VALUES (\'INSERT INTO "public"."t"\');'])
+
+    def test_a_case_file_is_its_statements_without_comment_lines(self):
+        pv = load("parseval_run")
+        self.assertEqual(pv.split("-- a pair\nCREATE TABLE t (a INT);\nSELECT a FROM t;\n  -- x\nSELECT 'a;b' FROM t\n"),
+                         ["CREATE TABLE t (a INT)", "SELECT a FROM t", "SELECT 'a;b' FROM t"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
