@@ -39,9 +39,15 @@ Its verdicts, here:
 | SchemaError, DDLError: it cannot read the schema, or Postgres rejects it  | UNSUPPORTED                                   |
 | no answer in T s                                                          | TIMEOUT, as is any answer after T s           |
 
-Where both queries order their rows it compares the results as lists (an ORDER BY and LIMIT both
-end in is set aside first), and Postgres's own order decides: ties in the sort key can give a NEQ
-whose results are equal as bags. The note then says "the results differ only in row order".
+Two ways its NEQ can be a database on which the queries of the case file agree; the replay, which
+runs the case file's text and compares bags, is what tells:
+
+- Where both queries order their rows it compares the results as lists, and Postgres's own order
+  decides: ties in the sort key can give a NEQ whose results are equal as bags. The note then says
+  "the results differ only in row order".
+- An ORDER BY and LIMIT that both queries end in is set aside before it compares them
+  (`without_shared_ranking`). The rows it compares are then not the rows of the queries as written:
+  two queries that both end in `FETCH NEXT 0 ROWS ONLY` have equal results whatever comes before.
 """
 import concurrent.futures, json, os, queue, re, shutil, signal, subprocess, sys, tempfile, threading, time
 

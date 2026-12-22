@@ -43,7 +43,8 @@ as it stands on a clean Linux x86_64 machine, Ubuntu 26.04, in an hour on 16 CPU
 ([On Linux](#on-linux) has what that machine needed first). Tools you already have go in
 `config.local.sh` (below): setup builds nothing that is there, and leaves their checkouts as they are.
 Each download is checked against its SHA-256, each clone is at a full commit, and each Python tool's
-packages come from its `*-requirements.txt`, with hashes: the versions the original run's venvs held.
+packages come from its `*-requirements.txt`, with hashes: the versions the original run's venvs held,
+and for ParSEval, whose pin moved since, the ones its own lock file names.
 
 ## The solvers
 
