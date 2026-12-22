@@ -163,10 +163,10 @@ if [ ! -x "$SQLWITNESS_PY" ]; then
   "$V/bin/pip" install -q --no-deps --no-build-isolation "$SQLWITNESS_DIR"
 fi
 
-# ---- ParSEval (Apache-2.0): its uv.lock's runtime pins (parseval-requirements.txt); the driver reads
-# its src/ in place
+# ---- ParSEval v1.1.0 (no licence at this commit; v1.0.1 was Apache-2.0): its uv.lock's runtime pins
+# (parseval-requirements.txt); the driver reads its src/ in place. The pin is parseval_run.py's COMMIT.
 step "ParSEval"
-clone https://github.com/sfu-db/ParSEval "$PARSEVAL_DIR" 88cfe245bcf249a5b0df561a6b09c116ff2a2896
+clone https://github.com/sfu-db/ParSEval "$PARSEVAL_DIR" "$(sed -n 's/^COMMIT = "\([0-9a-f]*\)".*/\1/p' "$BENCH/parseval_run.py")"
 if [ ! -x "$PARSEVAL_PY" ]; then
   python311; V=$(dirname "$(dirname "$PARSEVAL_PY")")
   "$PYTHON" -m venv "$V"

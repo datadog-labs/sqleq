@@ -46,8 +46,8 @@
    "build": "bab1326; Python 3.11; its defaults (stop risk 0.05), seed 0; its queries run on PostgreSQL 17"
   },
   "parseval": {
-   "what": "ParSEval (PVLDB 2025): test databases generated from the two queries' plans",
-   "build": "88cfe24 (v1.0.1); Python 3.11; its defaults, seed 0; its queries run on PostgreSQL 17"
+   "what": "ParSEval (PVLDB 2025) as of v1.1.0, its rewrite: databases built to cover the branches of the two queries, each checked on PostgreSQL",
+   "build": "4565851 (v1.1.0); Python 3.11; its defaults; it has no time limit of its own, so a pair's process is stopped at the limit; its queries run on PostgreSQL 17"
   },
   "sqleq_cvc5_nocons": {
    "what": "sqleq_cvc5 as first run, before the CHECK/FK commit: no CHECK or FOREIGN KEY reaches cvc5",
@@ -72,7 +72,7 @@
   "sqlsolver_original's times include reading the file, Calcite parsing and planning, but not the start of the JVM. SQLution's times leave out its JVM's start too: one JVM a worker, warmed up once, restarted after a pair it cannot stop.",
   "VeriEQL reads the queries as MySQL. Where PostgreSQL judges a set, it rejects some of them (IF, IFNULL, SUM of a boolean, a column outside GROUP BY, …), so those counterexamples cannot be checked there. The page counts them when another source shows the pair differs, and as unconfirmed otherwise. So are VeriEQL's refutations by symbolic reasoning, which come without a counterexample, and counterexamples whose TIME values VeriEQL writes as integers.",
   "The replay counts the rows of each FOREIGN KEY that have no parent row by a query, once every row is in, so rows may come in any order and a table may refer to itself in a cycle.",
-  "Times are wall clock, with several pairs at once (see the top of the page). Each QED call starts z3 and cvc5 side by side, so QED uses about twice the cores. ParSEval also runs every query it generates data for on a PostgreSQL server, so its pairs run slower the more pairs run at once, and answers it would give alone become timeouts.",
+  "Times are wall clock, with several pairs at once (see the top of the page). Each QED call starts z3 and cvc5 side by side, so QED uses about twice the cores. ParSEval also runs both queries on a PostgreSQL server for every database it builds that might tell them apart, so its pairs can run slower the more pairs run at once.",
   "sqleq-fuzz is a source of truth here, not a solver in the tables. It runs first, at 20 s a pair (FUZZ_T in config.sh), on the same pairs and the same frontend, and on the engine that judges the set. The sqleq-solver axis runs as many drivers as the other solvers run pairs at once.",
   "Literature pair all/00011: VeriEQL's file has a corrected query (March 2026), and sqleq's case file has the old one.",
   "The cvc5 pin includes c445480c, which reads the rows of a filter as known rows. It is not part of cvc5/cvc5#13196 and is not reviewed yet.",

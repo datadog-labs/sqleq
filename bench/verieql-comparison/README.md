@@ -35,7 +35,8 @@ CUBES's AGPL-3.0 benchmarks, relicensed by others (a grey area), and asks to tel
 not a pair; BIRD's predictions come from a source SQLution does not name.
 
 Without `SAMPLE`, all 23,994 LeetCode pairs: ~14 h (ParSEval 2.7 h, VeriEQL 2.5 h, sqleq-fuzz ~3 h,
-SQLSolver 1.5 h, SQLution 1 h, each cvc5 axis 1 h, the rest minutes).
+SQLSolver 1.5 h, SQLution 1 h, each cvc5 axis 1 h, the rest minutes). ParSEval's time is v1.0.1's;
+v1.1.0, which `setup.sh` now builds, has not run them.
 
 `setup.sh` repeats the steps that built the original run's tools on macOS arm64. It has also run
 as it stands on a clean Linux x86_64 machine, Ubuntu 26.04, in an hour on 16 CPUs
@@ -58,7 +59,7 @@ packages come from its `*-requirements.txt`, with hashes: the versions the origi
 | `polygon` | Polygon (PLDI 2025), counterexamples up to a fixed bound, with its authors' bounds per set |
 | `sqlution` | SQLution (VLDB 2027), bounded verification: bound 1, 2, 3, … until the time is up, behind `patches/sqlution-sqleq-input.patch`: not SQLution as shipped ([below](#what-the-patches-change)) |
 | `sqlwitness` | SQLWitness (SIGMOD 2027), counterexamples it generates and confirms on PostgreSQL 17 |
-| `parseval` | ParSEval (PVLDB 2025), test databases from the queries' plans, run on PostgreSQL 17 |
+| `parseval` | ParSEval (PVLDB 2025) as of v1.1.0, its rewrite: databases built to cover the branches of the two queries, each checked on PostgreSQL 17 |
 
 The last four only refute, and each has its own runner, `run_TOOL.sh SET`, which writes one line a
 pair in one format:
@@ -290,6 +291,12 @@ J=${J:-7}                                                          # 8 cores, 16
   already there as it is, and says so when it is at another commit. `run_sqlution.sh` and
   `make_cases_sqlution.py` refuse such a checkout: remove `$TOOLS/SQLution` and run `setup.sh`
   again, which clones the pinned commit, applies the patch and builds it.
+- **A ParSEval from before its pin moved.** The pin went from v1.0.1 to v1.1.0, which is another
+  program: a new repository history, a new `disprove`, psycopg 3 where v1.0.1 had SQLAlchemy.
+  `run_parseval.sh` refuses v1.0.1's checkout and its venv: move `$TOOLS/ParSEval` and
+  `$TOOLS/parseval-venv` away (or remove them) and run `setup.sh` again. A `parseval.jsonl` that
+  v1.0.1 wrote is not continued either way: `run_parseval.sh` resumes whatever file is there, so
+  start v1.1.0 in a new `WORK` or without the old file.
 
 ### On many cores
 
@@ -345,7 +352,8 @@ Each slot runs with `J=1`, which a plain `J=...` in `config.local.sh` would over
 | QED's prover and parser | MIT | cloned by `setup.sh` |
 | Polygon | CC BY 4.0 (its Zenodo artifact; the GitHub repository has no licence) | downloaded by `setup.sh` |
 | SQLution | Apache-2.0 (its own code; the checkout also holds VeriEQL's, Polygon's and benchmark data under their own licences) | cloned by `setup.sh`; `patches/` is our reader for sqleq's case files |
-| SQLWitness, ParSEval | Apache-2.0 | cloned by `setup.sh` |
+| SQLWitness | Apache-2.0 | cloned by `setup.sh` |
+| ParSEval | none stated at the pinned commit (v1.1.0 has no licence file and names none in `pyproject.toml`); v1.0.1 was Apache-2.0 | cloned by `setup.sh`; nothing of it is in this repository |
 | LASSO | Apache-2.0 (its own code; the repository also holds other tools and benchmark data under their own licences, which `setup.sh` does not fetch) | fetched by `setup.sh` |
 | PGlite, for LASSO | Apache-2.0 | installed by `setup.sh` with npm, from `lasso-pglite/package-lock.json` |
 | SPES | Apache-2.0; z3 4.6.0, which it is built against, MIT | cloned and downloaded by `setup.sh` |
