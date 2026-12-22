@@ -5,8 +5,9 @@
 # Copyright 2026-Present Datadog, Inc.
 
 # bootstrap_ubuntu.sh: what setup.sh and run.sh need on a clean Ubuntu 26.04 (x86_64) and do not
-# install themselves: a JDK 21, Maven, PostgreSQL 17, the mysql client, rustup, and a MySQL 8.4
-# server in Docker for the sets MySQL judges. Needs sudo and Docker. Then: setup.sh.
+# install themselves: a JDK 21, Maven, PostgreSQL 17, the mysql client, Node.js with npm (LASSO's
+# PGlite), rustup, and a MySQL 8.4 server in Docker for the sets MySQL judges. Needs sudo and Docker.
+# Then: setup.sh.
 #
 #   sh bootstrap_ubuntu.sh                       # MYSQL_CPUS=0,1 keeps the server on those CPUs
 #
@@ -22,7 +23,8 @@ sudo apt-get update -qq
 sudo apt-get install -y -qq --no-install-recommends postgresql-common
 sudo mkdir -p /etc/postgresql-common/createcluster.d
 echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/no-main.conf > /dev/null
-sudo apt-get install -y -qq --no-install-recommends openjdk-21-jdk-headless maven postgresql-17 mysql-client sqlite3
+sudo apt-get install -y -qq --no-install-recommends openjdk-21-jdk-headless maven postgresql-17 mysql-client sqlite3 \
+  nodejs npm
 
 # Rust: setup.sh adds the nightly QED is pinned to
 [ -x "$HOME/.cargo/bin/cargo" ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal

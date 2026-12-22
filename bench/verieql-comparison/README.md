@@ -124,6 +124,34 @@ The page states these among its caveats; the tables do not carry them.
   not in the tables, is one source of the counterexamples and gets 20 s where the solvers get `T`.
 - **LeetCode's 23,994 pairs come from 56 problems.** A count of pairs overstates the sample.
 
+### Installed and not yet run
+
+`setup.sh` also installs two tools that no runner reads yet, so neither has a row in any table:
+
+| tool | what it is | where |
+|---|---|---|
+| LASSO ([arXiv 2610.38294](https://arxiv.org/abs/2610.38294)) | From a schema and one query it generates test databases, and its execution tester runs both queries on each: it only refutes. The tester runs SQLite in process and MySQL on a server. For PostgreSQL's dialect it runs PGlite, a PostgreSQL compiled to WebAssembly, under Node.js, and no PostgreSQL server | `xdata-lasso/lasso` at `473ab8af`: `$LASSO_DIR`, its venv `$LASSO_PY` |
+| SPES (VLDB 2022) | Proves pairs written in Calcite's SQL over four tables of its own. Linux x86_64 only: it is built against z3 4.6.0, which has no arm64 build | `georgia-tech-db/spes` at `8049f98d`: `$SPES_DIR`, z3 in `$SPES_Z3` |
+
+- **LASSO's checkout is partial.** The repository carries its published results and copies of the
+  tools it was compared with, 5 GB in all; `setup.sh` fetches the pinned commit without them.
+- **LASSO's packages are not its authors' versions.** Its `requirements.txt` pins nothing, so
+  `lasso-requirements.txt` has what resolved on the day of the pinned commit, and `lasso-pglite/`
+  the PGlite that npm resolved that day. The tester would otherwise install PGlite with npm the
+  first time a PostgreSQL pair runs.
+- **SPES has no build of its own for z3.** Its `pom.xml` does not name z3, so `setup.sh` takes the
+  other libraries from Maven and compiles the sources with `javac` against z3 4.6.0's Java
+  bindings. Its entry point, `SimpleQueryTests.SimpleAnalysis`, reads
+  `testData/calcite_tests.json` under the working directory and writes its answers there:
+
+```sh
+BENCH=bench/verieql-comparison; . $BENCH/config.sh
+mkdir -p /tmp/spes/testData && cp "$SPES_DIR/testData/calcite_tests.json" /tmp/spes/testData/ && cd /tmp/spes
+LD_LIBRARY_PATH=$SPES_Z3 java -Djava.library.path="$SPES_Z3" \
+  -cp "$SPES_DIR/target/classes:$(cat "$SPES_DIR/target/classpath.txt"):$SPES_Z3/com.microsoft.z3.jar" \
+  SimpleQueryTests.SimpleAnalysis       # calciteProve.txt, cannotProve.txt, cannotCompile.txt, bug.txt
+```
+
 ## The engines
 
 An answer about a pair is judged on one database engine, the one
@@ -228,7 +256,7 @@ What a clean Ubuntu 26.04 x86_64 machine needed before `setup.sh`, beyond git, c
 a C++ compiler, libclang and Python 3.11 or later:
 
 ```sh
-sudo apt-get install openjdk-21-jdk-headless maven postgresql-17 mysql-client
+sudo apt-get install openjdk-21-jdk-headless maven postgresql-17 mysql-client nodejs npm
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 docker run -d --name mysql84 -e MYSQL_ROOT_PASSWORD=secret -p 127.0.0.1:3306:3306 mysql:8.4
 ```
@@ -256,6 +284,8 @@ J=${J:-7}                                                          # 8 cores, 16
   `/etc/postgresql-common/createcluster.d/` first. The page names the version that judged.
 - **SQLution's z3.** On Linux `config.sh` takes the `libz3` and `libz3java` that SQLution ships
   in `sqlution/lib`; `setup.sh` downloads them only for macOS.
+- **Node.js.** Only LASSO's PGlite needs it, 18 or later with npm. The machine `setup.sh` ran on
+  had Node.js 22 already, so the `nodejs npm` of the line above has not been tried.
 - **A SQLution checkout from before its pin moved.** `setup.sh` leaves a tool's directory that is
   already there as it is, and says so when it is at another commit. `run_sqlution.sh` and
   `make_cases_sqlution.py` refuse such a checkout: remove `$TOOLS/SQLution` and run `setup.sh`
@@ -316,3 +346,6 @@ Each slot runs with `J=1`, which a plain `J=...` in `config.local.sh` would over
 | Polygon | CC BY 4.0 (its Zenodo artifact; the GitHub repository has no licence) | downloaded by `setup.sh` |
 | SQLution | Apache-2.0 (its own code; the checkout also holds VeriEQL's, Polygon's and benchmark data under their own licences) | cloned by `setup.sh`; `patches/` is our reader for sqleq's case files |
 | SQLWitness, ParSEval | Apache-2.0 | cloned by `setup.sh` |
+| LASSO | Apache-2.0 (its own code; the repository also holds other tools and benchmark data under their own licences, which `setup.sh` does not fetch) | fetched by `setup.sh` |
+| PGlite, for LASSO | Apache-2.0 | installed by `setup.sh` with npm, from `lasso-pglite/package-lock.json` |
+| SPES | Apache-2.0; z3 4.6.0, which it is built against, MIT | cloned and downloaded by `setup.sh` |
