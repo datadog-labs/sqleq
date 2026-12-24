@@ -136,6 +136,9 @@ class Sqleq(unittest.TestCase):
         model["tables"][0]["rows"] = [[["7", "'a\\b'", "false", "3/2", "1", "59"], 1]]
         self.assertEqual(sqleq.model_cex(model, tables, True), [
             "INSERT INTO `Emp` VALUES (7, 'a\\\\b', false, (3 / 2), DATE_ADD('1970-01-01', INTERVAL 1 DAY), SEC_TO_TIME(59))"])
+        # sqleq-cvc5 writes every character of a string as it is; MySQL's text holds U+0000, which a statement spells \0
+        self.assertEqual(sqleq.text_literal("a\0", True), "'a\\0'")
+        self.assertEqual(sqleq.text_literal("a\x01", False), "'a\x01'")
         self.assertEqual(sqleq.model_cex({"tables": []}, tables, False), [])   # the empty database
 
     def test_a_model_that_cannot_be_written_for_certain_is_not_written(self):

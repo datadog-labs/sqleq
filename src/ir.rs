@@ -775,6 +775,9 @@ pub struct Input {
     /// Postgres types such a parameter as that column's type, so it holds a value of it. Absent
     /// means none.
     pub identity_params: std::collections::BTreeSet<String>,
+    /// The dialect the plan was lowered under ([`dialect`]). It changes no operator; a reader takes
+    /// from it what the engine's values are: `sqleq-cvc5` the characters a string may hold.
+    pub dialect: crate::Dialect,
 }
 
 /// The deepest an `Input` may nest, counting every JSON object and array. Real plans stay far below
@@ -829,7 +832,7 @@ impl Input {
         if depth(v, MAX_DEPTH) > MAX_DEPTH {
             return Err(TranslateError::TooDeep);
         }
-        dialect(v)?;
+        let dialect = dialect(v)?;
         let raw = v.get("schemas").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let mut schemas: Vec<Schema> =
             raw.iter().enumerate().map(|(i, s)| Schema::parse(s, i, raw.len())).collect::<Result<_, _>>()?;
@@ -851,7 +854,7 @@ impl Input {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
-        Ok(Input { schemas, queries: [q0, q1], identity_params })
+        Ok(Input { schemas, queries: [q0, q1], identity_params, dialect })
     }
 }
 

@@ -364,6 +364,19 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A cvc5 model's strings are ones the engine holds, written whole** (#463). `sqleq-cvc5`
+  answered `s > 'a'` against `s >= 'b'` under `COLLATE "C"` with the row `'a'`, on which the two
+  queries agree. cvc5's string there is `'a'` followed by U+0000, the least string above `'a'` in
+  its alphabet, and the API hands a string back as an array that ends at its first zero.
+  PostgreSQL's text cannot hold U+0000, so the model was no database either, and a pair no
+  PostgreSQL string tells apart (`s > 'a'` against `s >= 'a' || U+0001`) was answered `model`,
+  with `model_exact: true`. A string is now read off the term as cvc5 prints it, character for
+  character. A model with a string the engine's text does not hold (U+0000 in PostgreSQL, a
+  surrogate in either engine) is no longer reported: the problem is asked again with the tables'
+  strings held to the engine's alphabet, so the answer is a model the engine can load, a proof, or
+  `timeout`. No other pair's problem changes. `Input` carries the plan's `dialect`. See
+  `docs/CVC5.md`.
+
 - **`sqleq-cvc5` encodes every constraint of the tables a pair can reach** (#414). A `FOREIGN KEY`
   was asserted only when the queries read both its tables, so a row of a table read could name a
   parent the problem knew nothing of, and the model was no database PostgreSQL would load:

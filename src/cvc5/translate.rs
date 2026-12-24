@@ -46,7 +46,9 @@
 //! SMT-LIB's alphabet does, and Postgres's run to U+10FFFF, so a proof may also rest on there
 //! being no character above U+2FFFF (see `string`). A proof holds under these readings; a model is
 //! a database under them, and may use a value Postgres has not got (a 40-digit integer, say). The
-//! harness therefore calls a `sat` answer a `model`, not a `counterexample`.
+//! harness therefore calls a `sat` answer a `model`, not a `counterexample`. A string is not such
+//! a value: a model with a character the engine's text does not hold (U+0000 in PostgreSQL, a
+//! surrogate anywhere) is asked for again without it (see `solve`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -219,7 +221,41 @@ pub enum Outcome {
 
 /// Encode `input` under `opts` and ask cvc5.
 pub fn check(input: &Input, opts: &Options) -> R<Outcome> {
+    solve(input, opts, None)
+}
+
+/// One question, asked a second time when the answer is a model the engine cannot hold: with
+/// `sizes`, the tables at those sizes ([`check_bounded`]).
+///
+/// cvc5's strings are over an alphabet wider than an engine's text: U+0000 to U+2FFFF, where
+/// PostgreSQL's text holds no U+0000 and no engine's a surrogate. A proof over the wider alphabet
+/// is a proof. A model is not always a database: where an order asks for the least string above
+/// `'a'`, cvc5 answers `'a'` and U+0000, so `s > 'a'` and `s >= 'b'` differed on a row PostgreSQL
+/// cannot hold, and so did `s > 'a'` and `s >= 'a' || U+0001`, which no string of PostgreSQL's
+/// tells apart (#463). Such a model is not claimed. The problem is asked again with every string
+/// of every table held to the engine's alphabet ([`Encoder::assert_alphabet`]), within what is
+/// left of the time: `unsat` there is a proof too, since every database is among those it
+/// quantifies over, and a model is a database. Only the second question pays for the constraint.
+fn solve(input: &Input, opts: &Options, sizes: Option<&[u32]>) -> R<Outcome> {
+    let t0 = std::time::Instant::now();
     let mut e = Encoder::new(opts)?;
+    e.sizes = sizes.map(<[u32]>::to_vec).unwrap_or_default();
+    let first = e.check(input)?;
+    if e.unheld.is_none() {
+        return Ok(first);
+    }
+    drop(e);
+    let mut again = opts.clone();
+    if let Some(ms) = opts.timeout_ms {
+        let left = ms.saturating_sub(t0.elapsed().as_millis() as u64);
+        if left == 0 {
+            return Ok(Outcome::Unknown("TIMEOUT".into()));
+        }
+        again.timeout_ms = Some(left);
+    }
+    let mut e = Encoder::new(&again)?;
+    e.sizes = sizes.map(<[u32]>::to_vec).unwrap_or_default();
+    e.held = true;
     e.check(input)
 }
 
@@ -273,12 +309,11 @@ pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
                 }
                 o.timeout_ms = Some(left);
             }
-            let mut e = Encoder::new(&o)?;
-            e.sizes = vec![0; input.schemas.len()];
+            let mut all = vec![0; input.schemas.len()];
             for (t, size) in read.iter().zip(&sizes) {
-                e.sizes[*t] = *size;
+                all[*t] = *size;
             }
-            match e.check(input)? {
+            match solve(input, &o, Some(&all))? {
                 Outcome::Equivalent => {}
                 Outcome::Different { model, exact } => return Ok(Bounded::Different { model, exact, rows: k }),
                 // cvc5's limit is what was left of the whole budget, so nothing is left after it
@@ -421,6 +456,19 @@ struct Encoder {
     check_models: bool,
     /// Whether no uninterpreted symbol has been declared: see [`Outcome::Different`].
     exact: bool,
+    /// The dialect the plan was lowered under: whose strings a table holds ([`Encoder::alphabet`]).
+    dialect: crate::Dialect,
+    /// Whether the tables' strings are held to the engine's characters
+    /// ([`Encoder::assert_alphabet`]): the second question [`solve`] asks, after a model with a
+    /// string the engine cannot hold.
+    held: bool,
+    /// Under bounded model finding, the row constants of each table of so many rows, by schema
+    /// index ([`Encoder::bounded_table`]); empty for every other table.
+    row_constants: Vec<Vec<Term>>,
+    /// The first string of the model just read that the engine cannot hold, as `U+0000 in t`, and
+    /// the characters of the table being read that it cannot ([`Encoder::string_text`]).
+    unheld: Option<String>,
+    unheld_characters: Vec<u32>,
     /// Under bounded model finding, the rows each table holds, by schema index: a table of `n` rows
     /// is `n` row constants ([`Encoder::bounded_table`]). Empty when the tables are unbounded.
     sizes: Vec<u32>,
@@ -475,6 +523,11 @@ impl Encoder {
             sides: None,
             check_models: opts.check_models,
             exact: true,
+            dialect: crate::Dialect::default(),
+            held: false,
+            row_constants: Vec::new(),
+            unheld: None,
+            unheld_characters: Vec::new(),
             sizes: Vec::new(),
             outer: Vec::new(),
             depth: 0,
@@ -487,7 +540,9 @@ impl Encoder {
     /// their shapes already differ. Returns that note, when the two shapes differ.
     fn problem(&mut self, input: &Input) -> R<Option<String>> {
         let values = value_types(input)?;
+        self.dialect = input.dialect;
         self.tables = vec![None; input.schemas.len()];
+        self.row_constants = vec![Vec::new(); input.schemas.len()];
         let q1 = self.rel(&input.queries[0], 0, &input.schemas)?;
         let q2 = self.rel(&input.queries[1], 0, &input.schemas)?;
         self.queried = (0..self.tables.len()).filter(|&i| self.tables[i].is_some()).collect();
@@ -511,6 +566,10 @@ impl Encoder {
         let q2 = Rel { term: q2 };
         let eq = self.tm.mk_term(Kind::Equal, &[q1.term.clone(), q2.term.clone()])?;
         let differ = self.tm.mk_term(Kind::Not, &[eq])?;
+        // Once every table is declared.
+        if self.held {
+            self.assert_alphabet(&input.schemas)?;
+        }
         for (_, c) in &self.constraints {
             self.solver.assert_formula(c.clone())?;
         }
@@ -534,6 +593,14 @@ impl Encoder {
                 }
             }
             let model = self.model()?;
+            // No model is claimed of a database the engine cannot hold. The note stays, for
+            // `solve` to ask again.
+            if let Some(what) = &self.unheld {
+                return Ok(Outcome::Unknown(format!(
+                    "cvc5's model holds a string {} cannot: {what}",
+                    engine_name(self.dialect)
+                )));
+            }
             return Ok(Outcome::Different { model, exact: self.exact });
         }
         Ok(Outcome::Unknown(cvc5::unknown_explanation_to_string(r.unknown_explanation())))
@@ -1269,7 +1336,7 @@ impl Encoder {
         let name = s.name.clone();
         let bound = self.sizes.get(i).copied();
         if let (Some(n), false) = (bound, self.closing) {
-            let t = self.bounded_table(&name, &row, table_sort, n, s)?;
+            let t = self.bounded_table(i, &name, &row, table_sort, n, s)?;
             self.tables[i] = Some((name.clone(), t.clone()));
             // A bounded table keeps its constraints as an unbounded one does: a bounded model that
             // broke one would be an alarm against a proof that used it.
@@ -1568,7 +1635,7 @@ impl Encoder {
     ///
     /// A `UNIQUE` over a column that may be NULL (`Schema::unique`) holds of two rows that both
     /// hold a value in each of its columns, as a key holds of any two.
-    fn bounded_table(&mut self, name: &str, row: &Sort, table_sort: Sort, n: u32, s: &Schema) -> R<Term> {
+    fn bounded_table(&mut self, index: usize, name: &str, row: &Sort, table_sort: Sort, n: u32, s: &Schema) -> R<Term> {
         let width = s.types.len();
         let keys: Vec<(Vec<usize>, bool)> = s
             .enforced_keys()
@@ -1614,7 +1681,94 @@ impl Encoder {
             table = if i == 1 { part } else { self.tm.mk_term(Kind::BagUnionDisjoint, &[table, part])? };
             rows.push(r);
         }
+        self.row_constants[index] = rows;
         Ok(table)
+    }
+
+    /// The strings the engine's text holds, as a regular expression: every character of cvc5's
+    /// alphabet (U+0000 to U+2FFFF) but the surrogates U+D800 to U+DFFF, which are no characters,
+    /// and in PostgreSQL but U+0000, which its text cannot hold (`chr(0)` is an error, and so is
+    /// the byte in a literal). MySQL's `utf8mb4` holds U+0000.
+    ///   `(re.* (re.union (re.range "\u{1}" "\u{d7ff}") (re.range "\u{e000}" "\u{2ffff}")))`
+    fn alphabet(&mut self) -> R<Term> {
+        let first = if self.dialect.is_mysql() { "\\u{0}" } else { "\\u{1}" };
+        let mut ranges = Vec::with_capacity(2);
+        for (lo, hi) in [(first, "\\u{d7ff}"), ("\\u{e000}", "\\u{2ffff}")] {
+            let (lo, hi) = (self.tm.mk_string(lo, true), self.tm.mk_string(hi, true));
+            ranges.push(self.tm.mk_term(Kind::RegexpRange, &[lo, hi])?);
+        }
+        let character = self.tm.mk_term(Kind::RegexpUnion, &ranges)?;
+        Ok(self.tm.mk_term(Kind::RegexpStar, &[character])?)
+    }
+
+    /// Whether the string `s` has a character the engine's text does not hold, said of one row's
+    /// value: `(str.contains s "\u{0}")` in PostgreSQL, or a surrogate somewhere in it,
+    ///   `(str.in_re s (re.++ re.all (re.range "\u{d800}" "\u{dfff}") re.all))`.
+    /// The same strings as those outside [`Self::alphabet`]; cvc5 decides this spelling of them
+    /// about a row constant where it runs out of time on the other, and the other about the rows
+    /// of a table where it runs out of time on this one.
+    fn foreign(&mut self, s: Term) -> R<Term> {
+        let (lo, hi) = (self.tm.mk_string("\\u{d800}", true), self.tm.mk_string("\\u{dfff}", true));
+        let surrogate = self.tm.mk_term(Kind::RegexpRange, &[lo, hi])?;
+        let all = self.tm.mk_regexp_all();
+        let around = self.tm.mk_term(Kind::RegexpConcat, &[all.clone(), surrogate, all])?;
+        let mut any = vec![self.tm.mk_term(Kind::StringInRegexp, &[s.clone(), around])?];
+        if !self.dialect.is_mysql() {
+            let nul = self.tm.mk_string("\\u{0}", true);
+            any.push(self.tm.mk_term(Kind::StringContains, &[s, nul])?);
+        }
+        self.or(any)
+    }
+
+    /// Every string of every table is one the engine's text holds, for the second question of
+    /// [`solve`]. A table of row constants (bounded model finding) takes a fact for each row
+    /// ([`Self::foreign`]), and any other table an emptiness, as a `NOT NULL` column does
+    /// ([`Self::no_null_in`]), over [`Self::alphabet`]:
+    ///   `(= (bag.filter (lambda (t) (or (and (nullable.is_some t.j) (not (str.in_re (nullable.val t.j) A))) ..)) T) empty)`.
+    fn assert_alphabet(&mut self, schemas: &[Schema]) -> R<()> {
+        let alphabet = self.alphabet()?;
+        for (i, s) in schemas.iter().enumerate() {
+            let Some((name, t)) = self.tables[i].clone() else { continue };
+            let text: Vec<usize> = (0..s.types.len()).filter(|&j| s.types[j] == Type::Varchar).collect();
+            if text.is_empty() {
+                continue;
+            }
+            // Whether the row `x` holds a string the engine does not, in one of its text columns.
+            let outside = |e: &mut Encoder, x: &Term, ground: bool| -> R<Term> {
+                let mut any = Vec::with_capacity(text.len());
+                for &j in &text {
+                    let cell = e.select(x.clone(), j)?;
+                    let some = e.is_some(cell.clone())?;
+                    let value = e.val(cell)?;
+                    let foreign = if ground {
+                        e.foreign(value)?
+                    } else {
+                        let within = e.tm.mk_term(Kind::StringInRegexp, &[value, alphabet.clone()])?;
+                        e.not(within)?
+                    };
+                    any.push(e.and(vec![some, foreign])?);
+                }
+                e.or(any)
+            };
+            let rows = self.row_constants[i].clone();
+            let holds = if rows.is_empty() {
+                let elem = self.elem_of(&t)?;
+                let x = self.var(elem, "a")?;
+                let body = outside(self, &x, false)?;
+                let p = self.lambda(&[x], body)?;
+                let strangers = self.tm.mk_term(self.filter_kind(), &[p, t])?;
+                self.is_empty(strangers)?
+            } else {
+                let mut within = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let out = outside(self, r, true)?;
+                    within.push(self.not(out)?);
+                }
+                self.and(within)?
+            };
+            self.constraints.push((format!("{name}: every string is one {} holds", engine_name(self.dialect)), holds));
+        }
+        Ok(())
     }
 
     /// `(= (bag.count (tuple null) ((_ table.project j) T)) 0)`, or under sets that the null tuple
@@ -3116,6 +3270,9 @@ impl Encoder {
             let value = self.solver.get_value(t)?;
             let mut rows = Vec::new();
             self.rows_of(&value, &mut rows)?;
+            if let Some(c) = self.unheld_characters.drain(..).next() {
+                self.unheld.get_or_insert(format!("U+{c:04X} in {name}"));
+            }
             if rows.is_empty() && !self.queried.contains(&i) {
                 continue;
             }
@@ -3177,9 +3334,42 @@ impl Encoder {
             }
             let v = self.val(f)?;
             let v = self.solver.simplify(v, false)?;
-            out.push(Some(scalar_text(&v)));
+            let text = if v.is_string_value() { self.string_text(&v)? } else { scalar_text(&v) };
+            out.push(Some(text));
         }
         Ok(out)
+    }
+
+    /// A string of a model as a row is written with it: every one of its characters, as it is,
+    /// between two quotes.
+    ///
+    /// The characters are read off the term as cvc5 prints it ([`string_chars`]). The API's own
+    /// accessor hands back an array that ends at its first zero, with no length, so a string with
+    /// U+0000 in it -- the character cvc5 takes where a problem asks for the least one -- came
+    /// back cut there, and the row written was not the model's (#463). The count is checked
+    /// against cvc5's own `str.len` of the value.
+    ///
+    /// A character the engine's text does not hold ([`held`]) is noted for [`Encoder::check`],
+    /// which then claims no model.
+    fn string_text(&mut self, v: &Term) -> R<String> {
+        let printed = v.to_string();
+        let unread = || Failure::Cvc5(format!("a string value that does not read back: {printed}"));
+        let chars = string_chars(&printed).ok_or_else(unread)?;
+        let len = self.tm.mk_term(Kind::StringLength, std::slice::from_ref(v))?;
+        let len = self.solver.simplify(len, false)?;
+        if len.integer_value().ok().and_then(|n| n.parse::<usize>().ok()) != Some(chars.len()) {
+            return Err(unread());
+        }
+        let mut text = String::with_capacity(chars.len() + 2);
+        text.push('\'');
+        for c in chars {
+            if !held(c, self.dialect) {
+                self.unheld_characters.push(c);
+            }
+            text.push(char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        text.push('\'');
+        Ok(text)
     }
 }
 
@@ -3729,8 +3919,71 @@ fn typed_symbol(op: &str, operand: &[Expr], ty: Type) -> String {
     format!("{op}({})->{}", args.join(","), ty.name())
 }
 
-/// A model scalar as text: integers and reals as cvc5 prints them, strings quoted, booleans as
-/// `true`/`false`, and a value of an uninterpreted sort by its name.
+/// The engine a dialect's pairs run on, as a message names it.
+fn engine_name(dialect: crate::Dialect) -> &'static str {
+    if dialect.is_mysql() { "MySQL" } else { "PostgreSQL" }
+}
+
+/// Whether the engine's text holds the character `c`: no surrogate, which is no character, and in
+/// PostgreSQL no U+0000. See [`Encoder::alphabet`].
+fn held(c: u32, dialect: crate::Dialect) -> bool {
+    char::from_u32(c).is_some() && (c != 0 || dialect.is_mysql())
+}
+
+/// The characters of a string constant as cvc5 prints it: between two quotes, a quote written
+/// twice, and a backslash and every character outside printable ASCII as its SMT-LIB escape,
+/// `\u{d}` to `\u{ddddd}` in hex. `\udddd`, SMT-LIB's other spelling, is read too; a backslash
+/// that begins neither is itself, as SMT-LIB has it. `None` for text of another form.
+fn string_chars(printed: &str) -> Option<Vec<u32>> {
+    let inner: Vec<char> = printed.strip_prefix('"')?.strip_suffix('"')?.chars().collect();
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        match inner[i] {
+            '"' if inner.get(i + 1) == Some(&'"') => {
+                out.push(u32::from('"'));
+                i += 2;
+            }
+            '"' => return None,
+            '\\' => match escape(&inner[i..]) {
+                Some((c, n)) => {
+                    out.push(c);
+                    i += n;
+                }
+                None => {
+                    out.push(u32::from('\\'));
+                    i += 1;
+                }
+            },
+            c => {
+                out.push(u32::from(c));
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The SMT-LIB escape `text` begins with, and how many characters spell it: `\u{d}` to
+/// `\u{ddddd}`, of at most U+2FFFF, or `\udddd`.
+fn escape(text: &[char]) -> Option<(u32, usize)> {
+    let hex = |digits: &[char]| -> Option<u32> {
+        let digits: String = digits.iter().collect();
+        digits.chars().all(|c| c.is_ascii_hexdigit()).then(|| u32::from_str_radix(&digits, 16).ok()).flatten()
+    };
+    if text.get(1) != Some(&'u') {
+        return None;
+    }
+    if text.get(2) == Some(&'{') {
+        let n = text[3..].iter().position(|c| *c == '}').filter(|n| (1..=5).contains(n))?;
+        let c = hex(&text[3..3 + n]).filter(|c| *c <= 0x2FFFF)?;
+        return Some((c, n + 4));
+    }
+    Some((hex(text.get(2..6)?)?, 6))
+}
+
+/// A model scalar as text: integers and reals as cvc5 prints them, booleans as `true`/`false`,
+/// and a value of an uninterpreted sort by its name. A string is [`Encoder::string_text`]'s.
 fn scalar_text(v: &Term) -> String {
     if v.is_integer_value() {
         return v.integer_value().unwrap_or_else(|_| v.to_string());
@@ -3741,19 +3994,40 @@ fn scalar_text(v: &Term) -> String {
     if v.is_boolean_value() {
         return v.boolean_value().map(|b| b.to_string()).unwrap_or_else(|_| v.to_string());
     }
-    if v.is_string_value() {
-        let chars: String = v
-            .string_value()
-            .map(|cs| cs.into_iter().filter_map(char::from_u32).collect())
-            .unwrap_or_else(|_| v.to_string());
-        return format!("'{chars}'");
-    }
     v.to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A string constant reads back from cvc5's printing of it, character for character: a quote
+    /// written twice, an escape in either spelling, and a backslash that begins none.
+    #[test]
+    fn a_printed_string_reads_back() {
+        let chars = |s: &str| {
+            string_chars(s).map(|cs| cs.into_iter().map(|c| format!("{c:X}")).collect::<Vec<_>>().join(" "))
+        };
+        assert_eq!(chars("\"\"").as_deref(), Some(""));
+        assert_eq!(chars("\"a\\u{0}\"").as_deref(), Some("61 0"));
+        assert_eq!(chars("\"a\"\"b\"").as_deref(), Some("61 22 62"));
+        assert_eq!(chars("\"\\u{5c}u{41}\"").as_deref(), Some("5C 75 7B 34 31 7D"));
+        assert_eq!(chars("\"\\u{d800}\\u{2ffff}\"").as_deref(), Some("D800 2FFFF"));
+        assert_eq!(chars("\"\\u00e9\\ux\"").as_deref(), Some("E9 5C 75 78"));
+        // No escape: beyond U+2FFFF, and no digit.
+        assert_eq!(chars("\"\\u{30000}\\u{}\"").as_deref(), Some("5C 75 7B 33 30 30 30 30 7D 5C 75 7B 7D"));
+        assert_eq!(chars("a"), None);
+        assert_eq!(chars("\"a\"b\""), None);
+    }
+
+    /// PostgreSQL's text holds no U+0000, MySQL's does, and neither holds a surrogate.
+    #[test]
+    fn the_engines_text_holds_no_surrogate_and_postgres_no_u0000() {
+        use crate::Dialect::{MySql, Postgres};
+        assert!(!held(0, Postgres) && held(0, MySql));
+        assert!(held(1, Postgres) && held(0xD7FF, Postgres) && held(0xE000, MySql) && held(0x2FFFF, Postgres));
+        assert!(!held(0xD800, Postgres) && !held(0xDFFF, MySql));
+    }
 
     #[test]
     fn refusals_spell_like_sqleq_solver() {
