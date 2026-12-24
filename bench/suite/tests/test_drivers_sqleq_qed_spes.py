@@ -167,6 +167,23 @@ class Sqleq(unittest.TestCase):
         with self.assertRaises(sqleq.NoStatements):
             sqleq.fuzz_cex("dept=[('2')]", tables, False)
 
+    def test_a_table_the_counterexample_names_in_quotes_is_the_cases_table(self):
+        # sqleq-fuzz writes a table no query names as the schema spells it, quotes and all
+        tables = {"dept": ('"Dept"', ["INT", "VARCHAR"]), "order lines": ('"Order Lines"', ["INT"]), 'a"b': ('"a""b"', ["INT"]),
+                  "emp": ("`Emp`", ["INT"])}
+        text = """"Dept"=[('2','c')]  "Order Lines"=[('1'); ('2')]  "a""b"=[]  emp=[('7')]"""
+        self.assertEqual(sqleq.fuzz_tables(text, False), [('"Dept"', [["'2'", "'c'"]]), ('"Order Lines"', [["'1'"], ["'2'"]]),
+                                                          ('"a""b"', []), ("emp", [["'7'"]])])
+        self.assertEqual(sqleq.fuzz_cex(text, tables, False), ["""INSERT INTO "Dept" VALUES ('2', 'c')""", """INSERT INTO "Order Lines" VALUES ('1')""",
+                                                             """INSERT INTO "Order Lines" VALUES ('2')""", "INSERT INTO `Emp` VALUES ('7')"])
+        self.assertEqual(sqleq.fuzz_cex("`Emp`=[(7)]  `Order Lines`=[(1)]", tables, True),
+                         ["INSERT INTO `Emp` VALUES (7)", """INSERT INTO "Order Lines" VALUES (1)"""])
+        self.assertEqual(sqleq.model_cex({"tables": [{"name": '"Dept"', "rows": [[["1", "'x'"], 1]]}]}, tables, False),
+                         ["""INSERT INTO "Dept" VALUES (1, 'x')"""])
+        for other in ('"Dept=[]', '""=[]', '"Staff"=[]'):
+            with self.assertRaises(sqleq.NoStatements, msg=other):
+                sqleq.fuzz_cex(other, tables, False)
+
     def test_a_counterexample_names_the_tables_as_the_case_file_spells_them(self):
         tmp = tempfile.mkdtemp(prefix="suite-driver-test-")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)

@@ -235,13 +235,23 @@ def model_value(v, ty, mysql):
     raise NoStatements(f"the value {v[:40]} of a column of the type {ty}")
 
 
+def bare(name):
+    """A table's name as a counterexample writes it, without the quotes it may be written in, in
+    lower case: the names `tables_of` knows the case's tables by."""
+    for q in ('"', "`"):
+        if len(name) >= 2 and name[0] == q == name[-1]:
+            name = name[1:-1].replace(q + q, q)
+            break
+    return name.lower()
+
+
 def model_cex(model, tables, mysql):
     """A cvc5 model, {"tables": [{"name", "rows": [[[value, ...], multiplicity], ...]}]}, as INSERTs."""
     out = []
     for t in model.get("tables") or []:
-        if t["name"].lower() not in tables:
+        if bare(t["name"]) not in tables:
             raise NoStatements(f"the model's table {t['name']} is none of the case's")
-        spelled, types = tables[t["name"].lower()]
+        spelled, types = tables[bare(t["name"])]
         for values, times in t["rows"]:
             if len(values) != len(types):
                 raise NoStatements(f"{len(values)} values for the {len(types)} columns of {t['name']}")
@@ -252,7 +262,8 @@ def model_cex(model, tables, mysql):
     return out
 
 
-_TABLE = re.compile(r"\s*([^\s=\[\]()';,|]+)=\[")
+# A table's name: bare, or in the quotes the fuzzer writes one in that needs them ("Dept", `Dept`).
+_TABLE = re.compile(r"""\s*("(?:[^"]|"")+"|`(?:[^`]|``)+`|[^\s=\[\]()';,|"`]+)=\[""")
 _BARE = re.compile(r"NULL|-?\d+(\.\d+)?([eE][-+]?\d+)?")
 
 
@@ -311,9 +322,9 @@ def fuzz_cex(text, tables, mysql):
     """The fuzzer's counterexample as INSERTs, its literals as it wrote them."""
     out = []
     for name, found in fuzz_tables(text, mysql):
-        if name.lower() not in tables:
+        if bare(name) not in tables:
             raise NoStatements(f"the counterexample's table {name} is none of the case's")
-        spelled, types = tables[name.lower()]
+        spelled, types = tables[bare(name)]
         for row in found:
             if len(row) != len(types):
                 raise NoStatements(f"{len(row)} values for the {len(types)} columns of {name}")
