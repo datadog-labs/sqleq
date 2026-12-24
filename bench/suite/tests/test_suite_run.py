@@ -263,6 +263,23 @@ class Pass(unittest.TestCase):
         self.assertEqual(rc, 2, said)
         self.assertIn("MADE_UP_LOG is not set (settings, in the run file)", said)
 
+    def test_the_run_file_of_a_full_pass_names_every_tool_and_says_what_each_wants_said(self):
+        suite = os.path.dirname(HERE)
+        run = run_suite.load_run(os.path.join(suite, "run.toml"))
+        with open(os.path.join(suite, "tools.toml"), "rb") as f:
+            registry = run_suite.tomllib.load(f)
+        self.assertEqual(sorted(run["tools"]), sorted(registry))
+        wanted = {v for tool in registry.values() for v in tool.get("settings", [])}
+        self.assertEqual(wanted - set(run["settings"]), set())
+        self.assertEqual((run["sample"], run["slots"]["pin"]), (0, "cgroup"))
+        self.assertEqual(run["sets"], sorted(set(run["sets"])))   # each set once, by name
+        self.assertNotIn("examples", run["sets"])                 # which shows the format, and is no benchmark
+        for name, tool in registry.items():   # and an entry has what run_suite.py and the tables read
+            self.assertTrue({"driver", "python", "needs", "answers", "family", "starts", "startup_in_limit"} <= set(tool), name)
+            self.assertTrue(os.path.exists(os.path.join(suite, "drivers", tool["driver"])), name)
+            self.assertTrue(("exporter" in tool) != ("reads" in tool), name)
+            self.assertEqual("BOUNDED" in tool["answers"], "k" in tool, name)
+
     def test_a_pass_has_one_run_file(self):
         run = self.a_run(["beta"], ["made_up"])
         self.assertEqual(self.go(run, "--stages", "items")[0], 0)

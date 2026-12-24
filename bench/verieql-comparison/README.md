@@ -12,8 +12,13 @@ unsupported, error, wrong proofs) and cactus plots, unsat and sat apart.
 > got wrong, since a pair can differ on one engine and not on the other. The solvers also do not
 > yet run under the same limits, or from the same constraints (see
 > [What the tables cannot yet say](#what-the-tables-cannot-yet-say)). So the tables are not a
-> ranking, and no figure from them should be quoted as one. The work that changes this is tracked
-> in [#405](https://github.com/datadog-labs/sqleq/issues/405).
+> ranking, and no figure from them should be quoted as one.
+>
+> **[`bench/suite/`](../suite/README.md) is where the tools are run now**: over the benchmark
+> suite, each set on its own engine, every tool from the suite's exporter for it, under one limit,
+> one kill margin and the kernel's measurements. This directory stays as it is: it reproduces the
+> passes of December 2026, installs the tools (`setup.sh`, `config.sh`), and lends `bench/suite/`
+> its per-tool code.
 
 ```sh
 sh bench/verieql-comparison/setup.sh              # once: every tool at its pin, under target/verieql-comparison/tools
@@ -98,7 +103,8 @@ tools with that layer, not the tools as their authors ship them.
 
 ### What the tables cannot yet say
 
-The page states these among its caveats; the tables do not carry them.
+The page states these among its caveats; the tables do not carry them. They hold for this
+directory's runs; [`bench/suite/`](../suite/README.md) says what it does about each.
 
 - **Spider is judged on another engine than it is written for**, as the note at the top says,
   and on LeetCode only sqleq reads the pairs as MySQL does; the other solvers read the same text
@@ -126,9 +132,10 @@ The page states these among its caveats; the tables do not carry them.
   not in the tables, is one source of the counterexamples and gets 20 s where the solvers get `T`.
 - **LeetCode's 23,994 pairs come from 56 problems.** A count of pairs overstates the sample.
 
-### Installed and not yet run
+### Installed, and run only from `bench/suite/`
 
-`setup.sh` also installs two tools that no runner reads yet, so neither has a row in any table:
+`setup.sh` also installs two tools that no runner of this directory reads, so neither has a row in
+its tables. [`bench/suite/`](../suite/README.md) runs both:
 
 | tool | what it is | where |
 |---|---|---|

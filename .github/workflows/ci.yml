@@ -188,14 +188,16 @@ jobs:
       - name: bench slots
         run: python3 -I bench/verieql-comparison/test_slots.py
 
-      # bench/suite/: whole passes of a made-up tool over a made-up suite, and what the drivers
-      # make of their tools' answers. No tool, no engine, no cgroup.
+      # bench/suite/: whole passes of a made-up tool over a made-up suite, what the drivers make
+      # of their tools' answers, and every table recomputed by hand for a made-up pass. No tool,
+      # no engine, no cgroup.
       - name: bench suite
         run: |
           python3 -I bench/suite/tests/test_suite_run.py
           python3 -I bench/suite/tests/test_driver_answers.py
           python3 -I bench/suite/tests/test_driver_engines.py
           python3 -I bench/suite/tests/test_drivers_sqleq_qed_spes.py
+          python3 -I bench/suite/tests/test_tables.py
 
   fuzz:
     name: sqleq-fuzz
