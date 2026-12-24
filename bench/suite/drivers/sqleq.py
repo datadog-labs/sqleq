@@ -208,7 +208,8 @@ def tables_of(path, suite):
 
 
 def text_literal(chars, mysql):
-    chars = chars.replace("\\", "\\\\") if mysql else chars   # MySQL reads a backslash in a string as an escape
+    if mysql:   # MySQL reads a backslash in a string as an escape, and holds U+0000, which a statement spells \0
+        chars = chars.replace("\\", "\\\\").replace("\0", "\\0")
     return "'" + chars.replace("'", "''") + "'"
 
 

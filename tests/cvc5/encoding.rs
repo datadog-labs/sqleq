@@ -1119,3 +1119,102 @@ fn a_bounded_table_keeps_its_key() {
     let distinct = json!({ "distinct": a.clone() });
     assert_eq!(bounded(keyed, a, distinct, 3), Ok(Bounded::NoModel { rows: 3 }));
 }
+
+/// `SELECT a FROM t WHERE b <op> '<text>'`, the comparison native: code point order, as the
+/// frontend emits it under `COLLATE "C"` and in the MySQL dialect.
+fn where_b(op: &str, text: &str) -> Value {
+    project(filter(scan(0), pred(op, vec![col(1, "VARCHAR"), lit(text, "VARCHAR")])), vec![col(0, "INTEGER")])
+}
+
+/// The one string of a model of `t` with one row, as the row is written with it.
+fn the_string(model: &Model) -> String {
+    let rows = &model.tables[0].rows;
+    assert_eq!(rows.len(), 1, "{}", model.summary());
+    rows[0].0[1].clone().expect("a string")
+}
+
+fn as_mysql(schemas: Vec<Value>, a: Value, b: Value) -> Input {
+    Input::parse(&json!({ "schemas": schemas, "queries": [a, b], "dialect": "mysql" })).expect("well-formed")
+}
+
+/// #463: `b > 'a'` and `b >= 'b'` part on a string between the two, and the least one cvc5 knows
+/// is `a` and U+0000, which PostgreSQL's text does not hold. The model's string is one it holds,
+/// and it is written whole: it was written `'a'`, cut at the U+0000, on which the two agree.
+#[test]
+fn a_model_string_is_one_postgres_holds_and_is_written_whole() {
+    let between = |s: &str| s.len() > 3 && s.starts_with("'a") && s.ends_with('\'') && !s.contains('\0');
+    match run(Semantics::Bags, t(), where_b(">", "a"), where_b(">=", "b")) {
+        Ok(Outcome::Different { model, exact: true }) => assert!(between(&the_string(&model)), "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+    match bounded(t(), where_b(">", "a"), where_b(">=", "b"), 3) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => {
+            assert!(between(&the_string(&model)), "{}", model.summary())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// No string of PostgreSQL's is below U+0001 but the empty one, and none lies between `'a'` and
+/// `a` followed by U+0001: without U+0000 each pair is equivalent, and each was refuted on a row
+/// with it (#463). The first is proved by the second question. The second is not refuted: cvc5
+/// does not always finish its proof, nor its search past one row.
+#[test]
+fn postgres_text_has_no_string_with_u0000() {
+    let below = pred("<", vec![col(1, "VARCHAR"), lit("\u{1}", "VARCHAR")]);
+    let not_empty = pred("<>", vec![col(1, "VARCHAR"), lit("", "VARCHAR")]);
+    let least = project(filter(scan(0), pred("AND", vec![below, not_empty])), vec![col(0, "INTEGER")]);
+    let none = project(filter(scan(0), lit("false", "BOOLEAN")), vec![col(0, "INTEGER")]);
+    assert_eq!(run(Semantics::Bags, t(), least.clone(), none.clone()), Ok(Outcome::Equivalent));
+    assert_eq!(bounded(t(), least, none, 2), Ok(Bounded::NoModel { rows: 2 }));
+    let (after_a, from_a1) = (where_b(">", "a"), where_b(">=", "a\u{1}"));
+    match within(3_000, Semantics::Bags, t(), after_a.clone(), from_a1.clone()) {
+        Ok(Outcome::Equivalent | Outcome::Unknown(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(bounded(t(), after_a, from_a1, 1), Ok(Bounded::NoModel { rows: 1 }));
+}
+
+/// MySQL's `utf8mb4` holds U+0000, so there the same pair differs, on `a` and U+0000 exactly, and
+/// the row is written with both characters.
+#[test]
+fn mysql_text_holds_u0000_and_the_model_writes_it() {
+    let input = as_mysql(t(), where_b(">", "a"), where_b(">=", "a\u{1}"));
+    match solo(|| check(&input, &opts(Semantics::Bags))) {
+        Ok(Outcome::Different { model, exact: true }) => assert_eq!(the_string(&model), "'a\0'", "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+    match solo(|| check_bounded(&input, &Options { bound: Some(2), ..opts(Semantics::Bags) })) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => {
+            assert_eq!(the_string(&model), "'a\0'", "{}", model.summary())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A surrogate is no character in either engine: no string of one character lies between U+D7FF
+/// and U+E000.
+#[test]
+fn no_text_holds_a_surrogate() {
+    let one = pred("LIKE", vec![col(1, "VARCHAR"), lit("_", "VARCHAR")]);
+    let above = pred(">", vec![col(1, "VARCHAR"), lit("\u{d7ff}", "VARCHAR")]);
+    let below = pred("<", vec![col(1, "VARCHAR"), lit("\u{e000}", "VARCHAR")]);
+    let between = project(filter(scan(0), pred("AND", vec![one, above, below])), vec![col(0, "INTEGER")]);
+    let none = project(filter(scan(0), lit("false", "BOOLEAN")), vec![col(0, "INTEGER")]);
+    assert_eq!(bounded(t(), between.clone(), none.clone(), 2), Ok(Bounded::NoModel { rows: 2 }));
+    let input = as_mysql(t(), between, none);
+    assert_eq!(
+        solo(|| check_bounded(&input, &Options { bound: Some(2), ..opts(Semantics::Bags) })),
+        Ok(Bounded::NoModel { rows: 2 })
+    );
+}
+
+/// The first question is the one it always was: the tables' strings are held to the engine's
+/// alphabet only when it is asked again.
+#[test]
+fn the_first_question_takes_no_alphabet() {
+    let input = Input::parse(&json!({ "schemas": t(), "queries": [where_b(">", "a"), where_b(">=", "b")] })).expect("well-formed");
+    let text = solo(|| smt2(&input, &opts(Semantics::Bags))).expect("encoded");
+    assert!(!text.contains("every string is one"), "{text}");
+    assert!(!text.contains("re.range"), "{text}");
+}

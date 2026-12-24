@@ -36,6 +36,11 @@
 //! problem: …`), where cvc5's own `check-models`, which is never set, would end the process.
 //! `--no-check-models` writes the model unchecked.
 //!
+//! A string of a model is written with every character it has, between two quotes, as it is. One
+//! the engine's text does not hold (U+0000 in PostgreSQL, a surrogate in either engine) makes the
+//! driver ask cvc5 again, with every string of every table held to the engine's alphabet, within
+//! what is left of `--timeout-ms`: the row is that second answer.
+//!
 //! `--bound=N` finds models instead of proofs: each table the queries read is a bag of exactly so
 //! many symbolic rows, every size from 0 to `N`, smaller databases first, and the first `sat` is the
 //! row's `NEQ`, its `bound` the most rows a table read holds in it. A table only a reference reaches

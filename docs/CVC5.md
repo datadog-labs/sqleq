@@ -417,7 +417,11 @@ A proof holds, and a model is a database, under these readings of the IR's types
   and the character and the text of its escape would be one string. The database's strings are
   drawn from the same alphabet, which Postgres's is not (it runs to U+10FFFF), so a proof may rest
   on there being no character above U+2FFFF: `s COLLATE "C" >= '\u{2FFFF}'` and
-  `s LIKE '\u{2FFFF}%'` agree on every cvc5 string and not on `'\u{30000}'`.
+  `s LIKE '\u{2FFFF}%'` agree on every cvc5 string and not on `'\u{30000}'`. At its other end the
+  alphabet is wider than an engine's: it has U+0000, which PostgreSQL's text does not hold, and
+  the surrogates U+D800 to U+DFFF, which are no characters. A proof over the wider alphabet is a
+  proof; a model with such a string is not a database, and is asked for again without them (see
+  "A model's strings are the engine's" below).
 * The opaque `VARBINARY` and `INTERVAL` are uninterpreted sorts whose `=` is identity, which
   Postgres's is not (`'1 day' = '24 hours'`; `0 = -0` for `double precision`). A `VARBINARY`
   annotation on a value the encoding computed from typed operands -- a `COALESCE` over a REAL and
@@ -508,6 +512,19 @@ Any other text, and the conversion of a value that is not a literal, stays unint
   rewrite or model construction can overrun it by seconds; the harness's process kill at the case's
   deadline is the real cap, and the standalone driver writes `HANG` and exits 3 after `--grace-ms`,
   as `sqleq-solver` does, for a caller to resume.
+* **A model's strings are the engine's, and are written whole** (#463). Where an order asks for
+  the least string above `'a'`, cvc5 answers `'a'` followed by U+0000: `s > 'a'` and `s >= 'b'`
+  under `COLLATE "C"` differed on a row PostgreSQL cannot hold, and so did `s > 'a'` and
+  `s >= 'a' || U+0001`, which no string of PostgreSQL's tells apart. The row was also written
+  `'a'`, on which the two queries agree: the API hands a string back as an array that ends at its
+  first zero. The driver now reads a string off the term as cvc5 prints it, every character, and
+  checks the count against cvc5's `str.len`. A model with a string the engine's text does not
+  hold (U+0000 in PostgreSQL; a surrogate in either engine; MySQL's `utf8mb4` holds U+0000) is
+  not reported. The problem is asked a second time, within what is left of the time, with every
+  string of every table held to the engine's alphabet: `unsat` there is a proof, since every
+  database is among those it quantifies over, and `sat` is a model the engine can load. Only that
+  second question carries the constraint, so no other pair pays for it. cvc5 does not always
+  finish it: `s > 'a'` against `s >= 'a' || U+0001` is `timeout` unbounded.
 * **A model is checked by the driver, not by cvc5's `check-models`** (#419). cvc5 can answer `sat`
   with a model that does not satisfy what was asserted. Its own check reports that by an internal
   error raised through the C API, which ends the process and the driver with it: the case was an

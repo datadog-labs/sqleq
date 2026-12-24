@@ -100,7 +100,7 @@ pub fn abstract_opaque(input: &Input, depth: usize) -> Option<Input> {
     };
     let l = replace(&input.queries[0], &|i| i);
     let r = replace(&input.queries[1], &|j| partner[j].expect("every right node was matched above"));
-    Some(Input { schemas, queries: [l, r], identity_params: input.identity_params.clone() })
+    Some(Input { schemas, queries: [l, r], identity_params: input.identity_params.clone(), dialect: input.dialect })
 }
 
 /// What the table that stands for two matched nodes may be declared with: per column whether it
@@ -205,7 +205,13 @@ fn congruent(l: &Relation, r: &Relation, schemas: &[Schema], params: &BTreeSet<S
         || (depth < MAX_DEPTH
             && matches!(
                 prove_at(
-                    &Input { schemas: schemas.to_vec(), queries: [(**ls).clone(), (**rs).clone()], identity_params: params.clone() },
+                    // The solver reads nothing off the dialect, which changes no operator.
+                    &Input {
+                        schemas: schemas.to_vec(),
+                        queries: [(**ls).clone(), (**rs).clone()],
+                        identity_params: params.clone(),
+                        dialect: Default::default(),
+                    },
                     depth + 1
                 ),
                 Verdict::Eq { .. }
