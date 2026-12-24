@@ -8,10 +8,12 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- origin: issue #92: CREATE UNIQUE INDEX IF NOT EXISTS creates nothing when the name is taken, so it
 --   gives no key
+--   Postgres takes sqleq-cvc5's rows, but the plan lacks the index the DDL states, so they are
+--   a candidate, not a model (#462)
 -- witness: t = {(1, 0), (1, 0)}: i is the non-unique index, so A yields 1 twice and B once
 create table "t" ("id" INTEGER NOT NULL, "a" INTEGER);
 create index "i" on "t" ("a");

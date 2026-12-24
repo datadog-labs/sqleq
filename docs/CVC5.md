@@ -16,15 +16,16 @@ it is a database under the encoding's readings of the types ([below](#what-the-e
 and under the plan's constraints alone, and the frontend drops the constraints it cannot carry (an
 expression or opclass unique index, the NULLs a `UNIQUE NULLS NOT DISTINCT` keeps apart, a
 `DEFERRABLE` or `NOT VALID` `CHECK` or foreign key, see
-[SOUNDNESS.md](SOUNDNESS.md#check-and-foreign-key-constraints)), so the
-database may be one the DDL forbids. The driver checks it against the assertions, by the value cvc5
-gives each of them in the model ([Known limits](#known-limits)), but it is not
-an executed counterexample as `sqleq-fuzz`'s is, and the harness keeps the two words apart: a
-`model` contradicts a proof over the same plan -- that is an alarm, and the cross-check this axis
-adds -- and decides no portfolio verdict on its own. It is claimed only from an **exact** problem,
-one with no uninterpreted symbol in it; a model found under an uninterpreted function also fixes
-that function's values, which the real one may not take, and is reported as a candidate under
-`no-proof` ([below](#uninterpreted-symbols)).
+[SOUNDNESS.md](SOUNDNESS.md#check-and-foreign-key-constraints)). The driver checks it against the
+assertions, by the value cvc5 gives each of them in the model ([Known limits](#known-limits)), but
+it is not an executed counterexample as `sqleq-fuzz`'s is, and the harness keeps the two words
+apart: a `model` contradicts a proof over the same plan -- that is an alarm, and the cross-check
+this axis adds -- and decides no portfolio verdict on its own. It is claimed only of an **exact**
+model. One found under an uninterpreted function also fixes that function's values, which the real
+one may not take ([below](#uninterpreted-symbols)). One that holds rows of a table whose
+constraints did not all reach the plan may be a database the DDL forbids
+([below](#constraints-the-plan-lacks)). Each is reported as a candidate under `no-proof`, with
+the reason.
 
 ## Building it
 
@@ -151,8 +152,8 @@ is `src/main.rs`'s module doc.
 |---|---|---|
 | `proved` | `EQ` | `unsat`: no database the encoding admits distinguishes the two queries. |
 | `proved-literal` | `EQ`, `literal` | The two IR trees were identical (tier 0); never a proof. |
-| `model` | `NEQ` with an exact model | `sat`: a database on which the two encodings differ, with no uninterpreted symbol in the problem. Refutes the plan (the suite's `ir` binding): an alarm against a proof over the same plan; no verdict on its own, and no contradiction with a pair pinned `truth: equivalent`, whose equivalence may rest on a constraint the plan lacks -- `tests/pairs/constraints/expression_unique_index.sql` is one, and is pinned `model`. |
-| `no-proof` | `UNKNOWN`; `NEQ` under uninterpreted symbols; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, kept in the note as a candidate; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER); or a column of a date, a time or a timestamp on one side against one of another type on the other, which share the sort `Int` but which Postgres never compares (below). |
+| `model` | `NEQ` with an exact model | `sat`: a database on which the two encodings differ, with no uninterpreted symbol in the problem and no constraint the plan lacks that its rows may break. Refutes the plan (the suite's `ir` binding): an alarm against a proof over the same plan; no verdict on its own. |
+| `no-proof` | `UNKNOWN`; `NEQ` with a model that is not exact; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, or one whose rows may break a constraint the plan lacks (`tests/pairs/constraints/expression_unique_index.sql`, equivalent through a unique index the plan does not carry, is one), kept in the note as a candidate with the reason; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER); or a column of a date, a time or a timestamp on one side against one of another type on the other, which share the sort `Int` but which Postgres never compares (below). |
 | `unsupported` | `NOTRANS`, `NOIR` | The plan was not encoded: the reason, in `sqleq-solver`'s spelling where it is the IR reader's (`correlated`, `unsupported-sort`, `aggregate:ARRAY_AGG`), else `unsupported:<what>`. |
 | `timeout` | `HANG`, or anything but a claim cut off at the cap | |
 | `error` | `ERROR`, or the driver died | A cvc5 call failed, or cvc5 aborted: a model that failed its own check ends the process, which is recorded here rather than as a `model`. |
@@ -212,7 +213,7 @@ sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 
 |---|---|---|
 | `model` | `NEQ` with an exact model | As the cvc5 axis's `model`, with at most `N` rows in each table the queries read: the same refutation of the plan, an alarm against a proof over it. |
 | `no-model` | `BOUNDED` | No database of at most `N` rows in each table the queries read, and the rows above in the tables a reference reaches, tells the two encodings apart. **Not a proof**: a pair may differ only on more rows. |
-| `unknown` | `UNKNOWN`; `NEQ` under uninterpreted symbols or with no model | cvc5 gave up on some size (the note says up to which size every database was `unsat`), or a candidate model, or rows the encoding cannot compare. |
+| `unknown` | `UNKNOWN`; `NEQ` with a model that is not exact, or with no model | cvc5 gave up on some size (the note says up to which size every database was `unsat`), or a candidate model (under uninterpreted symbols, or of a plan that lacks a constraint its rows may break), or rows the encoding cannot compare. |
 | `proved-literal` | `EQ`, `literal` | The two plans are one. |
 
 `unsupported`, `timeout` and `error` are the cvc5 axis's; a search that runs out of time before
@@ -316,18 +317,49 @@ that differs only on one is proved. The cost is a larger problem: over a chain o
 several references into one table, cvc5 can run out of time where the tables read alone answer at
 once.
 
+### Constraints the plan lacks
+
 A constraint the plan does not carry is still not in the problem:
 
 - a reference between columns of two types, or over a type other than `INTEGER`, `BOOLEAN`,
   `DATE`, `TIME`, `TIMESTAMP` and `VARCHAR` (`NUMERIC`, say), or over text with a stated
   collation, `COLLATE "C"` included;
-- a `CHECK` that does not lower;
-- an expression or partial unique index.
+- a `CHECK` that does not lower, or that the MySQL reader does not admit as a condition;
+- a `DEFERRABLE` key, `CHECK`s and references added `NOT VALID`, and every `CHECK` and reference
+  of a DDL with a statement the reader does not follow;
+- an expression or partial unique index, and one under an operator class or a collation;
+- an `EXCLUDE` constraint;
+- a domain's constraint, a generated column's expression, a partitioned table's bounds and an
+  attached partition's, a trigger;
+- what a statement the parser rejects holds a table to, in a DDL read from a file of its own
+  (`ALTER TABLE ... ADD CONSTRAINT u UNIQUE (a) WITH (fillfactor = 90)`, `... SET NOT NULL`,
+  `CREATE DOMAIN ... NOT NULL`);
+- under an inferred catalog, all of a table the DDL says anything of, or whose columns the reader
+  lost.
 
-A `UNIQUE NULLS NOT DISTINCT` is read as a plain `UNIQUE`. A model may break any of these:
-`c=[(0,0,1); (-1,1,1)]` with no `p`, for the pair above over `NUMERIC` columns. That is one reason
-a model alone decides nothing: it refutes the plan, and whether it refutes the pair is for an
-engine to say.
+A `UNIQUE NULLS NOT DISTINCT` is read as a plain `UNIQUE`. A database cvc5 finds may break any of
+these: `c=[(0,0,1); (-1,1,1)]` with no `p`, for the pair above over `NUMERIC` columns, or a row
+with `team` 0 where the table says `CHECK (team > 0)` in a way the plan could not carry (#462).
+The engine refuses such a database, so it is no database of the pair.
+
+The plan therefore says what it lacks. Each table's schema lists, as `left_out`, what the DDL
+holds its rows to that `key`, `unique`, `violations` and `references` do not carry, each with the
+fewest rows of the table that can break it: one for a `CHECK`, a reference, a domain or a
+generated column, two for a uniqueness. The frontend works the list out by subtraction -- what
+the DDL states, counted as it is read (`catalog::Stated`), less what the plan carries -- so that
+a constraint dropped anywhere between the DDL and the plan is on it. The driver adds what it
+passes over itself: an entry of the plan it cannot read, a `CHECK` the encoding refuses. A model
+that holds that many rows of such a table is not exact: the driver answers `model_exact: false`
+and says which constraint in `model_inexact`, and the harness files it as a candidate
+(`candidate model, the plan lacks t: CHECK (...): ...`), under `no-proof` or `unknown`. A model
+of two tables one of which lacks a `CHECK` is still a `model` when that table is empty in it, and
+a table that lacks only a uniqueness may hold one row.
+
+No proof reads `left_out`: a constraint left out only widens the databases a proof is about.
+What the list does not cover is what a type holds: `varchar(n)`'s length, an integer's range, a
+`numeric`'s scale ([below](#what-the-encoding-approximates)). A `model` is a database of the pair
+as far as the frontend read its DDL, and whether it refutes the pair is still for an engine to
+say.
 
 Each relational operator is one term over its inputs:
 
@@ -431,9 +463,9 @@ A proof holds, and a model is a database, under these readings of the IR's types
 These are the readings under which `proved` is a proof. They, and the constraints the plan lacks,
 are why a `sat` is a `model` and not a `counterexample`: it is a database under them, and
 `sqleq-fuzz`, which runs the pair on Postgres under its real DDL, remains the thing that confirms
-one. Over the pinned pairs, three `model`s fall on pairs equivalent in Postgres: each is equivalent
-through a unique index the frontend does not carry (`tests/pairs/constraints/`), and cvc5's
-database violates that index.
+one. Over the pinned pairs, the databases cvc5 finds for pairs equivalent in Postgres through a
+unique index the frontend does not carry (`tests/pairs/constraints/`) violate that index, and are
+candidates, not `model`s ([above](#constraints-the-plan-lacks)).
 
 ## Uninterpreted symbols
 
@@ -441,9 +473,10 @@ An uninterpreted symbol cannot license a false proof: the real function is one o
 interpretations, so what holds under every interpretation holds under the real one. It can cost a
 proof -- `CAST(x AS INTEGER) = x` is not provable when the cast is uninterpreted -- and it can admit
 a model Postgres would not: cvc5 picks the function's values, and the model may rest on them. The
-driver therefore reports whether the problem was exact (`model_exact`), and the harness claims a
-`model` only then. A model under uninterpreted symbols is a candidate, kept in the `no-proof`
-note as `candidate model, under uninterpreted symbols: ...`, for a person or for `sqleq-fuzz`.
+driver therefore reports whether the model is exact (`model_exact`, and `model_inexact` for the
+reason when it is not), and the harness claims a `model` only then. A model under uninterpreted
+symbols is a candidate, kept in the `no-proof` note as
+`candidate model, under uninterpreted symbols: ...`, for a person or for `sqleq-fuzz`.
 
 A date literal is not one: the frontend spells `'2019-07-27'` read as a `DATE` as the conversion
 `q_conv_varchar_date` of its text, and when that text is a literal in the ISO form `Y-M-D`, which

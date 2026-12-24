@@ -208,7 +208,12 @@ class Sqleq(unittest.TestCase):
         self.assertEqual(sqleq.counterexample("cvc5", row, item), {"cex": ["INSERT INTO EMP VALUES (1, 'A')", 'INSERT INTO "Dept" VALUES (3)'], "model": model})
         got = sqleq.counterexample("cvc5-bounded", row, item)
         self.assertEqual((got["cex"], got["model"]), (None, model))
-        self.assertIn("exact", got["no_cex"])
+        self.assertIn("exact: it values a symbol that is no table", got["no_cex"])
+        # The driver's own reason, where it gives one: a constraint the plan lacks (sqleq#462).
+        lacks = {"b_raw": {"model": model, "model_exact": False, "model_inexact": "the plan lacks emp: CHECK (a > 0)"}}
+        got = sqleq.counterexample("cvc5-bounded", lacks, item)
+        self.assertEqual((got["cex"], got["no_cex"]),
+                         (None, "sqleq-cvc5 does not call the model exact: the plan lacks emp: CHECK (a > 0)"))
         self.assertEqual(sqleq.counterexample("fuzz", row, item), {"cex": ["INSERT INTO EMP VALUES ('1', 'A')"], "model": row["f_note"]})
         self.assertIn("no counterexample", sqleq.counterexample("cvc5", {"c_raw": {}}, item)["no_cex"])
         os.environ["SUITE_SUITE"] = os.path.join(tmp, "nowhere")

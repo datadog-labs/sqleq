@@ -43,8 +43,20 @@ pub enum Rejection {
     /// `ALTER INDEX`: the index's key may be gone.
     Index(ObjectName),
     /// `CREATE [UNIQUE] INDEX … ON [ONLY] t`: no loss, and no key either, but the statement names
-    /// its table, by a qualified name where it wrote one (`Catalog::also`).
-    IndexOn(ObjectName),
+    /// its table, by a qualified name where it wrote one (`Catalog::also`). Whether it says
+    /// `UNIQUE`: such an index holds the table's rows to something the reader did not read
+    /// (`catalog::Stated`).
+    IndexOn(ObjectName, bool),
+    /// A statement that holds the rows of this table to something the reader did not read: an
+    /// `ALTER TABLE … ADD CONSTRAINT` or `… SET NOT NULL` the parser rejects, and the partition an
+    /// `ATTACH PARTITION` names, whose rows are within its bound from then on. No fact is lost, and
+    /// none is read either (`catalog::Stated`).
+    Constrained(ObjectName),
+    /// The same, of a table whose name is not readable: any of them may be the one.
+    ConstrainedAny,
+    /// `CREATE DOMAIN` the parser rejects: a column of this type may be held to the domain's
+    /// `NOT NULL` or `CHECK`.
+    CreatedDomain(ObjectName),
     /// `ALTER DOMAIN`: the domain's default may have changed.
     Domain(ObjectName),
     /// A statement of one of these kinds whose name is not readable: every table, index, domain or
@@ -203,7 +215,8 @@ fn any_of_kind(sql: &str) -> Vec<Rejection> {
         .collect();
     match head.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["ALTER" | "DROP", "INDEX"] => vec![Rejection::AnyIndex],
-        ["ALTER", "DOMAIN"] => vec![Rejection::AnyDomain],
+        ["ALTER" | "CREATE", "DOMAIN"] => vec![Rejection::AnyDomain],
+        ["CREATE", "UNIQUE"] => vec![Rejection::ConstrainedAny],
         ["ALTER" | "DROP", "TABLE"] | ["CREATE", "TABLE" | "VIEW" | "RULE"] => vec![Rejection::AnyTable],
         ["CREATE", "TRIGGER"] => vec![Rejection::AnyTrigger],
         _ => Vec::new(),
@@ -335,6 +348,10 @@ impl Reader<'_> {
             if self.words(&["ADD", "GENERATED"]) || self.words(&["SET", "DEFAULT"]) {
                 return Some(vec![Rejection::Default(table, col)]);
             }
+            // A fact the reader does not read, which the engine holds every row to.
+            if self.words(&["SET", "NOT", "NULL"]) {
+                return Some(vec![Rejection::Constrained(table)]);
+            }
             // What leaves the column's values, nullability and default as they were: storage and
             // statistics, and an identity column's sequence options. `DROP IDENTITY` and `DROP
             // EXPRESSION` leave a column with no default where it had a generated one, so reading it
@@ -359,25 +376,30 @@ impl Reader<'_> {
         if self.words(&["INHERIT"]) {
             return Some(vec![Rejection::Inherited(self.name()?)]);
         }
-        // An added constraint only adds facts, which a rejection does not read.
+        // An added constraint only adds facts, which a rejection does not read: the table's rows
+        // are held to one the plan will not carry.
         if self.at("ADD") {
             const CONSTRAINT: [&str; 6] = ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE"];
             if CONSTRAINT.iter().any(|k| is_word(self.toks.get(self.i + 1), k)) {
-                return Some(Vec::new());
+                return Some(vec![Rejection::Constrained(table)]);
             }
             return altered();
+        }
+        // The partition's rows are within its bound from here on; the partitioned table's own
+        // keys and NOT NULLs already cover them.
+        if self.words(&["ATTACH", "PARTITION"]) {
+            return Some(vec![Rejection::Constrained(self.name()?)]);
         }
         // What changes neither the table's columns nor what they hold: clustering, storage,
         // partitions (whose rows a partitioned table's own keys and NOT NULLs already cover),
         // ownership, triggers and policies.
-        const KEEP: [&[&str]; 14] = [
+        const KEEP: [&[&str]; 13] = [
             &["CLUSTER", "ON"],
             &["SET", "WITHOUT"],
             &["SET", "TABLESPACE"],
             &["SET", "ACCESS"],
             &["SET", "LOGGED"],
             &["SET", "UNLOGGED"],
-            &["ATTACH", "PARTITION"],
             &["DETACH", "PARTITION"],
             &["OWNER", "TO"],
             &["REPLICA", "IDENTITY"],
@@ -528,8 +550,17 @@ impl Reader<'_> {
         if self.words(&["RULE"]) {
             return self.rule();
         }
-        if self.words(&["INDEX"]) || self.words(&["UNIQUE", "INDEX"]) {
-            return Some(self.index_table().map(Rejection::IndexOn).into_iter().collect());
+        let unique = self.words(&["UNIQUE", "INDEX"]);
+        if unique || self.words(&["INDEX"]) {
+            return Some(match self.index_table() {
+                Some(t) => vec![Rejection::IndexOn(t, unique)],
+                // A unique index holds the rows of its table apart, whichever table that is.
+                None if unique => vec![Rejection::ConstrainedAny],
+                None => Vec::new(),
+            });
+        }
+        if self.words(&["DOMAIN"]) {
+            return Some(vec![self.name().map_or(Rejection::AnyDomain, Rejection::CreatedDomain)]);
         }
         if !(self.words(&["TABLE"]) || self.words(&["VIEW"])) {
             return Some(Vec::new());
@@ -572,14 +603,14 @@ mod tests {
     /// A `CREATE INDEX` the parser rejects costs nothing and names its table (#91).
     #[test]
     fn a_rejected_index_names_its_table() {
-        for (sql, table) in [
-            ("CREATE INDEX i ON ONLY s.t USING btree (a)", "s.t"),
-            ("CREATE UNIQUE INDEX i ON ONLY s.t USING btree (a)", "s.t"),
-            ("CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON ONLY t (a) TABLESPACE fast", "t"),
-            ("CREATE INDEX ON ONLY db.s.t (a)", "db.s.t"),
-            ("create unique index i on only s.t (a)", "s.t"),
+        for (sql, table, unique) in [
+            ("CREATE INDEX i ON ONLY s.t USING btree (a)", "s.t", false),
+            ("CREATE UNIQUE INDEX i ON ONLY s.t USING btree (a)", "s.t", true),
+            ("CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON ONLY t (a) TABLESPACE fast", "t", false),
+            ("CREATE INDEX ON ONLY db.s.t (a)", "db.s.t", false),
+            ("create unique index i on only s.t (a)", "s.t", true),
         ] {
-            assert_eq!(read(sql), [Rejection::IndexOn(name(table))], "{sql}");
+            assert_eq!(read(sql), [Rejection::IndexOn(name(table), unique)], "{sql}");
         }
         for sql in ["CREATE INDEX i ON ONLY (a)", "CREATE INDEX i USING btree (a)", "CREATE INDEX 42 ON t (a)"] {
             assert_eq!(read(sql), [], "{sql}");
@@ -617,14 +648,29 @@ mod tests {
             "ALTER TABLE ONLY t ALTER COLUMN a SET STATISTICS 100",
             "ALTER TABLE t ALTER a SET STORAGE PLAIN",
             "ALTER TABLE t ALTER COLUMN id DROP IDENTITY IF EXISTS",
-            "ALTER TABLE ONLY p ATTACH PARTITION c FOR VALUES FROM (1) TO (10)",
-            "ALTER TABLE t ADD CONSTRAINT nn NOT NULL a",
-            "ALTER TABLE t ADD CONSTRAINT k UNIQUE (a) WITH (fillfactor=70) USING INDEX TABLESPACE x",
             "ALTER TABLE t SET (fillfactor = 70)",
             "ALTER TABLE t NO INHERIT p",
+            "ALTER TABLE p DETACH PARTITION c",
         ] {
             assert_eq!(read(sql), [], "{sql}");
         }
+    }
+
+    /// A statement that only adds a fact the reader does not read still holds a table's rows to
+    /// it: the table is named, for a model that holds a row of it (#462).
+    #[test]
+    fn a_rejected_constraint_names_the_table_it_holds() {
+        for (sql, table) in [
+            ("ALTER TABLE ONLY p ATTACH PARTITION c FOR VALUES FROM (1) TO (10)", "c"),
+            ("ALTER TABLE t ADD CONSTRAINT nn NOT NULL a", "t"),
+            ("ALTER TABLE t ADD CONSTRAINT k UNIQUE (a) WITH (fillfactor=70) USING INDEX TABLESPACE x", "t"),
+            ("ALTER TABLE ONLY s.t ADD PRIMARY KEY (a) WITH (fillfactor = '90')", "s.t"),
+            ("ALTER TABLE t ADD FOREIGN KEY (a, b) REFERENCES p (a, b) ON DELETE SET NULL (a)", "t"),
+            ("ALTER TABLE t ALTER COLUMN a SET NOT NULL", "t"),
+        ] {
+            assert_eq!(read(sql), [Rejection::Constrained(name(table))], "{sql}");
+        }
+        assert_eq!(read("CREATE DOMAIN s.d AS integer NOT NULL"), [Rejection::CreatedDomain(name("s.d"))]);
     }
 
     #[test]

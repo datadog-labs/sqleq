@@ -8,11 +8,12 @@
 -- expect frontend: emit
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: no-proof
--- expect cvc5: model
--- expect cvc5-bounded: model
+-- expect cvc5: no-proof
+-- expect cvc5-bounded: unknown
 -- cvc5-bound: 3
 -- origin: a CHECK over MySQL's division, which a WHERE is refused for, is left out, so the
 --   plan holds no CHECK and a model of cvc5 may break it
+--   sqleq-cvc5's row breaks the CHECK, and MySQL refuses it: a candidate, not a model (#462)
 -- argument: to MySQL team / 2 is exact, so team / 2 >= 1 holds where team >= 2 does, and no team
 --   is NULL
 

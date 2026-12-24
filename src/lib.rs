@@ -302,8 +302,9 @@ fn lower_pair(
 }
 
 /// The `CHECK`, `FOREIGN KEY` and nullable `UNIQUE` constraints of the tables in `input`'s schemas, as
-/// three fields of each table's schema (`ir::Schema`), which only `sqleq-cvc5` reads. Each field is
-/// emitted only where it is not empty, so every other schema is what it always was.
+/// three fields of each table's schema (`ir::Schema`), and as a fourth what the DDL says of the
+/// table's rows that none of them carries. Only `sqleq-cvc5` reads them. Each field is emitted only
+/// where it is not empty, so every other schema is what it always was.
 ///
 /// * `violations`: for each `CHECK (c)` of the table ([`catalog::Table::checks`]), the condition of
 ///   `SELECT 1 FROM t WHERE NOT (c)` as the frontend lowers it. Postgres refuses a row on which `c` is
@@ -320,21 +321,49 @@ fn lower_pair(
 ///   `key` leaves out ([`catalog::Table::not_null_keys`]): Postgres and MySQL let any number of rows
 ///   hold a NULL in it, and no two agree on it where none does.
 ///
-/// `violations` go on the tables sqleq-cvc5 declares only: those the queries scan, and every table
-/// a reference reaches from them (#414).
+/// * `left_out`: what the DDL holds the table's rows to ([`catalog::Stated`], and what the MySQL
+///   reader left out of its text, [`mysql::left_out`]) less what the three fields above and `key`
+///   carry, each as `{"what": .., "rows": n}`: the constraint in words, and the fewest rows of the
+///   table that can break it (#462). A `CHECK` that did not lower, a `DEFERRABLE` key, a reference
+///   between columns of two types, a unique index over part of the table, all of a table under an
+///   inferred catalog. It is worked out by subtraction, so that a constraint dropped anywhere on
+///   the way here is found without that place having to say so.
 ///
-/// Leaving a constraint out only widens the instances a proof quantifies over.
+/// `violations` and `left_out` go on the tables sqleq-cvc5 declares only: those the queries scan,
+/// and every table a reference reaches from them (#414).
+///
+/// Leaving a constraint out only widens the instances a proof quantifies over. It narrows what a
+/// model may claim: a database with a row the constraint refuses is not one of the pair's, so
+/// `sqleq-cvc5` calls a model that may hold one a candidate.
 fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: CatalogSource) {
     let names: Vec<Option<String>> = input["schemas"]
         .as_array()
         .map(|a| a.iter().map(|s| s["name"].as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+    let at = |name: &str| names.iter().position(|n| n.as_deref() == Some(name));
+    let lacks = |what: String, rows: u64| json!({ "what": what, "rows": rows });
     // Under an inferred catalog a schema holds only the columns the queries read, so the declared
-    // table's column positions are not the plan's.
+    // table's column positions are not the plan's, and nothing the DDL says of it is carried.
     if source == CatalogSource::Inferred {
+        // An inferred table is named as the queries name it, with the qualifier the DDL declares
+        // it under or without, so the tables are matched by the last part of the name: at worst
+        // one more model is a candidate.
+        let last = |name: &str| name.rsplit('.').next().unwrap_or(name).to_lowercase();
+        let says = |t: &catalog::Table| t.stated != catalog::Stated::default() || t.nullable.iter().any(|n| !n);
+        // A relation whose columns the reader lost, or a view: what the DDL holds its rows to is
+        // not known.
+        let unread = declared.unread.iter().filter_map(|p| p.last()).map(|p| p.to_lowercase());
+        let whole: Vec<String> = declared.tables.iter().filter(|t| says(t)).map(|t| last(&t.name)).chain(unread).collect();
+        for (si, name) in names.iter().enumerate() {
+            if name.as_deref().is_some_and(|n| whole.contains(&last(n))) {
+                let what = "the catalog is inferred from the queries: nothing the DDL says of the table is carried";
+                input["schemas"][si]["left_out"] = json!([lacks(what.to_string(), 1)]);
+            }
+        }
         return;
     }
-    let at = |name: &str| names.iter().position(|n| n.as_deref() == Some(name));
+    // What the MySQL reader left out of the text the catalog was read from, by table.
+    let unwritten = if dialect::current().is_mysql() { mysql::left_out() } else { Vec::new() };
     // A schema the declared table's columns line up with, one for one.
     let schemas = input["schemas"].clone();
     let aligned = |si: usize, t: &catalog::Table| {
@@ -378,19 +407,70 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
             }
         }
     }
+    // What each table of the model lacks, by schema index.
+    let mut left_out: Vec<Vec<Value>> = vec![Vec::new(); names.len()];
     for t in &declared.tables {
-        let Some(si) = at(&t.name).filter(|&si| aligned(si, t)) else { continue };
-        if !held.contains(&si) {
+        let Some(si) = at(&t.name).filter(|&si| held.contains(&si)) else { continue };
+        if !aligned(si, t) {
+            if t.stated != catalog::Stated::default() {
+                let what = "the plan's table is not the DDL's, column for column: none of its constraints is carried";
+                left_out[si].push(lacks(what.to_string(), 1));
+            }
             continue;
         }
-        let violations: Vec<Value> = t
-            .checks
-            .iter()
-            .filter(|c| immutable_check(c, t))
-            .filter_map(|c| check_violation(t, c, declared, source, &schemas[si]))
-            .collect();
+        let mut violations: Vec<Value> = Vec::new();
+        for c in &t.checks {
+            let lowered = match immutable_check(c, t) {
+                true => check_violation(t, c, declared, source, &schemas[si]),
+                false => Err("it reads something Postgres may not evaluate alike on every call".to_string()),
+            };
+            match lowered {
+                Ok(v) => violations.push(v),
+                Err(why) => left_out[si].push(lacks(format!("CHECK ({c}): {why}"), 1)),
+            }
+        }
+        // Stated, and not among the `CHECK`s the catalog kept: `NOT VALID`, on a table another
+        // inherits from, or beside a statement the reader does not follow.
+        let unkept = t.stated.checks.saturating_sub(t.checks.len());
+        if unkept > 0 {
+            left_out[si].push(lacks(format!("{unkept} CHECK constraint(s) the reading of the DDL did not keep"), 1));
+        }
         if !violations.is_empty() {
             input["schemas"][si]["violations"] = json!(violations);
+        }
+        let carried = references.iter().find(|(s, _)| *s == si).map_or(0, |(_, r)| r.len());
+        let uncarried = t.stated.references.saturating_sub(carried);
+        if uncarried > 0 {
+            let what = format!(
+                "{uncarried} FOREIGN KEY constraint(s) the plan does not carry: deferrable or not valid, to no \
+                 key the reading kept, or between columns that are not of one type whose = is identity"
+            );
+            left_out[si].push(lacks(what, 1));
+        }
+        // A uniqueness is carried by a key on its columns or on some of them (`key` and `unique`
+        // between them hold every one of `Table::keys`).
+        let mut seen: Vec<Vec<usize>> = Vec::new();
+        for u in &t.stated.unique {
+            let mut set = u.clone();
+            set.sort_unstable();
+            set.dedup();
+            if seen.contains(&set) || t.keys.iter().any(|k| !k.is_empty() && k.iter().all(|c| set.contains(c))) {
+                continue;
+            }
+            let cols: Vec<&str> = u.iter().filter_map(|&c| t.cols.get(c)).map(|(n, _)| n.as_str()).collect();
+            left_out[si].push(lacks(
+                format!("UNIQUE ({}), which is deferrable or not among the keys the reading kept", cols.join(", ")),
+                2,
+            ));
+            seen.push(set);
+        }
+        left_out[si].extend(t.stated.other.iter().map(|(what, rows)| lacks(what.clone(), *rows)));
+        let own = unwritten.iter().filter(|(table, _)| t.path.last() == Some(table));
+        left_out[si].extend(own.map(|(_, what)| lacks(what.clone(), 1)));
+    }
+    for (si, lacking) in left_out.into_iter().enumerate() {
+        if !lacking.is_empty() {
+            input["schemas"][si]["left_out"] = json!(lacking);
         }
     }
     for (si, carried) in references {
@@ -423,28 +503,41 @@ fn scans(v: &Value, out: &mut BTreeSet<usize>) {
 }
 
 /// The lowered condition of `SELECT 1 FROM t WHERE NOT (check)`, against the catalog the pair was
-/// lowered against, without reading the DDL again: see [`attach_constraints`]. `None` when it does
-/// not lower, when the table it scans is not `schema`, the plan's, column for column, or when it
-/// reads text as a date, a time or a timestamp that is not a plain ISO literal ([`settled_text`]).
+/// lowered against, without reading the DDL again: see [`attach_constraints`]. `Err` says why
+/// there is none: it does not lower, the table it scans is not `schema`, the plan's, column for
+/// column, or it reads text as a date, a time or a timestamp that is not a plain ISO literal
+/// ([`settled_text`]).
 fn check_violation(
     t: &catalog::Table,
     check: &sqlparser::ast::Expr,
     declared: &catalog::Catalog,
     source: CatalogSource,
     schema: &Value,
-) -> Option<Value> {
+) -> std::result::Result<Value, String> {
     let table = t.path.iter().map(|p| format!("\"{}\"", p.replace('"', "\"\""))).collect::<Vec<_>>().join(".");
     let sql = format!("SELECT 1 FROM {table} WHERE NOT ({check});\nSELECT 2 FROM {table} WHERE NOT ({check});\n");
     // In MySQL the `CHECK` was admitted with its table, and written in PostgreSQL's spelling.
     let _own = dialect::current().is_mysql().then(mysql::own_text);
-    let (ir, _) = lower_pair(&sql, Some(declared.clone()), source).ok()?;
-    let filter = ir["queries"][0].get("project")?.get("source")?.get("filter")?;
-    let scan = usize::try_from(filter.get("source")?.get("scan")?.as_u64()?).ok()?;
+    // The refusal's first line: the rest of it is advice about a query, which this is not.
+    let refused = |e: FrontendError| {
+        let said = e.to_string();
+        format!("its condition is not lowered ({})", said.lines().next().unwrap_or_default())
+    };
+    let (ir, _) = lower_pair(&sql, Some(declared.clone()), source).map_err(refused)?;
+    let filter = (|| ir["queries"][0].get("project")?.get("source")?.get("filter"))();
+    let scan = filter
+        .and_then(|f| f.get("source")?.get("scan")?.as_u64())
+        .and_then(|i| usize::try_from(i).ok())
+        .ok_or("its condition lowers to something else than a filter of the table")?;
     let read = &ir["schemas"][scan];
     if read["name"].as_str() != Some(t.name.as_str()) || read["types"] != schema["types"] {
-        return None;
+        return Err("its condition is lowered against another table than the plan's".to_string());
     }
-    filter.get("condition").filter(|c| settled_text(c)).cloned()
+    filter
+        .and_then(|f| f.get("condition"))
+        .filter(|c| settled_text(c))
+        .cloned()
+        .ok_or_else(|| "it reads text as a date or a time that is not a plain ISO literal".to_string())
 }
 
 /// Whether every text a lowered condition reads as a value of another type than a number, a boolean

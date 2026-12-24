@@ -8,10 +8,12 @@
 -- expect fuzz: error
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- origin: issue #203: the DDL reader found an ALTER TABLE's target by its lower-cased name, so a
 --   primary key added to "T" was put on t
+--   Postgres takes sqleq-cvc5's rows, but the DDL states a key the reader could not place, so
+--   they are a candidate, not a model (#462)
 -- witness: "T" ("a" INTEGER NOT NULL, "b" INTEGER) exists, so the ALTER keys it; t = {(1, 1), (1, 2)}:
 --   A returns 1 once, B twice
 create table "t" ("a" INTEGER NOT NULL, "b" INTEGER);

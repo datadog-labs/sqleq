@@ -70,8 +70,9 @@ pub const ORDER: [&str; 10] =
 /// cvc5-bounded: no database with at most the bound's rows in each table tells the two encodings
 /// apart. Not a proof.
 pub const NO_MODEL: &str = "no-model";
-/// cvc5-bounded: `unknown` before the bound was reached, a candidate model under uninterpreted
-/// symbols, or rows the encoding cannot compare.
+/// cvc5-bounded: `unknown` before the bound was reached, a candidate model -- one under
+/// uninterpreted symbols, or of a plan that lacks a constraint its rows may break -- or rows the
+/// encoding cannot compare.
 pub const UNKNOWN: &str = "unknown";
 /// The most rows a table holds under cvc5-bounded unless `--cvc5-bound` says otherwise. Under
 /// `--expect pinned` a pair's `cvc5-bound:` line says it instead: a `no-model` is only true of one
@@ -79,12 +80,24 @@ pub const UNKNOWN: &str = "unknown";
 pub const DEFAULT_BOUND: u32 = 3;
 pub const BOUNDED_ORDER: [&str; 8] = [PROVED_LITERAL, MODEL, NO_MODEL, UNKNOWN, UNSUPPORTED, TIMEOUT, ERROR, MISSING];
 
+/// The note of a model the driver does not call exact: its reason (`model_inexact`; a driver
+/// older than that field had one reason only), then the rows.
+fn candidate(why: &Option<String>, rows: &Option<String>) -> String {
+    format!(
+        "candidate model, {}: {}",
+        why.as_deref().unwrap_or("under uninterpreted symbols"),
+        rows.as_deref().unwrap_or_default()
+    )
+}
+
 /// The driver's raw verdicts, bucketed. `NEQ` is a `model` only with an exact model: one found
-/// with no uninterpreted symbol in the problem, so that it is a database and nothing more. A model
-/// under an uninterpreted function also fixes that function's values, which the real one may not
-/// take, and so is a candidate rather than a claim; and an `NEQ` with no model says the two
-/// queries' rows have different sorts, which the IR's guard types can make of two queries that
-/// agree on every database. Both are `no-proof`, with the reason in the note.
+/// with no uninterpreted symbol in the problem, so that it is a database and nothing more, and one
+/// whose rows break no constraint the plan says it lacks (#462). A model under an uninterpreted
+/// function also fixes that function's values, which the real one may not take; a model of a table
+/// whose `CHECK` did not reach the plan may hold a row the engine refuses. Each is a candidate
+/// rather than a claim; and an `NEQ` with no model says the two queries' rows have different
+/// sorts, which the IR's guard types can make of two queries that agree on every database. All
+/// are `no-proof`, with the reason in the note.
 fn bucket_of(rec: &Value) -> &'static str {
     let exact = rec.get("model_exact").is_none_or(crate::check::util::truthy);
     match rec.get("verdict").and_then(Value::as_str).unwrap_or("") {
@@ -144,7 +157,7 @@ pub fn attach_bounded(case: &mut Case, rec: &Value) {
         MODEL => text("counterexample").unwrap_or_default(),
         NO_MODEL => format!("none with at most {} a table", rows(bound.unwrap_or(0))),
         UNKNOWN if rec.get("model").is_some() => {
-            format!("candidate model, under uninterpreted symbols: {}", text("counterexample").unwrap_or_default())
+            candidate(&text("model_inexact"), &text("counterexample"))
         }
         UNKNOWN | TIMEOUT => {
             let why = text("incomparable").or_else(|| text("unknown")).unwrap_or_default();
@@ -205,7 +218,7 @@ pub fn attach(case: &mut Case, rec: &Value, sets: bool) {
     case.c_note = match bucket {
         MODEL | MODEL_SETS => text("counterexample").unwrap_or_default(),
         NO_PROOF if rec.get("model").is_some() => {
-            format!("candidate model, under uninterpreted symbols: {}", text("counterexample").unwrap_or_default())
+            candidate(&text("model_inexact"), &text("counterexample"))
         }
         NO_PROOF => text("incomparable").or_else(|| text("unknown")).unwrap_or_default(),
         UNSUPPORTED => text("refused").unwrap_or_default(),
@@ -393,6 +406,12 @@ mod tests {
                 NO_PROOF,
                 "candidate model, under uninterpreted symbols: t=[(1)]",
             ),
+            // The driver's own reason, where it gives one (#462).
+            (
+                json!({"verdict": "NEQ", "model": {"tables": []}, "model_exact": false, "model_inexact": "the plan lacks t: CHECK (a > 0)", "counterexample": "t=[(1)]"}),
+                NO_PROOF,
+                "candidate model, the plan lacks t: CHECK (a > 0): t=[(1)]",
+            ),
             (json!({"verdict": "NEQ", "incomparable": "the two queries return 1 and 2 columns"}), NO_PROOF, "the two queries return 1 and 2 columns"),
             (json!({"verdict": "UNKNOWN", "unknown": "TIMEOUT"}), NO_PROOF, "TIMEOUT"),
             (json!({"verdict": "UNKNOWN", "killed": true}), TIMEOUT, ""),
@@ -445,6 +464,11 @@ mod tests {
                 json!({"verdict": "NEQ", "model": {"tables": []}, "model_exact": false, "counterexample": "t=[(1)]"}),
                 UNKNOWN,
                 "candidate model, under uninterpreted symbols: t=[(1)]",
+            ),
+            (
+                json!({"verdict": "NEQ", "model": {"tables": []}, "model_exact": false, "model_inexact": "the plan lacks t: CHECK (a > 0)", "counterexample": "t=[(1)]", "bound": 1}),
+                UNKNOWN,
+                "candidate model, the plan lacks t: CHECK (a > 0): t=[(1)]",
             ),
             (json!({"verdict": "EQ", "literal": true}), PROVED_LITERAL, ""),
             (json!({"verdict": "EQ"}), ERROR, "the driver proved: it was not run with --bound"),

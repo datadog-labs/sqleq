@@ -8,9 +8,11 @@
 -- expect fuzz: no-counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- origin: issue #64: sqleq-fuzz dropped a unique index on an expression
+--   sqleq-cvc5's rows break the index, which the plan lacks, and Postgres refuses them: a
+--   candidate, not a model (#462)
 -- argument: lower(c) is unique, and equal values of c have equal lower(c), so c is unique and DISTINCT removes nothing
 create table "t" ("id" INTEGER NOT NULL, "c" TEXT NOT NULL, unique ("id"));
 create unique index "t_c_lower" on "t" (lower("c"));

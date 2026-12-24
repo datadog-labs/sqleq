@@ -1707,6 +1707,7 @@ mod tests {
                 collations: vec![crate::collation::Collation::Default; cols.len()],
                 checks: Vec::new(),
                 references: Vec::new(),
+                stated: Default::default(),
             }],
             unread: Vec::new(),
             row_types: Default::default(),

@@ -1218,3 +1218,88 @@ fn the_first_question_takes_no_alphabet() {
     assert!(!text.contains("every string is one"), "{text}");
     assert!(!text.contains("re.range"), "{text}");
 }
+
+/// `t(id, a)`, nothing known of it but what the plan says it lacks (`Schema::left_out`).
+fn lacking(left_out: Value) -> Vec<Value> {
+    let mut t = table("t", &["INTEGER", "INTEGER"], &[true, true], &[]);
+    t["left_out"] = left_out;
+    vec![t]
+}
+
+#[test]
+fn a_model_that_may_break_a_constraint_the_plan_lacks_is_a_candidate() {
+    // Issue #462: `SELECT id FROM t WHERE a > 0` against `SELECT id FROM t`, which one row with
+    // `a` 0 or NULL tells apart. With `CHECK (a > 0)` on the table and not in the plan, that row
+    // is one the engine refuses, and the pair is equivalent.
+    let ids = |r: Value| project(r, vec![col(0, "INTEGER")]);
+    let positive = ids(filter(scan(0), pred(">", vec![col(1, "INTEGER"), lit("0", "INTEGER")])));
+    let all = ids(scan(0));
+    let run = |left_out: Value| run(Semantics::Bags, lacking(left_out), positive.clone(), all.clone());
+    // A plan that lacks nothing claims its model.
+    assert!(matches!(run(json!([])), Ok(Outcome::Different { exact: true, .. })));
+    // One that lacks a CHECK does not, of a model with a row of the table, and says which.
+    let check = json!([{ "what": "CHECK (a > 0): its condition is not lowered", "rows": 1 }]);
+    match run(check.clone()) {
+        Ok(Outcome::Different { model, exact: false }) => {
+            assert_eq!(model.left_out, ["t: CHECK (a > 0): its condition is not lowered"], "{}", model.summary())
+        }
+        other => panic!("{other:?}"),
+    }
+    match bounded(lacking(check), positive.clone(), all.clone(), 3) {
+        Ok(Bounded::Different { model, exact: false, rows: 1 }) => assert_eq!(model.left_out.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    // A uniqueness takes two rows to break: the model of one row is a database of the pair.
+    let unique = json!([{ "what": "UNIQUE (a), which is deferrable", "rows": 2 }]);
+    match bounded(lacking(unique.clone()), positive, all, 3) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => assert!(model.left_out.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    // `SELECT a FROM t` against `SELECT DISTINCT a FROM t` takes two rows that agree on `a`,
+    // which that uniqueness forbids: a candidate.
+    let a = project(scan(0), vec![col(1, "INTEGER")]);
+    let distinct = json!({ "distinct": a.clone() });
+    match bounded(lacking(unique), a.clone(), distinct.clone(), 3) {
+        Ok(Bounded::Different { model, exact: false, rows: 2 }) => {
+            assert_eq!(model.left_out, ["t: UNIQUE (a), which is deferrable"], "{}", model.summary())
+        }
+        other => panic!("{other:?}"),
+    }
+    // Unbounded, cvc5 may give the one row twice: a multiplicity of two is two rows.
+    match self::run(Semantics::Bags, lacking(json!([{ "what": "UNIQUE (a)", "rows": 2 }])), a, distinct) {
+        Ok(Outcome::Different { model, exact }) => {
+            let held: u64 = model.tables[0].rows.iter().map(|(_, n)| n).sum();
+            assert!(held >= 2 && !exact, "{}", model.summary())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_constraint_the_plan_carries_and_nothing_reads_is_one_it_lacks() {
+    // The IR reader passes over an entry it cannot read, and the encoder a CHECK it cannot encode:
+    // each widens the databases, and each is a constraint a model's rows may break (#462).
+    let mut t = table("t", &["INTEGER", "INTEGER"], &[true, true], &[]);
+    t["violations"] = json!([{ "no": "expression" }]);
+    t["references"] = json!([{ "columns": [1], "table": 7, "to": [0] }]);
+    t["unique"] = json!([[9]]);
+    let ids = |r: Value| project(r, vec![col(0, "INTEGER")]);
+    let positive = ids(filter(scan(0), pred(">", vec![col(1, "INTEGER"), lit("0", "INTEGER")])));
+    let input = Input::parse(&json!({ "schemas": [t], "queries": [positive.clone(), ids(scan(0))] })).expect("well-formed");
+    let rows: Vec<u64> = input.schemas[0].left_out.iter().map(|l| l.rows).collect();
+    assert_eq!(rows, [1, 1, 2]);
+    match solo(|| check(&input, &opts(Semantics::Bags))) {
+        Ok(Outcome::Different { model, exact: false }) => assert_eq!(model.left_out.len(), 2, "{:?}", model.left_out),
+        other => panic!("{other:?}"),
+    }
+    // A CHECK over arithmetic on an opaque value reads, and is not encoded.
+    let opaque = call("q_exact_varbinary", "VARBINARY", vec![lit("POWER", "VARCHAR"), col(1, "INTEGER")]);
+    let mut t = table("t", &["INTEGER", "INTEGER"], &[true, true], &[]);
+    t["violations"] = json!([pred("IS NULL", vec![call("-", "VARBINARY", vec![opaque])])]);
+    match run(Semantics::Bags, vec![t], positive, ids(scan(0))) {
+        Ok(Outcome::Different { model, exact: false }) => {
+            assert_eq!(model.left_out, ["t: CHECK 0, which the encoding does not read"])
+        }
+        other => panic!("{other:?}"),
+    }
+}

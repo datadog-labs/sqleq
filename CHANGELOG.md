@@ -364,6 +364,26 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A cvc5 model with rows a constraint the plan lacks may refuse is a candidate** (#462). In
+  MySQL mode, `CHECK (CASE WHEN team > 0 THEN 'pos' ELSE 'neg' END = 'POS')` holds exactly of a
+  row with `team > 0`, and does not lower. The plan carried nothing of it, so `sqleq-cvc5`
+  answered `SELECT id FROM staff WHERE team > 0` against `SELECT id FROM staff`, equivalent on
+  MySQL, with a row whose `team` is 0, and `model_exact: true`. A constraint was dropped in
+  silence at many places between the DDL and the problem: a `CHECK` that does not lower or that
+  the MySQL reader does not admit, a reference between columns that are not of one identity
+  type, a `DEFERRABLE` key, a `NOT VALID` constraint, a unique index over part of the table or
+  over an expression, a domain's constraint, every `CHECK` and reference of a DDL with a
+  statement the reader does not follow. The plan now says what it lacks: each table's schema
+  lists as `left_out` what the DDL holds its rows to and the plan does not carry, with the fewest
+  rows that can break it, worked out by subtraction from a count of what the DDL states
+  (`catalog::Stated`). `sqleq-cvc5` adds what it passes over itself, and a model that holds that
+  many rows of such a table is not exact: `model_exact: false`, with the reason in the new
+  `model_inexact`, bucketed `no-proof` (`unknown` under `--bound`) with the note
+  `candidate model, the plan lacks ...`. No proof changes, and a plan that lacks nothing is byte
+  for byte what it was. Twenty-five pinned pairs whose model held rows of a table the plan lacks a
+  constraint of are re-pinned as candidates, each after its rows were replayed on its engine:
+  PostgreSQL or MySQL refuses the rows of fifteen, and takes those of ten, where the constraint
+  happens to hold of them or to bind nothing. See `docs/CVC5.md`.
 - **A cvc5 model's strings are ones the engine holds, written whole** (#463). `sqleq-cvc5`
   answered `s > 'a'` against `s >= 'b'` under `COLLATE "C"` with the row `'a'`, on which the two
   queries agree. cvc5's string there is `'a'` followed by U+0000, the least string above `'a'` in

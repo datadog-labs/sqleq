@@ -19,7 +19,8 @@
 //! `EQ` for `unsat` (`literal: true` when the two IR trees are identical, tier 0, which is never a
 //! proof), `NEQ` for `sat` -- with the model's tables as `model`, one line of them as
 //! `counterexample`, and `model_exact`, true when the problem had no uninterpreted symbol and the
-//! model is therefore a database and nothing more -- `UNKNOWN` for cvc5's `unknown`, `NOTRANS` when the plan was not
+//! plan lacks no constraint of the DDL that the model's rows may break (#462), so that the model is
+//! a database of the pair and nothing more; `model_inexact` says why when it is false -- `UNKNOWN` for cvc5's `unknown`, `NOTRANS` when the plan was not
 //! encoded (`refused` says why, in `sqleq-solver`'s spelling where the reason is the IR reader's),
 //! `ERROR` when a cvc5 call failed, `HANG`, and `TRANSLATED` under `--dry-run`. Progress goes to
 //! stderr as `name verdict Nms`.
@@ -90,9 +91,14 @@ struct Row {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<Model>,
     /// Whether the problem had no uninterpreted symbol, so that `model` is a database and nothing
-    /// more; under one, the model also fixes that symbol's values, and is only a candidate.
+    /// more, and the plan lacks no constraint the model's rows may break; under a symbol the model
+    /// also fixes that symbol's values, and with a constraint left out the engine may refuse its
+    /// rows: either way it is only a candidate.
     #[serde(skip_serializing_if = "Option::is_none")]
     model_exact: Option<bool>,
+    /// Why `model_exact` is false, in words that follow "candidate model, ".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_inexact: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     counterexample: Option<String>,
     /// The dialect the plan was lowered under, when it is not PostgreSQL ([`ir::dialect`]): the
@@ -158,6 +164,15 @@ enum Done {
 fn usage_error(arg: &str) -> ! {
     eprintln!("unexpected argument {arg}\n{USAGE}");
     std::process::exit(2)
+}
+
+/// Why a model is a candidate and not a database of the pair: the constraints the plan lacks of
+/// the tables it holds rows of, or else the uninterpreted symbols it also values.
+fn inexact(model: &Model) -> String {
+    match model.left_out.as_slice() {
+        [] => "under uninterpreted symbols".to_string(),
+        lacks => format!("the plan lacks {}", lacks.join("; ")),
+    }
 }
 
 fn main() -> ExitCode {
@@ -340,6 +355,7 @@ fn blank(name: String, verdict: &'static str, sem: Semantics) -> Row {
         incomparable: None,
         model: None,
         model_exact: None,
+        model_inexact: None,
         counterexample: None,
         dialect: None,
         bound: None,
@@ -462,6 +478,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         Done::Outcome(Ok(Outcome::Different { model, exact })) => {
             row.verdict = "NEQ";
             row.counterexample = Some(model.summary());
+            row.model_inexact = (!exact).then(|| inexact(&model));
             row.model = Some(model);
             row.model_exact = Some(exact);
         }
@@ -477,6 +494,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         Done::Bounded(Ok(Bounded::Different { model, exact, rows })) => {
             row.verdict = "NEQ";
             row.counterexample = Some(model.summary());
+            row.model_inexact = (!exact).then(|| inexact(&model));
             row.model = Some(model);
             row.model_exact = Some(exact);
             row.bound = Some(rows);

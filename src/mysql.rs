@@ -259,7 +259,7 @@
 //! null test of such a column, `<=>` among them, stands only as a condition of its own.
 
 use core::ops::ControlFlow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
@@ -367,6 +367,7 @@ pub(crate) fn is_own_text() -> bool {
 /// in the text that is not on the list.
 pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
     DECLARED.with(|d| d.set(Declared::NONE));
+    LEFT_OUT.with(|l| l.borrow_mut().clear());
     let tokens = guard(src)?;
     // Read to the end: the parser's own loop stops at an unquoted `END`, which MySQL takes for a
     // column label as it takes any word that is not reserved ([`crate::parse`]).
@@ -946,6 +947,8 @@ fn checks(
         let mut condition = (*check.expr).clone();
         if a_condition(&condition) && (Admit { tables }).condition(&mut condition).is_ok() && reads_back(&condition) {
             carried.push(condition);
+        } else {
+            leave_out(table, format!("the CHECK {name}, which is not read as a condition"));
         }
     }
     Ok(carried)
@@ -1281,6 +1284,8 @@ fn references(
         if values {
             let list = |names: &[String]| names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
             carried.push(format!("FOREIGN KEY ({}) REFERENCES \"{}\" ({})", list(&cols), target.value, list(&to)));
+        } else {
+            leave_out(table, format!("the FOREIGN KEY {name}, between columns MySQL compares as bytes"));
         }
     }
     Ok(carried)
@@ -3558,6 +3563,25 @@ impl Declared {
             longest: self.longest.max(other.longest),
         }
     }
+}
+
+thread_local! {
+    /// The constraints MySQL enforces that [`read`] left out of the text it wrote for the pair it
+    /// last read on this thread, as (the table, what the constraint is): see [`left_out`].
+    static LEFT_OUT: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The constraints of the pair [`read`] last read on this thread that MySQL holds the rows of a
+/// table to and the PostgreSQL text does not state, each with its table's name (#462): an enforced
+/// `CHECK` the walk does not admit as a condition ([`checks`]), and a `FOREIGN KEY` between columns
+/// MySQL compares as bytes ([`references`]). The catalog never sees them, so it cannot count them
+/// (`catalog::Stated`); the plan says it lacks them all the same (`lib::attach_constraints`).
+pub(crate) fn left_out() -> Vec<(String, String)> {
+    LEFT_OUT.with(|l| l.borrow().clone())
+}
+
+fn leave_out(table: &str, what: String) {
+    LEFT_OUT.with(|l| l.borrow_mut().push((table.to_string(), what)));
 }
 
 thread_local! {
