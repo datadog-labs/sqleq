@@ -1,0 +1,35 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the
+# Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-Present Datadog, Inc.
+
+# A full pass: every tool of tools.toml over every set of the benchmark suite, 10 s a pair.
+# Every key is needed and none has a default (README.md, The run file).
+#
+#   python3 -I bench/suite/run_suite.py bench/suite/run.toml PASS
+
+suite = "~/sql-equivalence-bench"
+sets = ["*"]
+tools = [
+    "sqleq_sqlsolver", "sqleq_qed", "sqleq_cvc5", "sqleq_cvc5_bounded", "sqleq_fuzz",
+    "verieql", "polygon", "sqlsolver", "sqlution", "qed", "spes", "sqlwitness", "parseval", "lasso",
+]
+t = 10
+grace = 5
+seed = 20261224
+sample = 0
+
+[slots]
+cores = 2          # physical cores a slot
+reserve = 2        # cores of each NUMA node kept for the system, the MySQL server and the harness
+count = 0          # every slot the machine has
+memory = "16G"
+pin = "cgroup"
+tmp = "/tmp/sb"    # a short path: unix sockets live under it
+
+[settings]
+CVC5_BOUND = "40"            # sqleq_cvc5_bounded: the largest bound it tries
+SQLUTION_BOUND = "40"        # sqlution: the largest bound it tries
+POLYGON_BOUND = "2"          # polygon, for a set its authors set no bound for: their LeetCode values
+POLYGON_K = "4"
+POLYGON_K_ORDER_BY = "2"

@@ -6,8 +6,10 @@ one record for every pair and tool. `../verieql-comparison/` stays as it is: it 
 passes of December 2026, sets up the tools (`setup.sh`, `config.sh`), and lends this directory
 its per-tool code.
 
-    python3 -I bench/suite/run_suite.py RUN.toml PASS
-    python3 -I bench/suite/tests/test_suite_run.py     # a whole pass of a made-up tool; no tool needed
+    python3 -I bench/suite/run_suite.py bench/suite/run.toml PASS    # the pass: every tool, every set, 10 s a pair
+    python3 -I bench/suite/replay.py PASS                            # its counterexamples, on each set's engine
+    python3 -I bench/suite/tables.py PASS                            # PASS/tables/
+    python3 -I bench/suite/tests/test_suite_run.py                   # a whole pass of a made-up tool; no tool needed
 
 ## What is the same for every tool
 
@@ -59,7 +61,7 @@ CVC5_BOUND = "40"
 ```
 
 Where each tool is installed is `../verieql-comparison/config.sh`'s to say (and `config.local.sh`'s
-for the machine).
+for the machine). [`run.toml`](run.toml) is the run file of a full pass.
 
 ## A pass
 
@@ -81,6 +83,41 @@ spoiled and must be named with `--redo SET.TOOL`.
 `record.py` has the fields. `status` is the harness's word (`ok`, `timeout`, `out-of-memory`,
 `crash`, `harness-error`, `not-applicable`) and `verdict` the tool's (`EQ`, `NEQ`, `BOUNDED`,
 `UNKNOWN`, `UNSUPPORTED`), null unless the status is `ok`.
+
+## After a pass: replay, then tables
+
+    python3 -I bench/suite/replay.py PASS -j 8      # every counterexample, on the engine that judges its set
+    python3 -I bench/suite/tables.py PASS           # PASS/tables/
+    python3 -I bench/suite/tables.py PASS --check   # the tables again from the records: 1 if they differ
+
+**Replay.** A tool's word that two queries differ counts for nothing until the set's engine gives
+two results on the tool's rows. `replay.py` hands every counterexample of the pass to the suite's
+own `check/validate.py`, the program that made the suite's labels, so a tool's counterexample and
+the suite's witness are held to one standard.
+
+**Truth.** A pair is not equivalent when the suite has a confirmed witness for it or a
+counterexample of the pass is confirmed. Otherwise it is graded by the evidence that it is
+equivalent: proved by provers of different construction (`family` in `tools.toml`), proved by one,
+the source's label only, or open. A confirmed counterexample outranks every proof and every label.
+
+**Outcomes by cause.** What a tool did with a pair is one of: a proof; a proof against a witness; a
+proof against the source's label; a counterexample the engine confirms; one it does not confirm
+(with the engine's reason); a claim of a difference without rows; no counterexample up to a
+bound; gave up; unsupported; and the record's status where the tool gave no verdict (timeout,
+out of memory, crash, harness error, not applicable). `tables.py`'s header has every table.
+
+**Disagreements.** `PASS/tables/disagreements.jsonl` lists every answer something contradicts,
+one line each with both sides, for a person to close: the tables count them and decide nothing.
+
+**By directory.** For a set whose pairs lie in directories (LeetCode's 56 problems), the tables
+also count by directory, and a sample of such a set (`sample = 0.02`) takes its share of every
+directory: 24,000 pairs of 56 problems are not 24,000 independent pairs.
+
+**The recompute gate.** Every table is a function of the records, the replay and the suite, and
+`tables.py --check` computes them again and compares. A copy of a pass on another machine gives
+the same files.
+
+A pair that two sets have is counted in both; the suite's manifests name such pairs (`same_as`).
 
 ## Adding a tool
 
