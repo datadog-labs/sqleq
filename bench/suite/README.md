@@ -93,7 +93,9 @@ spoiled and must be named with `--redo SET.TOOL`.
 **Replay.** A tool's word that two queries differ counts for nothing until the set's engine gives
 two results on the tool's rows. `replay.py` hands every counterexample of the pass to the suite's
 own `check/validate.py`, the program that made the suite's labels, so a tool's counterexample and
-the suite's witness are held to one standard.
+the suite's witness are held to one standard. The engine's word is about the rows it was given:
+after a step is run again (`--redo`), run `replay.py` again too. Until then `tables.py` counts a
+counterexample that changed as not replayed, and says how many there are.
 
 **Truth.** A pair is not equivalent when the suite has a confirmed witness for it or a
 counterexample of the pass is confirmed. Otherwise it is graded by the evidence that it is

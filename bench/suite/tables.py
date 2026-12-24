@@ -31,7 +31,8 @@ makes a pair equivalent against one.
     counterexample-confirmed       it says not equivalent, and the engine gives two results on its rows
     counterexample-not-confirmed   it says not equivalent, and the engine does not (disagreements.jsonl has its reason)
     counterexample-not-replayed    it says not equivalent with rows, and the engine was not asked: the set was
-                                   not replayed, or the replay could not run the pair (it is not two queries)
+                                   not replayed, the replay could not run the pair (it is not two queries), or
+                                   the replay ran other rows (the step was run again since: replay.py again)
     no-counterexample-given        it says not equivalent, and gives no rows to check
     bounded, unknown, unsupported  its verdict
     timeout, out-of-memory, crash, harness-error, not-applicable   the record's status
@@ -108,9 +109,21 @@ class Set:
         missing = [c for c in self.cases if c not in self.label]
         if missing:
             raise SystemExit(f"tables.py: {name}: {missing[0]} is not in the suite's manifest")
-        replay = os.path.join(pass_dir, "replay", name + ".jsonl")
-        self.replayed = os.path.exists(replay)
-        self.replay = {(r["case"], r["tool"]): (r["outcome"], r.get("detail", "")) for r in lines(replay)} if self.replayed else {}
+        replay, asked = (os.path.join(pass_dir, "replay", name + end) for end in (".jsonl", ".witnesses.jsonl"))
+        self.replayed = os.path.exists(replay) and os.path.exists(asked)
+        # The engine's word is about the rows it was given (`asked`). A step run again after the
+        # replay (`run_suite.py --redo`) may have other rows for a pair: the old word says nothing
+        # of them, and until replay.py runs again the engine was not asked about that pair.
+        self.replay, self.stale = {}, 0
+        if self.replayed:
+            given = {(w["case"], w["tool"]): w["witness"] for w in lines(asked)}
+            for r in lines(replay):
+                key = (r["case"], r["tool"])
+                rec = self.records.get(key[1], {}).get(key[0])
+                if rec is not None and statements(rec.get("cex")) and key in given and given[key] == rec["cex"]:
+                    self.replay[key] = (r["outcome"], r.get("detail", ""))
+                else:
+                    self.stale += 1
         self.confirmed = collections.defaultdict(list)   # case -> the tools whose counterexample the engine confirms
         for (case, tool), (outcome, _) in sorted(self.replay.items()):
             if outcome == "differ":
@@ -208,6 +221,10 @@ def compute(pass_dir, out):
     tools = {name: registry[name] for name in run["tools"]}
     runs = os.path.join(pass_dir, "runs")
     sets = [Set(pass_dir, run["suite"], name, tools) for name in sorted(os.listdir(runs)) if os.path.isdir(os.path.join(runs, name))]
+    for s in sets:
+        if s.stale:
+            print(f"tables.py: {s.name}: the replay's word on {s.stale} counterexample(s) is of other rows than the records have now, "
+                  "and is not counted: run replay.py again", file=sys.stderr)
     os.makedirs(out, exist_ok=True)
 
     grades = {s.name: collections.Counter(s.grade(c) for c in s.cases) for s in sets}

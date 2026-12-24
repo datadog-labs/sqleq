@@ -92,6 +92,8 @@ class Tables(unittest.TestCase):
         os.makedirs(os.path.join(cls.pass_dir, "replay"))
         asked = replay.witnesses(os.path.join(cls.pass_dir, "runs", "alpha"))
         cls.asked = asked
+        with open(os.path.join(cls.pass_dir, "replay", "alpha.witnesses.jsonl"), "w") as f:
+            f.writelines(json.dumps(w) + "\n" for w in asked)
         with open(os.path.join(cls.pass_dir, "replay", "alpha.jsonl"), "w") as f:
             for key, w in enumerate(asked):
                 f.write(json.dumps({"key": key, "case": w["case"], "tool": w["tool"], "outcome": ALPHA[w["case"]][2], "detail": "made up"}) + "\n")
@@ -180,6 +182,47 @@ class Tables(unittest.TestCase):
         finally:
             with open(path, "w") as f:
                 f.write(kept)
+
+    def test_the_replays_word_on_other_rows_than_the_records_have_is_not_counted(self):
+        # a step run again after the replay (--redo): the tool has other rows for p2/1.sql now, and the
+        # engine's old "differ" is no word on them
+        path = os.path.join(self.pass_dir, "runs", "alpha", "refuter.jsonl")
+        with open(path) as f:
+            kept = f.read()
+        other = ["INSERT INTO t VALUES (7)"]
+        registry = {tool: {"family": family} for tool, family in TOOLS.items()}
+        fresh = tempfile.mkdtemp(prefix="suite-tables-test-")
+        self.addCleanup(shutil.rmtree, fresh, ignore_errors=True)
+        try:
+            with open(path, "w") as f:
+                for line in kept.splitlines():
+                    rec = json.loads(line)
+                    if rec["case"] == "p2/1.sql":
+                        self.assertEqual((rec["verdict"], rec["cex"]), (N, ROWS))
+                        rec["cex"] = other
+                    f.write(json.dumps(rec) + "\n")
+            alpha = tables.Set(self.pass_dir, os.path.join(self.tmp, "suite"), "alpha", registry)
+            self.assertEqual(alpha.stale, 1)
+            self.assertEqual(alpha.outcome("refuter", "p2/1.sql"), "counterexample-not-replayed")
+            self.assertNotIn("refuter", alpha.confirmed.get("p2/1.sql", []))
+            self.assertEqual(alpha.outcome("refuter", "p2/4.sql"), "counterexample-confirmed")   # the same rows as were run
+            self.assertEqual(alpha.grade("p2/1.sql"), "eq-proved-1")                                 # no longer neq-confirmed
+            tables.compute(self.pass_dir, fresh)
+            got = {(r["set"], r["tool"]): r for r in table(os.path.join(fresh, "outcomes.tsv"))}
+            was = {(r["set"], r["tool"]): r for r in table(os.path.join(self.out, "outcomes.tsv"))}
+            self.assertEqual(int(got[("alpha", "refuter")]["counterexample-not-replayed"]),
+                             int(was[("alpha", "refuter")]["counterexample-not-replayed"]) + 1)
+            self.assertEqual(tables.main([self.pass_dir, "--check"]), 1)   # and the kept tables are told to be old
+        finally:
+            with open(path, "w") as f:
+                f.write(kept)
+        self.assertEqual(tables.main([self.pass_dir, "--check"]), 0)
+        # a replay without the rows it ran is no replay
+        os.rename(os.path.join(self.pass_dir, "replay", "alpha.witnesses.jsonl"), os.path.join(fresh, "kept.jsonl"))
+        try:
+            self.assertFalse(tables.Set(self.pass_dir, os.path.join(self.tmp, "suite"), "alpha", registry).replayed)
+        finally:
+            os.rename(os.path.join(fresh, "kept.jsonl"), os.path.join(self.pass_dir, "replay", "alpha.witnesses.jsonl"))
 
 
 if __name__ == "__main__":
