@@ -39,8 +39,8 @@ a proof over the same plan, though not of the pair: the plan lacks the constrain
 not carry, and `sqleq-fuzz`'s executed counterexample remains the refutation. The axis is
 **experimental**: it links a cvc5 library you build from an unreleased branch, and its proofs are
 not checked, so they are reported and raise alarms but decide no verdict. With `--cvc5-bounded`,
-the same binary looks for a small database instead: every table a bag of 0 to `--cvc5-bound`
-symbolic rows (default 3), the smaller first. Its `model` is the same refutation of the plan, and
+the same binary looks for a small database instead: every table the queries read a bag of 0 to
+`--cvc5-bound` symbolic rows (default 3), the smaller first. Its `model` is the same refutation of the plan, and
 its `no-model` (none that small) is no proof. See [`docs/CVC5.md`](docs/CVC5.md).
 
 The **Lean axis** (`sqleq-lean`) covers one class of `INSERT` pair the other axes cannot even state:

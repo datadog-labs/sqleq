@@ -301,9 +301,9 @@ fn lower_pair(
     Ok((input, declared))
 }
 
-/// The `CHECK` and `FOREIGN KEY` constraints of the tables in `input`'s schemas, as two fields of each
-/// table's schema (`ir::Schema`), which only `sqleq-cvc5` reads. Each field is emitted only where it is
-/// not empty, so every other schema is what it always was.
+/// The `CHECK`, `FOREIGN KEY` and nullable `UNIQUE` constraints of the tables in `input`'s schemas, as
+/// three fields of each table's schema (`ir::Schema`), which only `sqleq-cvc5` reads. Each field is
+/// emitted only where it is not empty, so every other schema is what it always was.
 ///
 /// * `violations`: for each `CHECK (c)` of the table ([`catalog::Table::checks`]), the condition of
 ///   `SELECT 1 FROM t WHERE NOT (c)` as the frontend lowers it. Postgres refuses a row on which `c` is
@@ -316,6 +316,12 @@ fn lower_pair(
 /// * `references`: for each `FOREIGN KEY` ([`catalog::Table::references`]) to a table in the plan, its
 ///   columns and the parent's, where each pair of columns has one IR type whose `=` is identity under
 ///   the default collation, as the reference's equality is.
+/// * `unique`: each key of the table ([`catalog::Table::keys`]) with a column that may be NULL, which
+///   `key` leaves out ([`catalog::Table::not_null_keys`]): Postgres and MySQL let any number of rows
+///   hold a NULL in it, and no two agree on it where none does.
+///
+/// `violations` go on the tables sqleq-cvc5 declares only: those the queries scan, and every table
+/// a reference reaches from them (#414).
 ///
 /// Leaving a constraint out only widens the instances a proof quantifies over.
 fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: CatalogSource) {
@@ -334,22 +340,11 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
     let aligned = |si: usize, t: &catalog::Table| {
         schemas[si]["types"].as_array().is_some_and(|ts| ts.len() == t.cols.len())
     };
-    // The `CHECK`s of the tables the two queries scan only: sqleq-cvc5 asserts a table's when it
-    // scans it, and lowering each costs a pass of the pipeline.
-    let mut scanned = BTreeSet::new();
-    scans(&input["queries"], &mut scanned);
+    // Each table's references, by schema index, as (parent's schema index, the reference).
+    let mut references: Vec<(usize, Vec<(usize, Value)>)> = Vec::new();
     for t in &declared.tables {
         let Some(si) = at(&t.name).filter(|&si| aligned(si, t)) else { continue };
-        let violations: Vec<Value> = if scanned.contains(&si) {
-            t.checks
-                .iter()
-                .filter(|c| immutable_check(c, t))
-                .filter_map(|c| check_violation(t, c, declared, source, &schemas[si]))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut references = Vec::new();
+        let mut carried = Vec::new();
         for r in &t.references {
             let Some(parent) = declared.tables.get(r.table) else { continue };
             let Some(pi) = at(&parent.name).filter(|&pi| aligned(pi, parent)) else { continue };
@@ -365,14 +360,50 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
                     && parent.collations.get(p) == Some(&collation::Collation::Default)
             });
             if identity {
-                references.push(json!({ "columns": r.cols, "table": pi, "to": r.to }));
+                carried.push((pi, json!({ "columns": r.cols, "table": pi, "to": r.to })));
             }
         }
+        references.push((si, carried));
+    }
+    // The `CHECK`s of the tables sqleq-cvc5 values only, since lowering each costs a pass of the
+    // pipeline: those the two queries scan, and those a reference reaches from them, whose rows
+    // a model holds so that its database meets the constraints the plan carries (#414).
+    let mut held = BTreeSet::new();
+    scans(&input["queries"], &mut held);
+    let mut todo: Vec<usize> = held.iter().copied().collect();
+    while let Some(si) = todo.pop() {
+        for (pi, _) in references.iter().filter(|(s, _)| *s == si).flat_map(|(_, r)| r) {
+            if held.insert(*pi) {
+                todo.push(*pi);
+            }
+        }
+    }
+    for t in &declared.tables {
+        let Some(si) = at(&t.name).filter(|&si| aligned(si, t)) else { continue };
+        if !held.contains(&si) {
+            continue;
+        }
+        let violations: Vec<Value> = t
+            .checks
+            .iter()
+            .filter(|c| immutable_check(c, t))
+            .filter_map(|c| check_violation(t, c, declared, source, &schemas[si]))
+            .collect();
         if !violations.is_empty() {
             input["schemas"][si]["violations"] = json!(violations);
         }
-        if !references.is_empty() {
-            input["schemas"][si]["references"] = json!(references);
+    }
+    for (si, carried) in references {
+        if !carried.is_empty() {
+            input["schemas"][si]["references"] = json!(carried.into_iter().map(|(_, r)| r).collect::<Vec<_>>());
+        }
+    }
+    for t in &declared.tables {
+        let Some(si) = at(&t.name).filter(|&si| aligned(si, t)) else { continue };
+        let nullable = |c: &usize| t.nullable.get(*c).copied().unwrap_or(true);
+        let unique: Vec<&Vec<usize>> = t.keys.iter().filter(|k| !k.is_empty() && k.iter().any(nullable)).collect();
+        if !unique.is_empty() {
+            input["schemas"][si]["unique"] = json!(unique);
         }
     }
 }
