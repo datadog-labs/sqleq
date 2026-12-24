@@ -1,4 +1,5 @@
 # SQLWitness's dependencies, with its postgres extra, at the versions this comparison ran; greenlet as SQLAlchemy asks for it on x86_64.
+# PyMySQL too, which SQLWitness connects to MySQL with: bench/suite/ runs it on MySQL pairs.
 # Each pin with PyPI's SHA-256 of its files for CPython 3.11 on macOS arm64 and Linux x86_64;
 # setup.sh installs them with --require-hashes --no-deps.
 
@@ -19,6 +20,8 @@ pydantic_core==2.50.5 \
     --hash=sha256:1e740886083ff95530d694e6a3f09ed914bcf92a496d16acd307c6c3484fc36d \
     --hash=sha256:40d5da89a632e6c6c938f93fdf54c534882d258a80f51ccfe1650cdedc12e82c \
     --hash=sha256:488319076ec92908b91fc6265ce761f1d78748f69f85518564fd16bf333e1b70
+pymysql==1.2.4 \
+    --hash=sha256:e169bed906168fffd0088925f45b3df024c2775c6fd128da0df773d47c458840
 python-dateutil==2.9.0.post0 \
     --hash=sha256:37dd54208da7e1cd875388217d5e00ebd4179249f90fb72437e91a35459a0ad3 \
     --hash=sha256:a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427

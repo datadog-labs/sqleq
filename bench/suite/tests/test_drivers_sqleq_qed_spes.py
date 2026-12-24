@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# Unless explicitly stated otherwise all files in this repository are licensed under the
+# Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-Present Datadog, Inc.
+
+"""What drivers/sqleq.py, qed.py and spes.py make of their tools' words, without the tools.
+
+    python3 -I bench/suite/tests/test_drivers_sqleq_qed_spes.py
+"""
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "drivers"))
+import qed      # noqa: E402
+import rows     # noqa: E402
+import spes     # noqa: E402
+import sqleq    # noqa: E402
+
+# a suite's reader of a case's schema, as much of it as drivers/sqleq.py asks for
+CASEFILE = '''
+import re
+class Case:
+    def __init__(self, schema): self.schema = schema
+def read(path):
+    with open(path) as f:
+        text = " ".join(line for line in f.read().splitlines() if not line.startswith("--"))
+    st = [s.strip() for s in text.split(";") if s.strip()]
+    return Case(st[:-2])
+'''
+DDL = '''
+import re
+NAME = r'(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|[\\w$]+)'
+CREATE_TABLE = rf"(?is)create\\s+table\\s+({NAME})\\s*\\((.*)\\)[^)]*$"
+def unquote(name): return name[1:-1] if name[0] in '"`' else name
+class Column:
+    def __init__(self, type): self.type = type
+class Table:
+    def __init__(self, columns): self.columns = columns
+class Schema:
+    def __init__(self): self.tables = {}
+def read(case):
+    s = Schema()
+    for st in case.schema:
+        m = re.match(CREATE_TABLE, st)
+        s.tables[unquote(m.group(1))] = Table([Column(" ".join(c.split()[1:]).upper()) for c in m.group(2).split(",")])
+    return s
+'''
+
+
+def lowered(**more):
+    return {"name": "pair.sql", "status": "lowered", "lowered": True, "lower_wall": 0.25, **more}
+
+
+class Sqleq(unittest.TestCase):
+    def test_a_pair_the_frontend_does_not_lower_is_not_taken_by_a_prover(self):
+        refused = {"status": "refused", "lowered": False, "lower_wall": 0.01, "refuse_kind": "unsupported",
+                   "message": "unsupported: window function (OVER)\nmore"}
+        for axis in ("sqleq-solver", "qed", "cvc5", "cvc5-bounded"):
+            verdict, seconds, more = sqleq.answer_of(axis, refused)
+            self.assertEqual((verdict, seconds, more["raw"]), ("UNSUPPORTED", 0.01, "frontend refused"))
+            self.assertEqual(more["note"], "unsupported: window function (OVER)")
+        # a kind the message does not begin with goes before it
+        self.assertEqual(sqleq.unlowered({**refused, "refuse_kind": "parse", "message": "expected FROM"})[2]["note"], "parse: expected FROM")
+        self.assertEqual(sqleq.unlowered({**refused, "refuse_kind": "schema", "message": ""})[2]["note"], "schema")
+        self.assertEqual(sqleq.answer_of("cvc5", {"status": "timeout", "lowered": False, "lower_wall": 10.0})[0], "TIMEOUT")
+        self.assertEqual(sqleq.answer_of("cvc5", {"status": "panic", "lowered": False})[0], "ERROR")
+        # the fuzzer reads the pair itself
+        self.assertEqual(sqleq.answer_of("fuzz", {**refused, "f_verdict": "counterexample", "f_ms": 200, "f_note": "t=[('1')]"})[0], "NEQ")
+
+    def test_the_seconds_are_the_lowering_and_the_axiss_own(self):
+        self.assertEqual(sqleq.answer_of("sqleq-solver", lowered(s_bucket="proved", s_ms=500))[:2], ("EQ", 0.75))
+        self.assertEqual(sqleq.answer_of("qed", lowered(status="provable", prove_wall=1.5))[:2], ("EQ", 1.75))
+        self.assertEqual(sqleq.answer_of("cvc5", lowered(c_bucket="proved", c_ms=1000))[:2], ("EQ", 1.25))
+        self.assertEqual(sqleq.answer_of("cvc5-bounded", lowered(b_bucket="no-model", b_ms=250, b_raw={"bound": 40}))[:2], ("BOUNDED", 0.5))
+        self.assertEqual(sqleq.answer_of("fuzz", lowered(f_verdict="no-counterexample", f_ms=1500))[:2], ("UNKNOWN", 1.5))
+
+    def test_each_axis_words_are_the_verdicts_of_december(self):
+        def said(axis, **row):
+            verdict, _, more = sqleq.answer_of(axis, lowered(**row))
+            return verdict, more["raw"]
+        self.assertEqual([said("sqleq-solver", s_bucket=b)[0] for b in ("proved", "proved-literal", "no-proof", "timeout", "unsupported", "error", None)],
+                         ["EQ", "EQ", "UNKNOWN", "TIMEOUT", "UNSUPPORTED", "ERROR", "ERROR"])
+        self.assertEqual(said("sqleq-solver", s_bucket="proved-literal"), ("EQ", "proved-literal"))
+        self.assertEqual([said("qed", status=s)[0] for s in ("provable", "unprovable", "timeout", "refused", "panic", "error")],
+                         ["EQ", "UNKNOWN", "TIMEOUT", "UNSUPPORTED", "ERROR", "ERROR"])
+        self.assertEqual([said("cvc5", c_bucket=b)[0] for b in ("proved", "proved-literal", "model", "timeout", "no-proof", "unknown", "unsupported", "error")],
+                         ["EQ", "EQ", "NEQ", "TIMEOUT", "UNKNOWN", "UNKNOWN", "UNSUPPORTED", "ERROR"])
+        self.assertEqual(said("cvc5", c_bucket="error", c_note="TIMEOUT after the grace")[0], "TIMEOUT")
+        self.assertEqual([said("cvc5-bounded", b_bucket=b, b_raw={"bound": 2})[0] for b in ("model", "proved-literal", "no-model", "timeout", "unknown", "unsupported", "error")],
+                         ["NEQ", "EQ", "BOUNDED", "BOUNDED", "BOUNDED", "UNSUPPORTED", "ERROR"])
+        # out of time before any size of database was ruled out is no bound
+        self.assertEqual([said("cvc5-bounded", b_bucket=b, b_raw={"bound": 0})[0] for b in ("timeout", "unknown")], ["TIMEOUT", "UNKNOWN"])
+        self.assertEqual(said("cvc5-bounded", b_bucket="timeout")[0], "TIMEOUT")
+        self.assertEqual(sqleq.answer_of("cvc5-bounded", lowered(b_bucket="timeout", b_raw={"bound": 7}))[2]["k"], 7)
+        # k is of BOUNDED alone: a model found at size 2 bounds nothing
+        found = sqleq.answer_of("cvc5-bounded", lowered(b_bucket="model", b_raw={"bound": 2}))[2]
+        self.assertEqual((found["k"], found["bound"]), (None, 2))
+        self.assertEqual([said("fuzz", f_verdict=w)[0] for w in ("counterexample", "no-counterexample", "timeout", "error", "no-tables", "nondet-skip", "counterexample-gather", None)],
+                         ["NEQ", "UNKNOWN", "TIMEOUT", "ERROR", "UNSUPPORTED", "UNSUPPORTED", "UNSUPPORTED", "ERROR"])
+        verdict, _, more = sqleq.answer_of("fuzz", lowered(f_verdict="error", f_note="relation t does not exist", f_raw={"label": "ERROR: relation t does not exist"}))
+        self.assertEqual((verdict, more["raw"], more["note"]), ("ERROR", "error", "relation t does not exist"))
+
+    def test_sqleq_check_is_asked_as_run_sqleq_sh_asks_it(self):
+        env = {"SQLEQ_BIN": "/b", "QED_PROVER": "/q/prover", "QED_SOLVERS": "/q/solvers", "CVC5_BOUND": "40"}
+        head = ["/b/sqleq-check", "--expect", "report-only", "--no-retry", "-q", "-t"]
+        self.assertEqual(sqleq.command("sqleq-solver", env), (head + ["10", "-j", "1", "--axes", "frontend,sqleq-solver", "--bin-dir", "/b",
+                                                                     "--sqleq-solver-bin", "/b/sqleq-solver", "--sqleq-solver-jobs", "1"], None))
+        self.assertEqual(sqleq.command("qed", env), (head + ["10", "-j", "1", "--axes", "frontend,qed", "--bin-dir", "/b", "--prover", "/q/prover"], "/q/solvers"))
+        self.assertEqual(sqleq.command("cvc5", env)[0][5:], ["-t", "12.5", "-j", "1", "--axes", "frontend,cvc5", "--bin-dir", "/b", "--cvc5-bin", "/b/sqleq-cvc5"])
+        self.assertEqual(sqleq.command("cvc5-bounded", env)[0][-2:], ["--cvc5-bound", "40"])
+        self.assertEqual(sqleq.command("fuzz", env)[0][5:], ["-t", "10", "-j", "1", "--axes", "fuzz", "--bin-dir", "/b"])
+        with self.assertRaises(KeyError):
+            sqleq.command("cvc5-bounded", {**env, "CVC5_BOUND": ""})   # a bound nobody said is no bound
+
+    def test_cvc5s_own_limit_is_the_limit_of_the_run(self):
+        def own(budget):   # src/check/axes/cvc5.rs, cvc5_one
+            ms = int(budget * 1000)
+            return ms - 2 * min(max(ms // 10, 50), 2000)
+        for t in (0.2, 1, 10, 16, 20, 60):
+            self.assertEqual(own(sqleq.cvc5_budget(t)), int(t * 1000), t)
+        self.assertEqual(sqleq.cvc5_budget(10), 12.5)
+
+    def test_a_cvc5_model_is_written_as_rows_by_each_columns_type(self):
+        tables = {"emp": ('"Emp"', ["INT", "VARCHAR", "BOOLEAN", "NUMERIC", "DATE", "TIME"]), "dept": ("DEPT", ["INTEGER"])}
+        model = {"tables": [{"name": "emp", "rows": [[["-1", "'it's'", "true", "3/2", "-2", "3600"], 2], [[None, "''", None, "1.5", None, None], 1]]},
+                            {"name": "dept", "rows": []}]}
+        self.assertEqual(sqleq.model_cex(model, tables, False), [
+            """INSERT INTO "Emp" VALUES (-1, 'it''s', true, (3::numeric / 2), (DATE '1970-01-01' + -2), (TIME '00:00:00' + 3600 * INTERVAL '1 second'))"""] * 2 + [
+            """INSERT INTO "Emp" VALUES (NULL, '', NULL, 1.5, NULL, NULL)"""])
+        tables["emp"] = ("`Emp`", tables["emp"][1])
+        model["tables"][0]["rows"] = [[["7", "'a\\b'", "false", "3/2", "1", "59"], 1]]
+        self.assertEqual(sqleq.model_cex(model, tables, True), [
+            "INSERT INTO `Emp` VALUES (7, 'a\\\\b', false, (3 / 2), DATE_ADD('1970-01-01', INTERVAL 1 DAY), SEC_TO_TIME(59))"])
+        self.assertEqual(sqleq.model_cex({"tables": []}, tables, False), [])   # the empty database
+
+    def test_a_model_that_cannot_be_written_for_certain_is_not_written(self):
+        tables = {"t": ("t", ["TIMESTAMP"]), "u": ("u", ["INT", "INT"])}
+        for model, word in (({"tables": [{"name": "t", "rows": [[["12"], 1]]}]}, "the type TIMESTAMP"),
+                            ({"tables": [{"name": "u", "rows": [[["1"], 1]]}]}, "1 values for the 2 columns"),
+                            ({"tables": [{"name": "u", "rows": [[["1", "x!1"], 1]]}]}, "the value x!1"),
+                            ({"tables": [{"name": "v", "rows": []}]}, "none of the case's"),
+                            ({"tables": [{"name": "u", "rows": [[["1", "2"], 10 ** 9]]}]}, "more than 10000 rows")):
+            with self.assertRaises(sqleq.NoStatements) as e:
+                sqleq.model_cex(model, tables, False)
+            self.assertIn(word, str(e.exception))
+        with self.assertRaises(sqleq.NoStatements):
+            sqleq.model_value("86400", "TIME", False)
+
+    def test_the_fuzzers_counterexample_is_read_as_tables_of_literals(self):
+        text = "dept=[('2','c;)'); ('0','it''s')]  emp=[('2',NULL,'2020-01-03','true')]  bonus=[]"
+        self.assertEqual(sqleq.fuzz_tables(text, False), [("dept", [["'2'", "'c;)'"], ["'0'", "'it''s'"]]),
+                                                          ("emp", [["'2'", "NULL", "'2020-01-03'", "'true'"]]), ("bonus", [])])
+        self.assertEqual(sqleq.fuzz_tables("t=[(1,-2.5,'a\\'b','c\\\\'); (3,1e-05,NULL,'')]", True),
+                         [("t", [["1", "-2.5", "'a\\'b'", "'c\\\\'"], ["3", "1e-05", "NULL", "''"]])])
+        for other in ("clock: 2020-01-01 00:00:00 UTC  |  t=[('1')]", "params: $1='3'  |  t=[('1')]", "t=[cannot be read back: gone]",
+                      "t=[(now())]", "t=[('1') ('2')]", "t=[('1'", "t=[('1)]"):
+            with self.assertRaises(sqleq.NoStatements, msg=other):
+                sqleq.fuzz_tables(other, False)
+        tables = {"dept": ("DEPT", ["INT", "VARCHAR"]), "emp": ('"emp"', ["INT"] * 4), "bonus": ("bonus", ["INT"])}
+        self.assertEqual(sqleq.fuzz_cex(text, tables, False), ["INSERT INTO DEPT VALUES ('2', 'c;)')", "INSERT INTO DEPT VALUES ('0', 'it''s')",
+                                                             """INSERT INTO "emp" VALUES ('2', NULL, '2020-01-03', 'true')"""])
+        with self.assertRaises(sqleq.NoStatements):
+            sqleq.fuzz_cex("dept=[('2')]", tables, False)
+
+    def test_a_counterexample_names_the_tables_as_the_case_file_spells_them(self):
+        tmp = tempfile.mkdtemp(prefix="suite-driver-test-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        os.mkdir(os.path.join(tmp, "lib"))
+        for name, text in (("__init__.py", ""), ("casefile.py", CASEFILE), ("ddl.py", DDL)):
+            with open(os.path.join(tmp, "lib", name), "w") as f:
+                f.write(text)
+        case = os.path.join(tmp, "case.sql")
+        with open(case, "w") as f:
+            f.write('-- dialect: calcite\nCREATE TABLE EMP (EMPNO INTEGER, ENAME VARCHAR);\nCREATE TABLE "Dept" (DEPTNO INT);\nSELECT 1;\nSELECT 2;\n')
+        os.environ["SUITE_SUITE"] = tmp
+        self.addCleanup(os.environ.pop, "SUITE_SUITE")
+        self.addCleanup(sys.path.remove, tmp)
+        item = {"case": "case.sql", "path": case, "dialect": "calcite", "as": "postgres"}
+        self.assertEqual(sqleq.tables_of(case, tmp), {"emp": ("EMP", ["INTEGER", "VARCHAR"]), "dept": ('"Dept"', ["INT"])})
+        model = {"tables": [{"name": "emp", "rows": [[["1", "'A'"], 1]]}, {"name": "dept", "rows": [[["3"], 1]]}]}
+        row = {"c_raw": {"model": model, "model_exact": True}, "b_raw": {"model": model, "model_exact": False},
+               "f_note": "emp=[('1','A')]  dept=[]"}
+        self.assertEqual(sqleq.counterexample("cvc5", row, item), {"cex": ["INSERT INTO EMP VALUES (1, 'A')", 'INSERT INTO "Dept" VALUES (3)'], "model": model})
+        got = sqleq.counterexample("cvc5-bounded", row, item)
+        self.assertEqual((got["cex"], got["model"]), (None, model))
+        self.assertIn("exact", got["no_cex"])
+        self.assertEqual(sqleq.counterexample("fuzz", row, item), {"cex": ["INSERT INTO EMP VALUES ('1', 'A')"], "model": row["f_note"]})
+        self.assertIn("no counterexample", sqleq.counterexample("cvc5", {"c_raw": {}}, item)["no_cex"])
+        os.environ["SUITE_SUITE"] = os.path.join(tmp, "nowhere")
+        got = sqleq.counterexample("fuzz", row, item)   # without the suite's reader the text is all there is
+        self.assertEqual((got["cex"], got["model"]), (None, row["f_note"]))
+
+
+class Qed(unittest.TestCase):
+    def test_the_parsers_record_is_found_among_what_the_jvm_prints(self):
+        out = 'WARNING: a preview feature\n{"note": 1}\n{"path": "p.sql", "ok": true, "seconds": 1.25, "error": ""}\n'
+        self.assertEqual(qed.parsed(out)["seconds"], 1.25)
+        self.assertIsNone(qed.parsed("Error: could not find the class\n"))
+
+    def test_a_pair_the_parser_gives_no_json_for_does_not_reach_the_prover(self):
+        ok = {"ok": True, "seconds": 0.5, "error": ""}
+        self.assertIsNone(qed.after_parse(ok, False, 0))
+        self.assertEqual(qed.after_parse(None, True, -9)[0], "timeout")
+        self.assertEqual(qed.after_parse(None, False, 1), ("error", "the parser's JVM ended without an answer (exit 1)"))
+        self.assertEqual(qed.after_parse({"ok": False, "seconds": 0.4, "error": "No match found for function signature F"}, False, 0),
+                         ("unsupported", "No match found for function signature F"))
+        self.assertEqual(qed.after_parse({"ok": False, "seconds": 10.0, "error": "parse timed out after 10.0 s"}, False, 0)[0], "timeout")
+        self.assertEqual(qed.after_parse({"ok": False, "seconds": 0.4, "error": ""}, False, 0), ("unsupported", "the parser wrote no JSON"))
+        self.assertEqual(qed.after_parse({"ok": False, "seconds": 0.4, "error": "x\ny"}, False, 0, lambda text: text.upper())[1], "X\nY")
+
+    def test_a_json_the_prover_cannot_read_is_a_pair_qed_does_not_take(self):
+        self.assertEqual(qed.after_prove("error", "prover could not read the JSON: unknown variant"), "unsupported")
+        self.assertEqual(qed.after_prove("error", "exit 101: panicked at src/x.rs"), "error")
+        self.assertEqual(qed.after_prove("proved", ""), "proved")
+        self.assertEqual({qed.VERDICT[w] for w in ("proved", "not-proved", "unsupported", "timeout", "error")},
+                         {"EQ", "UNKNOWN", "UNSUPPORTED", "TIMEOUT", "ERROR"} & set(rows.VERDICTS))
+
+
+class Spes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="suite-driver-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def wrote(self, **files):
+        for file, _ in spes.FILES:
+            with open(os.path.join(self.tmp, file), "w") as f:
+                f.write(files.get(file.split(".")[0], ""))
+
+    def test_the_file_that_names_the_pair_is_the_answer(self):
+        pair = {"name": "testJoin", "q1": "SELECT * FROM EMP", "q2": "SELECT * FROM EMP"}
+        div = 'Exception in thread "main" java.lang.ArithmeticException: / by zero\n\tat SimpleQueryTests.SimpleAnalysis.main(SimpleAnalysis.java:155)\n'
+        self.wrote(calciteProve="testJoin\n")
+        self.assertEqual(spes.read(self.tmp, pair, "what is the number:1\n" + div, 1), ("proved", ""))
+        self.wrote(cannotProve="testJoin\nLogicalProject(EMPNO=[$0])\n\nLogicalProject(EMPNO=[$0])\n")
+        self.assertEqual(spes.read(self.tmp, pair, div, 1), ("not proved", ""))
+        self.wrote(bug="testJoin\n---------------------------------------------------\njava.lang.IndexOutOfBoundsException: Index 3\nAlgeNode.x(A.java:1)\n")
+        self.assertEqual(spes.read(self.tmp, pair, "buggy in code\n" + div, 1), ("bug", "java.lang.IndexOutOfBoundsException: Index 3"))
+        self.wrote(cannotCompile="testJoin\n-----\norg.apache.calcite.sql.parser.SqlParseException: Encountered \"x\"\n")
+        self.assertEqual(spes.read(self.tmp, pair, "fail compile\n" + div, 1)[0], "not compiled")
+        self.wrote(calciteProve="testJoinOther\ntestJoin2\n")   # a name's line stands alone
+        self.assertEqual(spes.read(self.tmp, pair, div, 1)[0], "no answer")
+        self.wrote(calciteProve="testJoin\n", cannotProve="testJoin\n")
+        self.assertEqual(spes.read(self.tmp, pair, div, 1)[0], "no answer")
+
+    def test_a_pair_spes_names_nowhere_was_not_compiled_or_passed_over_or_is_an_error(self):
+        pair = {"name": "t", "q1": "SELECT * FROM EMP", "q2": "SELECT * FROM EMP"}
+        div = 'Exception in thread "main" java.lang.ArithmeticException: / by zero\n\tat SimpleQueryTests.SimpleAnalysis.main(SimpleAnalysis.java:155)\n'
+        self.wrote()
+        what, note = spes.read(self.tmp, pair, "fail compile\n" + div, 1)   # the runner ends before it writes why
+        self.assertEqual(what, "not compiled")
+        self.assertIn("before it writes why", note)
+        what, note = spes.read(self.tmp, {**pair, "q2": "SELECT * FROM EMP WHERE EXISTS (SELECT 1 FROM DEPT)"}, div, 1)
+        self.assertEqual((what, note), ("passed over", "SPES's runner passes over a pair whose q2 has EXISTS"))
+        self.assertEqual(spes.passed_over({**pair, "q1": "SELECT * FROM EMP WHERE DEPTNO IN (1, 2)"}), "SPES's runner passes over a pair whose q1 has IN")
+        self.assertIsNone(spes.passed_over({**pair, "q1": "select * from emp order by 1"}))   # SPES looks for the words as written
+        thrown = 'Exception in thread "main" java.lang.AssertionError: Field ordinal 9 is invalid\n\tat org.apache.calcite.X.y(X.java:1)\n\tat SimpleQueryTests.SimpleAnalysis.main(SimpleAnalysis.java:146)\n'
+        what, note = spes.read(self.tmp, pair, thrown, 1)
+        self.assertEqual(what, "no answer")
+        self.assertIn("java.lang.AssertionError: Field ordinal 9 is invalid", note)
+        self.assertEqual(spes.VERDICT.get(what, "ERROR"), "ERROR")
+        self.assertEqual({spes.VERDICT[w] for _, w in spes.FILES} | {spes.VERDICT["passed over"]}, {"EQ", "UNKNOWN", "UNSUPPORTED", "ERROR"})
+
+
+if __name__ == "__main__":
+    unittest.main()
