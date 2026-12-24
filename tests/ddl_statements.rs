@@ -1354,6 +1354,163 @@ fn a_unique_that_may_be_null_reaches_the_plan_beside_the_keys() {
     }
 }
 
+/// The fewest rows that break each thing `ddl` says of `t` and the plan does not carry
+/// (`left_out`), read both ways off a pair over `t(id, a)`.
+fn lacks(ddl: &str) -> Vec<u64> {
+    let [a, b] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1");
+    let rows = |v: &Value| -> Vec<u64> {
+        let left = schema(v, "t")["left_out"].as_array().cloned().unwrap_or_default();
+        left.iter()
+            .map(|l| {
+                assert!(l["what"].as_str().is_some_and(|w| !w.is_empty()), "{ddl}: {l}");
+                l["rows"].as_u64().unwrap()
+            })
+            .collect()
+    };
+    assert_eq!(rows(&a), rows(&b), "{ddl}");
+    rows(&a)
+}
+
+#[test]
+fn a_plan_names_nothing_it_lacks_when_it_carries_all_the_ddl_says() {
+    for ddl in [
+        "CREATE TABLE t (id INTEGER, a INTEGER);",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER UNIQUE CHECK (a > 0));",
+        "CREATE TABLE t (id INTEGER NOT NULL, a INTEGER, UNIQUE (id, a), CHECK (a > id));",
+        "CREATE TABLE t (id INTEGER, a INTEGER); CREATE UNIQUE INDEX ta ON t (a);
+         ALTER TABLE t ADD CONSTRAINT positive CHECK (a > 0);",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (id));",
+        // Stated twice, carried once: one key holds the rows to both.
+        "CREATE TABLE t (id INTEGER, a INTEGER UNIQUE); CREATE UNIQUE INDEX ta ON t (a);",
+        // A key on some of a uniqueness's columns holds the rows to it.
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE (id, a) DEFERRABLE);",
+        // An index that is not unique says nothing of the rows.
+        "CREATE TABLE t (id INTEGER, a INTEGER); CREATE INDEX ta ON t (a) WHERE a > 0;",
+    ] {
+        assert_eq!(lacks(ddl), Vec::<u64>::new(), "{ddl}");
+    }
+}
+
+/// One case for each way a constraint is lost between the DDL and the plan (#462). The plan says
+/// so, with the fewest rows of the table that can break it: one for a `CHECK`, a `FOREIGN KEY` and
+/// what holds a single row to something, two for a uniqueness.
+#[test]
+fn a_plan_names_each_constraint_of_the_ddl_it_does_not_carry() {
+    for (ddl, rows) in [
+        // A `CHECK` that reads the clock is not lowered ([`immutable_check`]).
+        ("CREATE TABLE t (id INTEGER, a INTEGER, d DATE CHECK (d < CURRENT_DATE));", vec![1]),
+        // `NOT VALID`: rows before it may break it, so it is no premise; the engine holds new rows to it.
+        ("CREATE TABLE t (id INTEGER, a INTEGER); ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0) NOT VALID;", vec![1]),
+        // A statement the reader does not follow leaves no `CHECK` and no reference of any table.
+        ("CREATE TABLE t (id INTEGER, a INTEGER CHECK (a > 0)); CREATE SCHEMA s;", vec![1]),
+        // A deferrable key holds only at the end of a transaction.
+        ("CREATE TABLE t (id INTEGER, a INTEGER UNIQUE DEFERRABLE);", vec![2]),
+        ("CREATE TABLE t (id INTEGER, a INTEGER, UNIQUE (id, a) DEFERRABLE INITIALLY DEFERRED);", vec![2]),
+        // Unique indexes that are no key of the table's columns.
+        ("CREATE TABLE t (id INTEGER, a INTEGER); CREATE UNIQUE INDEX ta ON t (a) WHERE id > 0;", vec![2]),
+        ("CREATE TABLE t (id INTEGER, a INTEGER); CREATE UNIQUE INDEX ta ON t ((a + 1));", vec![2]),
+        ("CREATE TABLE t (id INTEGER, a TEXT); CREATE UNIQUE INDEX ta ON t (a text_pattern_ops);", vec![2]),
+        // No key of anything: two rows that meet its condition are refused.
+        ("CREATE TABLE t (id INTEGER, a INTEGER, EXCLUDE USING gist (a WITH =));", vec![2]),
+        ("CREATE TABLE t (id INTEGER, a INTEGER); ALTER TABLE t ADD CONSTRAINT x EXCLUDE USING gist (a WITH =);", vec![2]),
+        // Carried as a plain `UNIQUE`, which lets two NULLs stand.
+        ("CREATE TABLE t (id INTEGER, a INTEGER, UNIQUE NULLS NOT DISTINCT (a));", vec![2]),
+        ("CREATE TABLE t (id INTEGER, a INTEGER UNIQUE NULLS NOT DISTINCT);", vec![2]),
+        // A partition holds only the rows within its bound.
+        (
+            "CREATE TABLE p (id INTEGER, a INTEGER) PARTITION BY LIST (a); CREATE TABLE t (id INTEGER, a INTEGER);
+             ALTER TABLE ONLY p ATTACH PARTITION t FOR VALUES IN (1);",
+            vec![1],
+        ),
+        // A reference between columns of a type whose `=` is not identity, and a deferrable one.
+        (
+            "CREATE TABLE p (id NUMERIC PRIMARY KEY); CREATE TABLE t (id INTEGER, a NUMERIC REFERENCES p (id));",
+            vec![1],
+        ),
+        (
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE t (id INTEGER, a INTEGER REFERENCES p (id) DEFERRABLE);",
+            vec![1],
+        ),
+        (
+            "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER, a INTEGER);
+             ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES p (id) NOT VALID;",
+            vec![1],
+        ),
+        // A domain's constraint, and a column computed from the others.
+        ("CREATE DOMAIN positive AS INTEGER CHECK (VALUE > 0); CREATE TABLE t (id INTEGER, a positive);", vec![1]),
+        ("CREATE TABLE t (id INTEGER, a INTEGER GENERATED ALWAYS AS (id + 1) STORED);", vec![1]),
+        // Each of its rows is a partition's.
+        ("CREATE TABLE t (id INTEGER, a INTEGER) PARTITION BY RANGE (id);", vec![1]),
+        // Two of them, each named.
+        ("CREATE TABLE t (id INTEGER, a INTEGER UNIQUE DEFERRABLE, d DATE CHECK (d < CURRENT_DATE));", vec![1, 2]),
+    ] {
+        assert_eq!(lacks(ddl), rows, "{ddl}");
+    }
+}
+
+/// A statement the parser rejects that only adds a constraint loses the reader no fact, and the
+/// engine holds the table's rows to it all the same (#462). Read from raw DDL: a pair file with
+/// such a statement is refused whole.
+#[test]
+fn a_plan_names_a_constraint_of_a_statement_the_parser_rejects() {
+    let lacks = |ddl: &str| -> Vec<u64> {
+        let v = lower_with_ddl("SELECT id FROM t;\nSELECT id FROM t WHERE a > 1;", ddl, CatalogSource::Declared)
+            .unwrap_or_else(|e| panic!("{e}\n{ddl}"));
+        let left = schema(&v, "t")["left_out"].as_array().cloned().unwrap_or_default();
+        left.iter().map(|l| l["rows"].as_u64().unwrap()).collect()
+    };
+    for ddl in [
+        "CREATE TABLE t (id INTEGER, a INTEGER); ALTER TABLE ONLY t ADD CONSTRAINT u UNIQUE (a) WITH (fillfactor='90');",
+        // A primary key's NOT NULL is one row's to break.
+        "CREATE TABLE t (id INTEGER, a INTEGER); ALTER TABLE ONLY t ADD CONSTRAINT pk PRIMARY KEY (a) WITH (fillfactor='90');",
+        "CREATE TABLE p (a INTEGER, b INTEGER, PRIMARY KEY (a, b)); CREATE TABLE t (id INTEGER, a INTEGER, b INTEGER);
+         ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a, b) REFERENCES p (a, b) ON DELETE SET NULL (a);",
+        // `NOT NULL` in a domain is beyond the parser, and a NULL in the column beyond the engine.
+        "CREATE DOMAIN present AS INTEGER NOT NULL; CREATE TABLE t (id INTEGER, a present);",
+    ] {
+        assert_eq!(lacks(ddl), vec![1], "{ddl}");
+    }
+    // A unique index the parser rejects, and the primary key made of it.
+    let ddl = "CREATE TABLE t (id INTEGER, a INTEGER); CREATE UNIQUE INDEX i ON ONLY t (a);
+               ALTER TABLE t ADD CONSTRAINT pk PRIMARY KEY USING INDEX i;";
+    assert!(lacks(ddl).contains(&1), "{ddl}: {:?}", lacks(ddl));
+}
+
+#[test]
+fn a_plan_names_what_it_lacks_only_of_the_tables_a_model_holds() {
+    // `u` is neither scanned nor reached by a reference the plan carries: a model holds no row of
+    // it, so nothing is said of it. `p` is reached from `t`.
+    let ddl = "CREATE TABLE p (id INTEGER PRIMARY KEY, d DATE CHECK (d < CURRENT_DATE));
+               CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (id));
+               CREATE TABLE u (id INTEGER PRIMARY KEY, d DATE CHECK (d < CURRENT_DATE));";
+    for v in lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE a > 1") {
+        assert_eq!(schema(&v, "t")["left_out"], Value::Null, "{v}");
+        assert_eq!(schema(&v, "p")["left_out"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(schema(&v, "u")["left_out"], Value::Null, "{v}");
+    }
+    // Under an inferred catalog nothing the DDL says is carried, and the plan says that of every
+    // table the DDL says something of.
+    let src = "CREATE TABLE t (id INTEGER, a INTEGER CHECK (a > 0)); CREATE TABLE u (id INTEGER);
+               SELECT t.id FROM t, u WHERE t.id <= u.id;
+               SELECT t.id FROM t, u WHERE false;";
+    let inferred = lower_with(src, CatalogSource::Inferred).unwrap();
+    assert_eq!(schema(&inferred, "t")["left_out"].as_array().map(Vec::len), Some(1), "{inferred}");
+    assert_eq!(schema(&inferred, "u")["left_out"], Value::Null, "{inferred}");
+    // So is a table whose columns the reader lost, which only an inferred catalog reads at all,
+    // and one the queries name without the schema the DDL declares it in.
+    for ddl in [
+        "CREATE TABLE t (id INTEGER, a INTEGER CHECK (a > 0)); ALTER TABLE t ADD COLUMN y INTEGER;",
+        "CREATE TABLE p (id INTEGER, a INTEGER CHECK (a > 0)); CREATE TABLE t () INHERITS (p);",
+        "CREATE TABLE s.t (id INTEGER, a INTEGER CHECK (a > 0));",
+    ] {
+        let v = lower_with_ddl("SELECT id FROM t;\nSELECT id FROM t WHERE a > 1;", ddl, CatalogSource::Inferred)
+            .unwrap_or_else(|e| panic!("{e}\n{ddl}"));
+        assert_eq!(schema(&v, "t")["left_out"].as_array().map(Vec::len), Some(1), "{ddl}: {v}");
+    }
+}
+
 #[test]
 fn a_foreign_key_reaches_the_plan_as_columns_of_the_parent() {
     // `p` is the schema at index 0: `t(id, a)`'s column 1 references `p`'s column 0

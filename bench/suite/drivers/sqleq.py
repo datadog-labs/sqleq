@@ -350,7 +350,9 @@ def counterexample(axis, r, item):
         if axis == "fuzz":
             return {"cex": fuzz_cex(model, tables, mysql), "model": model}
         if raw.get("model_exact") is False:
-            raise NoStatements("sqleq-cvc5 does not call the model exact: it values a symbol that is no table")
+            # The driver's reason (`model_inexact`); one older than that field had a single reason.
+            why = raw.get("model_inexact") or "it values a symbol that is no table"
+            raise NoStatements(f"sqleq-cvc5 does not call the model exact: {why}")
         return {"cex": model_cex(model, tables, mysql), "model": model}
     except NoStatements as e:
         return {"cex": None, "model": model, "no_cex": str(e)}

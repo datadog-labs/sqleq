@@ -670,6 +670,22 @@ pub struct Schema {
     /// (`enforced_keys`). Absent means none; one naming a column the table does not have is left
     /// out.
     pub unique: Vec<Vec<usize>>,
+    /// What the DDL says of the table's rows that the plan does not carry (`"left_out"`, #462): a
+    /// `CHECK` that did not lower, a `FOREIGN KEY` whose columns are not of one identity type, a
+    /// unique index over part of the table. Also every entry of `violations`, `references` and
+    /// `unique` that did not read here. No proof reads it, since a constraint left out only widens
+    /// the databases a proof is about. `sqleq-cvc5` does: a model that holds [`LeftOut::rows`] rows
+    /// of the table may break the constraint, and is then a candidate, not a database of the pair.
+    pub left_out: Vec<LeftOut>,
+}
+
+/// A constraint the plan does not carry: what it is, in words for a reader, and the fewest rows of
+/// the table that can break it -- one for a `CHECK` or a `FOREIGN KEY`, two for a uniqueness.
+/// `{"what": "..", "rows": n}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub what: String,
+    pub rows: u64,
 }
 
 /// A `FOREIGN KEY` of a table: a row whose `columns` are all non-NULL has, in the schema at index
@@ -714,10 +730,36 @@ impl Schema {
             .map(|a| a.iter().map(|b| b.as_bool().unwrap_or(false)).collect())
             .unwrap_or_default();
         let width = types.len();
+        // What the frontend left out, then what does not read here: each entry of the three fields
+        // below is a constraint of the table, and one that is passed over is one the plan lacks.
+        let mut left_out: Vec<LeftOut> = v
+            .get("left_out")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|e| LeftOut {
+                        what: e.get("what").and_then(Value::as_str).unwrap_or("a constraint").to_string(),
+                        // An entry that does not say takes the fewest: any row may break it.
+                        rows: e.get("rows").and_then(Value::as_u64).unwrap_or(1).max(1),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut unread = |what: &str, rows: u64| left_out.push(LeftOut { what: what.to_string(), rows });
         let violations = v
             .get("violations")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|e| Expr::parse(e, schema_count).ok()).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        let read = Expr::parse(e, schema_count).ok();
+                        if read.is_none() {
+                            unread("a CHECK whose condition is not read", 1);
+                        }
+                        read
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         let indices = |v: Option<&Value>| -> Option<Vec<usize>> {
             v?.as_array()?.iter().map(|i| i.as_u64().and_then(|n| usize::try_from(n).ok())).collect()
@@ -728,14 +770,20 @@ impl Schema {
             .map(|a| {
                 a.iter()
                     .filter_map(|r| {
-                        let columns = indices(r.get("columns"))?;
-                        let to = indices(r.get("to"))?;
-                        let table = usize::try_from(r.get("table")?.as_u64()?).ok()?;
-                        let ok = !columns.is_empty()
-                            && columns.len() == to.len()
-                            && table < schema_count
-                            && columns.iter().all(|&c| c < width);
-                        ok.then_some(Reference { columns, table, to })
+                        let read = (|| {
+                            let columns = indices(r.get("columns"))?;
+                            let to = indices(r.get("to"))?;
+                            let table = usize::try_from(r.get("table")?.as_u64()?).ok()?;
+                            let ok = !columns.is_empty()
+                                && columns.len() == to.len()
+                                && table < schema_count
+                                && columns.iter().all(|&c| c < width);
+                            ok.then_some(Reference { columns, table, to })
+                        })();
+                        if read.is_none() {
+                            unread("a FOREIGN KEY that is not read", 1);
+                        }
+                        read
                     })
                     .collect()
             })
@@ -745,12 +793,17 @@ impl Schema {
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
-                    .filter_map(|u| indices(Some(u)))
-                    .filter(|u| !u.is_empty() && u.iter().all(|&c| c < width))
+                    .filter_map(|u| {
+                        let read = indices(Some(u)).filter(|u| !u.is_empty() && u.iter().all(|&c| c < width));
+                        if read.is_none() {
+                            unread("a UNIQUE that is not read", 2);
+                        }
+                        read
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Schema { name, types, key, nullable, opaque_identity, violations, references, unique })
+        Ok(Schema { name, types, key, nullable, opaque_identity, violations, references, unique, left_out })
     }
 
     /// The key groups Postgres enforces on every row: non-empty, with every column NOT NULL. A

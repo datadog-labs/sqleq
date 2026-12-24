@@ -2744,6 +2744,55 @@ fn a_check_mysql_enforces_is_read_as_a_condition_over_its_table() {
     }
 }
 
+/// A constraint MySQL holds the rows of a table to that the plan does not carry is named in the
+/// table's `left_out`, so that sqleq-cvc5 claims no model with a row that may break it (#462).
+/// One MySQL does not enforce is not.
+#[test]
+fn a_constraint_mysql_enforces_that_the_plan_lacks_is_named() {
+    // The tables of a pair over `c` and `p`, each with the fewest rows that break what it lacks.
+    let lacks = |ddl: &str| -> Vec<(String, Vec<u64>)> {
+        let q = ("SELECT COUNT(*) FROM c, p", "SELECT COUNT(*) FROM c, p WHERE TRUE");
+        let plan = mysql_over(&format!("{ddl};"), q.0, q.1).unwrap_or_else(|e| panic!("{ddl}\n  refused: {e}"));
+        let schemas = plan["schemas"].as_array().unwrap();
+        let named = schemas.iter().filter_map(|s| {
+            let rows = s["left_out"].as_array()?.iter().map(|l| l["rows"].as_u64().unwrap()).collect();
+            Some((s["name"].as_str().unwrap().to_string(), rows))
+        });
+        named.collect()
+    };
+    let p = "CREATE TABLE p (id INT PRIMARY KEY)";
+    for (ddl, expected) in [
+        // Carried, or not enforced, or ignored by MySQL: nothing is lacking.
+        (format!("{p}; CREATE TABLE c (x INT, CHECK (x > 0), FOREIGN KEY (x) REFERENCES p (id))"), vec![]),
+        (format!("{p}; CREATE TABLE c (x INT, CHECK (x > 0) NOT ENFORCED)"), vec![]),
+        (format!("{p}; CREATE TABLE c (x INT REFERENCES p (id))"), vec![]),
+        // The issue's CHECK: MySQL compares the two literals without case, which the plan does not.
+        (
+            format!("{p}; CREATE TABLE c (x INT, CHECK (CASE WHEN x > 0 THEN 'pos' ELSE 'neg' END = 'POS'))"),
+            vec![("c", vec![1])],
+        ),
+        // A CHECK over MySQL's division, which the walk admits in no condition: it never reaches
+        // the PostgreSQL text.
+        (format!("{p}; CREATE TABLE c (x INT, CHECK (x / 2 >= 1))"), vec![("c", vec![1])]),
+        // InnoDB compares the stored bytes of the two columns, which are not their values.
+        (
+            "CREATE TABLE p (t DATETIME PRIMARY KEY); CREATE TABLE c (x DATETIME(3), FOREIGN KEY (x) REFERENCES p (t))"
+                .to_string(),
+            vec![("c", vec![1])],
+        ),
+        // A reference over DECIMALs, which MySQL enforces and the plan carries in neither dialect.
+        (
+            "CREATE TABLE p (d DECIMAL(10,2) PRIMARY KEY); \
+             CREATE TABLE c (x DECIMAL(10,2), FOREIGN KEY (x) REFERENCES p (d))"
+                .to_string(),
+            vec![("c", vec![1])],
+        ),
+    ] {
+        let expected: Vec<(String, Vec<u64>)> = expected.into_iter().map(|(t, r)| (t.to_string(), r)).collect();
+        assert_eq!(lacks(&ddl), expected, "{ddl}");
+    }
+}
+
 /// `FOREIGN KEY`: one MySQL enforces between columns it compares by their values reaches the plan
 /// (`references`, which sqleq-cvc5 asserts) as PostgreSQL's reading of the same constraint has it,
 /// `MATCH SIMPLE` whatever `MATCH` says. One between columns InnoDB compares by their stored bytes

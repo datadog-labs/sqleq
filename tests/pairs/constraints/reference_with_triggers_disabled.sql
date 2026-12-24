@@ -8,9 +8,11 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- origin: PR #307 review: with its triggers disabled Postgres takes an order with no customer, and the reference was asserted
+--   Postgres takes sqleq-cvc5's rows, but the plan lacks the reference the DDL states, so they
+--   are a candidate, not a model (#462)
 -- witness: customers = {}, orders = {(1, 1)}: A returns nothing, B returns 1
 CREATE TABLE customers (id INTEGER PRIMARY KEY);
 CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER NOT NULL REFERENCES customers (id));

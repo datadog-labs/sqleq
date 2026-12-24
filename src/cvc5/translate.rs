@@ -176,6 +176,13 @@ pub struct TableModel {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Model {
     pub tables: Vec<TableModel>,
+    /// What the DDL says of the rows of a table here that the problem did not hold them to
+    /// (#462): each constraint the plan says it lacks ([`crate::ir::Schema::left_out`]), and each
+    /// one it carries that the encoding passed over, of a table with rows enough here to break it.
+    /// Empty when the model breaks no constraint the DDL is known to state. Otherwise the model is
+    /// a candidate: the engine may refuse to hold it.
+    #[serde(skip)]
+    pub left_out: Vec<String>,
 }
 
 impl Model {
@@ -204,9 +211,11 @@ pub enum Outcome {
     Equivalent,
     /// `sat`: `model` is a database on which the two encodings differ. `exact` says whether the
     /// problem had no uninterpreted symbol in it -- no unknown function, cast or opaque sort -- so
-    /// that the model is a database and nothing more. Under an uninterpreted symbol a model also
-    /// fixes that symbol's values, which the real function may not take (`cast(1)` need not differ
-    /// from `1`), and so is only a candidate until something runs the two queries on it.
+    /// that the model is a database and nothing more, and whether that database breaks no
+    /// constraint the plan says it lacks ([`Model::left_out`]). Under an uninterpreted symbol a
+    /// model also fixes that symbol's values, which the real function may not take (`cast(1)` need
+    /// not differ from `1`); with a constraint left out it may hold a row the engine refuses.
+    /// Either way it is only a candidate until something runs the two queries on it.
     Different { model: Model, exact: bool },
     /// `unknown`, with cvc5's explanation (`TIMEOUT`, `INCOMPLETE`, ...).
     Unknown(String),
@@ -465,6 +474,10 @@ struct Encoder {
     /// Under bounded model finding, the row constants of each table of so many rows, by schema
     /// index ([`Encoder::bounded_table`]); empty for every other table.
     row_constants: Vec<Vec<Term>>,
+    /// The constraints the plan carries that the encoding passed over, as (schema index, the
+    /// fewest rows that can break it, what it is): a model with so many rows of the table may
+    /// break one ([`Model::left_out`]).
+    skipped: BTreeSet<(usize, u64, String)>,
     /// The first string of the model just read that the engine cannot hold, as `U+0000 in t`, and
     /// the characters of the table being read that it cannot ([`Encoder::string_text`]).
     unheld: Option<String>,
@@ -526,6 +539,7 @@ impl Encoder {
             dialect: crate::Dialect::default(),
             held: false,
             row_constants: Vec::new(),
+            skipped: BTreeSet::new(),
             unheld: None,
             unheld_characters: Vec::new(),
             sizes: Vec::new(),
@@ -592,7 +606,7 @@ impl Encoder {
                     return Ok(Outcome::Unknown(format!("cvc5's model does not satisfy the problem: {broken}")));
                 }
             }
-            let model = self.model()?;
+            let model = self.model(&input.schemas)?;
             // No model is claimed of a database the engine cannot hold. The note stays, for
             // `solve` to ask again.
             if let Some(what) = &self.unheld {
@@ -601,7 +615,8 @@ impl Encoder {
                     engine_name(self.dialect)
                 )));
             }
-            return Ok(Outcome::Different { model, exact: self.exact });
+            let exact = self.exact && model.left_out.is_empty();
+            return Ok(Outcome::Different { model, exact });
         }
         Ok(Outcome::Unknown(cvc5::unknown_explanation_to_string(r.unknown_explanation())))
     }
@@ -1340,7 +1355,7 @@ impl Encoder {
             self.tables[i] = Some((name.clone(), t.clone()));
             // A bounded table keeps its constraints as an unbounded one does: a bounded model that
             // broke one would be an alarm against a proof that used it.
-            self.assert_checks(&name, &t, s, schemas);
+            self.assert_checks(i, &name, &t, s, schemas);
             self.assert_references(schemas);
             return Ok(Rel { term: t });
         }
@@ -1365,6 +1380,7 @@ impl Encoder {
         // over a column that may be NULL holds of the rows with no NULL in it alone (`unique`).
         for key in s.enforced_keys() {
             if key.iter().any(|c| *c >= s.types.len()) {
+                self.skipped.insert((i, 2, "a key over a column the table does not have".to_string()));
                 continue;
             }
             let distinct = self.no_two_rows_agree(&t, key, false)?;
@@ -1379,7 +1395,7 @@ impl Encoder {
                 distinct,
             ));
         }
-        self.assert_checks(&name, &t, s, schemas);
+        self.assert_checks(i, &name, &t, s, schemas);
         self.assert_references(schemas);
         Ok(Rel { term: t })
     }
@@ -1517,17 +1533,21 @@ impl Encoder {
     /// (`Schema::violations`), since Postgres refused every row on which `c` is false. One the
     /// encoding cannot read is left out, which only widens the instances: so is one in which a
     /// date meets a value of another type the plan types alike ([`expr_value`]), which it would
-    /// read in two units as one.
-    fn assert_checks(&mut self, name: &str, t: &Term, s: &Schema, schemas: &[Schema]) {
+    /// read in two units as one. Each one left out is noted, for a model that holds a row of the
+    /// table ([`Self::skipped`]).
+    fn assert_checks(&mut self, i: usize, name: &str, t: &Term, s: &Schema, schemas: &[Schema]) {
         let nonnull: Vec<bool> = s.nullable.iter().map(|n| !n).collect();
         let row: Vec<ValueType> = s.types.iter().map(|ty| ValueType::of(*ty)).collect();
         for (k, v) in s.violations.iter().enumerate() {
-            if expr_value(v, &row, schemas).is_err() {
-                continue;
-            }
-            let broken = self.filter(v, t.clone(), 0, nonnull.clone(), schemas);
-            if let Ok(none) = broken.and_then(|r| self.is_empty(r.term)) {
-                self.constraints.push((format!("{name}: CHECK {k}: no row breaks it"), none));
+            let none = match expr_value(v, &row, schemas) {
+                Ok(_) => self.filter(v, t.clone(), 0, nonnull.clone(), schemas).and_then(|r| self.is_empty(r.term)).ok(),
+                Err(_) => None,
+            };
+            match none {
+                Some(none) => self.constraints.push((format!("{name}: CHECK {k}: no row breaks it"), none)),
+                None => {
+                    self.skipped.insert((i, 1, format!("CHECK {k}, which the encoding does not read")));
+                }
             }
         }
     }
@@ -1544,16 +1564,23 @@ impl Encoder {
                 }
                 let Some((parent_name, parent)) = self.tables.get(r.table).cloned().flatten() else { continue };
                 self.referenced.insert((j, k));
-                if let Ok(inclusion) = self.reference(&child, &parent, r, &s.nullable) {
-                    let cols = |c: &[usize]| c.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
-                    self.constraints.push((
+                let cols = |c: &[usize]| c.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
+                match self.reference(&child, &parent, r, &s.nullable) {
+                    Ok(inclusion) => self.constraints.push((
                         format!(
                             "{child_name}: columns ({}) reference {parent_name} ({}): every non-null value is the parent's",
                             cols(&r.columns),
                             cols(&r.to)
                         ),
                         inclusion,
-                    ));
+                    )),
+                    Err(_) => {
+                        let what = format!(
+                            "the FOREIGN KEY from columns ({}) to {parent_name}, which the encoding does not read",
+                            cols(&r.columns)
+                        );
+                        self.skipped.insert((j, 1, what));
+                    }
                 }
             }
         }
@@ -3261,10 +3288,15 @@ impl Encoder {
 
     /// The tables as the model values them: those the queries read, then those a reference reached
     /// that hold a row ([`Self::close_references`]).
-    fn model(&mut self) -> R<Model> {
+    ///
+    /// With them, what the plan lacks of each ([`Model::left_out`]): a constraint is counted
+    /// against the model when the table holds rows enough to break it, a row with a multiplicity
+    /// of two being two rows.
+    fn model(&mut self, schemas: &[Schema]) -> R<Model> {
         let reached = (0..self.tables.len()).filter(|i| !self.queried.contains(i));
         let order: Vec<usize> = self.queried.iter().copied().chain(reached).collect();
         let mut tables = Vec::with_capacity(order.len());
+        let mut left_out = Vec::new();
         for i in order {
             let Some((name, t)) = self.tables[i].clone() else { continue };
             let value = self.solver.get_value(t)?;
@@ -3276,9 +3308,23 @@ impl Encoder {
             if rows.is_empty() && !self.queried.contains(&i) {
                 continue;
             }
+            let held: u64 = rows.iter().map(|(_, n)| *n).sum();
+            let stated = schemas.get(i).into_iter().flat_map(|s| &s.left_out).map(|l| (l.rows, l.what.clone()));
+            let passed = self.skipped.iter().filter(|(j, ..)| *j == i).map(|(_, rows, what)| (*rows, what.clone()));
+            // A reference to a table that was not declared is one no assertion holds the rows to.
+            let unasserted = schemas.get(i).into_iter().flat_map(|s| s.references.iter().enumerate()).filter_map(|(k, r)| {
+                let cols: Vec<String> = r.columns.iter().map(|c| c.to_string()).collect();
+                (!self.referenced.contains(&(i, k)))
+                    .then(|| (1, format!("the FOREIGN KEY from columns ({}), which was not asserted", cols.join(", "))))
+            });
+            for (least, what) in stated.chain(passed).chain(unasserted) {
+                if held >= least {
+                    left_out.push(format!("{name}: {what}"));
+                }
+            }
             tables.push(TableModel { name, rows });
         }
-        Ok(Model { tables })
+        Ok(Model { tables, left_out })
     }
 
     /// Expand a collection value: `bag.empty`, `bag` (a row with a multiplicity) and
@@ -4042,6 +4088,7 @@ mod tests {
                 TableModel { name: "emp".into(), rows: vec![(vec![Some("1".into()), None], 1), (vec![Some("2".into()), Some("'x'".into())], 3)] },
                 TableModel { name: "dept".into(), rows: vec![] },
             ],
+            left_out: vec![],
         };
         assert_eq!(m.summary(), "emp=[(1,NULL); (2,'x')×3] dept=[]");
     }

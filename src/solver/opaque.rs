@@ -83,7 +83,7 @@ pub fn abstract_opaque(input: &Input, depth: usize) -> Option<Input> {
         let types = l.output_types(&schemas).into_iter().collect::<Option<Vec<_>>>()?;
         let j = partner.iter().position(|p| *p == Some(i)).expect("every left node was matched above");
         let (nullable, key) = slice_facts(l, &right[j], &schemas[..first]);
-        schemas.push(Schema { name: format!("#opaque{i}"), types, key, nullable, opaque_identity: Vec::new(), violations: Vec::new(), references: Vec::new(), unique: Vec::new() });
+        schemas.push(Schema { name: format!("#opaque{i}"), types, key, nullable, opaque_identity: Vec::new(), violations: Vec::new(), references: Vec::new(), unique: Vec::new(), left_out: Vec::new() });
     }
     let replace = |q: &Relation, table: &dyn Fn(usize) -> usize| {
         let mut q = q.clone();

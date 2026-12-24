@@ -173,6 +173,7 @@ fn ddl_from_ir(input: &Value) -> (String, bool) {
             collations: vec![crate::collation::Collation::Default; n_declared],
             checks: Vec::new(),
             references: Vec::new(),
+            stated: Default::default(),
         });
     }
     emit_mysql(&Catalog { tables, unread: Vec::new(), row_types: Default::default(), unsupported: None, also: Vec::new() })

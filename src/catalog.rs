@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use sqlparser::ast::{
     visit_expressions, AlterColumnOperation, AlterTable, AlterTableOperation, ArrayElemTypeDef,
     ColumnDef, ColumnOption, ConstraintCharacteristics, CreateIndex, CreateTable, DataType, DeferrableInitial, Expr,
-    FunctionArguments, GeneratedAs, IndexColumn, ObjectName, ObjectNamePart, Query,
+    FunctionArguments, GeneratedAs, IndexColumn, NullsDistinctOption, ObjectName, ObjectNamePart, Query,
     Statement, TableConstraint, UserDefinedTypeRepresentation,
 };
 
@@ -148,6 +148,39 @@ pub struct Table {
     /// referenced columns (dropping that key `CASCADE`s to the reference). None on a table another
     /// inherits from, whose scans read its children's rows, which no reference holds.
     pub references: Vec<Reference>,
+    /// What the DDL says of the table's rows, kept here or not ([`Stated`]).
+    pub stated: Stated,
+}
+
+/// What a `UNIQUE NULLS NOT DISTINCT` holds a table to beyond the plain `UNIQUE` it is read as.
+const NULLS_NOT_DISTINCT: &str = "a UNIQUE NULLS NOT DISTINCT, which takes two NULLs for one value";
+
+/// What the DDL says of a table's rows, counted where each statement is read, whether or not the
+/// reader keeps it as a premise (#462). [`Table::checks`], [`Table::references`] and
+/// [`Table::keys`] hold only what holds at every statement and is of a shape a prover can read: a
+/// `DEFERRABLE` key is in none of them, nor is anything after a statement the reader does not follow.
+/// The engine holds a database to all of it all the same, so a database made of rows that a
+/// counted constraint was not asked of may be one the engine refuses. What is counted and not
+/// carried is what a plan says it lacks (`lib::attach_constraints`, `ir::Schema::left_out`).
+///
+/// Direction matters, the other way round from [`Table::nullable`]: counting a constraint the
+/// engine does not enforce costs a model its claim, and missing one lets a model claim a
+/// database the engine refuses. So it counts whatever may be enforced. Not `NOT ENFORCED`, which
+/// is not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stated {
+    /// The `CHECK`s the engine holds every row to, `NOT VALID` ones included: a database loaded
+    /// anew holds no row from before one.
+    pub checks: usize,
+    /// The `FOREIGN KEY`s, `DEFERRABLE` and `NOT VALID` ones included.
+    pub references: usize,
+    /// The column sets of every `PRIMARY KEY`, `UNIQUE` and unique index over the whole table and
+    /// over plain columns, a `DEFERRABLE` one included.
+    pub unique: Vec<Vec<usize>>,
+    /// Everything else that holds the rows to something, in words, with the fewest rows of the
+    /// table that can break it: a unique index over part of the table or over an expression (2),
+    /// a column of a domain with a constraint, a generated column, a trigger (1).
+    pub other: Vec<(String, u64)>,
 }
 
 /// A `FOREIGN KEY`: a row of the table whose `cols` are all non-NULL has, in the table at index
@@ -511,6 +544,8 @@ pub struct Domains {
     altered: Vec<String>,
     /// Whether such a statement's name was not readable, so any domain's default may have changed.
     any_altered: bool,
+    /// The names any creation of which states a constraint.
+    constrained: Vec<String>,
 }
 
 /// The types Postgres 17 predefines in `pg_catalog`, but arrays: the names a domain of the same name
@@ -622,16 +657,43 @@ impl Domains {
     pub fn of<'a>(statements: impl IntoIterator<Item = &'a Statement>) -> Domains {
         let mut bases: HashMap<String, Option<DataType>> = HashMap::new();
         let mut creations: HashMap<String, Vec<(DataType, bool)>> = HashMap::new();
+        let mut constrained = Vec::new();
         for st in statements {
             let Statement::CreateDomain(d) = st else { continue };
             let key = domain_key(&d.name);
             let volatile = d.default.as_ref().is_some_and(|e| !stable_default(e));
             creations.entry(key.clone()).or_default().push((d.data_type.clone(), volatile));
+            if !d.constraints.is_empty() {
+                constrained.push(key.clone());
+            }
             let usable = d.collation.is_none() && !PG_CATALOG_TYPES.contains(&key.as_str());
             let base = usable.then(|| d.data_type.clone());
             bases.entry(key).and_modify(|b| *b = None).or_insert(base);
         }
-        Domains { bases, creations, altered: Vec::new(), any_altered: false }
+        Domains { bases, creations, altered: Vec::new(), any_altered: false, constrained }
+    }
+
+    /// Whether a column declared as `dt` may be held to a constraint of a domain: one it names
+    /// that states one, or that a statement the reader could not parse may have given one
+    /// (`ALTER DOMAIN`, and a `CREATE DOMAIN` the parser rejects, as it does one with `NOT NULL`:
+    /// `Rejection::CreatedDomain`), followed through a domain over a domain and through every
+    /// creation of a name ([`Stated::other`]).
+    pub fn constrains(&self, dt: &DataType) -> bool {
+        let mut seen: Vec<String> = Vec::new();
+        let mut todo = vec![dt];
+        while let Some(dt) = todo.pop() {
+            let DataType::Custom(name, _) = dt else { continue };
+            let key = domain_key(name);
+            if seen.contains(&key) {
+                continue;
+            }
+            if self.any_altered || self.altered.contains(&key) || self.constrained.contains(&key) {
+                return true;
+            }
+            todo.extend(self.creations.get(&key).into_iter().flatten().map(|(base, _)| base));
+            seen.push(key);
+        }
+        false
     }
 
     /// Whether a column declared as `dt`, with no default of its own, may take a default that is not
@@ -923,6 +985,7 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
         match r {
             Rejection::Domain(n) => domains.altered.push(domain_key(n)),
             Rejection::AnyDomain => domains.any_altered = true,
+            Rejection::CreatedDomain(n) => domains.constrained.push(domain_key(n)),
             _ => {}
         }
     }
@@ -941,6 +1004,7 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
         next_id: 0,
         next_key: 0,
         modelled,
+        unplaced: false,
     };
     for (d, losses) in ddl.iter().zip(rejected) {
         match d {
@@ -1163,6 +1227,9 @@ struct Builder {
     /// of them: it reads a DDL of only the statements it follows whole, and carries no `CHECK` and no
     /// reference from any other.
     modelled: bool,
+    /// Whether a statement stated a constraint or a unique index of a table the reader could not
+    /// place: it may hold the rows of any table to something ([`Stated::other`]).
+    unplaced: bool,
 }
 
 impl Builder {
@@ -1453,6 +1520,7 @@ impl Builder {
                 collations: Vec::new(),
                 checks: Vec::new(),
                 references: Vec::new(),
+                stated: Stated::default(),
             },
             not_null: Vec::new(),
             defaults: Vec::new(),
@@ -1486,8 +1554,31 @@ impl Builder {
             b.not_null.push(implies_not_null(c));
             b.defaults.push(column_default(c));
             b.domain_default.push(self.domains.volatile_default(&c.data_type));
+            if self.domains.constrains(&c.data_type) {
+                let what = format!("column {} is of a domain that may hold it to a constraint", b.table.cols[idx].0);
+                b.table.stated.other.push((what, 1));
+            }
             for opt in &c.options {
                 let name = opt.name.as_ref().map(key_name);
+                // What the engine holds the rows to, whatever of it is kept below ([`Stated`]).
+                match &opt.option {
+                    ColumnOption::Unique(u) => {
+                        b.table.stated.unique.push(vec![idx]);
+                        if u.nulls_distinct == NullsDistinctOption::NotDistinct {
+                            b.table.stated.other.push((NULLS_NOT_DISTINCT.to_string(), 2));
+                        }
+                    }
+                    ColumnOption::PrimaryKey(_) => b.table.stated.unique.push(vec![idx]),
+                    ColumnOption::Check(c) if c.enforced != Some(false) => b.table.stated.checks += 1,
+                    ColumnOption::ForeignKey(f) if f.characteristics.is_none_or(|c| c.enforced != Some(false)) => {
+                        b.table.stated.references += 1
+                    }
+                    ColumnOption::Generated { generation_expr: Some(_), .. } => {
+                        let what = format!("column {} is generated from the row's other columns", b.table.cols[idx].0);
+                        b.table.stated.other.push((what, 1));
+                    }
+                    _ => {}
+                }
                 match &opt.option {
                     ColumnOption::Unique(u) => b.keys.push(Key {
                         cols: vec![idx],
@@ -1541,9 +1632,36 @@ impl Builder {
         if let Some(i) = self.resolve(&ci.table_name) {
             self.named_as(i, &ci.table_name);
         }
+        if !ci.unique {
+            return;
+        }
+        // What the index holds the rows to, kept as a key below or not ([`Stated`]).
+        match self.resolve(&ci.table_name) {
+            Some(i) => {
+                if let Some(t) = self.table(i) {
+                    let stated = &mut t.table.stated;
+                    match key_columns(&ci.columns, &t.table.cols).filter(|_| ci.predicate.is_none()) {
+                        Some(cols) => stated.unique.push(cols),
+                        None if ci.predicate.is_some() => {
+                            stated.other.push(("a unique index over part of the table (WHERE)".to_string(), 2))
+                        }
+                        None => stated.other.push((
+                            "a unique index over something else than the table's columns, each by its own ="
+                                .to_string(),
+                            2,
+                        )),
+                    }
+                    if ci.nulls_distinct == Some(false) {
+                        let what = "a unique index NULLS NOT DISTINCT, which takes two NULLs for one value";
+                        stated.other.push((what.to_string(), 2));
+                    }
+                }
+            }
+            None => self.unplaced = true,
+        }
         // A partial index is unique only over the rows it covers, and Postgres ties no foreign key
         // to one.
-        if !ci.unique || ci.predicate.is_some() {
+        if ci.predicate.is_some() {
             return;
         }
         let name = ci.name.as_ref().and_then(last_name);
@@ -1598,6 +1716,10 @@ impl Builder {
         let Some(i) = self.resolve(&at.name) else {
             // Not one the reader follows: it may have been about any relation of the name.
             self.modelled = false;
+            // A constraint of a table the reader cannot place may be one of any of them.
+            self.unplaced |= at.operations.iter().any(|op| {
+                matches!(op, Op::AddConstraint { .. } | Op::AlterColumn { op: AlterColumnOperation::SetNotNull, .. })
+            });
             if !at.operations.iter().all(only_adds_facts) {
                 for i in self.targets(&at.name) {
                     self.unread(i);
@@ -1616,6 +1738,8 @@ impl Builder {
                 Op::AddConstraint { constraint, not_valid } if !(at.only && t.partitioned) => {
                     t.add_constraint(constraint, *not_valid)
                 }
+                // Of the partitioned table alone, whose rows are counted as held to more than is
+                // read as it is ([`Building::finish`]).
                 Op::AddConstraint { .. } => {}
                 Op::AlterColumn { column_name, op } => {
                     let name = crate::dml::fold_ident(column_name);
@@ -1710,15 +1834,30 @@ impl Builder {
             Rejection::Trigger(n) => self.triggered(&n),
             Rejection::AnyTrigger => self.tables().for_each(|t| t.table.has_trigger = true),
             Rejection::Index(n) => self.drop_index(&n),
-            Rejection::IndexOn(n) => {
+            Rejection::IndexOn(n, unique) => {
                 if let Some(i) = self.resolve(&n) {
                     self.named_as(i, &n);
+                }
+                if unique {
+                    let what = "a unique index whose statement is not read";
+                    match self.resolve(&n).and_then(|i| self.table(i)) {
+                        Some(t) => t.table.stated.other.push((what.to_string(), 2)),
+                        None => self.unplaced = true,
+                    }
                 }
             }
             Rejection::AnyTable => (0..self.rels.len()).for_each(|i| self.unread(i)),
             // A constraint's index is dropped only with the constraint.
             Rejection::AnyIndex => self.tables().for_each(|t| t.drop_keys(|k| k.index)),
-            Rejection::Domain(_) | Rejection::AnyDomain => {}
+            Rejection::Constrained(n) => {
+                let what = "a constraint of a statement that is not read";
+                match self.resolve(&n).and_then(|i| self.table(i)) {
+                    Some(t) => t.table.stated.other.push((what.to_string(), 1)),
+                    None => self.unplaced = true,
+                }
+            }
+            Rejection::ConstrainedAny => self.unplaced = true,
+            Rejection::Domain(_) | Rejection::AnyDomain | Rejection::CreatedDomain(_) => {}
             Rejection::SearchPath => {
                 self.search_path = true;
                 self.search_path_at = self.next_id;
@@ -1785,6 +1924,10 @@ impl Builder {
                     if !self.modelled {
                         table.checks.clear();
                     }
+                    if self.unplaced {
+                        let what = "a constraint or a unique index of a table the reader could not place";
+                        table.stated.other.push((what.to_string(), 1));
+                    }
                     tables.push(table)
                 }
                 None => unread.push(r.path),
@@ -1824,6 +1967,7 @@ impl Building {
     /// `FOREIGN KEY` added `NOT VALID` holds only of the rows written after it, so it is kept by
     /// name alone.
     fn add_constraint(&mut self, con: &TableConstraint, not_valid: bool) {
+        self.state(con);
         let lower = |n: &Option<sqlparser::ast::Ident>| n.as_ref().map(key_name);
         let (name, parts, primary, enforced) = match con {
             TableConstraint::Unique(uc) => {
@@ -1873,6 +2017,57 @@ impl Building {
         }
     }
 
+    /// Count what a table constraint holds the rows to ([`Stated`]), kept or not. A constraint
+    /// made of an index adds nothing to the index, which was counted when it was made.
+    fn state(&mut self, con: &TableConstraint) {
+        let enforced = |c: &Option<ConstraintCharacteristics>| c.is_none_or(|c| c.enforced != Some(false));
+        // The index was counted where its own statement was read. A primary key made of it also
+        // holds its columns to `NOT NULL`, which goes unread with an index the reader took no key
+        // from ([`Building::add_constraint`]).
+        if let TableConstraint::PrimaryKeyUsingIndex(c) = con {
+            let index = Some(key_name(&c.index_name));
+            if !self.keys.iter().any(|k| k.index && k.name == index) {
+                let what = "a PRIMARY KEY made of an index the reader took no key from: its columns hold no NULL";
+                self.table.stated.other.push((what.to_string(), 1));
+            }
+            return;
+        }
+        let stated = &mut self.table.stated;
+        let (parts, nulls_distinct) = match con {
+            TableConstraint::Unique(uc) => (&uc.columns, &uc.nulls_distinct),
+            TableConstraint::PrimaryKey(pk) => (&pk.columns, &NullsDistinctOption::None),
+            TableConstraint::Check(c) => {
+                if c.enforced != Some(false) {
+                    stated.checks += 1;
+                }
+                return;
+            }
+            TableConstraint::ForeignKey(f) => {
+                if enforced(&f.characteristics) {
+                    stated.references += 1;
+                }
+                return;
+            }
+            // `EXCLUDE USING gist (a WITH =)` is a uniqueness by another name, and with another
+            // operator it still holds two rows apart.
+            TableConstraint::Exclude(_) => {
+                stated.other.push(("an EXCLUDE constraint, which no two of its rows may meet".to_string(), 2));
+                return;
+            }
+            _ => return,
+        };
+        match key_columns(parts, &self.table.cols) {
+            Some(cols) => stated.unique.push(cols),
+            None => stated.other.push((
+                "a UNIQUE over something else than the table's columns, each by its own =".to_string(),
+                2,
+            )),
+        }
+        if *nulls_distinct == NullsDistinctOption::NotDistinct {
+            stated.other.push((NULLS_NOT_DISTINCT.to_string(), 2));
+        }
+    }
+
     /// Drop the keys `gone` picks: the one place a key leaves a table, so that a foreign key tied
     /// to it goes too ([`resolve_reference`]).
     fn drop_keys(&mut self, gone: impl Fn(&Key) -> bool) {
@@ -1913,7 +2108,22 @@ impl Building {
     }
 
     fn finish(self) -> Table {
-        let Building { mut table, not_null, defaults, domain_default, mut keys, inherited, checks, .. } = self;
+        let Building { mut table, not_null, defaults, domain_default, mut keys, inherited, checks, partitioned, .. } =
+            self;
+        // What holds the rows to something and is no constraint of the table's own ([`Stated`]).
+        if inherited {
+            let what = "another table inherits from it: its rows are that table's too, and none of its own \
+                        constraints is read";
+            table.stated.other.push((what.to_string(), 1));
+        }
+        if partitioned {
+            let what = "it is partitioned: each of its rows is one of a partition, within that partition's bounds";
+            table.stated.other.push((what.to_string(), 1));
+        }
+        if table.has_trigger {
+            let what = "a trigger or a rule on it, which may refuse a row or store another";
+            table.stated.other.push((what.to_string(), 1));
+        }
         // The keys the provers read; the rest were kept for the foreign keys tied to them.
         keys.retain(|k| k.prover);
         // A table another inherits from is read with its children's rows, which a `NO INHERIT`

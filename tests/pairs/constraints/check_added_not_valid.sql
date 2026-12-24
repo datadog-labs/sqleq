@@ -8,9 +8,11 @@
 -- expect fuzz: no-counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- origin: a guard for CHECK constraints: one added NOT VALID holds only of the rows written after it
+--   sqleq-cvc5's row breaks the CHECK, which Postgres holds every new row to: a candidate, not a
+--   model (#462)
 -- witness: t = {(1, 0)} written before the ALTER TABLE: A returns nothing, B returns 1
 CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL);
 ALTER TABLE t ADD CONSTRAINT positive CHECK (a > 0) NOT VALID;
