@@ -74,7 +74,8 @@ clone() {  # clone URL DIR COMMIT [PATTERN...]: a new clone at COMMIT; a directo
 # ---- sqleq (this checkout): cvc5 at its pin, then the binaries; build.rs downloads PostgreSQL 17.11
 step "sqleq"
 cd "$SQLEQ"
-[ -x target/release/sqleq-cvc5 ] || sh tools/build_cvc5.sh          # cvc5 c445480c + sqleq-cvc5
+sh tools/build_cvc5.sh    # cvc5 c445480c, built once; sqleq-cvc5 at this checkout, every time: a
+                          # binary an older checkout built would answer for this one
 cargo build --release --bin sqleq-frontend --bin sqleq-check            # default features: solver, fuzz
 cargo build --release --no-default-features --features solver --bin sqleq-solver
 # sqleq-fuzz with its MySQL engine too: MySQL judges LeetCode, on a server SQLEQ_MYSQL_URL names (config.sh)
@@ -159,8 +160,8 @@ if [ ! -x "$POLYGON_PY" ]; then
   "$V/bin/pip" install -q --require-hashes --no-deps -r "$BENCH/polygon-requirements.txt"
 fi
 
-# ---- SQLWitness (Apache-2.0): its dependencies, with its PostgreSQL extra, at the versions this
-# comparison ran (sqlwitness-requirements.txt); then the checkout itself, built with the venv's setuptools
+# ---- SQLWitness (Apache-2.0): its dependencies, with its PostgreSQL extra and PyMySQL, at the versions
+# this comparison ran (sqlwitness-requirements.txt); then the checkout itself, built with the venv's setuptools
 step "SQLWitness"
 clone https://github.com/wanteatfruit/SQLWitness "$SQLWITNESS_DIR" bab13266a12694e890d9f85033a396b7d92641c4
 if [ ! -x "$SQLWITNESS_PY" ]; then
@@ -194,7 +195,7 @@ if [ "$(uname -s)" = Darwin ] && [ ! -d "$SQLUTION_Z3_LIB" ]; then
   unpack_z3 "$TOOLS/dl/z3-4.15.4.zip" "$(dirname "$SQLUTION_Z3_LIB")"
 fi   # on Linux config.sh names the libz3 and libz3java that SQLution ships (sqlution/lib)
 
-# ---- LASSO (Apache-2.0), installed and not yet run (README, Installed and not yet run). Its pin without
+# ---- LASSO (Apache-2.0), run only from bench/suite/ (README, Installed, and run only from). Its pin without
 # the 5 GB of published results and of other tools' copies it carries; what pip resolved its unpinned
 # requirements.txt to as of the pin's day, with pymysql, which its execution tester needs for MySQL
 # (lasso-requirements.txt); and PGlite, the PostgreSQL its tester runs queries on, at the versions npm
@@ -214,7 +215,7 @@ if [ ! -d "$P/node_modules/@electric-sql/pglite" ]; then
   (cd "$P" && npm ci --no-audit --no-fund --silent)
 fi
 
-# ---- SPES (Apache-2.0), installed and not yet run. Its pom.xml names no z3, so Maven gives the other
+# ---- SPES (Apache-2.0), run only from bench/suite/. Its pom.xml names no z3, so Maven gives the other
 # libraries and javac compiles it against the Java bindings of z3 4.6.0, the release its README asks
 # for: built for Linux x86_64, and for no arm64
 step "SPES"

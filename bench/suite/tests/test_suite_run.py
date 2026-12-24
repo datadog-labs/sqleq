@@ -271,7 +271,9 @@ class Pass(unittest.TestCase):
         self.assertEqual(sorted(run["tools"]), sorted(registry))
         wanted = {v for tool in registry.values() for v in tool.get("settings", [])}
         self.assertEqual(wanted - set(run["settings"]), set())
-        self.assertEqual((run["sets"], run["sample"], run["slots"]["pin"]), (["*"], 0, "cgroup"))
+        self.assertEqual((run["sample"], run["slots"]["pin"]), (0, "cgroup"))
+        self.assertEqual(run["sets"], sorted(set(run["sets"])))   # each set once, by name
+        self.assertNotIn("examples", run["sets"])                 # which shows the format, and is no benchmark
         for name, tool in registry.items():   # and an entry has what run_suite.py and the tables read
             self.assertTrue({"driver", "python", "needs", "answers", "family", "starts", "startup_in_limit"} <= set(tool), name)
             self.assertTrue(os.path.exists(os.path.join(suite, "drivers", tool["driver"])), name)

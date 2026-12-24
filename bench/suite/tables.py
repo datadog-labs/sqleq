@@ -30,7 +30,8 @@ makes a pair equivalent against one.
     proof-against-label            it says equivalent, and the source says not (nothing confirmed)
     counterexample-confirmed       it says not equivalent, and the engine gives two results on its rows
     counterexample-not-confirmed   it says not equivalent, and the engine does not (disagreements.jsonl has its reason)
-    counterexample-not-replayed    it says not equivalent with rows, and the set was not replayed
+    counterexample-not-replayed    it says not equivalent with rows, and the engine was not asked: the set was
+                                   not replayed, or the replay could not run the pair (it is not two queries)
     no-counterexample-given        it says not equivalent, and gives no rows to check
     bounded, unknown, unsupported  its verdict
     timeout, out-of-memory, crash, harness-error, not-applicable   the record's status
@@ -71,6 +72,9 @@ OUTCOMES = ("proof", "proof-against-witness", "proof-against-label", "counterexa
             "counterexample-not-replayed", "no-counterexample-given", "bounded", "unknown", "unsupported",
             "timeout", "out-of-memory", "crash", "harness-error", "not-applicable")
 DECIDED = ("proof", "counterexample-confirmed")
+# What the replay says of rows the engine was never asked about: it has no line for them, the pair is
+# not two queries (validate.py reads no other), or the replay itself failed.
+NOT_ASKED = ("not-replayed", "no-case", "harness-error")
 FILES = ("truth.tsv", "outcomes.tsv", "cross.tsv", "resources.tsv", "problems.tsv", "problem_stats.tsv", "identical.tsv",
          "disagreements.jsonl")
 
@@ -143,7 +147,10 @@ class Set:
                 return "no-counterexample-given"
             if not self.replayed:
                 return "counterexample-not-replayed"
-            return "counterexample-confirmed" if self.replay.get((case, tool), ("",))[0] == "differ" else "counterexample-not-confirmed"
+            engine = self.replay.get((case, tool), ("not-replayed",))[0]
+            if engine in NOT_ASKED:
+                return "counterexample-not-replayed"
+            return "counterexample-confirmed" if engine == "differ" else "counterexample-not-confirmed"
         return {"BOUNDED": "bounded", "UNKNOWN": "unknown", "UNSUPPORTED": "unsupported"}[r["verdict"]]
 
     def disagreements(self):
@@ -164,7 +171,7 @@ class Set:
                 elif out == "proof-against-label":
                     yield {**row, "what": "it says equivalent", "against": "the source says not equivalent"}
                 elif out == "counterexample-not-confirmed":
-                    outcome, detail = self.replay.get((case, tool), ("not-replayed", "the replay has no line for it"))
+                    outcome, detail = self.replay[case, tool]
                     yield {**row, "what": "it says not equivalent", "against": f"the engine: {outcome}", "detail": detail}
                 elif r["status"] == "ok" and r["verdict"] == "NEQ" and grade in ("eq-proved-1", "eq-proved-2"):
                     yield {**row, "kind": "claim-against-proof", "what": f"it says not equivalent ({out})",

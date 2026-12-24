@@ -3,13 +3,27 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2026-Present Datadog, Inc.
 
-# A full pass: every tool of tools.toml over every set of the benchmark suite, 10 s a pair.
+# A full pass: every tool of tools.toml over every benchmark set of the suite, 10 s a pair.
 # Every key is needed and none has a default (README.md, The run file).
 #
 #   python3 -I bench/suite/run_suite.py bench/suite/run.toml PASS
 
 suite = "~/sql-equivalence-bench"
-sets = ["*"]
+# The suite's sets by name, the fetched ones built (the suite's build.py). Its `examples` is not
+# among them: three pairs that show the format, in three dialects, and no benchmark.
+sets = [
+    "calcite-corrected", "cosette-calcite", "cosette-examples", "effi-sql",
+    "lasso-bird", "lasso-bm", "lasso-largejoin", "lasso-tpch-mutants", "lasso-xdata",
+    "logos-rbot-dsb", "logos-rbot-tpch",
+    "qed-calcite", "qed-cockroach", "spes-calcite", "sqlchecker",
+    "sqleq-mysql", "sqleq-postgres",
+    "sqlsolver-calcite", "sqlsolver-job-spark", "sqlsolver-spark", "sqlsolver-tpcc-calcite",
+    "sqlsolver-tpcc-spark", "sqlsolver-tpcds-calcite", "sqlsolver-tpch-dinsql", "sqlsolver-tpch-spark",
+    "sqlution-spark-mutants", "sqlution-spider",
+    "sqlwitness-bird", "sqlwitness-minidev-mysql", "sqlwitness-minidev-postgres", "sqlwitness-spider",
+    "verieql-calcite", "verieql-leetcode", "verieql-literature",
+    "wetune-issues-mysql", "wetune-issues-postgres",
+]
 tools = [
     "sqleq_sqlsolver", "sqleq_qed", "sqleq_cvc5", "sqleq_cvc5_bounded", "sqleq_fuzz",
     "verieql", "polygon", "sqlsolver", "sqlution", "qed", "spes", "sqlwitness", "parseval", "lasso",

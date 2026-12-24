@@ -91,7 +91,7 @@ case "$(uname -s)" in
 esac
 SQLUTION_BOUND=${SQLUTION_BOUND:-$CVC5_BOUND}                 # the bound's cap, as cvc5-bounded's
 
-# installed by setup.sh and not yet run: no runner reads these (README, Installed and not yet run)
+# installed by setup.sh and run only from bench/suite/: no runner of this directory reads these
 LASSO_DIR=${LASSO_DIR:-$TOOLS/lasso}                 # its pin, without its published results and other tools' copies
 LASSO_PY=${LASSO_PY:-$TOOLS/lasso-venv/bin/python}
 SPES_DIR=${SPES_DIR:-$TOOLS/spes}                    # Linux x86_64 only

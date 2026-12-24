@@ -39,6 +39,7 @@ ALPHA = {
     "p2/6.sql": (None, ("not-applicable", "crash", "out-of-memory", U), None),
     "p2/7.sql": (None, (E, "harness-error", "UNSUPPORTED", N), None),
     "p2/8.sql": (None, (E, E, E, U), None),                                        # one text twice
+    "p2/9.sql": (None, (U, U, U, (N, ROWS)), "no-case"),                           # rows the replay could not run
 }
 BETA = {
     "b1.sql": (None, (E, U, U, (N, ROWS)), None),                                  # never replayed
@@ -99,12 +100,12 @@ class Tables(unittest.TestCase):
 
     def test_the_replay_is_asked_every_counterexample_with_rows_and_no_other_claim(self):
         self.assertEqual([(w["case"], w["tool"], w["witness"]) for w in self.asked],
-                         [(c, "refuter", ROWS) for c in ("p1/4.sql", "p2/1.sql", "p2/4.sql", "p2/5.sql")])
+                         [(c, "refuter", ROWS) for c in ("p1/4.sql", "p2/1.sql", "p2/4.sql", "p2/5.sql", "p2/9.sql")])
 
     def test_a_pair_is_graded_by_the_strongest_evidence_there_is(self):
         got = {r["set"]: {g: int(r[g]) for g in tables.GRADES} | {"pairs": int(r["pairs"])} for r in table(os.path.join(self.out, "truth.tsv"))}
-        self.assertEqual(got["alpha"], {"pairs": 12, "neq-witness": 1, "neq-confirmed": 2, "neq-label": 1, "eq-proved-2": 3,
-                                        "eq-proved-1": 2, "eq-label": 1, "disputed": 1, "open": 1})
+        self.assertEqual(got["alpha"], {"pairs": 13, "neq-witness": 1, "neq-confirmed": 2, "neq-label": 1, "eq-proved-2": 3,
+                                        "eq-proved-1": 2, "eq-label": 1, "disputed": 1, "open": 2})
         self.assertEqual(got["beta"], {"pairs": 2, "neq-witness": 0, "neq-confirmed": 0, "neq-label": 0, "eq-proved-2": 0,
                                        "eq-proved-1": 1, "eq-label": 1, "disputed": 0, "open": 0})
         self.assertEqual(got["*"], {k: got["alpha"][k] + got["beta"][k] for k in got["alpha"]})
@@ -112,15 +113,16 @@ class Tables(unittest.TestCase):
     def test_what_a_tool_did_is_filed_by_cause(self):
         got = {(r["set"], r["tool"]): {o: int(r[o]) for o in tables.OUTCOMES if int(r[o])} | {"pairs": int(r["pairs"])}
                for r in table(os.path.join(self.out, "outcomes.tsv"))}
-        self.assertEqual(got[("alpha", "prover_a")], {"pairs": 12, "proof": 5, "proof-against-witness": 2, "proof-against-label": 1,
-                                                      "unknown": 3, "not-applicable": 1})
-        self.assertEqual(got[("alpha", "prover_a2")], {"pairs": 12, "proof": 3, "unknown": 7, "crash": 1, "harness-error": 1})
-        self.assertEqual(got[("alpha", "prover_b")], {"pairs": 12, "proof": 3, "unknown": 6, "unsupported": 1, "timeout": 1, "out-of-memory": 1})
-        self.assertEqual(got[("alpha", "refuter")], {"pairs": 12, "counterexample-confirmed": 3, "counterexample-not-confirmed": 1,
+        self.assertEqual(got[("alpha", "prover_a")], {"pairs": 13, "proof": 5, "proof-against-witness": 2, "proof-against-label": 1,
+                                                      "unknown": 4, "not-applicable": 1})
+        self.assertEqual(got[("alpha", "prover_a2")], {"pairs": 13, "proof": 3, "unknown": 8, "crash": 1, "harness-error": 1})
+        self.assertEqual(got[("alpha", "prover_b")], {"pairs": 13, "proof": 3, "unknown": 7, "unsupported": 1, "timeout": 1, "out-of-memory": 1})
+        self.assertEqual(got[("alpha", "refuter")], {"pairs": 13, "counterexample-confirmed": 3, "counterexample-not-confirmed": 1,
+                                                     "counterexample-not-replayed": 1,   # the replay could not run the pair
                                                      "no-counterexample-given": 2, "bounded": 1, "unknown": 5})
         self.assertEqual(got[("beta", "refuter")], {"pairs": 2, "counterexample-not-replayed": 1, "unknown": 1})
-        self.assertEqual(got[("*", "refuter")], {"pairs": 14, "counterexample-confirmed": 3, "counterexample-not-confirmed": 1,
-                                                 "counterexample-not-replayed": 1, "no-counterexample-given": 2, "bounded": 1, "unknown": 6})
+        self.assertEqual(got[("*", "refuter")], {"pairs": 15, "counterexample-confirmed": 3, "counterexample-not-confirmed": 1,
+                                                 "counterexample-not-replayed": 2, "no-counterexample-given": 2, "bounded": 1, "unknown": 6})
 
     def test_every_count_is_a_sum_of_the_cross_table(self):
         cross = table(os.path.join(self.out, "cross.tsv"))
@@ -147,24 +149,24 @@ class Tables(unittest.TestCase):
     def test_a_set_in_directories_is_counted_by_directory_too(self):
         got = {(r["directory"], r["tool"]): (int(r["pairs"]), int(r["decided"])) for r in table(os.path.join(self.out, "problems.tsv"))}
         self.assertEqual({k: v for k, v in got.items() if k[1] in ("prover_a", "refuter")},
-                         {("p1", "prover_a"): (4, 2), ("p2", "prover_a"): (8, 3), ("p1", "refuter"): (4, 1), ("p2", "refuter"): (8, 2)})
+                         {("p1", "prover_a"): (4, 2), ("p2", "prover_a"): (9, 3), ("p1", "refuter"): (4, 1), ("p2", "refuter"): (9, 2)})
         stats = {r["tool"]: r for r in table(os.path.join(self.out, "problem_stats.tsv"))}
         self.assertEqual({r["set"] for r in stats.values()}, {"alpha"})   # beta lies in no directories
         self.assertEqual([stats["prover_a"][k] for k in ("directories", "with_a_decided_pair", "decided_throughout",
-                                                         "share_of_pairs_decided", "mean_share_a_directory")], ["2", "2", "0", "0.4167", "0.4375"])
-        self.assertEqual((stats["refuter"]["share_of_pairs_decided"], stats["refuter"]["mean_share_a_directory"]), ("0.25", "0.25"))
+                                                         "share_of_pairs_decided", "mean_share_a_directory")], ["2", "2", "0", "0.3846", "0.4167"])
+        self.assertEqual((stats["refuter"]["share_of_pairs_decided"], stats["refuter"]["mean_share_a_directory"]), ("0.2308", "0.2361"))
 
     def test_pairs_of_one_text_are_counted_apart(self):
         got = {(r["set"], r["tool"]): r for r in table(os.path.join(self.out, "identical.tsv"))}
-        self.assertEqual((got[("alpha", "prover_b")]["pairs"], got[("alpha", "prover_b")]["identical"], got[("alpha", "prover_b")]["proof"]), ("12", "1", "1"))
+        self.assertEqual((got[("alpha", "prover_b")]["pairs"], got[("alpha", "prover_b")]["identical"], got[("alpha", "prover_b")]["proof"]), ("13", "1", "1"))
         self.assertEqual((got[("alpha", "refuter")]["unknown"], got[("beta", "refuter")]["identical"]), ("1", "0"))
 
     def test_time_and_memory_are_of_the_pairs_a_tool_was_run_on(self):
         got = {(r["set"], r["tool"]): r for r in table(os.path.join(self.out, "resources.tsv"))}
-        self.assertEqual(got[("alpha", "prover_a")], {"set": "alpha", "tool": "prover_a", "run": "11", "answered": "11", "seconds_sum": "11",
+        self.assertEqual(got[("alpha", "prover_a")], {"set": "alpha", "tool": "prover_a", "run": "12", "answered": "12", "seconds_sum": "12",
                                                       "seconds_median": "1", "seconds_p90": "1", "seconds_max": "1",
-                                                      "wall_seconds_sum": "22", "cpu_seconds_sum": "16.5", "peak_kb_max": "1000"})
-        self.assertEqual((got[("alpha", "prover_b")]["run"], got[("alpha", "prover_b")]["answered"]), ("12", "10"))
+                                                      "wall_seconds_sum": "24", "cpu_seconds_sum": "18", "peak_kb_max": "1000"})
+        self.assertEqual((got[("alpha", "prover_b")]["run"], got[("alpha", "prover_b")]["answered"]), ("13", "11"))
 
     def test_the_tables_are_recomputed_from_the_records_and_a_changed_record_is_told(self):
         self.assertEqual(tables.main([self.pass_dir, "--check"]), 0)
