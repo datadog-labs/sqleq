@@ -1,0 +1,43 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the
+# Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-Present Datadog, Inc.
+
+# The tools of the tests: no tool at all, a driver that does what a pair's first query says.
+
+[made_up]
+exporter = "to_made_up.py"
+items = "lines"
+driver = "made_up.py"
+python = "python3"
+needs = []
+settings = ["MADE_UP_LOG"]
+answers = ["EQ", "NEQ", "BOUNDED"]
+family = "made-up"
+starts = "nothing starts"
+startup_in_limit = false
+
+[made_up_reader]
+driver = "made_up.py"
+option = "cases"
+items = "cases"
+python = "python3"
+needs = []
+settings = ["MADE_UP_LOG"]
+reads = { postgres = "postgres", calcite = "postgres" }
+answers = ["EQ", "NEQ", "BOUNDED"]
+family = "made-up"
+starts = "nothing starts"
+startup_in_limit = false
+
+[made_up_absent]
+exporter = "to_made_up.py"
+items = "lines"
+driver = "made_up.py"
+option = "absent"
+python = "python3"
+needs = []
+answers = ["EQ"]
+family = "made-up"
+starts = "it does not: the driver ends before its first pair"
+startup_in_limit = false

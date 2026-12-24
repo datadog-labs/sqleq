@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+# Unless explicitly stated otherwise all files in this repository are licensed under the
+# Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-Present Datadog, Inc.
+
+"""sqleq's own rows: `sqleq-check` on a pair's case file, one of its axes a row of the results.
+
+    python3 -I drivers/sqleq.py AXIS IN.jsonl OUT.jsonl     # AXIS: sqleq-solver | qed | cvc5 | cvc5-bounded | fuzz
+
+An item is `{"case", "path", "dialect", "as"}`: the case file in the suite, the dialect its
+header names, and the dialect sqleq reads it as. A pair in a dialect sqleq-check has no reading
+of (calcite, standard, cockroach, spark) is read as `as` says, with `--other-dialects-as`.
+
+**One sqleq-check a pair**, on a copy of the case file in a directory of the pair's own, with
+the options ../../verieql-comparison/run_sqleq.sh gives it:
+
+    sqleq-check --expect report-only --no-retry -q -t T -j 1 --axes frontend,AXIS --bin-dir $SQLEQ_BIN ... --jsonl ROW PAIR.sql
+
+| AXIS         | more options                                              | the answer, of sqleq-check's row |
+|--------------|-----------------------------------------------------------|----------------------------------|
+| sqleq-solver | `--sqleq-solver-bin`, `--sqleq-solver-jobs 1`             | `s_bucket`: proved, proved-literal EQ; no-proof UNKNOWN; timeout; unsupported |
+| qed          | `--prover $QED_PROVER`, `$QED_SOLVERS` first on PATH      | `status`: provable EQ; unprovable UNKNOWN; timeout; refused UNSUPPORTED |
+| cvc5         | `--cvc5-bin`, `-t` such that cvc5's own limit is T (1.25 T) | `c_bucket`: proved, proved-literal EQ; model NEQ; no-proof, unknown UNKNOWN; timeout; unsupported |
+| cvc5-bounded | the same, and `--cvc5-bound $CVC5_BOUND`                  | `b_bucket`: model NEQ; no-model BOUNDED; timeout or unknown with every database up to k >= 1 rows a table ruled out BOUNDED, else TIMEOUT or UNKNOWN; proved-literal EQ; unsupported |
+| fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; no-counterexample UNKNOWN; timeout; error ERROR; any other word UNSUPPORTED |
+
+A pair the frontend does not lower is UNSUPPORTED for the four provers (TIMEOUT or ERROR when the
+frontend ran out of time or failed), with the frontend's reason in `note`. Anything else is ERROR.
+sqleq-check's own word is `raw`.
+
+`seconds` is sqleq-check's count, as ../../verieql-comparison/compare.py reads it: the lowering
+(`lower_wall`) and the axis's own time (`s_ms`, `prove_wall`, `c_ms`, `b_ms`); for the fuzzer its
+process's time (`f_ms`), its database server's start included. The start of sqleq-check and of
+the solver's process is not in it; it is in the row's `wall_seconds`. The pair is killed with all
+it started at T + GRACE.
+
+`k` of cvc5-bounded is the most rows a table the queries read holds: no database that small
+tells the queries apart. It is there for BOUNDED alone; `bound` is the size sqleq-cvc5 got to,
+whatever the answer.
+
+A counterexample is `cex`, INSERT statements for the pair's tables as the case file spells them,
+when it can be written as such for certain; else `cex` is null and `no_cex` says why. `model`
+has it as sqleq wrote it, either way:
+
+- cvc5's model, when sqleq-cvc5 calls it exact, by each column's type as the suite's reader
+  (`$SUITE_SUITE/lib/ddl.py`) has it: integers, booleans and strings as they are, a number that
+  is a fraction as a division, a DATE as day 0 (1970-01-01) plus its number, a TIME as so many
+  seconds past midnight. A column of another type (a TIMESTAMP, say) leaves `cex` null.
+- the fuzzer's `t=[(…); (…)]`, its literals as they are, unless it also names a clock or
+  parameters: then rows alone are not the counterexample.
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rows   # noqa: E402
+
+AXES = ("sqleq-solver", "qed", "cvc5", "cvc5-bounded", "fuzz")
+READ = ("postgres", "mysql")   # the dialects sqleq-check reads by a file's own header
+MOST_ROWS = 10000              # of a counterexample written as statements
+
+
+# ---- a row of sqleq-check as an answer: ../../verieql-comparison/compare.py's reading
+
+
+def _seconds(r, key, per):
+    return (r.get("lower_wall") or 0) + float(r.get(key) or 0) / per
+
+
+def unlowered(r):
+    """The answer of a pair the frontend did not lower, or None for one it did."""
+    if r.get("lowered"):
+        return None
+    status = r.get("status")
+    verdict = {"refused": "UNSUPPORTED", "timeout": "TIMEOUT"}.get(status, "ERROR")
+    kind, why = r.get("refuse_kind") or "", rows.first(r.get("message") or "")
+    if kind and not why.startswith(kind + ":"):   # the message of a refusal mostly begins with its kind
+        why = f"{kind}: {why}" if why else kind
+    return verdict, r.get("lower_wall"), {"raw": f"frontend {status}", "note": why or f"not lowered: {status}"}
+
+
+def ans_sqleq_solver(r):
+    b = r.get("s_bucket")
+    verdict = {"proved": "EQ", "proved-literal": "EQ", "no-proof": "UNKNOWN", "timeout": "TIMEOUT",
+               "unsupported": "UNSUPPORTED"}.get(b, "ERROR")
+    return verdict, _seconds(r, "s_ms", 1000), {"raw": b, "note": r.get("s_note") or ""}
+
+
+def ans_qed(r):
+    s = r.get("status")
+    verdict = {"provable": "EQ", "unprovable": "UNKNOWN", "timeout": "TIMEOUT", "refused": "UNSUPPORTED"}.get(s, "ERROR")
+    note = "" if verdict in ("EQ", "UNKNOWN") else rows.first(r.get("message") or r.get("q_tail") or "")
+    return verdict, _seconds(r, "prove_wall", 1), {"raw": s, "note": note}
+
+
+def ans_cvc5(r):
+    b, note = r.get("c_bucket"), r.get("c_note") or ""
+    if b in ("proved", "proved-literal"):
+        verdict = "EQ"
+    elif b == "model":
+        verdict = "NEQ"
+    elif b == "timeout" or note.startswith("TIMEOUT"):
+        verdict = "TIMEOUT"
+    elif b in ("no-proof", "unknown"):
+        verdict = "UNKNOWN"
+    elif b == "unsupported":
+        verdict = "UNSUPPORTED"
+    else:
+        verdict = "ERROR"
+    return verdict, _seconds(r, "c_ms", 1000), {"raw": b, "note": "" if verdict in ("EQ", "NEQ") else note}
+
+
+def ans_bounded(r):
+    b, raw = r.get("b_bucket"), r.get("b_raw")
+    k = raw.get("bound") if isinstance(raw, dict) else None
+    if b == "model":
+        verdict = "NEQ"
+    elif b == "proved-literal":
+        verdict = "EQ"
+    elif b == "no-model":
+        verdict = "BOUNDED"
+    elif b in ("timeout", "unknown"):   # out of time, or cvc5 gave up, after ruling out every database up to k rows a table
+        verdict = "BOUNDED" if (k or 0) >= 1 else ("TIMEOUT" if b == "timeout" else "UNKNOWN")
+    elif b == "unsupported":
+        verdict = "UNSUPPORTED"
+    else:
+        verdict = "ERROR"
+    # `bound` is sqleq-cvc5's figure whatever the answer (of a model, the size it was found at)
+    return verdict, _seconds(r, "b_ms", 1000), {"raw": b, "k": k if verdict == "BOUNDED" else None, "bound": k,
+                                                "note": "" if verdict in ("EQ", "NEQ") else r.get("b_note") or ""}
+
+
+def ans_fuzz(r):
+    w = r.get("f_verdict")
+    if w == "counterexample":
+        verdict = "NEQ"
+    elif w == "no-counterexample":
+        verdict = "UNKNOWN"
+    elif w == "timeout":
+        verdict = "TIMEOUT"
+    elif w in (None, "error"):
+        verdict = "ERROR"
+    else:   # no-tables, no-schema, nondet-skip, not-comparable, param-misaligned, the gather rule's two: no answer about the pair
+        verdict = "UNSUPPORTED"
+    note = "" if verdict == "NEQ" else r.get("f_note") or ""
+    if verdict == "UNKNOWN":
+        note = "; ".join(x for x in ("no counterexample in the fuzzer's trials", note) if x)
+    return verdict, float(r.get("f_ms") or 0) / 1000, {"raw": w, "note": note}
+
+
+ANSWER = {"sqleq-solver": ans_sqleq_solver, "qed": ans_qed, "cvc5": ans_cvc5, "cvc5-bounded": ans_bounded, "fuzz": ans_fuzz}
+
+
+def answer_of(axis, r):
+    """(verdict, seconds, more) of sqleq-check's row `r` for the axis."""
+    if axis != "fuzz":   # the fuzzer reads the pair itself
+        early = unlowered(r)
+        if early:
+            return early
+    return ANSWER[axis](r)
+
+
+# ---- a counterexample as INSERT statements
+
+
+INTEGER = {"INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "MEDIUMINT", "INT2", "INT4", "INT8"}
+NUMBER = {"NUMERIC", "DECIMAL", "DEC", "FLOAT", "REAL", "DOUBLE", "DOUBLE PRECISION", "FLOAT4", "FLOAT8"}
+TEXT = {"VARCHAR", "CHAR", "TEXT", "CHARACTER", "CHARACTER VARYING", "STRING", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT"}
+BOOLEAN = {"BOOLEAN", "BOOL"}
+EPOCH = "1970-01-01"   # day 0 of a date in sqleq-cvc5
+
+
+class NoStatements(Exception):
+    """Why a counterexample is not written as INSERT statements."""
+
+
+def tables_of(path, suite):
+    """{a table's name in lower case: (its name as the case file spells it, [its columns' types])},
+    read by the suite's own reader of a case's schema."""
+    if not suite or not os.path.isdir(os.path.join(suite, "lib")):
+        raise NoStatements("no suite to read the case's tables with ($SUITE_SUITE)")
+    if suite not in sys.path:
+        sys.path.insert(0, suite)
+    try:
+        from lib import casefile, ddl
+        case = casefile.read(path)
+        schema = ddl.read(case)
+    except Exception as e:   # the suite's reader, on a file it does not read
+        raise NoStatements(f"the case's tables are not read: {type(e).__name__}: {rows.first(e)}")
+    out = {}
+    for statement in case.schema:
+        m = re.match(ddl.CREATE_TABLE, statement)
+        if not m:
+            continue
+        name = ddl.unquote(m.group(1))
+        if name.lower() in out:
+            raise NoStatements(f"two tables named {name.lower()} but for their case")
+        out[name.lower()] = (m.group(1), [c.type for c in schema.tables[name].columns])
+    return out
+
+
+def text_literal(chars, mysql):
+    chars = chars.replace("\\", "\\\\") if mysql else chars   # MySQL reads a backslash in a string as an escape
+    return "'" + chars.replace("'", "''") + "'"
+
+
+def model_value(v, ty, mysql):
+    """One value of a cvc5 model as SQL, by its column's type."""
+    if v is None:
+        return "NULL"
+    ty = ty.upper()
+    if ty in INTEGER and re.fullmatch(r"-?\d+", v):
+        return v
+    if ty in BOOLEAN and v in ("true", "false"):
+        return v
+    if ty in NUMBER and re.fullmatch(r"-?\d+(\.\d+)?", v):
+        return v
+    if ty in NUMBER and re.fullmatch(r"-?\d+/\d+", v):
+        a, b = v.split("/")
+        return f"({a} / {b})" if mysql else f"({a}::numeric / {b})"
+    if ty in TEXT and len(v) >= 2 and v[0] == v[-1] == "'":   # sqleq-cvc5 writes the characters between two quotes, as they are
+        return text_literal(v[1:-1], mysql)
+    if ty == "DATE" and re.fullmatch(r"-?\d+", v):
+        return f"DATE_ADD('{EPOCH}', INTERVAL {int(v)} DAY)" if mysql else f"(DATE '{EPOCH}' + {int(v)})"
+    if ty == "TIME" and re.fullmatch(r"\d+", v) and int(v) < 86400:
+        return f"SEC_TO_TIME({int(v)})" if mysql else f"(TIME '00:00:00' + {int(v)} * INTERVAL '1 second')"
+    raise NoStatements(f"the value {v[:40]} of a column of the type {ty}")
+
+
+def model_cex(model, tables, mysql):
+    """A cvc5 model, {"tables": [{"name", "rows": [[[value, ...], multiplicity], ...]}]}, as INSERTs."""
+    out = []
+    for t in model.get("tables") or []:
+        if t["name"].lower() not in tables:
+            raise NoStatements(f"the model's table {t['name']} is none of the case's")
+        spelled, types = tables[t["name"].lower()]
+        for values, times in t["rows"]:
+            if len(values) != len(types):
+                raise NoStatements(f"{len(values)} values for the {len(types)} columns of {t['name']}")
+            row = ", ".join(model_value(v, ty, mysql) for v, ty in zip(values, types))
+            if len(out) + int(times) > MOST_ROWS:
+                raise NoStatements(f"more than {MOST_ROWS} rows")
+            out += [f"INSERT INTO {spelled} VALUES ({row})"] * int(times)
+    return out
+
+
+_TABLE = re.compile(r"\s*([^\s=\[\]()';,|]+)=\[")
+_BARE = re.compile(r"NULL|-?\d+(\.\d+)?([eE][-+]?\d+)?")
+
+
+def _literal_end(text, i, mysql):
+    """Where the literal that starts at `i` ends, or None when there is none the fuzzer writes."""
+    if text.startswith("'", i):
+        j = i + 1
+        while j < len(text):
+            if mysql and text[j] == "\\":
+                j += 2
+            elif text[j] == "'":
+                if text.startswith("'", j + 1):
+                    j += 2
+                else:
+                    return j + 1
+            else:
+                j += 1
+        return None
+    m = _BARE.match(text, i)
+    return m.end() if m else None
+
+
+def fuzz_tables(text, mysql):
+    """sqleq-fuzz's `t=[(1,'a'); (2,NULL)]  u=[]` as [(table, [[literal, ...], ...])]."""
+    i, out = 0, []
+    while i < len(text.rstrip()):
+        m = _TABLE.match(text, i)
+        if not m:
+            raise NoStatements("more than tables and their rows: " + rows.first(text[i:], 60))
+        i, found = m.end(), []
+        while not text.startswith("]", i):
+            if not text.startswith("(", i):
+                raise NoStatements("not rows: " + rows.first(text[i:], 60))
+            i, row = i + 1, []
+            while True:
+                j = _literal_end(text, i, mysql)
+                if j is None:
+                    raise NoStatements("not a literal: " + rows.first(text[i:], 60))
+                row.append(text[i:j])
+                i = j + 1
+                if text.startswith(")", j):
+                    break
+                if not text.startswith(",", j):
+                    raise NoStatements("not a row: " + rows.first(text[j:], 60))
+            found.append(row)
+            if text.startswith("; ", i):
+                i += 2
+            elif not text.startswith("]", i):
+                raise NoStatements("not rows: " + rows.first(text[i:], 60))
+        i += 1
+        out.append((m.group(1), found))
+    return out
+
+
+def fuzz_cex(text, tables, mysql):
+    """The fuzzer's counterexample as INSERTs, its literals as it wrote them."""
+    out = []
+    for name, found in fuzz_tables(text, mysql):
+        if name.lower() not in tables:
+            raise NoStatements(f"the counterexample's table {name} is none of the case's")
+        spelled, types = tables[name.lower()]
+        for row in found:
+            if len(row) != len(types):
+                raise NoStatements(f"{len(row)} values for the {len(types)} columns of {name}")
+            out.append(f"INSERT INTO {spelled} VALUES ({', '.join(row)})")
+    if len(out) > MOST_ROWS:
+        raise NoStatements(f"more than {MOST_ROWS} rows")
+    return out
+
+
+def counterexample(axis, r, item):
+    """{"cex", "model"} (and "no_cex", why there are no statements) of a row that refutes."""
+    mysql = item.get("as") == "mysql"
+    if axis == "fuzz":
+        model = r.get("f_note") or ""
+    else:
+        raw = r.get("c_raw" if axis == "cvc5" else "b_raw") or {}
+        model = raw.get("model")
+    try:
+        if not model:
+            raise NoStatements("sqleq-check's row has no counterexample")
+        tables = tables_of(item["path"], os.environ.get("SUITE_SUITE"))
+        if axis == "fuzz":
+            return {"cex": fuzz_cex(model, tables, mysql), "model": model}
+        if raw.get("model_exact") is False:
+            raise NoStatements("sqleq-cvc5 does not call the model exact: it values a symbol that is no table")
+        return {"cex": model_cex(model, tables, mysql), "model": model}
+    except NoStatements as e:
+        return {"cex": None, "model": model, "no_cex": str(e)}
+
+
+# ---- the pair
+
+
+def stop(proc):
+    """End a pair's process and all it started: its process group, and whatever else is in its
+    session (a tool may give what it starts a group of its own)."""
+    if proc.poll() is None:   # its number is its own until it has been waited for
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                with open(f"/proc/{name}/stat") as f:
+                    fields = f.read().rpartition(")")[2].split()
+                if int(fields[3]) == proc.pid:   # its session
+                    os.kill(int(name), signal.SIGKILL)
+            except (OSError, ValueError, IndexError):
+                pass
+    proc.wait()
+
+
+def need(env, name):
+    if not env.get(name):
+        raise KeyError(name)
+    return env[name]
+
+
+def cvc5_budget(t):
+    """The `-t` at which cvc5's own limit is `t`, as every other solver has. sqleq-check sets that
+    limit two margins short of its budget, a margin being a tenth of the budget and between 0.05
+    and 2 s (src/check/axes/cvc5.rs): 1.25 t for a t of 0.4 to 16 s. Its kill comes at the budget."""
+    return max(min(1.25 * t, t + 4), t + 0.1)
+
+
+def command(axis, env):
+    """(sqleq-check's command line but for the pair, what goes first on PATH) for the axis."""
+    bin_dir = need(env, "SQLEQ_BIN")
+    limit, more, path = rows.T, [], None
+    if axis == "sqleq-solver":
+        more = ["--sqleq-solver-bin", os.path.join(bin_dir, "sqleq-solver"), "--sqleq-solver-jobs", "1"]
+    elif axis == "qed":
+        more, path = ["--prover", need(env, "QED_PROVER")], need(env, "QED_SOLVERS")
+    elif axis in ("cvc5", "cvc5-bounded"):
+        limit, more = cvc5_budget(rows.T), ["--cvc5-bin", os.path.join(bin_dir, "sqleq-cvc5")]
+        if axis == "cvc5-bounded":
+            more += ["--cvc5-bound", need(env, "CVC5_BOUND")]
+    axes = "fuzz" if axis == "fuzz" else f"frontend,{axis}"
+    cmd = [os.path.join(bin_dir, "sqleq-check"), "--expect", "report-only", "--no-retry", "-q", "-t", f"{limit:g}", "-j", "1",
+           "--axes", axes, "--bin-dir", bin_dir] + more
+    return cmd, path
+
+
+def main():
+    if len(sys.argv) != 4 or sys.argv[1] not in AXES:
+        sys.exit(f"usage: {sys.argv[0]} {'|'.join(AXES)} IN.jsonl OUT.jsonl")
+    axis = sys.argv.pop(1)
+    env = {k: v for k, v in os.environ.items() if v or k not in ("SQLEQ_PG_BIN", "SQLEQ_MYSQL_URL")}   # unset, not empty
+    try:
+        cmd, path = command(axis, env)
+    except KeyError as e:
+        sys.exit(f"sqleq.py: {e.args[0]} is not set")
+    if not os.path.isfile(cmd[0]):
+        sys.exit(f"sqleq.py: no {cmd[0]}")
+    if path:
+        env["PATH"] = path + ":" + env.get("PATH", "/usr/bin:/bin")
+
+    def answer(item):
+        work = tempfile.mkdtemp(prefix="sqleq-")
+        try:
+            pair, out = os.path.join(work, "pair.sql"), os.path.join(work, "row.jsonl")
+            shutil.copyfile(item["path"], pair)
+            os.mkdir(os.path.join(work, "tmp"))   # what sqleq-check and its solvers leave goes with the pair
+            other = [] if item["dialect"] in READ else ["--other-dialects-as", item["as"]]
+            t0 = time.time()
+            with open(os.path.join(work, "log"), "w") as log:
+                p = subprocess.Popen(cmd + other + ["--jsonl", out, pair], cwd=work, env={**env, "TMPDIR": os.path.join(work, "tmp")},
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                try:
+                    p.wait(timeout=rows.T + rows.GRACE)
+                    killed = False
+                except subprocess.TimeoutExpired:
+                    killed = True
+                seconds = time.time() - t0
+                got = []
+                if os.path.exists(out):
+                    with open(out, encoding="utf-8") as f:
+                        for line in f:
+                            try:
+                                got.append(json.loads(line))
+                            except ValueError:
+                                pass
+                # A pair that answered is left to end by itself: what may still run is the fuzzer's
+                # database server stopping, and one killed there leaves its shared memory behind.
+                if killed or not got:
+                    stop(p)
+            if killed:
+                return "TIMEOUT", seconds, {"raw": "killed", "note": f"killed at {rows.T + rows.GRACE:g} s"}
+            if not got:
+                with open(os.path.join(work, "log"), errors="replace") as f:
+                    said = [line for line in f.read().splitlines() if line.strip()]
+                return "ERROR", seconds, {"raw": "no row", "note": f"sqleq-check exit {p.returncode}: {said[-1] if said else 'it said nothing'}"}
+            verdict, counted, more = answer_of(axis, got[0])
+            more["note"] = (more.get("note") or "").replace(work + os.sep, "")   # the pair's own directory is no part of what was said
+            if verdict == "NEQ":
+                more.update(counterexample(axis, got[0], item))
+            return verdict, seconds if counted is None else counted, more
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    rows.main(answer)
+
+
+if __name__ == "__main__":
+    main()

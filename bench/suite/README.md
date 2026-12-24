@@ -1,0 +1,121 @@
+# bench/suite: every tool over the benchmark suite
+
+Runs SQL equivalence tools over sets of the benchmark suite (`sql-equivalence-bench`: case files
+in sqleq's format, a manifest and an engine for every set, and one exporter a tool) and writes
+one record for every pair and tool. `../verieql-comparison/` stays as it is: it reproduces the
+passes of December 2026, sets up the tools (`setup.sh`, `config.sh`), and lends this directory
+its per-tool code.
+
+    python3 -I bench/suite/run_suite.py RUN.toml PASS
+    python3 -I bench/suite/tests/test_suite_run.py     # a whole pass of a made-up tool; no tool needed
+
+## What is the same for every tool
+
+- **The input.** A tool is handed what the suite's exporter for it writes from the case file
+  (`export/to_TOOL.py`), unchanged. What the exporter changed for the tool is in the record
+  (`changed`). A pair the exporter refuses, or whose dialect the tool does not read, is not run:
+  its record says `not-applicable` and why. sqleq's own rows read the case files.
+- **The slot.** A pair is answered alone in a slot: whole physical cores on one NUMA node and a
+  share of memory, a cgroup of its own (`pin.py`). Every slot works on the same tool at a time,
+  and a pair is in the same slot for every tool.
+- **The limit.** `t` seconds a pair; what has not answered at `t + grace` is killed. An answer
+  later than `t` is a timeout, whatever the tool said, with one exception: a tool that searches
+  bound after bound until its time is up answers when it is up, and its `BOUNDED` stands.
+- **The measurements.** Wall time, CPU time and peak memory of a pair are the kernel's, read
+  from the slot's cgroup (`drivers/rows.py`), not the tool's.
+- **The executor.** `slot_worker.py` starts a tool's driver in the slot, restarts it where a
+  pair ended it, gives a pair that ends it twice a record that says so, and leaves nothing
+  behind in the slot.
+
+## What differs, and is said
+
+How a tool's processes start is the tool's own way, and `tools.toml` says it for every row
+(`starts`), with whether the start is inside a pair's time (`startup_in_limit`). A bound `k`
+means what the tool means by it.
+
+## The run file
+
+Everything a run depends on is in RUN.toml; nothing has a default, and an unknown key is refused.
+
+```toml
+suite = "/path/to/sql-equivalence-bench"
+sets = ["*"]             # or the names of sets
+tools = ["sqleq_cvc5", "verieql"]   # tables of tools.toml, in the order to run them within a set
+t = 10                   # seconds a pair
+grace = 5                # seconds past t at which a pair is killed
+seed = 20261224          # of the shuffle that deals a set's pairs to the slots
+sample = 0               # 0: every pair. 0.02: that share of every directory of a set. 200: 200 pairs a set
+
+[slots]
+cores = 2                # physical cores a slot
+reserve = 2              # cores of each NUMA node kept for the system and the harness
+count = 0                # slots to use; 0 for all the machine has
+memory = "16G"
+pin = "cgroup"           # cgroup | taskset | none
+tmp = "/tmp/sb"          # a slot's TMPDIR is made here and removed after every step; short, for unix sockets
+
+[settings]               # what a tool needs said (`settings` in tools.toml), and any variable of config.sh
+CVC5_BOUND = "40"
+```
+
+Where each tool is installed is `../verieql-comparison/config.sh`'s to say (and `config.local.sh`'s
+for the machine).
+
+## A pass
+
+| | |
+|---|---|
+| `PASS/run.toml`, `tools.toml`, `slots.tsv` | the run as it was started |
+| `PASS/items/SET/TOOL.jsonl`, `TOOL.na.jsonl` | what the tool is handed for each pair, and the pairs it is not run on |
+| `PASS/export/SET/TOOL/` | the exporter's output, as written |
+| `PASS/slots/SET/TOOL/sNN/` | a slot's `in.jsonl`, `out.jsonl` (the driver's rows), `log`, `done.json` |
+| `PASS/stats.tsv` | set, tool, slot, try, exit, seconds, rows, pairs, driver starts, pairs that ended the driver, the slot's peak memory, out-of-memory kills, CPU time |
+| `PASS/runs/SET/TOOL.jsonl` | **the result**: one record a pair, in the manifest's order |
+| `PASS/log`, `heartbeat`, `sampler.tsv` | what happened when |
+
+A pass that stopped goes on where it stopped. A step during which the machine paused is marked
+spoiled and must be named with `--redo SET.TOOL`.
+
+## A record
+
+`record.py` has the fields. `status` is the harness's word (`ok`, `timeout`, `out-of-memory`,
+`crash`, `harness-error`, `not-applicable`) and `verdict` the tool's (`EQ`, `NEQ`, `BOUNDED`,
+`UNKNOWN`, `UNSUPPORTED`), null unless the status is `ok`.
+
+## Adding a tool
+
+An exporter in the suite, a table in `tools.toml`, and a driver in `drivers/`. A driver is a
+program under the tool's own interpreter (`drivers/rows.py` has the contract):
+
+    <python> -I drivers/TOOL.py [OPTION] IN.jsonl OUT.jsonl
+
+Every driver here keeps to this:
+
+- **One row a pair, in IN's order, written when the pair is answered.** `rows.main(answer, setup)`
+  does it for a driver that answers a pair at a time; a driver with a long-lived worker uses
+  `rows.Rows` and calls `mark()` when its warm-up is over.
+- **The limit is `rows.T` and the kill is at `rows.T + rows.GRACE`**, for every tool: a driver has
+  no margin of its own. A tool with a time budget of its own is given `rows.T`.
+- **`seconds` is the pair's time as the limit counts it**: from the moment the tool is given the
+  pair until it answers. Whether the start of a process is in it is the row's `startup_in_limit`
+  in `tools.toml`; `wall_seconds`, the kernel's clock from one row to the next, has it always.
+- **The verdict is the tool's word, mapped once:** `EQ` a proof; `NEQ` a counterexample (`cex`:
+  INSERT statements with the case file's table and column names, in the pair's dialect, or null
+  with the tool's own rendering under another key); `BOUNDED` no counterexample up to `k`;
+  `UNKNOWN` it gave up; `UNSUPPORTED` it does not take the pair (its parser, or a construct it
+  names); `TIMEOUT` its budget ran out or it was killed; `ERROR` anything else, with the first
+  line of what it said in `note`. The tool's own word goes along as `raw`.
+- **A process started for a pair is in a session of its own** and is killed with all it started
+  at the deadline. Scratch files go under `$TMPDIR` and are removed with the pair.
+- **An engine a tool needs** is the driver's to start and stop: a PostgreSQL of the slot's own
+  under `$TMPDIR` (`$PG_BIN`), a scratch database named after `$SUITE_SLOT` on the MySQL server
+  (`$SQLEQ_MYSQL_URL`, never printed or logged), SQLite in a file under `$TMPDIR`.
+- **Nothing is fixed up.** A driver does not rewrite a query or a schema: what the tool cannot
+  take is the tool's answer. What a driver must add (a column order, a bound the tool's authors
+  set none for) is said in the row.
+- Python's standard library and the tool's own packages only; no newer than Python 3.8 where
+  the tool's interpreter may be that old.
+
+The environment a driver sees is `config.sh`'s, the run's `[settings]`, and `T`, `SUITE_GRACE`,
+`SUITE_SET`, `SUITE_TOOL`, `SUITE_SLOT`, `SUITE_SUITE` (the suite's checkout), `SUITE_CGROUP`
+(the slot's, when pinned by cgroup) and `TMPDIR`.
