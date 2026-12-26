@@ -82,7 +82,7 @@ pub enum Order {
     /// rows alone, and every word that claims the pair equivalent ends in `-unordered`.
     Compare,
     /// Two queries are equivalent when they return the same rows, in any order: the comparison
-    /// from before the order was read.
+    /// from before the order was read. No sort key is put into a plan.
     Ignore,
 }
 

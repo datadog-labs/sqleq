@@ -34,7 +34,7 @@ of the order has a word of its own, the fuzzer's `counterexample-order`: an inst
 two queries return the same rows, and one of them in an order the other's `ORDER BY` rules out.
 The pair is then `not-equivalent`.
 
-The provers never see the ordering. A plan carries an `ORDER BY` only where a slice or a
+The provers never see the ordering itself. A plan carries an `ORDER BY` only where a slice or a
 `DISTINCT ON` reads it; the one a query ends in changes no row, so `SELECT a FROM t ORDER BY a` and
 `SELECT a FROM t ORDER BY a DESC` lower to one plan and normalize to one tree. The frontend
 therefore takes the two final orderings aside before anything rewrites them, resolves each key as
@@ -45,6 +45,7 @@ the lowering resolves it, and compares the two (`src/order.rs`). What it finds i
 |---|---|---|
 | neither ends in an `ORDER BY` | no field | the rows, which is all the queries return |
 | both do, by the same keys: key by key the same returned column, direction and placement of NULLs | `same` | the rows and their order |
+| both do, key by key in the same direction and placement of NULLs, and some key is a value its query does not return | `keys`, with `added`, the number of such keys | the rows and their order: the plan carries those keys as columns |
 | one does, the other does not | `unordered`, reason `one-side` | the rows |
 | both do, and the keys differ in a column, a direction, a placement of NULLs or their number | `unordered`, reason `differs` | the rows |
 | both do, and the frontend does not compare them | `unordered`, reason `not-compared` | the rows |
@@ -70,13 +71,45 @@ What counts as the same keys:
   column of both results, the proof says the two columns hold the same values, and one direction
   over the same values is one order, up to ties.
 
-What is not compared: a key that no returned column holds (`SELECT a FROM t ORDER BY b`), unless
-the two queries are one text but for their orderings and the key is one expression in both; a key
-the frontend does not read (`ORDER BY a USING <`); one returned column of two types; and a string
-key of two different queries where a column the pair reads declares a collation, since two columns
-of equal strings may then sort in two orders. A pair in MySQL that the lowering refuses is read
-off its text alone, where MySQL's own rules for a key's name are not followed, so two orderings
-there are not compared either.
+A key that no returned column holds (`SELECT a FROM t ORDER BY b`) is one value in both queries
+where the two are one text but for their orderings and the key is one expression in both, unless
+it calls a volatile function: two queries that sort by `random()` return one list only where they
+are one query. Over two different queries the frontend cannot say, and hands the question to the
+provers (`keys`):
+
+- The pair is lowered with the two values of each such pair of keys as one more column of each
+  query, after its own. `SELECT a FROM t ORDER BY b` against `SELECT a FROM t WHERE true ORDER
+  BY t.b` is lowered as `SELECT a, b FROM t` against `SELECT a, b FROM t WHERE true`. A key one
+  query returns and the other does not is read again as a column on the one side.
+- A proof of that plan says the two results hold the same rows with the same values of those
+  keys. Sorted by them in the same directions, the two lists differ at most in rows that tie on
+  every key. So the word is a plain `proved`.
+- A plan that is not proved leaves the pair undecided: nothing then compared its rows alone. A
+  cvc5 `model` of such a plan refutes the plan, not the pair: the two queries may differ on it
+  in a key alone, and two queries can return one list sorted by two values (by a `numeric`
+  column `n` and by `n + 1`). It still contradicts a proof of the same plan.
+- Only a key the query's select list can take is added: one of a plain select (no `DISTINCT`,
+  no grouping, no set operation) that lowers in the scope of its `FROM`, of the same type as
+  the key it is paired with. In MySQL only a key that is a column, which MySQL reads as the
+  lowering does.
+- A key that holds a parameter (`ORDER BY state = $1`) is not added. PostgreSQL types a
+  parameter where it first meets it, and reads the select list before the `WHERE` clause and
+  the `ORDER BY` after it, so the key as a select item could type a parameter differently
+  than the key in its place does.
+- Only keys that order something are added, where the two orderings pair off without the rest:
+  `ORDER BY id, b` against `ORDER BY id, c` over a unique `id` carries `id` alone.
+- Where the pair with the keys does not lower, or a check refuses it that passes the pair
+  without them, the plan is the pair's own and the finding is `unordered`, reason
+  `not-compared`: what it was before the keys were read.
+- `sqleq-frontend --order ignore` adds no key, and `sqleq-check --order ignore` lowers with it.
+
+What is not compared: a key no returned column holds that the select list cannot take (a grouped
+select's `ORDER BY max(b)`), or whose value is of another type than the key it is paired with, or
+that holds a parameter or calls a volatile function; a key the frontend does not read (`ORDER BY
+a USING <`); one returned column of two types; and a string key of two different queries where a
+column the pair reads declares a collation, since two columns of equal strings may then sort in
+two orders. A pair in MySQL that the lowering refuses is read off its text alone, where MySQL's
+own rules for a key's name are not followed, so two orderings there are not compared either.
 
 A slice does not settle the order of what it returns: `ORDER BY a OFFSET 0` and
 `ORDER BY a DESC OFFSET 0` are one plan, since `OFFSET 0` drops nothing, and two lists. So the
@@ -92,7 +125,8 @@ lists differ in those columns is a list one query returns and the other never do
 `NOT-EQUIVALENT-ORDER`. That holds whatever the finding, so it also checks a `same`: against a
 proof of such a pair it is an alarm. Where the fuzzer tells no two lists apart it says
 `NO-COUNTEREXAMPLE-UNORDERED` if the finding is `unordered`. A sort key that no returned column
-holds is not compared by it.
+holds is not compared by it: on a `keys` pair it reads the two lists by the returned columns
+they sort by first, if any, and the rest is the proof's.
 
 ## The frontend refuses rather than guess
 

@@ -594,10 +594,14 @@ fn report(v: &Verdict, engine: &str, caveat: Option<&str>, order: Option<sqleq::
     if let Some(c) = caveat {
         println!("caveat: {c}");
     }
-    // Why the label ends in `-UNORDERED`, as the frontend's own note spells it; and with a
-    // counterexample in the order, what the frontend had found of the two orders, the same or not.
+    // Why the label ends in `-UNORDERED`, as the frontend's own note spells it; with a
+    // counterexample in the order, what the frontend had found of the two orders, the same or
+    // not; and where the two queries sort by values they do not return, that they do
+    // (`order: keys`): no list is read by such a value here, which is a prover's to compare.
     match order {
-        Some(order) if matches!(v, Verdict::NotEquivalentOrder(_)) => println!("{}", order.line()),
+        Some(order) if matches!(v, Verdict::NotEquivalentOrder(_)) || order == sqleq::Order::Keys => {
+            println!("{}", order.line())
+        }
         Some(order) => {
             if let Some(note) = order.note() {
                 println!("{note}");

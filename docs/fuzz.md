@@ -349,9 +349,22 @@ order: unordered (one-side)
 ```
 
 `one-side`: one query ends in an `ORDER BY` and the other in none. `differs`: both do, by keys
-that differ. `not-compared`: both do, and the frontend did not compare them (a key that no
-returned column holds, for one). The verdict claims what `NO-COUNTEREXAMPLE` claims of the rows,
-and of the order only that no trial told the two lists apart by the columns read.
+that differ. `not-compared`: both do, and the frontend did not compare them (a key it does not
+read, for one). The verdict claims what `NO-COUNTEREXAMPLE` claims of the rows, and of the order
+only that no trial told the two lists apart by the columns read.
+
+Where the two queries sort by values they do not return (`SELECT a FROM t ORDER BY b` on both
+sides), the frontend's finding is `keys`: it puts those values into the pair's plan, for a
+prover to compare. The tester runs the two queries as they are written, and reads no list by a
+value a query does not return. So its verdict there is `NO-COUNTEREXAMPLE`, about the rows and
+about the returned columns the queries sort by first, if any, and the last line says what was
+left to the proof:
+
+```
+NO-COUNTEREXAMPLE
+engine: postgres 17.11
+order: keys
+```
 
 `--order ignore` reads no ordering: no list is compared, and these pairs get
 `NO-COUNTEREXAMPLE`.

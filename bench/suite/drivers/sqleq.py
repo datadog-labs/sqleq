@@ -42,6 +42,11 @@ the two queries returned the same rows, and one of them in an order the other's 
 gives. By the same rule it is NEQ where both queries end in an `ORDER BY`, with the instance as
 `cex`, and UNKNOWN under the reason `one-side`, where the suite compares no order.
 
+**Sort keys in the plan.** Where the two queries sort by values they do not return, sqleq lowers
+the pair with those values as columns (the row's `order` is `{"finding": "keys"}`). A proof of
+that plan is a proof of the two lists, EQ. A cvc5 model of it is UNKNOWN: the two queries may
+differ on it in a sort key alone, which is no difference in what they return.
+
 `seconds` is sqleq-check's count, as ../../verieql-comparison/compare.py reads it: the lowering
 (`lower_wall`) and the axis's own time (`s_ms`, `prove_wall`, `c_ms`, `b_ms`); for the fuzzer its
 process's time (`f_ms`), its database server's start included. The start of sqleq-check and of
@@ -119,6 +124,18 @@ def rows_alone(word, r):
     return "UNKNOWN", f"{word} ({reason or 'no reason given'}): the same rows, their order not shown the same"
 
 
+KEYED_MODEL = ("model of the plan with the pair's sort keys as columns (order: keys): "
+               "the two queries may differ on it in a key alone")
+
+
+def keyed(r):
+    """Whether the row's plan carries the values the two queries sort by as columns (the finding
+    `keys`). A proof of it is a proof of the two lists. A model of it is not an instance on which
+    the pair's results differ: the two may differ there in a sort key alone."""
+    order = r.get("order")
+    return isinstance(order, dict) and order.get("finding") == "keys"
+
+
 def ans_sqleq_solver(r):
     b = r.get("s_bucket")
     alone = rows_alone(b, r)
@@ -146,6 +163,8 @@ def ans_cvc5(r):
         return alone[0], _seconds(r, "c_ms", 1000), {"raw": b, "note": alone[1]}
     if b in ("proved", "proved-literal"):
         verdict = "EQ"
+    elif b == "model" and keyed(r):
+        verdict, note = "UNKNOWN", f"{KEYED_MODEL}; {note}"
     elif b == "model":
         verdict = "NEQ"
     elif b == "timeout" or note.startswith("TIMEOUT"):
@@ -165,7 +184,10 @@ def ans_bounded(r):
     alone = rows_alone(b, r)
     if alone:
         return alone[0], _seconds(r, "b_ms", 1000), {"raw": b, "k": None, "bound": k, "note": alone[1]}
-    if b == "model":
+    note = r.get("b_note") or ""
+    if b == "model" and keyed(r):
+        verdict, note = "UNKNOWN", f"{KEYED_MODEL}; {note}"
+    elif b == "model":
         verdict = "NEQ"
     elif b == "proved-literal":
         verdict = "EQ"
@@ -179,7 +201,7 @@ def ans_bounded(r):
         verdict = "ERROR"
     # `bound` is sqleq-cvc5's figure whatever the answer (of a model, the size it was found at)
     return verdict, _seconds(r, "b_ms", 1000), {"raw": b, "k": k if verdict == "BOUNDED" else None, "bound": k,
-                                                "note": "" if verdict in ("EQ", "NEQ") else r.get("b_note") or ""}
+                                                "note": "" if verdict in ("EQ", "NEQ") else note}
 
 
 ORDER_CEX = "counterexample-order"   # the fuzzer's: the same rows, as two lists

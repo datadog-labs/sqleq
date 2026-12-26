@@ -294,6 +294,7 @@ fn a_proof_of_the_rows_alone_fails_the_default_policy_unless_the_order_is_ignore
     let out = f.path().join("out.json");
     let go = |extra: &[&str], order: &str| {
         let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&f.argv_log);
         let mut argv: Vec<String> = ["--axes", "frontend,sqleq-solver", "-j", "1"].iter().map(|x| s(x)).collect();
         for (flag, bin) in [("--frontend", &f.frontend), ("--sqleq-solver-bin", &f.solver), ("--json", &out)] {
             argv.extend([s(flag), bin.to_string_lossy().into_owned()]);
@@ -313,12 +314,16 @@ fn a_proof_of_the_rows_alone_fails_the_default_policy_unless_the_order_is_ignore
     assert_eq!(c["order"], serde_json::json!({"finding": "unordered", "reason": "differs"}), "{c}");
     assert!(ran.out.contains("proved-unordered"), "{}", ran.out);
     assert!(ran.out.contains("--order ignore"), "the report says what the word means\n{}", ran.out);
-    // The same run, ignoring the order: the answer and the exit code of before.
+    assert!(!read(&f.argv_log).contains("--order"), "the frontend compares the order unasked");
+    // The same run, ignoring the order: the answer and the exit code of before. The frontend is
+    // told too, so that it puts no sort key into the plan for the provers.
     let (ran, c) = go(&["--order", "ignore"], DIFFERS);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
     assert_eq!(c["s_bucket"], "proved", "{c}");
     assert!(c.get("order").is_none(), "{c}");
     assert!(!ran.out.contains("unordered"), "{}", ran.out);
+    let asked = read(&f.argv_log);
+    assert!(asked.lines().next().is_some_and(|lowering| lowering.starts_with("--order ignore ")), "{asked}");
     // Ordered alike, and with no ORDER BY at all: a pass, as before.
     let (ran, c) = go(&[], r#"{"finding": "same"}"#);
     assert_eq!((ran.code, c["s_bucket"].as_str()), (0, Some("proved")), "{}{}", ran.out, ran.err);

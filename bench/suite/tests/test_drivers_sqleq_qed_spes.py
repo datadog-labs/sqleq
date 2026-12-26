@@ -143,6 +143,25 @@ class Sqleq(unittest.TestCase):
         self.assertIn("not their order (differs)", more["note"])
         self.assertEqual(sqleq.answer_of("fuzz", lowered(f_verdict="no-counterexample-unordered"))[0], "UNKNOWN")
 
+    def test_a_plan_with_the_sort_keys_in_it_is_a_proof_of_the_lists_and_its_model_no_answer(self):
+        keys = {"finding": "keys"}
+        # the plan carries the values the two queries sort by: a proof of it is of the two lists
+        for axis, row in (("sqleq-solver", {"s_bucket": "proved"}), ("qed", {"status": "provable"}), ("cvc5", {"c_bucket": "proved"}),
+                          ("cvc5-bounded", {"b_bucket": "proved-literal", "b_raw": {"bound": 3}})):
+            self.assertEqual(sqleq.answer_of(axis, lowered(order=keys, **row))[0], "EQ", axis)
+        self.assertEqual(sqleq.answer_of("sqleq-solver", lowered(order=keys, s_bucket="no-proof"))[0], "UNKNOWN")
+        self.assertEqual(sqleq.answer_of("cvc5-bounded", lowered(order=keys, b_bucket="no-model", b_raw={"bound": 3}))[0], "BOUNDED")
+        # a model of it may differ in a sort key alone: no instance on which the two results differ
+        for axis, row in (("cvc5", {"c_bucket": "model", "c_note": "t=[(1)]"}), ("cvc5-bounded", {"b_bucket": "model", "b_note": "t=[(1)]", "b_raw": {"bound": 1}})):
+            verdict, _, more = sqleq.answer_of(axis, lowered(order=keys, **row))
+            self.assertEqual((verdict, more["raw"]), ("UNKNOWN", "model"), axis)
+            self.assertTrue(more["note"].startswith("model of the plan with the pair's sort keys as columns"), more["note"])
+            self.assertTrue(more["note"].endswith("t=[(1)]"), more["note"])
+            # under any other finding a model is the answer it was
+            for order in ({"finding": "same"}, {"finding": "unordered", "reason": "differs"}, None):
+                self.assertEqual(sqleq.answer_of(axis, lowered(order=order, **row) if order else lowered(**row))[0], "NEQ", axis)
+        self.assertIsNone(sqleq.answer_of("cvc5-bounded", lowered(order=keys, b_bucket="model", b_raw={"bound": 1}))[2]["k"])
+
     def test_the_same_rows_in_another_order_refute_where_the_suite_compares_the_order(self):
         cex = "order: the same rows, and B's are not in the order of A's ORDER BY (column 1 of the result)  |  t=[('1'); ('2')]"
 
