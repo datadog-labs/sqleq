@@ -655,6 +655,9 @@ pub struct Timing {
     pub eq_agreed: usize,
     /// Trials skipped because the bags could not be compared under `=`.
     pub uncomparable: usize,
+    /// Whether the error the pair ended in is the engine's refusal of one of its two statements as
+    /// written.
+    pub engine_refused: bool,
     pub round_trips: usize,
 }
 
@@ -1590,6 +1593,50 @@ fn tells_apart(code: Option<&str>) -> bool {
     }
 }
 
+/// Whether an error Postgres raised on planning a statement is about the statement: a name that is
+/// not there, a syntax error, a cast it has not, a literal it cannot read, a construct it does not
+/// support (classes 42, 3F, 22, 0A). Not one about the run, such as a timeout, which planning can
+/// meet too, nor one that may be of this server alone. Of a statement with parameters, only a syntax
+/// error, or a column, table or schema that is not there: any other may come of a parameter's type,
+/// which nothing here knows.
+fn about_the_statement(code: &str, message: &str, has_parameters: bool) -> bool {
+    const WHATEVER_THE_TYPES: [&str; 4] = ["42601", "42703", "42P01", "3F000"];
+    if has_parameters {
+        return WHATEVER_THE_TYPES.contains(&code);
+    }
+    match code {
+        // `'25/12/2023'`, which a server that reads the day first takes.
+        "22008" => false,
+        // A call made ambiguous by an extension that only this server has loaded.
+        "42725" => false,
+        // The code of a type that is not there, but also of a setting (`current_setting('app.tenant')`)
+        // or a role, which the application makes.
+        "42704" => message.starts_with("type "),
+        _ => ["0A", "22", "3F", "42"].contains(&&code[..2.min(code.len())]),
+    }
+}
+
+/// Postgres's refusal of `side` as written: the error it raises when asked to plan it, where that is
+/// about the statement.
+fn refusal(db: &mut Db, side: &str) -> Option<String> {
+    // Given several statements, `EXPLAIN` would plan the first and run the rest.
+    if statements(side) != 1 {
+        return None;
+    }
+    // Planning runs an `IMMUTABLE` function of constants, which may take long: it is given a second.
+    db.exec("SAVEPOINT refusal; SET LOCAL statement_timeout = '1s'").ok()?;
+    // `GENERIC_PLAN` takes a `$1` without a value, and keeps a side that begins `(ANALYZE)` from being
+    // read as the option that runs it. The statement ends as `run_side` ends it, since a syntax error
+    // at its end quotes what follows.
+    let side_alone = side.trim_end().trim_end_matches(';');
+    let planned = db.simple_coded(&format!("EXPLAIN (GENERIC_PLAN) {side_alone}\n;"));
+    let _ = db.exec("ROLLBACK TO SAVEPOINT refusal");
+    // Parameters that cannot be read (`$0`) count as parameters.
+    let has_parameters = pat::placeholders(side).map_or(true, |ph| !ph.is_empty());
+    let e = planned.err()?;
+    about_the_statement(e.code.as_deref()?, &e.msg, has_parameters).then_some(e.msg)
+}
+
 /// A type as Postgres names it with no length (a parameter's type, a result column's), made safe
 /// to cast a value to: `character` and `bit` with no length are `char(1)` and `bit(1)` written as
 /// a type, which a value of those types is not, so they become `bpchar` and `varbit`. A cast to
@@ -2146,8 +2193,9 @@ pub fn test_pair_pg_sorted(
     let mut db = Db { c: client, trips: 0 };
     let mut timing = Timing::default();
     let mut probe = None;
-    let verdict = match db.exec("BEGIN") {
-        Ok(()) => match run_pair(&mut db, a, b, ddl, cfg, sort, &mut timing, &mut probe) {
+    let mut errors = [BTreeSet::new(), BTreeSet::new()];
+    let mut verdict = match db.exec("BEGIN") {
+        Ok(()) => match run_pair(&mut db, a, b, ddl, cfg, sort, &mut timing, &mut probe, &mut errors) {
             // The rejection probe refutes the pair or ends in the refusal it started from. A DDL
             // Postgres will not apply, or a value it cannot draw, stops it before its question and
             // says nothing about the pair.
@@ -2156,12 +2204,26 @@ pub fn test_pair_pg_sorted(
         },
         Err(e) => Verdict::Error(e),
     };
+    // A type read as `text` may be all that is wrong with a statement on these tables.
+    if matches!(verdict, Verdict::Error(_)) && timing.stand_ins == 0 {
+        for (side, errors) in [a, b].into_iter().zip(&errors) {
+            // A refused statement raises the same error in the trials. One that only `EXPLAIN` raises
+            // (it takes no `TRUNCATE`) is no refusal.
+            if let Some(error) = refusal(&mut db, side).filter(|error| errors.contains(error)) {
+                timing.engine_refused = true;
+                verdict = Verdict::Error(error);
+                break;
+            }
+        }
+    }
     let _ = db.exec("ROLLBACK");
     timing.round_trips = db.trips;
     Outcome { verdict, timing }
 }
 
 /// `probe_out` is set to the refusal the rejection probe started from, if the probe reads the pair.
+/// `errors` takes the errors each statement raised, in Postgres's words: a verdict has the last
+/// trial's alone, which may be the other statement's, on rows it cannot take.
 #[allow(clippy::too_many_arguments)]
 fn run_pair(
     db: &mut Db,
@@ -2172,6 +2234,7 @@ fn run_pair(
     sort: &[Option<crate::SortKeys>; 2],
     timing: &mut Timing,
     probe_out: &mut Option<String>,
+    errors: &mut [BTreeSet<String>; 2],
 ) -> Verdict {
     // The clock is an input of each trial, like a placeholder: every read of it, in the DDL's
     // defaults and in both statements, reads the instant the trial sets (see [`clocks`]), as reads
@@ -3548,6 +3611,13 @@ fn run_pair(
                     (Err(e), _) | (_, Err(e)) => e.clone(),
                     _ => unreachable!("one side failed"),
                 };
+                if !special && !uncounted {
+                    for (errors, side) in errors.iter_mut().zip([&side_a, &side_b]) {
+                        if let Err(SideError { code: Some(_), msg }) = side {
+                            errors.insert(msg.clone());
+                        }
+                    }
+                }
                 if e.msg.contains("statement timeout") {
                     // A special value can make a statement run without end (a recursion that
                     // stops at a date it never reaches, since `infinity + 1` is `infinity`), which
@@ -3951,6 +4021,25 @@ mod tests {
             assert!(!tells_apart(Some(c)), "{c}");
         }
         assert!(!tells_apart(None));
+    }
+
+    #[test]
+    fn a_refusal_is_an_error_about_the_statement_and_not_about_the_run() {
+        for c in ["42601", "42703", "42P01", "42803", "42846", "42883", "22P02", "22007", "22012", "3F000", "0A000"] {
+            assert!(about_the_statement(c, "", false), "{c}");
+        }
+        for c in ["22008", "42725", "57014", "53200", "54001", "55P03", "40001", "25P02", "XX000", "P0001", ""] {
+            assert!(!about_the_statement(c, "", false), "{c}");
+        }
+        assert!(about_the_statement("42704", "type \"datetime\" does not exist", false));
+        assert!(!about_the_statement("42704", "unrecognized configuration parameter \"app.tenant\"", false));
+        // Beside a parameter, not one its undeclared type can cause.
+        for c in ["42601", "42703", "42P01", "3F000"] {
+            assert!(about_the_statement(c, "", true), "{c}");
+        }
+        for c in ["42725", "42883", "42804", "42P08", "42P18", "22P02", "57014"] {
+            assert!(!about_the_statement(c, "", true), "{c}");
+        }
     }
 
     #[test]

@@ -622,8 +622,9 @@ What a long run needs:
   cannot mix binaries from two trees.
 - **The raw records**, in the JSON and JSONL only (the CSV has the bucketed columns). Each case
   keeps every backend's own record beside the bucket: `f_raw` (the fuzz label, `ok_trials` /
-  `trial_error` when only some trials compared both sides, and `caveat` when sqleq-fuzz printed
-  one, as it does when every trial compared the pair over an empty table), `s_raw` (the solver's
+  `trial_error` when only some trials compared both sides, `caveat` when sqleq-fuzz printed
+  one, as it does when every trial compared the pair over an empty table, and `engine_refused` when
+  the `error` is the engine's refusal of one of the two statements), `s_raw` (the solver's
   row), `l_raw`
   (the Lean record), and for a crashed prover `q_tail` (the end of its output) and `q_rc` (its exit
   code, or minus the signal that ended it).

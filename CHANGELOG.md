@@ -438,6 +438,14 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-fuzz` says when an error is the engine's refusal of a query** (#472). A pair whose second
+  query names a column the schema has not, and a pair the fuzzer failed on, were both an `ERROR`,
+  and both a `crash` in `bench/suite`. On the PostgreSQL and the MySQL engine the first now has a
+  line of its own, `engine refused: <the engine's message>`, which `sqleq-check` keeps in the record
+  (`f_raw.engine_refused`), and the library has `fuzz::pg::Timing::engine_refused`. The verdict is
+  an `ERROR` as before, with the refusal as its message. `bench/suite` files such a pair under a
+  status of its own, `engine-refused`, and a pair the fuzzer does not read (`$f0`, one query and not
+  two) as `UNSUPPORTED`; any other `ERROR` is a `crash` as before.
 - **A cvc5 model's values are ones their columns hold** (#470). The plan says `REAL` of a
   `NUMERIC(2,0)` column and nothing of its scale, so `sqleq-cvc5` answered `SELECT course_id FROM
   course WHERE credits > 4` against `... WHERE credits >= 5` with a row whose `credits` is `19/4`,

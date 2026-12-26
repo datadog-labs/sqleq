@@ -36,7 +36,7 @@ ALPHA = {
     "p2/3.sql": (("not-equivalent", "source"), (U, U, U, N), None),
     "p2/4.sql": (("equivalent", "source"), (U, U, U, (N, ROWS)), "differ"),
     "p2/5.sql": (None, (E, U, E, (N, ROWS)), "equal"),
-    "p2/6.sql": (None, ("not-applicable", "crash", "out-of-memory", U), None),
+    "p2/6.sql": (None, ("not-applicable", "crash", "out-of-memory", "engine-refused"), None),
     "p2/7.sql": (None, (E, "harness-error", "UNSUPPORTED", N), None),
     "p2/8.sql": (None, (E, E, E, U), None),                                        # one text twice
     "p2/9.sql": (None, (U, U, U, (N, ROWS)), "no-case"),                           # rows the replay could not run
@@ -121,10 +121,13 @@ class Tables(unittest.TestCase):
         self.assertEqual(got[("alpha", "prover_b")], {"pairs": 13, "proof": 3, "unknown": 7, "unsupported": 1, "timeout": 1, "out-of-memory": 1})
         self.assertEqual(got[("alpha", "refuter")], {"pairs": 13, "counterexample-confirmed": 3, "counterexample-not-confirmed": 1,
                                                      "counterexample-not-replayed": 1,   # the replay could not run the pair
-                                                     "no-counterexample-given": 2, "bounded": 1, "unknown": 5})
+                                                     "no-counterexample-given": 2, "bounded": 1, "unknown": 4, "engine-refused": 1})
         self.assertEqual(got[("beta", "refuter")], {"pairs": 2, "counterexample-not-replayed": 1, "unknown": 1})
         self.assertEqual(got[("*", "refuter")], {"pairs": 15, "counterexample-confirmed": 3, "counterexample-not-confirmed": 1,
-                                                 "counterexample-not-replayed": 2, "no-counterexample-given": 2, "bounded": 1, "unknown": 6})
+                                                 "counterexample-not-replayed": 2, "no-counterexample-given": 2, "bounded": 1, "unknown": 5,
+                                                 "engine-refused": 1})
+        # every status but ok needs a column of its own
+        self.assertLessEqual(set(record.STATUSES) - {"ok"}, set(tables.OUTCOMES))
 
     def test_every_count_is_a_sum_of_the_cross_table(self):
         cross = table(os.path.join(self.out, "cross.tsv"))
