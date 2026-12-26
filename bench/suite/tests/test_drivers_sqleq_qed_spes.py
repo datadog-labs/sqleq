@@ -8,6 +8,7 @@
 
     python3 -I bench/suite/tests/test_drivers_sqleq_qed_spes.py
 """
+import json
 import os
 import shutil
 import sys
@@ -104,6 +105,25 @@ class Sqleq(unittest.TestCase):
                          ["NEQ", "UNKNOWN", "TIMEOUT", "ERROR", "UNSUPPORTED", "UNSUPPORTED", "UNSUPPORTED", "ERROR"])
         verdict, _, more = sqleq.answer_of("fuzz", lowered(f_verdict="error", f_note="relation t does not exist", f_raw={"label": "ERROR: relation t does not exist"}))
         self.assertEqual((verdict, more["raw"], more["note"]), ("ERROR", "error", "relation t does not exist"))
+
+    def test_the_fuzzers_error_says_who_did_not_take_the_pair(self):
+        # what the real fuzzer says of real pairs: tests/fuzz/cli.rs holds it to the same rows
+        with open(os.path.join(HERE, "../../../tests/data/fuzz_errors.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        self.assertEqual({c["driver"] for c in cases}, {"ENGINE-REFUSED", "UNSUPPORTED", "ERROR"})
+        for c in cases:
+            verdict, _, more = sqleq.answer_of("fuzz", {"f_verdict": "error", "f_note": c["f_note"], "f_raw": c["f_raw"]})
+            self.assertEqual((verdict, more["raw"], more["note"]), (c["driver"], "error", c["f_note"]), c["why"])
+            self.assertIn(verdict, rows.VERDICTS)
+
+    def test_an_error_nobody_refused_or_declined_stays_an_error(self):
+        for note in ("error: cannot run /nonexistent/postgres: No such file or directory (os error 2)",
+                     "error: the MySQL engine is not in this build", "error: cannot read pair.sql: Permission denied",
+                     "sqleq-fuzz exit 101", "panic: boom", 'ddl: column "zz" does not exist', "canceling statement due to statement timeout", "", None):
+            self.assertEqual(sqleq.answer_of("fuzz", {"f_verdict": "error", "f_note": note, "f_raw": None})[0], "ERROR", note)
+        # a function of the pair can raise the words the fuzzer declines a pair with
+        raised = {"f_verdict": "error", "f_note": "error: cannot cut it", "f_raw": {"label": "ERROR:error: cannot cut it"}}
+        self.assertEqual(sqleq.answer_of("fuzz", raised)[0], "ERROR")
 
     def test_a_proof_of_the_rows_alone_is_an_answer_where_the_suite_compares_no_order(self):
         def said(axis, reason, **row):

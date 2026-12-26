@@ -722,6 +722,18 @@ caveat goes into its record (`f_raw.caveat`), is the note of a verdict with no c
 its report names each `no-counterexample` that compared the pair over an empty table; the order
 goes into `f_raw.order`.
 
+With the Postgres or the MySQL engine, `row` and `file` end with an `engine refused: …` line when
+the `ERROR` is the engine's refusal of one of the two statements as written (a column that is not
+there, a cast it has not), and not an error of a trial. The line has the engine's message, which
+`sqleq-check` keeps in `f_raw.engine_refused`. On Postgres the line is there only where Postgres,
+asked to plan the statement as written, gives a message it raised in a trial (its first line). Some
+of its refusals are left out, because the statement may be fine in the application's own database: a
+setting, role or collation that is not there, a date out of range (`'25/12/2023'`, where the
+application reads the day first), an ambiguous call, any in a pair with a stood-in type, and beside
+a `$n`, all but a syntax error and a missing column, table or schema. Nor is there a line where only
+the second statement is refused and it never runs, because the first raises in every trial, or where
+the file has a `declare … function` line, since the fuzzer does not make that function.
+
 `csv` mode takes each name in `names.txt` to the corpus row its digits number (`pairNNNN` is row
 `NNNN`), prints a `name: LABEL Tms` line per row as it finishes (with `(ok=K/N)` after the label when
 only some trials compared both sides), and writes `{ "pairNNNN": { "verdict": "...", "ms": ... } }`

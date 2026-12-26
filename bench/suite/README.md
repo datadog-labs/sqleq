@@ -81,8 +81,14 @@ spoiled and must be named with `--redo SET.TOOL`.
 ## A record
 
 `record.py` has the fields. `status` is the harness's word (`ok`, `timeout`, `out-of-memory`,
-`crash`, `harness-error`, `not-applicable`) and `verdict` the tool's (`EQ`, `NEQ`, `BOUNDED`,
-`UNKNOWN`, `UNSUPPORTED`), null unless the status is `ok`.
+`engine-refused`, `crash`, `harness-error`, `not-applicable`) and `verdict` the tool's (`EQ`,
+`NEQ`, `BOUNDED`, `UNKNOWN`, `UNSUPPORTED`), null unless the status is `ok`.
+
+`engine-refused` says something of the pair and not of the tool: the engine the pair was run on
+refuses one of its two queries as written, for a column the schema has not or a cast the engine
+has not. Only `sqleq_fuzz` reports it; SQLWitness, LASSO and ParSEval, which run an engine too,
+say `UNSUPPORTED` there. Where the pair was read as another dialect (`changed` says so), it is that
+dialect's engine that refuses the query, which may be fine in the dialect it was written in.
 
 ## After a pass: replay, then tables
 
@@ -106,7 +112,8 @@ the source's label only, or open. A confirmed counterexample outranks every proo
 proof against the source's label; a counterexample the engine confirms; one it does not confirm
 (with the engine's reason); a claim of a difference without rows; no counterexample up to a
 bound; gave up; unsupported; and the record's status where the tool gave no verdict (timeout,
-out of memory, crash, harness error, not applicable). `tables.py`'s header has every table.
+out of memory, engine refused, crash, harness error, not applicable). `tables.py`'s header has
+every table.
 
 **Disagreements.** `PASS/tables/disagreements.jsonl` lists every answer something contradicts,
 one line each with both sides, for a person to close: the tables count them and decide nothing.
@@ -142,8 +149,10 @@ Every driver here keeps to this:
   INSERT statements with the case file's table and column names, in the pair's dialect, or null
   with the tool's own rendering under another key); `BOUNDED` no counterexample up to `k`;
   `UNKNOWN` it gave up; `UNSUPPORTED` it does not take the pair (its parser, or a construct it
-  names); `TIMEOUT` its budget ran out or it was killed; `ERROR` anything else, with the first
-  line of what it said in `note`. The tool's own word goes along as `raw`.
+  names); `ENGINE-REFUSED` the engine it runs the pair on refuses one of the two queries as
+  written, with the engine's message in `note`; `TIMEOUT` its budget ran out or it was killed;
+  `ERROR` anything else, with the first line of what it said in `note`. The tool's own word goes
+  along as `raw`.
 - **A process started for a pair is in a session of its own** and is killed with all it started
   at the deadline. Scratch files go under `$TMPDIR` and are removed with the pair.
 - **An engine a tool needs** is the driver's to start and stop: a PostgreSQL of the slot's own

@@ -520,7 +520,16 @@ fn fuzz_labels_map_to_their_kind() {
         ("echo 'NOT-COMPARABLE:gather: generated cells'", ("not-comparable", "gather: generated cells")),
         ("echo 'PARAM-MISALIGNED:$1 vs $2'", ("param-misaligned", "$1 vs $2")),
         ("echo 'ERROR:Binder Error'", ("error", "Binder Error")),
+        ("echo 'ERROR:no such column'; echo 'engine: postgres 17.11'; echo 'engine refused: no such column'", ("error", "no such column")),
         ("echo boom >&2; exit 1", ("error", "boom")),
+        // No refusal: the same words in a line that is not the last, that says more, that repeats
+        // the note and not the error, or that is of another verdict.
+        ("echo 'ERROR:boom'; echo 'caveat: no generated row of t'; echo 'engine refused: boom'; echo 'x was accepted'", ("error", "boom")),
+        ("echo 'ERROR:boom'; echo 'caveat: no generated row of t'; echo 'engine refused: boom was accepted'", ("error", "boom")),
+        ("echo 'ERROR:boom'; echo 'counterexample: x was accepted'; echo 'engine refused: x was accepted'", ("error", "x was accepted")),
+        ("echo NOT-EQUIVALENT; echo 'counterexample: a'; echo 'engine refused: a'", ("counterexample", "a")),
+        // A refusal, whatever the lines before it say.
+        ("echo 'ERROR:no such column'; echo 'counterexample: x'; echo 'engine refused: x'; echo 'engine refused: no such column'", ("error", "x")),
     ];
     for (i, (body, (word, note))) in rows.iter().enumerate() {
         let fake = exe(&f.path().join(format!("fz{i}")), &format!("{body}\n"));
@@ -531,6 +540,9 @@ fn fuzz_labels_map_to_their_kind() {
         assert_eq!((a.word.as_str(), a.note.as_str()), (*word, *note), "{body}");
         // The default seed is not written out, so a default run's record is the one it always was.
         assert!(a.raw.iter().all(|r| r.get("seed").is_none()), "{body}: {:?}", a.raw);
+        // The engine's refusal is in the record where sqleq-fuzz prints one, and nowhere else (#472).
+        let refusal = a.raw.as_ref().and_then(|r| r.get("engine_refused")).and_then(|v| v.as_str());
+        assert_eq!(refusal, body.contains("ERROR:no such column").then_some("no such column"), "{body}");
     }
 }
 
@@ -701,6 +713,18 @@ fn a_fuzz_verdict_counts_only_from_the_engine_of_the_pairs_dialect() {
     assert_eq!(verdict(&[], Some("none")).0, "counterexample");
     assert_eq!(verdict(&[], Some("mysql 8.4.13")).0, "error");
     assert_eq!(verdict(&[], Some("duckdb 2.0.1")).0, "error");
+    // Nor does another engine's refusal of a query count (#472).
+    let refusal = |engine: &str| {
+        std::fs::write(&f.case, pair(&NEQ_OK, &[MYSQL])).unwrap();
+        // The fake's own `engine:` line would come after the refusal, which has to be the last line.
+        let said = format!("ERROR:no such column\nengine: {engine}\nengine refused: no such column");
+        let env = [("FAKE_FUZZ", said.as_str()), ("FAKE_FUZZ_ENGINE", "none")];
+        let (_, report) = reported(&f, "fuzz", &[], &env);
+        assert_eq!(report["cases"][0]["f_verdict"], "error", "{engine}");
+        report["cases"][0]["f_raw"]["engine_refused"].clone()
+    };
+    assert_eq!(refusal("mysql 8.4.13"), "no such column");
+    assert_eq!(refusal("postgres 17.11"), serde_json::Value::Null);
 }
 
 /// `--dialect` is the dialect of a pair whose header names none, and a header wins over it.

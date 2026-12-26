@@ -1818,3 +1818,116 @@ fn a_level_postgres_17_sorts_wrongly_is_not_read_for_its_order() {
         assert_eq!(got, "NOT-EQUIVALENT-ORDER");
     }
 }
+
+// -- An error that is Postgres's refusal of a statement (issue #472) -----------------------------
+
+/// The tables of the pairs below. `ts` has a time zone, for the overloads of `date_trunc`.
+/// `explains` raises what `EXPLAIN` says of a `TRUNCATE`.
+const REFUSALS: &str = "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT, d DATE, ts TIMESTAMPTZ);
+CREATE FUNCTION explains() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'EXPLAIN TRUNCATE t'; RETURN 1; END $$";
+
+/// Each pair's error, and whether the engine is said to refuse one of its statements.
+#[track_caller]
+fn assert_errors(ddl: &str, refused: bool, pairs: &[(&str, &str, &str)]) {
+    let Some(server) = server() else { return };
+    let mut client = server.worker(0).expect("connect");
+    for (a, b, error) in pairs {
+        let got = test_pair_pg(&mut client, a, b, ddl, CFG);
+        let label = got.verdict.label();
+        assert!(label.starts_with("ERROR:") && label.contains(error), "{label}\n  A: {a}\n  B: {b}");
+        assert_eq!(got.timing.engine_refused, refused, "{label}\n  A: {a}\n  B: {b}");
+    }
+}
+
+#[test]
+fn a_statement_postgres_will_not_plan_is_refused() {
+    let good = "SELECT a FROM t";
+    assert_errors(REFUSALS, true, &[
+        // A name that is not there: in the second query, the first, both, and in a mutation.
+        (good, "SELECT nope FROM t", "column \"nope\" does not exist"),
+        ("SELECT nope FROM t", good, "column \"nope\" does not exist"),
+        ("SELECT nope FROM t", "SELECT nope + 0 FROM t", "column \"nope\" does not exist"),
+        // A column whose name has the words of a timeout: it is still a column that is not there.
+        (good, "SELECT \"statement timeout\" FROM t", "column \"statement timeout\" does not exist"),
+        (good, "SELECT a FROM zz", "relation \"zz\" does not exist"),
+        (good, "SELECT s.f(a) FROM t", "schema \"s\" does not exist"),
+        (good, "SELECT f(a) FROM t", "function f(integer) does not exist"),
+        ("UPDATE t SET a = 1", "UPDATE t SET nope = 1", "column \"nope\" of relation \"t\" does not exist"),
+        ("DELETE FROM t", "DELETE FROM t WHERE nope = 1", "column \"nope\" does not exist"),
+        ("INSERT INTO t (id) VALUES (1)", "INSERT INTO t (nope) VALUES (1)", "column \"nope\" of relation \"t\" does not exist"),
+        // A statement it has a rule against, or no reading of.
+        (good, "SELECT a, b FROM t GROUP BY a", "must appear in the GROUP BY clause"),
+        (good, "SELECT a::uuid FROM t", "cannot cast type integer to uuid"),
+        (good, "SELECT CAST(ts AS DATETIME) FROM t", "type \"datetime\" does not exist"),
+        (good, "SELECT a FROM t WHERE", "syntax error at or near \";\""),
+        (good, "SELECT a FROM t WHERE d = 'notadate'", "invalid input syntax for type date"),
+        // Only when it plans: a join it has no method for, a constant it computes.
+        ("SELECT 1 FROM t", "SELECT 1 FROM t x FULL JOIN t y ON x.a < y.a", "FULL JOIN is only supported"),
+        ("SELECT 1 / 0 FROM t", "SELECT 1 / 0 FROM t", "division by zero"),
+        // Beside a parameter, what the parameter's type has no part in.
+        ("SELECT a FROM t WHERE a = $1", "SELECT nope FROM t WHERE a = $1", "column \"nope\" does not exist"),
+        ("SELECT a FROM t WHERE a = $1", "SELECT a FROM t WHERE a = = $1", "syntax error at or near \"=\""),
+        // The first runs in the trials, and has no plan without a type for `$1`: the second is still asked.
+        ("SELECT a FROM t WHERE $1 IS NULL OR a = $1", "SELECT nope FROM t", "column \"nope\" does not exist"),
+        // The first raises on some rows, in the last trial too: the second is refused on any rows.
+        ("SELECT id, 100 / a FROM t", "SELECT id, a FROM t HAVING a > 1", "must appear in the GROUP BY clause"),
+        ("SELECT id FROM t WHERE b::date > '2020-01-01'", "SELECT id FROM t WHERE nope(b) > '2020-01-01'", "function nope(text) does not exist"),
+        // Two ways to insert a list: each side is run, whether the other raises or not.
+        ("INSERT INTO t (id) VALUES ($1) RETURNING a", "INSERT INTO t (id) SELECT * FROM unnest($1::int[]) RETURNING nope", "column \"nope\" does not exist"),
+        ("INSERT INTO t (id) VALUES ($1) RETURNING nope", "INSERT INTO t (id) SELECT * FROM unnest($1::int[]) RETURNING a", "column \"nope\" does not exist"),
+        // `(ANALYZE)` stays a part of the statement: read as an option of `EXPLAIN`, it would run it.
+        (good, "(ANALYZE) SELECT pg_sleep(60)", "syntax error at or near \"ANALYZE\""),
+    ]);
+    // No row goes in: both sides raise in every trial, and the refusal is the second's.
+    assert_errors("CREATE TABLE t (id INT CHECK (false), a INT)", true, &[
+        ("INSERT INTO t (id) VALUES ($1) RETURNING a", "INSERT INTO t (id) SELECT * FROM unnest($1::int[]) RETURNING nope", "column \"nope\" does not exist"),
+    ]);
+}
+
+#[test]
+fn any_other_error_is_no_refusal() {
+    let raises = "SELECT 1 / count(*) FROM t WHERE false";
+    assert_errors(REFUSALS, false, &[
+        // Both statements plan, and raise on the rows.
+        (raises, raises, "division by zero"),
+        // The second is refused, and no trial got to it: the error is the first's.
+        (raises, "SELECT nope FROM t", "division by zero"),
+        // The error is of the clock's rewriting: `current_date` names the column as written.
+        ("SELECT s.id FROM (SELECT id, current_date FROM t) s WHERE s.current_date > '2000-01-01'", "SELECT id FROM t", "column s.current_date does not exist"),
+        // The type an application declares for `$1` settles which `date_trunc` it is.
+        ("SELECT id FROM t WHERE ts > date_trunc('day', $1) - interval '7 days'", "SELECT id FROM t", "is not unique"),
+        // The application may make the setting or the role, or read the day of a date first.
+        ("SELECT id FROM t WHERE b = current_setting('app.tenant')", "SELECT id FROM t", "unrecognized configuration parameter"),
+        ("SELECT id FROM t WHERE 'app_admin'::regrole IS NOT NULL", "SELECT id FROM t", "role \"app_admin\" does not exist"),
+        ("SELECT id FROM t WHERE d >= '25/12/2023'", "SELECT id FROM t", "date/time field value out of range"),
+        // `EXPLAIN` takes no `TRUNCATE`, and calls it a syntax error; Postgres runs it.
+        ("TRUNCATE t", "INSERT INTO t (id) SELECT 1 / count(*) FROM t WHERE false", "division by zero"),
+        // Nor is it one where the other statement raises those very words.
+        ("TRUNCATE t", "INSERT INTO t (id) VALUES (explains())", "syntax error at or near \"TRUNCATE\""),
+        // Only the trials of special values get to the second, and their errors are not reported.
+        ("SELECT 1 / count(*) FROM t WHERE NOT isfinite(d)", "SELECT nope FROM t", "division by zero"),
+        // Two statements in a side are not asked about: planning the first would run the second.
+        ("DELETE FROM t; DELETE FROM t WHERE nope = 1", "DELETE FROM t", "column \"nope\" does not exist"),
+        // The fuzzer's own word, not the engine's.
+        ("SELECT a FROM t WHERE a = $0", "SELECT a FROM t", "there is no parameter $0"),
+    ]);
+    // A type nothing declares is read as `text`, which may be all that is wrong with the statement.
+    let undeclared = "CREATE TABLE t (id INT, n uint4)";
+    assert_errors(undeclared, false, &[("SELECT n + 1 FROM t", "SELECT n + 1 FROM t", "operator does not exist")]);
+    // Postgres refuses the DDL, for the table the queries miss too.
+    let broken = "CREATE TABLE t (id INT); CREATE INDEX i ON zz (id)";
+    assert_errors(broken, false, &[("SELECT t.id FROM zz, t", "SELECT t.id FROM zz, t", "ddl: relation \"zz\" does not exist")]);
+}
+
+/// Postgres runs an `IMMUTABLE` function of constants while it plans, and can reach the statement
+/// timeout there, with the message a trial has. Asked about a refusal it is given a second, so that
+/// a slow function in one query does not hold up the error of the other.
+#[test]
+fn a_statement_that_runs_out_of_time_is_not_refused() {
+    let ddl = "CREATE TABLE t (id INT);
+CREATE FUNCTION slow(INT) RETURNS INT LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM pg_sleep(60); RETURN 1; END $$";
+    assert_errors(ddl, false, &[("SELECT slow(1) FROM t", "SELECT slow(1) FROM t", "statement timeout")]);
+    let started = std::time::Instant::now();
+    assert_errors(ddl, false, &[("SELECT 1 / count(*) FROM t WHERE false", "SELECT slow(1) FROM t", "division by zero")]);
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+}

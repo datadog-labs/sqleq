@@ -2922,6 +2922,8 @@ fn run_pair(
     // else is so of the pair: a side MySQL does not take has no result to be undetermined.
     for (name, side) in [(SIDE_A, &side_a), (SIDE_B, &side_b)] {
         if let Err(e) = s.prepare(name, &side.body) {
+            // An error without a number is the connection's.
+            timing.engine_refused = e.code.is_some();
             return Verdict::Error(e.msg);
         }
     }

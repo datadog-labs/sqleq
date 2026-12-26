@@ -36,7 +36,7 @@ SETS = {
     "alpha": [("p1/a.sql", "postgres", "EQ"), ("p1/b.sql", "mysql", "NEQ"), ("p1/c.sql", "sqlite", "EQ"),
               ("p1/d.sql", "calcite", "BOUNDED"), ("p2/a.sql", "postgres", "UNKNOWN"), ("p2/b.sql", "postgres", "UNSUPPORTED"),
               ("p2/c.sql", "postgres", "TIMEOUT"), ("p2/d.sql", "postgres", "ERROR"), ("p2/e.sql", "postgres", "slow"),
-              ("p2/f.sql", "postgres", "raise"), ("p2/g.sql", "mysql", "EQ"), ("p2/h.sql", "postgres", "EQ")],
+              ("p2/f.sql", "postgres", "raise"), ("p2/g.sql", "mysql", "EQ"), ("p2/h.sql", "postgres", "ENGINE-REFUSED")],
     "beta": [(f"{i:02d}.sql", "postgres", "EQ") for i in range(9)],
 }
 
@@ -114,7 +114,7 @@ class Pass(unittest.TestCase):
             "p2/e.sql": ("timeout", None, "EQ"),          # an answer past the limit is no answer
             "p2/f.sql": ("harness-error", None, "ERROR"),  # the driver's fault is not the tool's
             "p2/g.sql": ("ok", "EQ", "EQ"),
-            "p2/h.sql": ("ok", "EQ", "EQ"),
+            "p2/h.sql": ("engine-refused", None, "ENGINE-REFUSED"),
         })
         self.assertEqual(got["p1/c.sql"]["note"], "the made-up tool reads no SQLite")
         self.assertEqual(got["p1/b.sql"]["cex"], ["INSERT INTO t VALUES (1)"])
@@ -299,6 +299,8 @@ class Record(unittest.TestCase):
         for row, status in (({"oom_kills": 1}, "out-of-memory"), ({"oom_kills": 1, "verdict": "ERROR"}, "out-of-memory"),
                             ({"seconds": 10.01}, "timeout"), ({"verdict": "NEQ", "seconds": 11}, "timeout"),
                             ({"verdict": "TIMEOUT"}, "timeout"), ({"verdict": "ERROR"}, "crash"), ({"verdict": "maybe"}, "crash"),
+                            ({"verdict": "ENGINE-REFUSED"}, "engine-refused"), ({"verdict": "ENGINE-REFUSED", "seconds": 10.4}, "timeout"),
+                            ({"verdict": "ENGINE-REFUSED", "oom_kills": 1}, "out-of-memory"),
                             ({"verdict": "ERROR", "driver_error": True}, "harness-error"), ({"verdict": "ERROR", "died": True}, "harness-error")):
             rec = self.of(**row)
             self.assertEqual((rec["status"], rec["verdict"]), (status, None), row)

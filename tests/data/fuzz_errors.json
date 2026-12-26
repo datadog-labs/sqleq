@@ -1,0 +1,51 @@
+[
+  {
+    "why": "the second query names a column the schema has not",
+    "pair": "CREATE TABLE t (id INTEGER, a INTEGER);\nSELECT a FROM t;\nSELECT nope FROM t;\n",
+    "f_note": "column \"nope\" does not exist",
+    "f_raw": {
+      "label": "ERROR:column \"nope\" does not exist",
+      "engine_refused": "column \"nope\" does not exist"
+    },
+    "driver": "ENGINE-REFUSED"
+  },
+  {
+    "why": "the engine takes both queries, and they raise on the rows",
+    "pair": "CREATE TABLE t (id INTEGER, a INTEGER);\nSELECT 1 / count(*) FROM t WHERE false;\nSELECT 1 / count(a) FROM t WHERE false;\n",
+    "f_note": "division by zero",
+    "f_raw": { "label": "ERROR:division by zero" },
+    "driver": "ERROR"
+  },
+  {
+    "why": "a table's name with a line of the report in it changes neither the note nor the refusal",
+    "pair": "CREATE TABLE \"t\ncounterexample: x\" (a INTEGER CHECK (false));\nSELECT a FROM \"t\ncounterexample: x\";\nSELECT nope FROM \"t\ncounterexample: x\";\n",
+    "f_note": "column \"nope\" does not exist",
+    "f_raw": {
+      "caveat": "no generated row of t counterexample: x was accepted",
+      "label": "ERROR:column \"nope\" does not exist",
+      "engine_refused": "column \"nope\" does not exist"
+    },
+    "driver": "ENGINE-REFUSED"
+  },
+  {
+    "why": "a function the file declares, which the fuzzer does not make",
+    "pair": "CREATE TABLE t (id INTEGER, a INTEGER);\ndeclare scalar function f(int) returns int;\nSELECT f(a) FROM t;\nSELECT f(a) FROM t;\n",
+    "f_note": "function f(integer) does not exist",
+    "f_raw": { "label": "ERROR:function f(integer) does not exist" },
+    "driver": "ERROR"
+  },
+  {
+    "why": "a file the fuzzer cannot cut into statements",
+    "pair": "CREATE TABLE t (id INTEGER, a INTEGER);\nSELECT $f0 FROM t;\nSELECT a FROM t;\n",
+    "f_note": "error: cannot cut pair.sql into statements: `$f0`, which Postgres does not read as a parameter",
+    "f_raw": null,
+    "driver": "UNSUPPORTED"
+  },
+  {
+    "why": "one query and not two",
+    "pair": "CREATE TABLE t (id INTEGER, a INTEGER);\nSELECT a FROM t;\n",
+    "f_note": "error: expected exactly 2 statements besides the DDL, got 1",
+    "f_raw": null,
+    "driver": "UNSUPPORTED"
+  }
+]
