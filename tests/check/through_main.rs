@@ -226,6 +226,110 @@ fn a_false_refutation_fails() {
     assert!(!read(&f.case).contains("-- expect fuzz:"));
 }
 
+/// #474. A pair in which a query ends in an `ORDER BY` the frontend does not show the same on
+/// both sides: every claim is of the rows and says so, in the pins too. Such a pin is evidence
+/// for `truth: equivalent-unordered` and for no other; a plain proof contradicts that truth, as
+/// any proof contradicts `not-equivalent`.
+#[test]
+fn a_proof_of_the_rows_alone_is_pinned_as_one_and_is_evidence_for_its_own_truth() {
+    let f = Fakes::new();
+    let r = Run { f: &f, ss: "EQ", fuzz: "NO-COUNTEREXAMPLE-UNORDERED" };
+    let all = "frontend,fuzz,sqleq-solver,cvc5";
+    let env = [("FAKE_FE_ORDER", DIFFERS), ("FAKE_FUZZ_ORDER", "differs"), ("FAKE_CVC5", "EQ")];
+    std::fs::write(&f.case, pair(&EQU_OK, &[])).unwrap();
+    assert_eq!(r.main_env(&[], all, &env).code, 1, "unpinned");
+    let ran = r.main_env(&["--bless"], all, &env);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    let blessed = read(&f.case);
+    for line in [
+        "-- expect frontend: emit\n",
+        "-- expect fuzz: no-counterexample-unordered\n",
+        "-- expect sqleq-solver: proved-unordered\n",
+        "-- expect cvc5: proved-unordered\n",
+    ] {
+        assert!(blessed.contains(line), "{line} in {blessed}");
+    }
+    let ran = r.main_env(&[], all, &env);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("EQ-U"), "the table names the truth\n{}", ran.out);
+
+    // The same answers with no finding beside them are plain proofs: of an order the pair has not.
+    let plain = Run { fuzz: "NO-COUNTEREXAMPLE", ..r };
+    let ran = plain.main_env(&[], "frontend,sqleq-solver", &[]);
+    assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("‼ proved"), "{}", ran.out);
+    assert_eq!(plain.main_env(&["--bless"], "frontend,sqleq-solver", &[]).code, 1);
+    assert_eq!(read(&f.case), blessed, "bless must not touch an invariant");
+
+    // A counterexample in the rows contradicts it too.
+    let refuted = Run { ss: "NEQ", fuzz: "NOT-EQUIVALENT", ..r };
+    let ran = refuted.main_env(&[], "fuzz", &[]);
+    assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("‼ counterexample"), "{}", ran.out);
+
+    // On a non-equivalent pair a proof of the rows is as false as any.
+    std::fs::write(&f.case, pair(&NEQ_OK, &["-- expect frontend: emit"])).unwrap();
+    let ran = r.main_env(&[], "frontend,sqleq-solver", &env);
+    assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("‼ proved-unordered"), "{}", ran.out);
+
+    // On an equivalent pair it claims less than is true: it pins, and is no evidence, so the
+    // pair keeps its `argument:`.
+    std::fs::write(&f.case, pair(&EQ_OK, &[])).unwrap();
+    assert_eq!(r.main_env(&["--bless"], "frontend,sqleq-solver", &env).code, 0);
+    assert!(read(&f.case).contains("-- expect sqleq-solver: proved-unordered\n"), "{}", read(&f.case));
+    assert_eq!(r.main_env(&[], "frontend,sqleq-solver", &env).code, 0);
+    let bare = read(&f.case).replace("-- argument: because\n", "");
+    std::fs::write(&f.case, bare).unwrap();
+    let ran = r.main_env(&[], "frontend,sqleq-solver", &env);
+    assert_eq!(ran.code, 1, "a proof of the rows is no evidence that the lists are one\n{}{}", ran.out, ran.err);
+}
+
+/// #474, the default policy: a proof of the rows alone does not pass `--expect equivalent`, where
+/// it passed before, and `--order ignore` is the comparison of before.
+#[test]
+fn a_proof_of_the_rows_alone_fails_the_default_policy_unless_the_order_is_ignored() {
+    let f = Fakes::new();
+    std::fs::write(&f.case, pair(&EQ_OK, &[])).unwrap();
+    let out = f.path().join("out.json");
+    let go = |extra: &[&str], order: &str| {
+        let _ = std::fs::remove_file(&out);
+        let mut argv: Vec<String> = ["--axes", "frontend,sqleq-solver", "-j", "1"].iter().map(|x| s(x)).collect();
+        for (flag, bin) in [("--frontend", &f.frontend), ("--sqleq-solver-bin", &f.solver), ("--json", &out)] {
+            argv.extend([s(flag), bin.to_string_lossy().into_owned()]);
+        }
+        argv.extend(extra.iter().map(|x| s(x)));
+        argv.push(f.case.to_string_lossy().into_owned());
+        let log = f.argv_log.to_string_lossy().into_owned();
+        let ran = run(f.path(), &argv, &[("FAKE_ARGV", &log), ("FAKE_SS", "EQ"), ("FAKE_FE_ORDER", order)]);
+        let report: serde_json::Value =
+            std::fs::read_to_string(&out).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        (ran, report["cases"][0].clone())
+    };
+    // Two orderings that differ: proved, of the rows, and no pass.
+    let (ran, c) = go(&[], DIFFERS);
+    assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
+    assert_eq!(c["s_bucket"], "proved-unordered", "{c}");
+    assert_eq!(c["order"], serde_json::json!({"finding": "unordered", "reason": "differs"}), "{c}");
+    assert!(ran.out.contains("proved-unordered"), "{}", ran.out);
+    assert!(ran.out.contains("--order ignore"), "the report says what the word means\n{}", ran.out);
+    // The same run, ignoring the order: the answer and the exit code of before.
+    let (ran, c) = go(&["--order", "ignore"], DIFFERS);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert_eq!(c["s_bucket"], "proved", "{c}");
+    assert!(c.get("order").is_none(), "{c}");
+    assert!(!ran.out.contains("unordered"), "{}", ran.out);
+    // Ordered alike, and with no ORDER BY at all: a pass, as before.
+    let (ran, c) = go(&[], r#"{"finding": "same"}"#);
+    assert_eq!((ran.code, c["s_bucket"].as_str()), (0, Some("proved")), "{}{}", ran.out, ran.err);
+    let (ran, c) = go(&[], "");
+    assert_eq!((ran.code, c["s_bucket"].as_str()), (0, Some("proved")), "{}{}", ran.out, ran.err);
+    assert!(c.get("order").is_none(), "{c}");
+    // A finding this build does not know is never the same order.
+    let (ran, c) = go(&[], r#"{"finding": "sorted"}"#);
+    assert_eq!((ran.code, c["s_bucket"].as_str()), (1, Some("proved-unordered")), "{}{}", ran.out, ran.err);
+}
+
 #[test]
 fn bless_round_trip() {
     let f = Fakes::new();
@@ -362,6 +466,10 @@ fn setup_errors_exit_2() {
         (vec!["--expect", "pinned", "--axes", "fuzz", "--fuzz-bin", &fz, "--fuzz-seed", "1"], &f.case),
         (vec!["--expect", "report-only", "--axes", "fuzz", "--fuzz-bin", &fz, "--fuzz-seed", "minus one"], &f.case),
         (vec!["--sqleq-solver", "--sqlsolver-jvm"], &f.case),
+        // A pin is an answer about the pair as two lists; one made without its order would be
+        // another pin.
+        (vec!["--expect", "pinned", "--axes", "frontend", "--order", "ignore"], &f.case),
+        (vec!["--expect", "report-only", "--axes", "frontend", "--order", "sorted"], &f.case),
         // The JVM fork takes sqleq-solver's place, and never decides `--expect equivalent`.
         (vec!["--sqlsolver-jvm"], &f.case),
         (vec!["--jobs", "many"], &f.case),
@@ -396,6 +504,8 @@ fn fuzz_labels_map_to_their_kind() {
     let rows = [
         ("echo NOT-EQUIVALENT; echo 'counterexample: t=[(0)]'", ("counterexample", "t=[(0)]")),
         ("echo NO-COUNTEREXAMPLE", ("no-counterexample", "")),
+        // No rows that differ, and their order not compared (#474): a word of its own.
+        ("echo NO-COUNTEREXAMPLE-UNORDERED; echo 'order: unordered (one-side)'", ("no-counterexample-unordered", "")),
         ("echo NOT-EQUIVALENT-GATHER; echo 'counterexample: $1=0'", ("counterexample-gather", "$1=0")),
         ("echo NO-COUNTEREXAMPLE-GATHER", ("no-counterexample-gather", "")),
         // A caveat is the note of a verdict with nothing else to show (#381), never of one with a
@@ -411,7 +521,7 @@ fn fuzz_labels_map_to_their_kind() {
         let fake = exe(&f.path().join(format!("fz{i}")), &format!("{body}\n"));
         let path = case.to_string_lossy();
         let a = spawning(|| {
-            sqleq::check::axes::fuzz::fuzz_one(&fake.to_string_lossy(), Pair::File(&path), 10.0, 0, sqleq::Dialect::Postgres)
+            sqleq::check::axes::fuzz::fuzz_one(&fake.to_string_lossy(), Pair::File(&path), 10.0, 0, sqleq::Dialect::Postgres, true)
         });
         assert_eq!((a.word.as_str(), a.note.as_str()), (*word, *note), "{body}");
         // The default seed is not written out, so a default run's record is the one it always was.

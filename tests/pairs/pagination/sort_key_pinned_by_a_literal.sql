@@ -5,10 +5,10 @@
 
 -- truth: equivalent
 -- expect frontend: emit
--- expect fuzz: no-counterexample
--- expect qed: proved
--- expect sqleq-solver: proved
--- expect cvc5: proved
+-- expect fuzz: no-counterexample-unordered
+-- expect qed: proved-unordered
+-- expect sqleq-solver: proved-unordered
+-- expect cvc5: proved-unordered
 -- expect lean: unsupported
 -- origin: issue #415, shape 1 with a literal: the pinned key stands second, descending, and the slice has
 --   an offset

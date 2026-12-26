@@ -572,6 +572,11 @@ jobs:
     name: sqleq-lean
     runs-on: ubuntu-latest
     env:
+      # The frontend job's build settings. At full debug info this job's build of the crate and its
+      # test binaries stopped fitting the runner: the test step was ended with exit code 143 partway
+      # through compiling, with no compiler error, on a branch that only added to the crate.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # The release `lean/lean-toolchain` names; the first step below checks the two agree. Bump the
       # version, that file and the digest together.
       LEAN_VERSION: 4.34.1
@@ -592,8 +597,8 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake
-          key: lean-onecrate-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock', 'lean/lean-toolchain', 'lean/**/*.lean') }}
-          restore-keys: lean-onecrate-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
+          key: lean-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock', 'lean/lean-toolchain', 'lean/**/*.lean') }}
+          restore-keys: lean-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
 
       # The toolchain itself, cached apart from the build because it is large (the archive is over
       # half a gigabyte) and changes only with the version. The key carries the digest, so a cached

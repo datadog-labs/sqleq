@@ -98,6 +98,23 @@ pub fn reflexive(row: &Row) -> bool {
     crate::reflexive(&src_of(row))
 }
 
+/// What a row [`reflexive`] settles says of the order of its rows — see [`crate::reflexive_order`].
+pub fn reflexive_order(row: &Row) -> Option<crate::Order> {
+    crate::reflexive_order(&src_of(row))
+}
+
+/// [`crate::pair_order`] for a corpus row, lowered as [`lower`] lowers it: what the frontend finds
+/// about the order of the row's two lists, under the first catalog the row lowers against, off
+/// its text where it lowers under none, and off its tokens where the text is not read either.
+pub fn pair_order(row: &Row) -> Option<crate::Order> {
+    for source in crate::CATALOG_SOURCES {
+        if let Ok(plan) = lower(row, source) {
+            return crate::Order::of_plan(&plan);
+        }
+    }
+    crate::text_order(&src_of(row)).unwrap_or_else(|| crate::order::of_texts(&row.a, &row.b, false))
+}
+
 /// [`reflexive`] with an explicit rewrite set, for attributing a verdict — see [`crate::Rewrites`].
 pub fn reflexive_with(row: &Row, rewrites: crate::Rewrites) -> bool {
     crate::reflexive_with(&src_of(row), rewrites)
@@ -129,8 +146,13 @@ pub fn kind(e: &FrontendError) -> &'static str {
 /// blocked the row is exactly the datum the coverage roadmap is ranked on, and a reflexive row is
 /// evidence that its family's count was inflated by first-failure masking. Dropping the reason here
 /// would destroy the measurement this status exists to correct.
-pub fn record(row: &Row, outcome: &Result<Value>, reflexive: bool) -> Value {
-    match outcome {
+///
+/// `order` is what the frontend finds about the order of the row's two results, where a query of
+/// it ends in an `ORDER BY` ([`crate::Order`]): the plan's own field for a row that lowers, and
+/// [`reflexive_order`] for a reflexive one. It is written only where there is one, so a row with
+/// no `ORDER BY` is recorded as it always was.
+pub fn record(row: &Row, outcome: &Result<Value>, reflexive: bool, order: Option<crate::Order>) -> Value {
+    let mut record = match outcome {
         Ok(_) => json!({ "row": row.index, "name": row.name(), "status": "emit" }),
         Err(e) => json!({
             "row": row.index,
@@ -139,7 +161,11 @@ pub fn record(row: &Row, outcome: &Result<Value>, reflexive: bool) -> Value {
             "kind": kind(e),
             "reason": e.to_string(),
         }),
+    };
+    if let Some(order) = order {
+        record["order"] = order.to_json();
     }
+    record
 }
 
 #[cfg(test)]
@@ -238,7 +264,7 @@ mod tests {
     #[test]
     fn record_carries_the_refusal_reason() {
         let r = row("SELECT a FROM t", "SELECT b FROM t", None);
-        let out = record(&r, &lower(&r, CatalogSource::Declared), false);
+        let out = record(&r, &lower(&r, CatalogSource::Declared), false, None);
         assert_eq!(out["status"], "refuse");
         assert_eq!(out["kind"], "schema");
         assert_eq!(out["name"], "pair0007"); // scrub-ok: an index this test invents
@@ -252,7 +278,7 @@ mod tests {
     fn a_reflexive_row_gets_the_third_status_and_keeps_its_reason() {
         let r = row("SELECT a FROM t", "SELECT a FROM t", None);
         assert!(reflexive(&r));
-        let out = record(&r, &lower(&r, CatalogSource::Declared), true);
+        let out = record(&r, &lower(&r, CatalogSource::Declared), true, None);
         assert_eq!(out["status"], "reflexive");
         assert_eq!(out["kind"], "schema");
         assert!(!reflexive(&row("SELECT a FROM t", "SELECT b FROM t", None)));

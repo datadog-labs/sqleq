@@ -55,16 +55,22 @@ fn nonequivalent_filter_is_flagged() {
 
 #[test]
 fn order_by_only_is_bag_equivalent() {
-    // Bag semantics: an ORDER BY-only difference is not a counterexample.
+    // The tester compares two results as bags: an ORDER BY-only difference is no counterexample
+    // in the rows.
     let ddl = "CREATE TABLE t (a INTEGER, b INTEGER)";
-    assert_eq!(
-        label(
-            "SELECT a, b FROM t",
-            "SELECT a, b FROM t ORDER BY a DESC",
-            ddl
-        ),
-        "NO-COUNTEREXAMPLE"
-    );
+    let (a, b) = ("SELECT a, b FROM t", "SELECT a, b FROM t ORDER BY a DESC");
+    assert_eq!(label(a, b, ddl), "NO-COUNTEREXAMPLE");
+    // What it did not compare is said with the label (issue #474): `sqleq-fuzz` prints the label
+    // for the frontend's finding about the pair's order.
+    let v = test_pair(a, b, ddl, cfg());
+    let order = sqleq::pair_order(&format!("{ddl};\n{a};\n{b};"), sqleq::Dialect::Postgres);
+    assert_eq!(order, Some(sqleq::Order::Unordered(sqleq::Unordered::OneSide)));
+    assert_eq!(v.label_ordered(order), "NO-COUNTEREXAMPLE-UNORDERED");
+    assert_eq!(v.label_ordered(Some(sqleq::Order::Same)), "NO-COUNTEREXAMPLE");
+    assert_eq!(v.label_ordered(None), "NO-COUNTEREXAMPLE");
+    // A counterexample in the rows is one whatever the order.
+    let v = test_pair("SELECT a FROM t ORDER BY a", "SELECT a FROM t WHERE a > 0", ddl, cfg());
+    assert_eq!(v.label_ordered(order), v.label());
 }
 
 #[test]

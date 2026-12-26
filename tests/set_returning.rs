@@ -114,7 +114,7 @@ fn an_aggregate_in_the_order_by_of_a_query_with_no_other_is_refused() {
     for key in [r#"count(*)"#, r#"sum("a") DESC"#, r#"coalesce(max("a"), 0)"#, r#"string_agg("s", ',')"#] {
         refused(&format!("{plain} ORDER BY {key}"), plain, why);
     }
-    // In a derived table too, whose `ORDER BY` is dropped as the outermost one is.
+    // In a derived table too, whose `ORDER BY` is no part of the plan as the outermost one is not.
     refused(
         &format!(r#"SELECT count(*) FROM ({plain} ORDER BY count(*)) AS "x""#),
         &format!(r#"SELECT count(*) FROM ({plain}) AS "x""#),
@@ -122,8 +122,12 @@ fn an_aggregate_in_the_order_by_of_a_query_with_no_other_is_refused() {
     );
 }
 
+/// An `ORDER BY` that only orders changes no row, so the plan is the one of the query without it.
+/// The two results are still two lists, and the plan says the ordering is on one side only (issue
+/// #474).
 #[test]
-fn an_order_by_that_only_orders_is_still_dropped() {
+fn an_order_by_that_only_orders_is_no_part_of_the_plan() {
+    let one_side = Some(sqleq::Order::Unordered(sqleq::Unordered::OneSide));
     for (q0, q1) in [
         // The query aggregates already: the key orders its groups.
         (
@@ -147,6 +151,7 @@ fn an_order_by_that_only_orders_is_still_dropped() {
         for source in [CatalogSource::Declared, CatalogSource::InferredSeeded] {
             let v = lowered(q0, q1, source).unwrap_or_else(|e| panic!("{source:?}: {e}\n  {q0}\n  {q1}"));
             assert_eq!(v["queries"][0], v["queries"][1], "{source:?}: one plan\n  {q0}\n  {q1}");
+            assert_eq!(sqleq::Order::of_plan(&v), one_side, "{source:?}: the finding\n  {q0}\n  {q1}");
         }
     }
 }

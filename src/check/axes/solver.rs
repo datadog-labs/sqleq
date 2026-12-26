@@ -45,6 +45,13 @@ use crate::check::util::tail;
 
 pub const PROVED: &str = "proved";
 pub const PROVED_LITERAL: &str = "proved-literal";
+/// `proved`, of a pair whose two final orderings the frontend does not show the same
+/// ([`Case::unordered`]): the prover compares two bags, so this is a proof of the rows and says
+/// nothing of their order (#474).
+pub const PROVED_UNORDERED: &str = "proved-unordered";
+/// `proved-literal`, likewise: two plans that are one, of two queries that order their rows in
+/// two ways.
+pub const PROVED_LITERAL_UNORDERED: &str = "proved-literal-unordered";
 pub const NO_PROOF: &str = "no-proof";
 /// Our bridge could not build a plan from the IR.
 pub const UNSUPPORTED: &str = "unsupported";
@@ -52,7 +59,27 @@ pub const TIMEOUT: &str = "timeout";
 pub const ERROR: &str = "error";
 /// Never answered: the driver died, or no job was built.
 pub const MISSING: &str = "missing";
-pub const ORDER: [&str; 7] = [PROVED, PROVED_LITERAL, NO_PROOF, UNSUPPORTED, TIMEOUT, ERROR, MISSING];
+pub const ORDER: [&str; 9] = [
+    PROVED,
+    PROVED_LITERAL,
+    PROVED_UNORDERED,
+    PROVED_LITERAL_UNORDERED,
+    NO_PROOF,
+    UNSUPPORTED,
+    TIMEOUT,
+    ERROR,
+    MISSING,
+];
+
+/// `bucket` as it is said of a pair whose order the frontend does not show the same: a proof
+/// becomes a proof of the rows, and every other bucket is what it was.
+pub fn unordered(bucket: &'static str) -> &'static str {
+    match bucket {
+        PROVED => PROVED_UNORDERED,
+        PROVED_LITERAL => PROVED_LITERAL_UNORDERED,
+        other => other,
+    }
+}
 
 /// The drivers' raw verdicts. `NOTRANS` and `NOIR` are ours, not theirs -- the bridge never handed
 /// their prover a plan -- and they stay out of `no-proof` for that reason: conflating "we could not
@@ -109,6 +136,9 @@ pub fn attach(case: &mut Case, rec: &Value) {
         case.s_bucket = Some(ERROR.to_string());
         case.s_note = why;
         return;
+    }
+    if case.unordered() {
+        bucket = unordered(bucket);
     }
     case.s_bucket = Some(bucket.to_string());
     let note = ["refused", "error"]
@@ -336,5 +366,41 @@ mod tests {
         let mut c = Case::new("x", "x");
         attach(&mut c, &json!({"verdict": "NOIR", "refused": "line one\nunknown table t"}));
         assert_eq!(c.s_note, "unknown table t");
+    }
+
+    /// On a pair whose two final orderings the frontend does not show the same, a proof is one of
+    /// the rows (#474); every other bucket is what it is on any pair.
+    #[test]
+    fn a_proof_of_a_pair_whose_order_is_not_shown_the_same_is_of_the_rows() {
+        use crate::{Order, Unordered};
+        let rows = [
+            (json!({"verdict": "EQ"}), PROVED_UNORDERED),
+            (json!({"verdict": "EQ", "literal": true}), PROVED_LITERAL_UNORDERED),
+            (json!({"verdict": "EQ", "killed": true}), PROVED_UNORDERED),
+            (json!({"verdict": "NEQ"}), NO_PROOF),
+            (json!({"verdict": "UNKNOWN", "killed": true}), TIMEOUT),
+            (json!({"verdict": "NOIR"}), UNSUPPORTED),
+        ];
+        for why in [Unordered::OneSide, Unordered::Differs, Unordered::NotCompared] {
+            for (rec, want) in &rows {
+                let mut c = Case::new("x", "x");
+                c.order = Some(Order::Unordered(why));
+                attach(&mut c, rec);
+                assert_eq!(c.s_bucket.as_deref(), Some(*want), "{rec}");
+                assert!(!c.proved_by("sqleq-solver"), "{rec}");
+            }
+        }
+        // Two orderings shown the same, and a pair with none, are proved as they always were.
+        for order in [Some(Order::Same), None] {
+            let mut c = Case::new("x", "x");
+            c.order = order;
+            attach(&mut c, &json!({"verdict": "EQ"}));
+            assert_eq!(c.s_bucket.as_deref(), Some(PROVED));
+            assert!(c.proved_by("sqleq-solver"));
+        }
+        for bucket in [PROVED_UNORDERED, PROVED_LITERAL_UNORDERED] {
+            assert!(ORDER.contains(&bucket));
+            assert!(crate::check::suite::words("sqleq-solver").contains(&bucket));
+        }
     }
 }

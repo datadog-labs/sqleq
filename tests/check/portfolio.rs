@@ -328,6 +328,92 @@ fn a_refused_pair_whose_sides_are_one_query_is_equivalent() {
 }
 
 
+/// A pair in which a query ends in an `ORDER BY` the frontend does not show the same on both
+/// sides (#474): a proof of it is of the rows, the verdict says so, and it is not `equivalent`
+/// enough for the default policy. A counterexample in the rows is still an alarm against it, and
+/// `--order ignore` gives the verdict of before.
+#[test]
+fn a_proof_of_the_rows_alone_is_its_own_verdict_and_not_equivalent_enough() {
+    let f = setup();
+    let mut p = Portfolio::new(&f);
+    p.set("FAKE_FE_ORDER", DIFFERS).set("FAKE_SS", "EQ");
+    p.set("FAKE_FUZZ", "NO-COUNTEREXAMPLE-UNORDERED").set("FAKE_FUZZ_ORDER", "differs");
+    let (ran, c) = p.case(&["--expect", "report-only"]);
+    assert_eq!((ran.code, verdict(&c)), (0, "equivalent-unordered"), "{}{}", ran.out, ran.err);
+    assert_eq!(c["s_bucket"], "proved-unordered", "{c}");
+    assert_eq!(c["f_verdict"], "no-counterexample-unordered", "{c}");
+    assert_eq!(c["order"], serde_json::json!({"finding": "unordered", "reason": "differs"}), "{c}");
+    assert_eq!(c["f_raw"]["order"], c["order"], "the fuzzer's own finding\n{c}");
+    assert_eq!(strings(&c["portfolio"]["by"]), ["sqleq-solver"]);
+    // Decided, so not re-run; and counted on its own, not as undecided.
+    assert_eq!(c["portfolio"]["retried"], false, "{c}");
+    let block = ran.out.split_once("Portfolio").map(|(_, b)| b).unwrap_or_default();
+    assert!(block.contains("equivalent-unordered"), "{}", ran.out);
+    assert!(block.contains("--order ignore"), "the note says what the word means\n{}", ran.out);
+    // The default policy fails on it.
+    let ran = p.run(&[]);
+    assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
+
+    // The QED prover's proof is of the rows too.
+    p.set("FAKE_SS", "NEQ").set("FAKE_QED", "proved");
+    let (ran, c) = p.case(&[]);
+    assert_eq!((ran.code, verdict(&c)), (1, "equivalent-unordered"), "{}{}", ran.out, ran.err);
+    assert_eq!(c["status"], "provable-unordered", "{c}");
+
+    // The rows are still claimed: a counterexample beside the proof is an alarm.
+    p.set("FAKE_FUZZ", "NOT-EQUIVALENT").set("FAKE_FUZZ_ORDER", "");
+    let (ran, c) = p.case(&["--expect", "report-only"]);
+    assert_eq!((ran.code, verdict(&c)), (1, "alarm"), "{}{}", ran.out, ran.err);
+
+    // `--order ignore`: the finding is not read, the fuzzer is told not to state one, and the
+    // words and the exit code are those of before.
+    let log = f.path().join("fuzz.argv");
+    p.set("FAKE_FUZZ", "NO-COUNTEREXAMPLE").set("FAKE_FUZZ_ARGV", &log.to_string_lossy());
+    let (ran, c) = p.case(&["--order", "ignore"]);
+    assert_eq!((ran.code, verdict(&c)), (0, "equivalent"), "{}{}", ran.out, ran.err);
+    assert_eq!(c["status"], "provable", "{c}");
+    assert!(c.get("order").is_none(), "{c}");
+    let argv = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(argv.lines().last().is_some_and(|l| l.contains("--order ignore")), "{argv}");
+    // Asked to compare, the fuzzer is passed nothing: `compare` is its default.
+    p.run(&["--expect", "report-only"]);
+    let argv = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(argv.lines().last().is_some_and(|l| !l.contains("--order")), "{argv}");
+}
+
+/// The frontend shows the two results ordered alike, or neither query ends in an `ORDER BY`: every
+/// word is the one of before.
+#[test]
+fn a_pair_ordered_alike_is_equivalent_as_before() {
+    let f = setup();
+    let mut p = Portfolio::new(&f);
+    p.set("FAKE_FE_ORDER", r#"{"finding": "same"}"#).set("FAKE_SS", "EQ");
+    let (ran, c) = p.case(&[]);
+    assert_eq!((ran.code, verdict(&c)), (0, "equivalent"), "{}{}", ran.out, ran.err);
+    assert_eq!(c["s_bucket"], "proved", "{c}");
+    assert_eq!(c["order"], serde_json::json!({"finding": "same"}), "{c}");
+    assert!(!ran.out.contains("unordered"), "{}", ran.out);
+}
+
+/// A refused pair whose two sides are one query but for the `ORDER BY` each ends in: the frontend
+/// says so beside its reflexive note, and its answer is of the rows.
+#[test]
+fn a_refused_pair_that_is_one_query_in_two_orders_is_equivalent_unordered() {
+    let f = setup();
+    let mut p = Portfolio::new(&f);
+    let note = format!("{}\norder: unordered (differs)", sqleq::REFLEXIVE_NOTE);
+    p.set("FAKE_FE_STATUS", "reflexive").set("FAKE_FE_NOTE", &note);
+    let (ran, c) = p.case(&["--expect", "report-only"]);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert_eq!(c["reflexive"], true, "{c}");
+    assert_eq!(c["order"], serde_json::json!({"finding": "unordered", "reason": "differs"}), "{c}");
+    assert_eq!((verdict(&c), strings(&c["portfolio"]["by"])), ("equivalent-unordered", vec![s("frontend")]));
+    assert_eq!(p.run(&["--expect", "equivalent"]).code, 1);
+    let (ran, c) = p.case(&["--order", "ignore"]);
+    assert_eq!((ran.code, verdict(&c)), (0, "equivalent"), "{}{}", ran.out, ran.err);
+}
+
+
 #[test]
 fn a_cvc5_model_is_a_candidate_and_contradicts_a_proof() {
     let f = setup();

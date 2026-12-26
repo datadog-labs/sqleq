@@ -74,6 +74,18 @@ pub enum Expect {
     Pinned,
 }
 
+/// What is made of the `ORDER BY` a query ends in (`--order`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Order {
+    /// Two queries are equivalent when they return the same rows in the same order. Where one ends
+    /// in an ORDER BY and the frontend does not show the two orders the same, a proof is of the
+    /// rows alone, and every word that claims the pair equivalent ends in `-unordered`.
+    Compare,
+    /// Two queries are equivalent when they return the same rows, in any order: the comparison
+    /// from before the order was read.
+    Ignore,
+}
+
 /// The semantics the cvc5 axis encodes under (`--cvc5-semantics`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Cvc5Semantics {
@@ -236,6 +248,15 @@ pub struct Args {
     /// Exit-code policy.
     #[arg(long, value_enum, default_value_t = Expect::Equivalent)]
     pub expect: Expect,
+
+    /// What an ORDER BY that ends a query counts for. `compare`: the two queries must return
+    /// their rows in the same order, so a pair proved to return the same rows whose two orders
+    /// the frontend does not show the same is `provable-unordered` (`proved-unordered`,
+    /// `equivalent-unordered`), which --expect equivalent fails. `ignore`: the rows alone are
+    /// compared, and such a pair is `provable`. Not with --expect pinned: the pins are answers
+    /// under `compare`.
+    #[arg(long, value_enum, default_value_t = Order::Compare)]
+    pub order: Order,
 
     /// Comma-separated axes to run: frontend, fuzz, qed, sqleq-solver, sqlsolver-jvm, cvc5,
     /// cvc5-bounded, lean

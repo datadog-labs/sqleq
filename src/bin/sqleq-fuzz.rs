@@ -13,11 +13,15 @@
 //!   * `sqleq-fuzz file <pair.sql>` — test a self-contained file (CREATE and ALTER statements + exactly
 //!     two statements).
 //!
-//! Options: `--jobs N` (or `-j N`), `--trials N`, `--rows N`, `--seed N`, and
+//! Options: `--jobs N` (or `-j N`), `--trials N`, `--rows N`, `--seed N`,
 //! `--engine postgres|duckdb|mysql` (default `$SQLEQ_FUZZ_ENGINE`, else `postgres`; see
-//! `sqleq::fuzz::pg`, and `sqleq::fuzz::my` for MySQL, which reads the pair as MySQL does). Any
+//! `sqleq::fuzz::pg`, and `sqleq::fuzz::my` for MySQL, which reads the pair as MySQL does), and
+//! `--order compare|ignore` (default `compare`: a pair with no counterexample whose two queries
+//! the frontend does not show ordered alike is `NO-COUNTEREXAMPLE-UNORDERED`, see
+//! `sqleq::pair_order`; `ignore` says `NO-COUNTEREXAMPLE` of it, as before #474). Any
 //! verdict exits 0; an input that cannot be read, a missing argument, or an engine this build has
-//! not got, exits 1; no mode, an unknown one, or an unknown engine, prints the usage and exits 2. A
+//! not got, exits 1; no mode, an unknown one, an unknown engine, or an unknown `--order`, prints the
+//! usage and exits 2. A
 //! panic while testing one pair is that pair's `ERROR:panic: …` verdict, and in `csv` mode the
 //! worker goes on to the next row.
 
@@ -56,13 +60,18 @@ options:
                  private PostgreSQL 17 cluster from $SQLEQ_PG_BIN or PATH; duckdb (a build
                  with the `duckdb` feature); or mysql (a build with the `mysql` feature), the
                  MySQL 8.4 server $SQLEQ_MYSQL_URL names, which reads the pair as MySQL does
-                 and compares SELECT pairs only";
+                 and compares SELECT pairs only
+  --order O      compare (default): where a query ends in an ORDER BY and the frontend does not
+                 show the two results ordered alike, no counterexample is
+                 NO-COUNTEREXAMPLE-UNORDERED, with the reason on an `order:` line; ignore: it is
+                 NO-COUNTEREXAMPLE, as the rows alone are compared";
 
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::default();
     let mut jobs = 1usize;
     let mut engine = std::env::var("SQLEQ_FUZZ_ENGINE").unwrap_or_else(|_| "postgres".to_string());
+    let mut order = "compare".to_string();
     let mut pos: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -91,6 +100,10 @@ fn main() -> ExitCode {
                 i += 1;
                 cfg.seed = raw.get(i).and_then(|v| v.parse().ok()).unwrap_or(cfg.seed);
             }
+            "--order" => {
+                i += 1;
+                order = raw.get(i).cloned().unwrap_or_default();
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -104,10 +117,18 @@ fn main() -> ExitCode {
         eprintln!("unknown engine {engine:?}: expected postgres, duckdb or mysql\n{USAGE}");
         return ExitCode::from(2);
     }
+    let ordered = match order.as_str() {
+        "compare" => true,
+        "ignore" => false,
+        other => {
+            eprintln!("unknown --order {other:?}: expected compare or ignore\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     let result = match pos.first().map(String::as_str) {
-        Some("csv") => run_csv(&pos[1..], cfg, jobs.max(1), &engine),
-        Some("row") => run_row(&pos[1..], cfg, &engine),
-        Some("file") => run_file(&pos[1..], cfg, &engine),
+        Some("csv") => run_csv(&pos[1..], cfg, jobs.max(1), &engine, ordered),
+        Some("row") => run_row(&pos[1..], cfg, &engine, ordered),
+        Some("file") => run_file(&pos[1..], cfg, &engine, ordered),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -159,6 +180,42 @@ fn guarded(f: impl FnOnce() -> Verdict) -> Verdict {
             .unwrap_or("unknown panic");
         Verdict::Error(format!("panic: {}", msg.lines().next().unwrap_or("")))
     })
+}
+
+/// The pair as the frontend is handed it, for the finding about its order ([`order_of`]).
+enum Text<'a> {
+    /// A pair file's own text.
+    File(&'a str),
+    /// A corpus row: its number, the two statements and the DDL.
+    Row(usize, &'a str, &'a str, &'a str),
+}
+
+/// What the frontend finds about the order of the pair's two lists (`sqleq::pair_order`), for a
+/// verdict that found no counterexample; `None` for any other verdict, which the order does not
+/// bear on, and where `ordered` is off (`--order ignore`).
+///
+/// The pair is read as the engine's dialect reads it: MySQL's for the MySQL engine, PostgreSQL's
+/// for the other two. A panic in the frontend is a defect in it and no finding about the pair.
+fn order_of(v: &Verdict, text: &Text, engine: &str, ordered: bool) -> Option<sqleq::Order> {
+    if !ordered || !v.found_none() {
+        return None;
+    }
+    let found = || match (text, engine) {
+        (Text::File(src), "mysql") => sqleq::pair_order(src, sqleq::Dialect::MySql),
+        (Text::File(src), _) => sqleq::pair_order(src, sqleq::Dialect::Postgres),
+        // MySQL's reader takes the DDL where the pair is.
+        (Text::Row(_, a, b, ddl), "mysql") => {
+            let end = |s: &str| s.trim().trim_end_matches(';').to_string();
+            sqleq::pair_order(&format!("{};\n{};\n{};", end(ddl), end(a), end(b)), sqleq::Dialect::MySql)
+        }
+        (Text::Row(index, a, b, ddl), _) => sqleq::corpus::pair_order(&sqleq::corpus::Row {
+            index: *index,
+            a: a.to_string(),
+            b: b.to_string(),
+            ddl: Some(ddl.to_string()).filter(|d| !d.trim().is_empty()),
+        }),
+    };
+    catch_unwind(AssertUnwindSafe(found)).unwrap_or(None)
 }
 
 /// Where the pairs run: in-process DuckDB, a private Postgres cluster with a database per worker,
@@ -294,7 +351,7 @@ fn default_out(corpus_path: &str) -> String {
         .into_owned()
 }
 
-fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<(), String> {
+fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: bool) -> Result<(), String> {
     let corpus_path = args.first().ok_or("csv mode needs <corpus.csv>")?;
     let names_path = args.get(1).ok_or("csv mode needs <names.txt>")?;
     let out_path = args
@@ -320,8 +377,8 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
     let work = Arc::new(work);
 
     // name -> (verdict label, Some((ok trials, last error)) when only some trials ran, wall ms,
-    // what the verdict rests on beyond the DDL)
-    type Row = (String, Option<(usize, String)>, u128, Option<String>);
+    // what the verdict rests on beyond the DDL, what the frontend finds about the pair's order)
+    type Row = (String, Option<(usize, String)>, u128, Option<String>, Option<sqleq::Order>);
     let results: Arc<Mutex<BTreeMap<String, Row>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let next = Arc::new(AtomicUsize::new(0));
     // The workers that stopped for want of a server to run on ([`Worker::lost`]).
@@ -334,6 +391,7 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
         let results = Arc::clone(&results);
         let next = Arc::clone(&next);
         let stopped = Arc::clone(&stopped);
+        let engine = engine.to_string();
         let mut worker = runner.worker(w)?;
         // A stack of its own size: what reads a pair recurses on its tree, which is as deep as
         // the pair's author made it, up to the frontend's limit.
@@ -344,8 +402,8 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
             }
             let (name, row) = &work[idx];
             let started = std::time::Instant::now();
-            let (label, partial, caveat, trials) = match row.and_then(|r| corpus.get(r)) {
-                Some((a, b, ddl)) => {
+            let (label, partial, caveat, trials, order) = match row.and_then(|r| corpus.get(r).map(|pair| (r, pair))) {
+                Some((r, (a, b, ddl))) => {
                     let (v, caveat, trials) = worker.test(a, b, ddl, cfg);
                     if worker.lost() {
                         // Not a verdict on the pair, and none of the rows this worker would
@@ -355,9 +413,10 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
                         break;
                     }
                     let p = v.partial().map(|(ok, e)| (ok, e.to_string()));
-                    (v.label(), p, caveat, trials)
+                    let order = order_of(&v, &Text::Row(r, a, b, ddl), &engine, ordered);
+                    (v.label_ordered(order), p, caveat, trials, order)
                 }
-                None => ("NO-ROW".to_string(), None, None, cfg.total_trials()),
+                None => ("NO-ROW".to_string(), None, None, cfg.total_trials(), None),
             };
             let ms = started.elapsed().as_millis();
             match &partial {
@@ -369,7 +428,7 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
             results
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(name.clone(), (label, partial, ms, caveat));
+                .insert(name.clone(), (label, partial, ms, caveat, order));
         });
         handles.push(spawned.map_err(|e| format!("cannot start a worker: {e}"))?);
     }
@@ -383,13 +442,18 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
     let map = results.lock().unwrap_or_else(|e| e.into_inner());
     let json: serde_json::Map<String, serde_json::Value> = map
         .iter()
-        .map(|(k, (label, partial, ms, caveat))| {
+        .map(|(k, (label, partial, ms, caveat, order))| {
             let mut o = serde_json::Map::new();
             o.insert("verdict".to_string(), serde_json::json!(label));
             o.insert("ms".to_string(), serde_json::json!(ms));
             o.insert("engine".to_string(), serde_json::json!(engine_tag));
             if let Some(c) = caveat {
                 o.insert("caveat".to_string(), serde_json::json!(c));
+            }
+            // What the frontend finds about the order of the two lists, where no counterexample
+            // was found and a query ends in an `ORDER BY`: the plan's own `order` field.
+            if let Some(order) = order {
+                o.insert("order".to_string(), order.to_json());
             }
             if let Some((ok, err)) = partial {
                 o.insert("ok_trials".to_string(), serde_json::json!(ok));
@@ -422,7 +486,7 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str) -> Result<()
     Ok(())
 }
 
-fn run_row(args: &[String], cfg: Config, engine: &str) -> Result<(), String> {
+fn run_row(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result<(), String> {
     let corpus_path = args.first().ok_or("row mode needs <corpus.csv>")?;
     let idx: usize = args
         .get(1)
@@ -433,10 +497,10 @@ fn run_row(args: &[String], cfg: Config, engine: &str) -> Result<(), String> {
     let (a, b, ddl) = corpus
         .get(idx)
         .ok_or(format!("row {idx} out of range (len {})", corpus.len()))?;
-    test_one(a, b, ddl, cfg, engine)
+    test_one(a, b, ddl, cfg, engine, &Text::Row(idx, a, b, ddl), ordered)
 }
 
-fn run_file(args: &[String], cfg: Config, engine: &str) -> Result<(), String> {
+fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result<(), String> {
     let path = args.first().ok_or("file mode needs <pair.sql>")?;
     let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     // Drop the frontend's `declare ... function` DSL lines (not runnable SQL), then split into
@@ -472,19 +536,21 @@ fn run_file(args: &[String], cfg: Config, engine: &str) -> Result<(), String> {
         ));
     }
     let ddl = ddl_parts.join(";\n");
-    test_one(&queries[0], &queries[1], &ddl, cfg, engine)
+    // The frontend reads the file as it is written, `declare` lines and all.
+    test_one(&queries[0], &queries[1], &ddl, cfg, engine, &Text::File(&src), ordered)
 }
 
-/// Test one pair on `engine` and print its report.
-fn test_one(a: &str, b: &str, ddl: &str, cfg: Config, engine: &str) -> Result<(), String> {
+/// Test one pair on `engine` and print its report. `text` is the pair as the frontend reads it,
+/// for what it finds about the order of the two lists ([`order_of`]).
+fn test_one(a: &str, b: &str, ddl: &str, cfg: Config, engine: &str, text: &Text, ordered: bool) -> Result<(), String> {
     let runner = Runner::start(engine, 1)?;
     let (v, caveat, _) = runner.worker(0)?.test(a, b, ddl, cfg);
-    report(&v, &runner.engine(), caveat.as_deref());
+    report(&v, &runner.engine(), caveat.as_deref(), order_of(&v, text, engine, ordered));
     Ok(())
 }
 
-fn report(v: &Verdict, engine: &str, caveat: Option<&str>) {
-    println!("{}", v.label());
+fn report(v: &Verdict, engine: &str, caveat: Option<&str>, order: Option<sqleq::Order>) {
+    println!("{}", v.label_ordered(order));
     if let Verdict::NotEquivalent(ce) | Verdict::NotEquivalentGather(ce) = v {
         println!("counterexample: {ce}");
     }
@@ -497,6 +563,10 @@ fn report(v: &Verdict, engine: &str, caveat: Option<&str>) {
     println!("engine: {engine}");
     if let Some(c) = caveat {
         println!("caveat: {c}");
+    }
+    // Why the label ends in `-UNORDERED`, as the frontend's own note spells it.
+    if let Some(note) = order.and_then(sqleq::Order::note) {
+        println!("{note}");
     }
 }
 

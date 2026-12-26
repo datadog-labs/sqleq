@@ -40,6 +40,11 @@ pub const NOT_EQUIVALENT_GATHER: &str = "not-equivalent-gather";
 /// A prover proved it under index binding -- `$N` on one side is `$N` on the other -- or the
 /// frontend found the two sides one query (`emit-reflexive`, or refused but `reflexive`).
 pub const EQUIVALENT: &str = "equivalent";
+/// The same, of a pair one of whose queries ends in an `ORDER BY` the frontend does not show the
+/// same on both sides: the two queries return the same rows, and nothing shows they return them
+/// in one order (#474). It rests on the `-unordered` words, and is not `equivalent`: under
+/// `--expect equivalent` such a case fails.
+pub const EQUIVALENT_UNORDERED: &str = "equivalent-unordered";
 /// Only Lean proved it, under the gather rule: a different claim (docs/LEAN.md).
 pub const EQUIVALENT_GATHER: &str = "equivalent-gather";
 /// Only Lean proved it, under the gather rule's weaker generated form.
@@ -53,10 +58,11 @@ pub const TIMEOUT: &str = "timeout";
 pub const UNDECIDED: &str = "undecided";
 /// The index binding's verdicts come first, then the gather rule's: a case is read under the
 /// binding every axis answers under before the one only some do.
-pub const ORDER: [&str; 9] = [
+pub const ORDER: [&str; 10] = [
     ALARM,
     NOT_EQUIVALENT,
     EQUIVALENT,
+    EQUIVALENT_UNORDERED,
     NOT_EQUIVALENT_GATHER,
     EQUIVALENT_GATHER,
     EQUIVALENT_GATHER_GENERATED,
@@ -106,8 +112,10 @@ pub fn verdict(observed: &HashMap<String, (String, String)>) -> (&'static str, V
     // not. A cvc5 model refutes under the plan's own reading, where every prover's proof also
     // claims, so a proof and a model over one plan are an alarm; a fuzz `no-counterexample` is no
     // contradiction to it, since Postgres runs the pair under constraints the plan may lack.
+    // A `-unordered` proof claims the same rows, which a counterexample or a model denies as it
+    // does a plain one's.
     for b in ALARM_BINDINGS {
-        let claims = saying(b, &|a| suite::claims_equivalent(a, b));
+        let claims = saying(b, &|a| suite::claims_rows(a, b));
         let refuted = saying(b, &|a| suite::refutes(a, b));
         if !claims.is_empty() && !refuted.is_empty() {
             let by = AXES.iter().map(|a| a.to_string()).filter(|a| claims.contains(a) || refuted.contains(a)).collect();
@@ -121,6 +129,12 @@ pub fn verdict(observed: &HashMap<String, (String, String)>) -> (&'static str, V
     let evidence = saying(INDEX, &|a| suite::evidence_equivalent(a, INDEX));
     if !evidence.is_empty() {
         return (EQUIVALENT, evidence, pending);
+    }
+    // The same rows, proved; the same order, not shown. One case's words all say which, since they
+    // all read the frontend's one finding.
+    let evidence = saying(INDEX, &|a| suite::evidence_rows(a, INDEX));
+    if !evidence.is_empty() {
+        return (EQUIVALENT_UNORDERED, evidence, pending);
     }
     let refuted = saying(GATHER, &|a| suite::refutes(a, GATHER));
     if !refuted.is_empty() {
@@ -176,6 +190,9 @@ pub struct Ctx<'a> {
     /// `--qed-mem-gib` and `--sqleq-solver-mem-gib`, in bytes.
     pub qed_mem: Option<u64>,
     pub ss_mem: Option<u64>,
+    /// Whether the order of the two queries' rows is read: not under `--order ignore`
+    /// ([`crate::check::case::lower`], [`fuzz::fuzz_args`]).
+    pub ordered: bool,
 }
 
 /// Seconds left before `deadline`; all the time in the world when there is none (`-t inf`).
@@ -319,7 +336,7 @@ pub fn run_case(item: &Item, ctx: &Ctx) -> Case {
                     None => fuzz::Pair::File(path),
                 };
                 let r = if remaining > 0.0 {
-                    fuzz::fuzz_one(bin, pair, remaining, seed, dialect)
+                    fuzz::fuzz_one(bin, pair, remaining, seed, dialect, ctx.ordered)
                 } else {
                     fuzz::Answer { word: "timeout".into(), note: String::new(), ms: 0, raw: None }
                 };
@@ -335,7 +352,7 @@ pub fn run_case(item: &Item, ctx: &Ctx) -> Case {
             None => case.status = LOWERED.into(),
             Some(fe) => {
                 let json = if left(deadline) > 0.0 {
-                    case::lower(&mut case, src, &workdir, fe, ctx.catalog, left(deadline))
+                    case::lower(&mut case, src, &workdir, fe, ctx.catalog, left(deadline), ctx.ordered)
                 } else {
                     case.status = CASE_TIMEOUT.into();
                     case.message = "frontend timed out".into();
@@ -537,6 +554,61 @@ mod tests {
         for (label, observed, want) in rows {
             assert_eq!(v(&observed).0, want, "{label}");
         }
+    }
+
+    /// A pair one of whose queries ends in an `ORDER BY` the frontend does not show the same on
+    /// both sides (#474): its proofs are of the rows.
+    #[test]
+    fn verdict_rows_of_a_pair_whose_order_is_not_shown_the_same() {
+        let rows: Vec<Row> = vec![
+            (
+                "a proof of the rows",
+                vec![("frontend", "emit"), ("sqleq-solver", "proved-unordered"), ("fuzz", "no-counterexample-unordered")],
+                EQUIVALENT_UNORDERED,
+            ),
+            ("the second prover's", vec![("qed", "no-proof"), ("sqleq-solver", "proved-unordered")], EQUIVALENT_UNORDERED),
+            (
+                "two plans that are one",
+                vec![("frontend", "emit-reflexive-unordered"), ("qed", "proved-literal-unordered")],
+                EQUIVALENT_UNORDERED,
+            ),
+            (
+                "refused, and one query but for its order",
+                vec![("frontend", "reflexive-unordered"), ("qed", "no-plan"), ("fuzz", "no-counterexample-unordered")],
+                EQUIVALENT_UNORDERED,
+            ),
+            ("lowered alike, prover timed out", vec![("frontend", "emit-reflexive-unordered"), ("qed", "timeout")], EQUIVALENT_UNORDERED),
+            // The rows are still claimed, so a counterexample in them is still an alarm.
+            ("a proof of the rows and a counterexample", vec![("qed", "proved-unordered"), ("fuzz", "counterexample")], ALARM),
+            (
+                "a literal proof of the rows and a counterexample",
+                vec![("sqleq-solver", "proved-literal-unordered"), ("fuzz", "counterexample")],
+                ALARM,
+            ),
+            ("one query but for its order, and a counterexample", vec![("frontend", "reflexive-unordered"), ("fuzz", "counterexample")], ALARM),
+            ("a proof of the rows and a cvc5 model", vec![("sqleq-solver", "proved-unordered"), ("cvc5", "model")], ALARM),
+            ("a cvc5 proof of the rows and a counterexample", vec![("cvc5", "proved-unordered"), ("fuzz", "counterexample")], ALARM),
+            (
+                "a bounded literal proof of the rows and a counterexample",
+                vec![("cvc5-bounded", "proved-literal-unordered"), ("fuzz", "counterexample")],
+                ALARM,
+            ),
+            // cvc5's proof decides nothing here either, and the fuzz's word is no evidence.
+            (
+                "a cvc5 proof of the rows",
+                vec![("qed", "no-proof"), ("cvc5", "proved-unordered"), ("fuzz", "no-counterexample-unordered")],
+                UNDECIDED,
+            ),
+            ("no counterexample in the rows", vec![("qed", "no-proof"), ("fuzz", "no-counterexample-unordered")], UNDECIDED),
+            ("nothing decisive, one cut off", vec![("qed", "timeout"), ("fuzz", "no-counterexample-unordered")], TIMEOUT),
+            ("a proof of the rows beats a cut-off", vec![("qed", "proved-unordered"), ("sqleq-solver", "timeout")], EQUIVALENT_UNORDERED),
+        ];
+        for (label, observed, want) in rows {
+            assert_eq!(v(&observed).0, want, "{label}");
+        }
+        // Decisive: the rows are settled, and more time would not show the order.
+        assert!(decisive(EQUIVALENT_UNORDERED));
+        assert!(ORDER.contains(&EQUIVALENT_UNORDERED));
     }
 
     #[test]

@@ -28,8 +28,10 @@ For a query pair `(A, B)` under a schema, it repeatedly:
 4. runs both statements on **PostgreSQL 17**, in a private cluster it starts for the run (see
    [Engines](#engines)) — or, with `--engine duckdb`, on DuckDB, as DuckDB evaluates them, or,
    with `--engine mysql`, on a MySQL 8.4 server, as MySQL does ([The MySQL engine](#the-mysql-engine));
-5. compares the outputs as **sorted multisets** (bag semantics — an `ORDER BY`-only difference never
-   counts). `SELECT` compares the result set; `UPDATE`/`DELETE`/`INSERT` compares final table state,
+5. compares the outputs as **sorted multisets** (bag semantics — an `ORDER BY`-only difference is
+   never a counterexample; where a query ends in an `ORDER BY` and the two results are not shown
+   to come in one order, finding none is said as `NO-COUNTEREXAMPLE-UNORDERED`, see
+   [The order of the rows](#the-order-of-the-rows)). `SELECT` compares the result set; `UPDATE`/`DELETE`/`INSERT` compares final table state,
    and the returned rows as well when both sides carry `RETURNING`. A pair with no one observable
    to compare — a query against a mutation, `RETURNING` on one side only, or an `EXPLAIN` — is
    reported `NOT-COMPARABLE` instead of run, and so is a pair the engine cannot evaluate faithfully
@@ -266,6 +268,35 @@ a statement that rounds one, or holds one against a bound (`HAVING SUM(f) > 0.3`
 answer differently in two orders, as on the other engines. The generated values of such a column
 are sums of halves, which add up exactly in any order, so it takes a literal of the pair or an
 arithmetic of its own (`SUM(f / 3)`) to get there.
+
+## The order of the rows
+
+A query that ends in an `ORDER BY` returns a list, and the tester compares two results as bags:
+it sorts both before it compares them. So `SELECT a FROM t ORDER BY a` against
+`SELECT a FROM t ORDER BY a DESC` has no counterexample, on any instance. That is not a finding
+about the two lists, and the tester says so.
+
+Where it finds no counterexample, `sqleq-fuzz` asks the frontend's library what it finds about
+the order of the pair's results (`sqleq::pair_order`; [SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)),
+the same finding `sqleq-frontend` writes in the pair's plan. Where neither query ends in an
+`ORDER BY`, or the frontend shows the two orderings the same, the verdict is `NO-COUNTEREXAMPLE`.
+Otherwise it is `NO-COUNTEREXAMPLE-UNORDERED`, and the last line it prints gives the reason:
+
+```
+NO-COUNTEREXAMPLE-UNORDERED
+engine: postgres 17.11
+order: unordered (differs)
+```
+
+`one-side`: one query ends in an `ORDER BY` and the other in none. `differs`: both do, by keys
+that differ. `not-compared`: both do, and the frontend did not compare them (a key that no
+returned column holds, for one). The finding is read off the pair's text, by the dialect of the
+engine: it needs no `sqleq-frontend`, and it is the same on every seed.
+
+It says what was not compared, and is not a search for two lists that differ: no instance is
+looked for on which one query returns its rows in an order the other cannot. A `NOT-EQUIVALENT`
+is a difference in the rows, whatever the pair's order, and every other verdict is unchanged.
+`--order ignore` prints `NO-COUNTEREXAMPLE` for these pairs too.
 
 ## Soundness rules (a false positive is a bug)
 
@@ -596,6 +627,7 @@ sqleq-fuzz file <pair.sql>                            # DDL (CREATE, ALTER, DROP
 
 options: -j/--jobs N (csv workers, default 1)  --trials N (default 120)  --rows N (default 5)
          --seed N (default 0)  --engine postgres|duckdb|mysql (default $SQLEQ_FUZZ_ENGINE, else postgres)
+         --order compare|ignore (default compare)
 ```
 
 With `--engine mysql`, `file` cuts the file into statements as MySQL's lexer does (a backslash
@@ -607,20 +639,25 @@ reached by a `partial: K trials compared both sides; last error: …` line. An `
 17.N` (or `engine: duckdb …`, or `engine: mysql 8.4.N`) line follows, and with the Postgres engine
 a `caveat: …` line when the verdict rests on a stood-in type or a dropped default, or, with it or
 the MySQL engine, when the server accepted no generated row of a table, which every trial then
-compared empty. `sqleq-check` reads all of these lines: the caveat goes into its record
-(`f_raw.caveat`), is the note of a verdict with no counterexample, and its report names each
-`no-counterexample` that compared the pair over an empty table.
+compared empty. A `NO-COUNTEREXAMPLE-UNORDERED` ends with an `order: unordered (<reason>)` line
+([The order of the rows](#the-order-of-the-rows)). `sqleq-check` reads all of these lines: the
+caveat goes into its record (`f_raw.caveat`), is the note of a verdict with no counterexample, and
+its report names each `no-counterexample` that compared the pair over an empty table; the order
+goes into `f_raw.order`.
 
 `csv` mode takes each name in `names.txt` to the corpus row its digits number (`pairNNNN` is row
 `NNNN`), prints a `name: LABEL Tms` line per row as it finishes (with `(ok=K/N)` after the label when
 only some trials compared both sides), and writes `{ "pairNNNN": { "verdict": "...", "ms": ... } }`
 to `out.json` (default: beside the corpus, its extension replaced by `.fuzz.json`), adding
-`ok_trials` and `trial_error` for a partial run, `engine`, and with the Postgres or the MySQL
-engine, where there is one, `caveat`. A name whose digits number no row gets `NO-ROW`. A
+`ok_trials` and `trial_error` for a partial run, `engine`, `order` (the finding, as the frontend
+writes it in a plan) for a pair with no counterexample in which a query ends in an `ORDER BY`,
+and with the Postgres or the MySQL engine, where there is one, `caveat`. A name whose digits number no row gets `NO-ROW`. A
 panic while testing one row is that row's `ERROR:panic: …`, and the run goes on to the next one.
 
-Verdicts: `NOT-EQUIVALENT`, `NO-COUNTEREXAMPLE`, `NOT-EQUIVALENT-GATHER`,
-`NO-COUNTEREXAMPLE-GATHER` (the same two, under [the gather rule](#the-gather-rule)), `ERROR:...`,
+Verdicts: `NOT-EQUIVALENT`, `NO-COUNTEREXAMPLE`, `NO-COUNTEREXAMPLE-UNORDERED` (none in the rows,
+and the order not compared: [The order of the rows](#the-order-of-the-rows)),
+`NOT-EQUIVALENT-GATHER`, `NO-COUNTEREXAMPLE-GATHER` (the first two, under
+[the gather rule](#the-gather-rule)), `ERROR:...`,
 `PARAM-MISALIGNED:...`, `NOT-COMPARABLE:...`, `NO-SCHEMA`, `NO-TABLES`, `NONDET-SKIP`. The three that
 carry a message after a `:` still bucket correctly for a consumer that splits on the first one.
 `NOT-COMPARABLE` is a withheld verdict: the two sides share no observable, a `$N` is an array on one

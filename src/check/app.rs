@@ -84,6 +84,13 @@ pub fn setup(args: &Args) -> Result<Env, String> {
             args.fuzz_seed
         ));
     }
+    // And the order: a pin is an answer under `--order compare`, where a proof of a pair whose two
+    // orders are not shown the same is pinned `-unordered`.
+    if pinned && args.order == crate::check::cli::Order::Ignore {
+        return Err("error: --expect pinned checks every axis with the order of the rows read, as its pins \
+                    were blessed; run --order ignore with --expect report-only"
+            .into());
+    }
     if pinned && args.corpus.is_some() {
         return Err("error: --expect pinned reads each case's header, and a corpus row has none; pin pair files".into());
     }
@@ -519,6 +526,8 @@ pub fn main(args: Args) -> i32 {
 
     let name_w = files.iter().map(|i| i.name.chars().count()).max().unwrap_or(10).min(60);
     let live = isatty_stdout();
+    // Whether the order of the two queries' rows is read (`--order`).
+    let ordered = args.order == crate::check::cli::Order::Compare;
     let mut cases: Vec<Case> = Vec::new();
     let t0 = Instant::now();
     let stage = Stage {
@@ -533,6 +542,7 @@ pub fn main(args: Args) -> i32 {
         catalog: args.catalog.map(|c| c.name().to_string()),
         qed_mem: gib(args.qed_mem_gib),
         ss_jvm: env.ss.as_ref().is_some_and(|d| d.imp != "sqleq-solver"),
+        ordered,
     };
     // The retry pass's own tier: a longer budget, when one was given, for what the first ran out of.
     let retry_stage = Stage {
@@ -574,6 +584,7 @@ pub fn main(args: Args) -> i32 {
         catalog: args.catalog.map(|c| c.name()),
         qed_mem: gib(args.qed_mem_gib),
         ss_mem: gib(args.sqleq_solver_mem_gib),
+        ordered,
     };
     let retry_pctx = portfolio::Ctx {
         timeout: args.retry_timeout.unwrap_or(args.timeout),
@@ -810,7 +821,7 @@ pub fn main(args: Args) -> i32 {
                 stream.emit(x);
             }
         };
-        fuzz_stats = Some(fuzz::run_fuzz(&mut cases, fz, args.jobs, args.timeout, args.fuzz_seed, &done));
+        fuzz_stats = Some(fuzz::run_fuzz(&mut cases, fz, args.jobs, args.timeout, args.fuzz_seed, ordered, &done));
     }
 
     // The Lean axis, likewise apart from both: it reads the pair files itself.
@@ -942,7 +953,7 @@ pub fn main(args: Args) -> i32 {
         fuzz: env.fuzz.as_ref().map(|b| FuzzMeta {
             stats: fuzz_stats.clone().unwrap_or_default(),
             bin: b.clone(),
-            args: fuzz::run_args(args.fuzz_seed, cases.iter().filter(|x| x.has_pair()).map(|x| x.dialect)),
+            args: fuzz::run_args(args.fuzz_seed, cases.iter().filter(|x| x.has_pair()).map(|x| x.dialect), ordered),
         }),
         cvc5: env.cvc5.as_ref().map(|d| Cvc5Meta {
             stats: cvc5_stats.clone().unwrap_or_default(),

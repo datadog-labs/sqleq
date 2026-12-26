@@ -10,12 +10,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::check::case::{Case, ERROR, PANIC, PROVABLE, REFUSED, TIMEOUT, UNPROVABLE};
+use crate::check::case::{Case, ERROR, PANIC, PROVABLE, PROVABLE_UNORDERED, REFUSED, TIMEOUT, UNPROVABLE};
 use crate::check::suite::{self, Header, Judgement};
 
 fn qed_word(status: &str) -> &'static str {
     match status {
-        PROVABLE => "proved",
+        PROVABLE | PROVABLE_UNORDERED => "proved",
         UNPROVABLE => "no-proof",
         PANIC => "panic",
         TIMEOUT => "timeout",
@@ -25,6 +25,11 @@ fn qed_word(status: &str) -> &'static str {
 }
 
 /// axis -> (word, note) for every axis in `axes` that this run asked about the case.
+///
+/// A word that claims the pair equivalent ends in `-unordered` on a case whose two final orderings
+/// the frontend does not show the same ([`Case::unordered`]): the frontend's own two here, the QED
+/// prover's from its status, and each other prover's where its answer was bucketed. sqleq-fuzz
+/// says its own.
 pub fn observe(case: &Case, axes: &[&str]) -> HashMap<String, (String, String)> {
     let mut out = HashMap::new();
     let mut put = |axis: &str, word: &str, note: &str| {
@@ -32,11 +37,13 @@ pub fn observe(case: &Case, axes: &[&str]) -> HashMap<String, (String, String)> 
     };
     if axes.contains(&"frontend") {
         if case.lowered {
-            put("frontend", if case.trivial == Some(true) { "emit-reflexive" } else { "emit" }, "");
+            // `emit` claims nothing of the pair; `emit-reflexive` claims its two plans are one.
+            let word = if case.trivial == Some(true) { case.claim("emit-reflexive") } else { "emit".to_string() };
+            put("frontend", &word, "");
         } else if case.status == REFUSED && case.reflexive {
             // Refused, but the two sides normalize to one query: settled all the same, and the
             // refusal's reason kept as the note.
-            put("frontend", "reflexive", &case.message);
+            put("frontend", &case.claim("reflexive"), &case.message);
         } else if case.status == REFUSED {
             put("frontend", &format!("refuse:{}", case.refuse_kind), &case.message);
         } else if case.status == TIMEOUT {
@@ -52,11 +59,17 @@ pub fn observe(case: &Case, axes: &[&str]) -> HashMap<String, (String, String)> 
         } else if let Some(why) = &case.qed_unasked {
             put("qed", "no-plan", why);
         } else {
-            let mut word = qed_word(&case.status);
-            if word == "proved" && case.trivial == Some(true) {
-                word = "proved-literal";
+            let mut word = qed_word(&case.status).to_string();
+            if word == "proved" {
+                if case.trivial == Some(true) {
+                    word = "proved-literal".to_string();
+                }
+                // The status says which of the two the proof is, as the case did when it was read.
+                if case.status == PROVABLE_UNORDERED {
+                    word += crate::check::case::UNORDERED;
+                }
             }
-            put("qed", word, &case.message);
+            put("qed", &word, &case.message);
         }
     }
     for axis in ["sqleq-solver", "sqlsolver-jvm"] {
@@ -131,4 +144,86 @@ pub fn bless(pinned: &[Pinned], cases: &[Case], bound: Option<u32>) -> Result<Ve
         }
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Order, Unordered};
+
+    const AXES: [&str; 6] = ["frontend", "qed", "sqleq-solver", "cvc5", "cvc5-bounded", "fuzz"];
+
+    fn word(case: &Case, axis: &str) -> String {
+        observe(case, &AXES).remove(axis).map(|(word, _)| word).unwrap_or_default()
+    }
+
+    /// A lowered case every prover proved.
+    fn proved(order: Option<Order>, trivial: bool) -> Case {
+        let mut c = Case::new("x", "x.sql");
+        c.lowered = true;
+        c.trivial = Some(trivial);
+        c.order = order;
+        // As `case::read_result` leaves the status, and each axis's `attach` its bucket.
+        c.status = if c.unordered() { PROVABLE_UNORDERED.into() } else { PROVABLE.into() };
+        let literal = if trivial { "proved-literal" } else { "proved" };
+        c.s_bucket = Some(c.claim(literal));
+        c.c_bucket = Some(c.claim(literal));
+        c.b_bucket = Some(c.claim("proved-literal"));
+        c
+    }
+
+    #[test]
+    fn every_claim_on_an_unordered_case_says_so() {
+        let unordered = Some(Order::Unordered(Unordered::Differs));
+        let c = proved(unordered, false);
+        assert_eq!(word(&c, "frontend"), "emit", "`emit` claims nothing of the pair");
+        assert_eq!(word(&c, "qed"), "proved-unordered");
+        assert_eq!(word(&c, "sqleq-solver"), "proved-unordered");
+        assert_eq!(word(&c, "cvc5"), "proved-unordered");
+        // Two plans that are one, of two queries that order their rows in two ways.
+        let c = proved(unordered, true);
+        assert_eq!(word(&c, "frontend"), "emit-reflexive-unordered");
+        assert_eq!(word(&c, "qed"), "proved-literal-unordered");
+        assert_eq!(word(&c, "sqleq-solver"), "proved-literal-unordered");
+        assert_eq!(word(&c, "cvc5-bounded"), "proved-literal-unordered");
+        // Refused, and one query but for the two orderings.
+        let mut c = Case::new("x", "x.sql");
+        (c.status, c.reflexive, c.order) = (REFUSED.into(), true, unordered);
+        assert_eq!(word(&c, "frontend"), "reflexive-unordered");
+        assert_eq!(word(&c, "qed"), "no-plan");
+        // Every word is one the suite lets a case pin.
+        for (trivial, axes) in [(false, &AXES[1..4]), (true, &AXES[..5])] {
+            let c = proved(unordered, trivial);
+            for axis in axes {
+                assert!(suite::words(axis).contains(&word(&c, axis).as_str()), "{axis}: {}", word(&c, axis));
+            }
+        }
+    }
+
+    #[test]
+    fn a_case_whose_order_is_shown_the_same_or_has_none_is_worded_as_before() {
+        for order in [Some(Order::Same), None] {
+            let c = proved(order, false);
+            assert_eq!(word(&c, "frontend"), "emit");
+            assert_eq!(word(&c, "qed"), "proved");
+            assert_eq!(word(&c, "sqleq-solver"), "proved");
+            let c = proved(order, true);
+            assert_eq!(word(&c, "frontend"), "emit-reflexive");
+            assert_eq!(word(&c, "qed"), "proved-literal");
+            let mut c = Case::new("x", "x.sql");
+            (c.status, c.reflexive, c.order) = (REFUSED.into(), true, order);
+            assert_eq!(word(&c, "frontend"), "reflexive");
+        }
+    }
+
+    #[test]
+    fn what_is_no_claim_is_unchanged_on_an_unordered_case() {
+        let mut c = proved(Some(Order::Unordered(Unordered::OneSide)), false);
+        c.status = UNPROVABLE.into();
+        c.s_bucket = Some("no-proof".into());
+        c.f_verdict = Some("counterexample".into());
+        assert_eq!(word(&c, "qed"), "no-proof");
+        assert_eq!(word(&c, "sqleq-solver"), "no-proof");
+        assert_eq!(word(&c, "fuzz"), "counterexample");
+    }
 }

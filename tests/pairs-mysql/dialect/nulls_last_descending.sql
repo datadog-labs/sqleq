@@ -6,7 +6,7 @@
 -- dialect: mysql
 -- truth: equivalent
 -- expect frontend: emit
--- expect fuzz: no-counterexample
+-- expect fuzz: no-counterexample-unordered
 -- expect sqleq-solver: unsupported
 -- origin: MySQL sorts a NULL below every value, so a descending order puts it last; PostgreSQL puts it
 --   first, and read as PostgreSQL the pair is not equivalent

@@ -20,6 +20,10 @@ use crate::check::util::{tail, truthy};
 // Status taxonomy: the frontend's and, when asked, the QED prover's.
 /// The QED prover proved the two queries equivalent.
 pub const PROVABLE: &str = "provable";
+/// The QED prover proved the two queries return the same rows, and a query ends in an `ORDER BY`
+/// the frontend does not show the same on both sides ([`Case::order`]): a proof of the rows, which
+/// says nothing of their order (#474).
+pub const PROVABLE_UNORDERED: &str = "provable-unordered";
 /// The QED prover ran but could not prove equivalence.
 pub const UNPROVABLE: &str = "unprovable";
 /// The frontend would not lower the SQL (see `refuse_kind`).
@@ -33,7 +37,13 @@ pub const ERROR: &str = "error";
 /// Lowered, and the qed axis was not asked (see `--axes`).
 pub const LOWERED: &str = "lowered";
 
-pub const STATUS_ORDER: [&str; 7] = [PROVABLE, UNPROVABLE, TIMEOUT, REFUSED, PANIC, ERROR, LOWERED];
+pub const STATUS_ORDER: [&str; 8] =
+    [PROVABLE, PROVABLE_UNORDERED, UNPROVABLE, TIMEOUT, REFUSED, PANIC, ERROR, LOWERED];
+
+/// What a word that claims the two queries equivalent ends in, on a case whose order the frontend
+/// does not show the same ([`Case::unordered`]): `proved-unordered`, `reflexive-unordered`. Such a
+/// word still claims the same rows, and no longer the same order.
+pub const UNORDERED: &str = "-unordered";
 
 pub fn status_rank(status: &str) -> usize {
     STATUS_ORDER.iter().position(|s| *s == status).unwrap_or(99)
@@ -149,6 +159,13 @@ pub struct Case {
     /// ([`crate::check::inputs::dialect_of`]); a `.json` plan's is the one the plan names.
     #[serde(skip_serializing_if = "is_postgres", serialize_with = "dialect_name")]
     pub dialect: crate::Dialect,
+    /// What the frontend finds about the order of the two queries' rows, where one of them ends in
+    /// an `ORDER BY` ([`crate::Order`]): the plan's `order` field, the frontend's note beside
+    /// [`crate::REFLEXIVE_NOTE`] of a refused pair, or its corpus report's field. `None` where
+    /// neither query has a final ordering, where the frontend said nothing of the pair, and under
+    /// `--order ignore`, which does not read it.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "order_json")]
+    pub order: Option<crate::Order>,
 }
 
 fn is_postgres(d: &crate::Dialect) -> bool {
@@ -159,25 +176,56 @@ fn dialect_name<S: serde::Serializer>(d: &crate::Dialect, s: S) -> Result<S::Ok,
     s.serialize_str(d.name())
 }
 
-/// The dialect the plan at `path` names ([`crate::ir::dialect`]), read without the plan: only the
-/// one key is looked at, and the rest is skipped without recursing into it, however deep it nests.
-/// A file that is not a JSON object is PostgreSQL's here, and its prover's to complain about.
-fn plan_dialect(path: &Path) -> Result<crate::Dialect, String> {
+/// The finding as the plan spells it: `{"finding": .., "reason": ..}`.
+fn order_json<S: serde::Serializer>(o: &Option<crate::Order>, s: S) -> Result<S::Ok, S::Error> {
+    use serde::Serialize as _;
+    o.map(crate::Order::to_json).serialize(s)
+}
+
+/// What the plan at `path` says of the pair as a whole, read without the plan: the dialect it
+/// names ([`crate::ir::dialect`]) and what the frontend found about the order of the two queries'
+/// rows ([`crate::Order::of_plan`]). Only the two keys are looked at, and the rest is skipped
+/// without recursing into it, however deep it nests. A file that is not a JSON object is
+/// PostgreSQL's here, with no finding, and its prover's to complain about.
+fn plan_head(path: &Path) -> Result<(crate::Dialect, Option<crate::Order>), String> {
     #[derive(serde::Deserialize)]
     struct Head {
         dialect: Option<Value>,
+        order: Option<Value>,
     }
     let head = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Head>(&t).ok());
-    match head.and_then(|h| h.dialect) {
-        None => Ok(crate::Dialect::Postgres),
+    let (dialect, order) = head.map_or((None, None), |h| (h.dialect, h.order));
+    let order = order.and_then(|o| crate::Order::of_plan(&serde_json::json!({ "order": o })));
+    match dialect {
+        None => Ok((crate::Dialect::Postgres, order)),
         Some(name) => crate::ir::dialect(&serde_json::json!({ "dialect": name }))
+            .map(|d| (d, order))
             .map_err(|e| format!("the plan is lowered under a dialect this build does not read ({e})")),
     }
 }
 
 impl Case {
+    /// Whether a query of the pair ends in an `ORDER BY` the frontend does not show the same on
+    /// both sides ([`Case::order`]): every word that claims the pair equivalent then ends in
+    /// [`UNORDERED`], and claims the rows only.
+    pub fn unordered(&self) -> bool {
+        matches!(self.order, Some(crate::Order::Unordered(_)))
+    }
+
+    /// `word`, a word that claims the two queries equivalent, as this case's axis says it:
+    /// with [`UNORDERED`] on the end where the case is [`Case::unordered`].
+    pub fn claim(&self, word: &str) -> String {
+        if self.unordered() {
+            format!("{word}{UNORDERED}")
+        } else {
+            word.to_string()
+        }
+    }
+
     /// Whether `prover` (`qed` or `sqleq-solver`) proved the case: `provable`, or sqleq-solver's
     /// `proved` / `proved-literal`. Both count a pair whose two plans are one, as each prover reads it.
+    /// A proof of the rows alone (`provable-unordered`, `proved-unordered`) is not one: the two
+    /// queries are not shown to return one list.
     pub fn proved_by(&self, prover: &str) -> bool {
         match prover {
             "qed" => self.status == PROVABLE,
@@ -237,6 +285,7 @@ impl Case {
             qed_unasked: None,
             row: None,
             dialect: crate::Dialect::Postgres,
+            order: None,
         }
     }
 
@@ -460,6 +509,9 @@ pub struct Stage {
     /// Whether the SQLSolver axis is the JVM fork. Its bridge reads a plan as PostgreSQL's and
     /// echoes no dialect, so a plan lowered under another one is not packaged for it.
     pub ss_jvm: bool,
+    /// Whether the frontend's finding about the order of the two queries' rows is read onto the
+    /// case ([`Case::order`]): not under `--order ignore`.
+    pub ordered: bool,
 }
 
 fn s(v: &str) -> String {
@@ -490,7 +542,8 @@ pub fn run_case(item: &Item, st: &Stage) -> Case {
     if let Some(job) = &cvc5_job {
         let _ = std::fs::remove_file(job);
     }
-    let Some(json_name) = lower(&mut case, src, &wd.path, &st.frontend, st.catalog.as_deref(), st.timeout) else {
+    let Some(json_name) = lower(&mut case, src, &wd.path, &st.frontend, st.catalog.as_deref(), st.timeout, st.ordered)
+    else {
         case.wall = t0.elapsed().as_secs_f64();
         return case;
     };
@@ -533,6 +586,10 @@ pub fn run_case(item: &Item, st: &Stage) -> Case {
 /// The first stage: lower SQL -> JSON in `workdir`, or take a pre-parsed plan as it is. Returns the
 /// plan's file name when there is one to prove, and `None` when the case is already decided
 /// (refused, timed out, or an error), with its status set.
+///
+/// `ordered` says whether what the frontend found about the order of the two queries' rows is
+/// read onto the case ([`Case::order`]); `--order ignore` leaves it unread, and every word on the
+/// case is then what it was before #474.
 pub fn lower(
     case: &mut Case,
     src: &Path,
@@ -540,9 +597,10 @@ pub fn lower(
     frontend: &str,
     catalog: Option<&str>,
     timeout: f64,
+    ordered: bool,
 ) -> Option<String> {
     if let Some(row) = case.row.clone() {
-        return lower_row(case, &row, workdir, frontend, catalog, timeout);
+        return lower_row(case, &row, workdir, frontend, catalog, timeout, ordered);
     }
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let json_name = format!("{stem}.json");
@@ -591,6 +649,11 @@ pub fn lower(
                 case.status = s(REFUSED);
                 (case.refuse_kind, case.message) = classify_refusal(&fr.err);
                 case.reflexive = fr.err.lines().any(|l| l.trim() == crate::REFLEXIVE_NOTE);
+                // Beside that note, what the two sides' final orderings are, where they are not
+                // shown the same: the pair is settled as the same rows, and not as one list.
+                if ordered && case.reflexive {
+                    case.order = fr.err.lines().find_map(crate::Order::of_note);
+                }
             } else {
                 // Not a refusal, whatever stderr ends with: a crash says nothing about the pair, so
                 // it must neither be pinned as one nor escape the retry pass.
@@ -604,10 +667,13 @@ pub fn lower(
     // The plan says which SQL it is a plan of. A plan handed in as one is read as it says; the plan
     // of a pair file has to say what the case does, or every prover's answer would be about another
     // pair than the one the fuzz runs.
-    match plan_dialect(&json_path) {
-        Ok(said) if suffix(src) == ".json" => case.dialect = said,
-        Ok(said) if said == case.dialect => {}
-        Ok(said) => {
+    let order = match plan_head(&json_path) {
+        Ok((said, order)) if suffix(src) == ".json" => {
+            case.dialect = said;
+            order
+        }
+        Ok((said, order)) if said == case.dialect => order,
+        Ok((said, _)) => {
             case.message =
                 format!("the frontend lowered the pair as {}, and the case is written in {}", said.name(), case.dialect.name());
             return None;
@@ -616,8 +682,9 @@ pub fn lower(
             case.message = e;
             return None;
         }
-    }
+    };
     case.lowered = true;
+    case.order = order.filter(|_| ordered);
     set_triviality(case, Some(&json_path), src);
     Some(json_name)
 }
@@ -634,6 +701,7 @@ fn lower_row(
     frontend: &str,
     catalog: Option<&str>,
     timeout: f64,
+    ordered: bool,
 ) -> Option<String> {
     let flags = match crate::check::suite::catalog_flags(catalog.unwrap_or("declared")) {
         Some(f) => f.iter().map(|s| s.to_string()),
@@ -695,6 +763,7 @@ fn lower_row(
                 return None;
             }
             case.lowered = true;
+            case.order = plan_head(&json_path).ok().and_then(|(_, order)| order).filter(|_| ordered);
             set_triviality(case, Some(&json_path), Path::new(""));
             Some(json_name)
         }
@@ -703,6 +772,10 @@ fn lower_row(
             case.refuse_kind = field("kind");
             case.message = field("reason");
             case.reflexive = status == "reflexive";
+            // The report's `order` field of a reflexive row, spelled as a plan's.
+            if ordered && case.reflexive {
+                case.order = crate::Order::of_plan(detail);
+            }
             text_trivial(case);
             None
         }
@@ -975,6 +1048,11 @@ pub fn read_result(case: &mut Case, result_path: &Path, qr: &crate::check::proc:
         case.status = s(ERROR);
         case.message = s("no .result and no verdict on stdout");
     }
+    // The prover compares two bags: where a query ends in an `ORDER BY` the frontend does not
+    // show the same on both sides, its proof is of the rows and not of the two lists (#474).
+    if case.status == PROVABLE && case.unordered() {
+        case.status = s(PROVABLE_UNORDERED);
+    }
     case.stats = stats;
 }
 
@@ -989,6 +1067,96 @@ mod tests {
         assert_eq!(classify_refusal("parameter-misaligned: arity").0, "parameter-misaligned");
         assert_eq!(classify_refusal("unresolved column x").0, "schema");
         assert_eq!(classify_refusal("").1, "frontend produced no JSON output");
+    }
+
+    /// A file under the system's temporary directory, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn holding(name: &str, text: &str) -> Scratch {
+            let path = std::env::temp_dir().join(format!("sqleq-case-{}-{name}", std::process::id()));
+            std::fs::write(&path, text).expect("writes");
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_plans_head_says_its_dialect_and_what_the_frontend_found_about_the_order() {
+        use crate::{Dialect, Order, Unordered};
+        let rows = [
+            (r#"{"schemas": [], "queries": []}"#, Dialect::Postgres, None),
+            (r#"{"schemas": [], "order": {"finding": "same"}}"#, Dialect::Postgres, Some(Order::Same)),
+            (
+                r#"{"order": {"finding": "unordered", "reason": "one-side"}, "dialect": "mysql"}"#,
+                Dialect::MySql,
+                Some(Order::Unordered(Unordered::OneSide)),
+            ),
+            (
+                r#"{"queries": [{"deep": [[[[1]]]]}], "order": {"finding": "unordered", "reason": "differs"}}"#,
+                Dialect::Postgres,
+                Some(Order::Unordered(Unordered::Differs)),
+            ),
+            // A field this build does not read is never the same order.
+            (r#"{"order": "sorted"}"#, Dialect::Postgres, Some(Order::Unordered(Unordered::NotCompared))),
+            ("not a plan", Dialect::Postgres, None),
+        ];
+        for (i, (text, dialect, order)) in rows.into_iter().enumerate() {
+            let plan = Scratch::holding(&format!("head-{i}.json"), text);
+            assert_eq!(plan_head(&plan.0), Ok((dialect, order)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_qed_proof_of_a_pair_whose_order_is_not_shown_the_same_is_of_the_rows() {
+        use crate::{Order, Unordered};
+        let run = |out: &str| crate::check::proc::Run { out: out.to_string(), ..Default::default() };
+        let result = Scratch::holding("result.json", r#"{"provable": true}"#);
+        let none = Path::new("/nonexistent/sqleq.result");
+        let rows = [
+            (None, PROVABLE, true),
+            (Some(Order::Same), PROVABLE, true),
+            (Some(Order::Unordered(Unordered::Differs)), PROVABLE_UNORDERED, false),
+            (Some(Order::Unordered(Unordered::OneSide)), PROVABLE_UNORDERED, false),
+            (Some(Order::Unordered(Unordered::NotCompared)), PROVABLE_UNORDERED, false),
+        ];
+        for (order, status, proved) in rows {
+            // From the prover's `.result`, and from what it printed where it wrote none.
+            for (path, printed) in [(result.0.as_path(), ""), (none, "the pair is provable for x")] {
+                let mut case = Case::new("x", "x.sql");
+                case.order = order;
+                read_result(&mut case, path, &run(printed));
+                assert_eq!(case.status, status, "{order:?}");
+                assert_eq!(case.proved_by("qed"), proved, "{order:?}");
+            }
+        }
+        // What is no proof is what it was.
+        let mut case = Case::new("x", "x.sql");
+        case.order = Some(Order::Unordered(Unordered::Differs));
+        read_result(&mut case, none, &run("the pair is not provable for x"));
+        assert_eq!(case.status, UNPROVABLE);
+        assert!(STATUS_ORDER.contains(&PROVABLE_UNORDERED));
+        assert!(status_rank(PROVABLE) < status_rank(PROVABLE_UNORDERED));
+        assert!(status_rank(PROVABLE_UNORDERED) < status_rank(UNPROVABLE));
+    }
+
+    #[test]
+    fn a_case_writes_its_order_as_the_plan_spells_it() {
+        use crate::{Order, Unordered};
+        let mut case = Case::new("x", "x.sql");
+        let row = |case: &Case| serde_json::to_value(case).expect("serializes");
+        assert!(row(&case).get("order").is_none());
+        case.order = Some(Order::Unordered(Unordered::OneSide));
+        assert_eq!(row(&case)["order"], serde_json::json!({"finding": "unordered", "reason": "one-side"}));
+        assert_eq!(case.claim("proved"), "proved-unordered");
+        case.order = Some(Order::Same);
+        assert_eq!(row(&case)["order"], serde_json::json!({"finding": "same"}));
+        assert_eq!(case.claim("proved"), "proved");
     }
 
     #[test]

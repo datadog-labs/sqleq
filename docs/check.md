@@ -126,7 +126,9 @@ sqleq-check --keep ./work rewrites/
 | `-t, --timeout S` | Per-case wall-clock budget in seconds (default 60): a positive number, or `inf` for no deadline. On timeout the whole process group is killed. Under `--portfolio`, the one deadline every backend on the case shares. NaN, zero or a negative number is a usage error. |
 | `--portfolio` | Run every asked backend on each case at once, within `-t`, and report one combined verdict per case — see [Portfolio](#portfolio-every-backend-at-once). |
 | `--smt-timeout MS` | The QED prover's cap per SMT request, set as `QED_SMT_TIMEOUT` (its default is 10000 ms). |
-| `--expect equivalent` | (default) Exit non-zero unless the run's prover proved **every** case: sqleq-solver (`proved` or `proved-literal`), or the QED prover (`provable`) when the axes leave sqleq-solver out. A run must ask one of the two; a second opinion, and `--sqlsolver-jvm`, never decide it. Under `--portfolio`, unless every case's verdict is `equivalent`. |
+| `--expect equivalent` | (default) Exit non-zero unless the run's prover proved **every** case: sqleq-solver (`proved` or `proved-literal`), or the QED prover (`provable`) when the axes leave sqleq-solver out. A run must ask one of the two; a second opinion, and `--sqlsolver-jvm`, never decide it. Under `--portfolio`, unless every case's verdict is `equivalent`. A proof of the rows alone (`proved-unordered`, `equivalent-unordered`, …) does not pass: see [The order of the rows](#the-order-of-the-rows). |
+| `--order compare` | (default) A pair in which a query ends in an `ORDER BY` is answered about the two results as lists: where their order is not shown the same, every word that claims equivalence ends in `-unordered`. See [The order of the rows](#the-order-of-the-rows). |
+| `--order ignore` | Compare the rows alone, as before the rule: no word ends in `-unordered`, and the finding is not read. Not with `--expect pinned` (exit 2). |
 | `--expect report-only` | Exit 0 whatever the cases say; just report. An [alarm](#alarms) still exits 1. |
 | `--expect pinned` | Each case's header pins every axis's answer; exit non-zero on any movement. See [Pinned pairs](#pinned-pairs). |
 | `--axes LIST` | Which axes to run, comma-separated: `frontend`, `fuzz`, `qed`, `sqleq-solver`, `sqlsolver-jvm`, `lean` (default `frontend,sqleq-solver`). A prover axis brings in `frontend`; at most one SQLSolver per run. `sqlsolver-rust`, sqleq-solver's axis before it was renamed, is still read as `sqleq-solver`. |
@@ -176,6 +178,7 @@ sqleq-solver's answer is a column of its own, `s_bucket` ([its buckets](#the-pro
 | Status | Meaning |
 |--------|---------|
 | `provable` | The QED prover proved the two queries equivalent. |
+| `provable-unordered` | The QED prover proved the two queries return the same rows, and the frontend does not show them ordered alike ([The order of the rows](#the-order-of-the-rows)). |
 | `unprovable` | The QED prover ran but could not prove equivalence. |
 | `refused` | The frontend would not lower the SQL: it exited 1 with its reason on stderr, as it does for every refusal. Sub-classified as `refuse_kind`: `parse` (Postgres's own grammar rejects the text), `unsupported` (Postgres accepts the SQL and we decline to lower it), `parameter-misaligned` (the two queries' `$N` do not line up), `schema` (Postgres rejects the SQL, as with an unknown table or column, or the input is not a pair: bad DDL, wrong number of queries). |
 | `panic` | The QED prover panicked/crashed on the case. |
@@ -187,6 +190,44 @@ A refused case whose two sides normalize to the same query carries `reflexive: t
 is settled by reflexivity without being lowered. It stays `refused` here, so `--expect equivalent`
 fails on it; under `--portfolio` and `--expect pinned` it counts as the frontend's claim of
 equivalence.
+
+## The order of the rows
+
+A query that ends in an `ORDER BY` returns a list. For a pair in which one does, the frontend
+compares the two final orderings and says what it found
+([SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)): `same`, or `unordered` with a reason,
+`one-side` (one query ends in an `ORDER BY`, the other in none), `differs` (the keys do) or
+`not-compared`. The finding is the case's `order` in the JSON (`{"finding": "unordered",
+"reason": "differs"}`; absent where neither query ends in an `ORDER BY`), and the per-case line of
+such a case is marked `≈`.
+
+No prover sees the ordering, so on an `unordered` case a proof is of the rows, and every word
+that claims equivalence says so:
+
+| axis | on any other case | on an `unordered` case |
+|---|---|---|
+| `sqleq-solver`, `sqlsolver-jvm`, `cvc5` | `proved`, `proved-literal` | `proved-unordered`, `proved-literal-unordered` |
+| `cvc5-bounded` | `proved-literal` | `proved-literal-unordered` |
+| `qed` | `provable` (pinned as `proved`) | `provable-unordered` (pinned as `proved-unordered`) |
+| `frontend` | `emit-reflexive`, `reflexive` | `emit-reflexive-unordered`, `reflexive-unordered` |
+| `fuzz` | `no-counterexample` | `no-counterexample-unordered` |
+| `--portfolio` | `equivalent` | `equivalent-unordered` |
+
+Every other word is unchanged: `no-proof`, `model`, `counterexample`, `timeout` and a refusal say
+what they said. `sqleq-fuzz` states its word itself, from the same finding, so `--axes fuzz` alone
+gives it; it compares the two results as bags, and finding no difference in the rows it says it
+did not compare their order.
+
+- **An `-unordered` word is no pass.** Under `--expect equivalent` (the default) a case passes on
+  `proved`, `proved-literal` or `provable`, and under `--portfolio` on `equivalent`. So a pair
+  whose two sides order their rows differently, or on one side only, exits 1 where it exited 0
+  before the rule.
+- **It still claims the same rows.** One beside a `counterexample` or a cvc5 `model` is an
+  [alarm](#alarms), as a plain proof is.
+- **It is no finding that the orders differ.** `not-compared` least of all: the frontend did not
+  read a key, and the two lists may be one.
+- **`--order ignore`** is the comparison of before: the finding is not read, no word ends in
+  `-unordered`, and the exit code is as it was. It is passed down to `sqleq-fuzz`.
 
 > **`no-proof` and `unprovable` are not `non-equivalent`.** Neither prover is complete, so either
 > means "not proven equivalent" and nothing more. For a definite counterexample ask the `fuzz` axis
@@ -257,6 +298,7 @@ are the `s_bucket` column of the JSON and CSV:
 |---|---|
 | `proved` | It proved the pair equivalent. The only bucket the [second opinion's](#second-opinion-the-qed-prover) table counts. |
 | `proved-literal` | Its tier 0: the two plans were *already identical*, so nothing had to be proved. A claim of equivalence like `proved` (`--expect equivalent` passes on it), but held apart from `proved` in the second opinion's table for the same reason this harness holds `trivial` apart from `capability`. |
+| `proved-unordered`, `proved-literal-unordered` | The same two, of a case whose results are not shown to come in the same order: a proof of the rows ([The order of the rows](#the-order-of-the-rows)). `--expect equivalent` does not pass on either. |
 | `no-proof` | It considered the pair and found no proof. |
 | `unsupported` | **Ours, not theirs.** Either the frontend refused the row, or the bridge could not express the plan. The `s_note` column says which. |
 | `timeout` | The cap ran out. Kept out of `no-proof` deliberately: that prover answers `UNKNOWN` when interrupted, so `killed` is the only thing separating "we stopped asking" from "they declined". |
@@ -436,6 +478,7 @@ parameter binding:
 | `alarm` | Under one parameter binding, a backend claims equivalence and another refutes it — in practice, a prover proved the pair (or the frontend found its two sides one query) and sqleq-fuzz found a counterexample, or, over the same plan, cvc5 found a `model`. One of them is wrong. |
 | `not-equivalent` | sqleq-fuzz found an instance on which the two sides differ. |
 | `equivalent` | sqleq-solver or the QED prover proved the pair (`proved` or `proved-literal`), or the frontend found its two sides one query — lowered to the same IR (`emit-reflexive`), or refused but normalized to the same tree (`reflexive`) — under index binding: the claim `provable` makes. |
+| `equivalent-unordered` | The same, of a case whose results are not shown to come in the same order: the answers end in `-unordered`, and the pair is proved to return the same rows ([The order of the rows](#the-order-of-the-rows)). Decisive, so the case is not re-run; not `equivalent`, so `--expect equivalent` fails on it. |
 | `not-equivalent-gather` | sqleq-fuzz found an instance on which the two sides differ under the gather rule (`counterexample-gather`), and nothing was decided under index binding. |
 | `equivalent-gather` | Only Lean proved it, under the gather rule. A different claim from `equivalent` — see [`docs/LEAN.md`](LEAN.md). |
 | `equivalent-gather-generated` | Only Lean proved it, under the gather rule's weaker generated form. |
@@ -457,6 +500,9 @@ case is `equivalent`, so a proof from sqleq-solver or the QED prover, or the fro
 counts, and a Lean proof or an experimental cvc5 proof does not. `--expect report-only` passes unless some case is an `alarm`, which fails every
 run, as it does [without `--portfolio`](#alarms). `--expect pinned` and `--sqlsolver-jvm` do not combine with it (exit 2): a pin must not depend
 on a time budget, and a JVM started per case would cost more than the case.
+
+An `equivalent-unordered` case counts in neither `capability` nor `proved by`, which are of the
+pairs shown equivalent; a note under the table says how many there are and what the word means.
 
 Output: the per-axis tables as without it, then a `Portfolio` table — the verdict counts,
 `capability` (`equivalent` among the pairs whose two queries differ, the refused pairs found
@@ -487,7 +533,8 @@ Three things to know before reading one:
 
 A proof and a counterexample on the same pair mean one of the two backends is wrong: a prover's
 proof (`proved` or `proved-literal`), or the frontend's finding that the two sides are one query
-(`emit-reflexive` or `reflexive`), against a sqleq-fuzz `counterexample`; a proof or that finding
+(`emit-reflexive` or `reflexive`), either one's `-unordered` form included since it claims the
+same rows, against a sqleq-fuzz `counterexample`; a proof or that finding
 against a cvc5 `model`, which refutes the plan they were reached on; or a Lean proof
 (`proved-gather` or `no-witness`, or either one's `-generated` or `-computed` form) against a
 sqleq-fuzz `counterexample-gather`. cvc5's own `proved` counts here, experimental as it is: it is a
@@ -621,7 +668,9 @@ replaces a file atomically, only when its bytes change.
 - `130` / `143` — interrupted by Ctrl-C / `SIGTERM` (128 + the signal); every backend still running
   is killed first.
 
-Under `--portfolio` the combined verdict decides `0` or `1`, and an `alarm` is always `1`.
+Under `--portfolio` the combined verdict decides `0` or `1`, and an `alarm` is always `1`. A case
+proved to return the same rows whose order is not shown the same (an `-unordered` answer) fails
+`--expect equivalent`, with or without `--portfolio`; `--order ignore` passes it.
 
 ## Implementation notes
 

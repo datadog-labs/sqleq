@@ -215,6 +215,43 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **A final `ORDER BY` that is not shown the same on both sides is no longer `provable`** (#473,
+  #474). sqleq dropped the `ORDER BY` a query ends in wherever no slice read it, also when the two
+  sides ordered their rows differently: `SELECT a FROM t ORDER BY a` against `ORDER BY a DESC`,
+  against another key and against no `ORDER BY` were all `proved`, and `sqleq-fuzz`, which compares
+  bags, found nothing. A pair in which a query ends in an `ORDER BY` is now answered about the
+  list: the same rows in the same order, up to rows that tie on every key.
+  - **The frontend** compares the two final orderings and writes what it finds at the top of the
+    plan, in a new `order` field: `{"finding": "same"}`, or `{"finding": "unordered", "reason":
+    …}` with the reason `one-side` (one query ends in an `ORDER BY`, the other in none), `differs`
+    (a key's column, direction, placement of NULLs, or the number of keys) or `not-compared` (a
+    key no returned column holds, a key it does not read, a string under a declared collation).
+    A plan of a pair in which neither query ends in one has no such field and is byte for byte
+    what it was. One ordering spelled two ways (`ORDER BY a`, `ORDER BY 1`, `ORDER BY t.a`) is
+    `same`, and a key that orders nothing is no key. A refused pair that is one query says it on
+    stderr, `order: unordered (<reason>)`, after the reflexive note.
+  - **`sqleq-check`** puts the finding on every word that claims equivalence of an `unordered`
+    pair: `proved-unordered` and `proved-literal-unordered` (sqleq-solver, sqlsolver-jvm, cvc5,
+    cvc5-bounded), the status `provable-unordered` (QED), `emit-reflexive-unordered` and
+    `reflexive-unordered` (the frontend), `no-counterexample-unordered` (the fuzzer), and
+    `equivalent-unordered` under `--portfolio`. Each still claims the same rows, so one beside a
+    counterexample is an alarm as before. None satisfies `--expect equivalent`: **such a pair now
+    exits 1**. `--order ignore` compares the rows alone and gives the words and exit codes of
+    before; `--expect pinned` refuses it. Each case's JSON row carries the finding as `order`.
+  - **`sqleq-fuzz`** still compares the two results as bags. Where it finds no difference and the
+    finding is `unordered` it prints `NO-COUNTEREXAMPLE-UNORDERED` and an `order:` line, on its
+    own or under `sqleq-check`; `--order ignore` prints `NO-COUNTEREXAMPLE`. It does not yet
+    search for two lists that differ.
+  - **Pinned pairs** have a third truth, `equivalent-unordered`: the same rows, and two lists.
+    A plain proof contradicts it, as a counterexample does.
+  - **The library** has `sqleq::Order`, `sqleq::Unordered`, `sqleq::pair_order` and
+    `sqleq::reflexive_order`.
+  - **The benchmark drivers** (`bench/suite`, `bench/verieql-comparison`) count an `-unordered`
+    proof as a proof only for the reason `one-side`, where the engines compare no order either,
+    and as no answer otherwise.
+
+  See `docs/SOUNDNESS.md`, "And the order they come in".
+
 - **The first row of a sorted column is lowered as its minimum or maximum** (#415). A scalar
   subquery that reads the first row of its own sorted column, `(SELECT e FROM … ORDER BY e LIMIT
   1)`, was a `Sort` with a count, which no prover reads, so it was never proved equal to

@@ -1632,7 +1632,8 @@ fn a_name_is_read_where_mysql_finds_the_column_the_plan_reads() {
 /// column is grouped where the keys determine it, through a key of its table that is `NOT NULL` or
 /// an equality among the conjuncts of `WHERE` or of an inner `ON`; a bare name of `HAVING` is the
 /// select item that goes by it, unless a key that is a column has it; and an `ORDER BY` with no
-/// `LIMIT`, which the plan drops, is read as MySQL reads it first. A key that is an expression is
+/// `LIMIT`, which is no part of the plan (what it does to the order of the rows is the plan's
+/// `order`, issue #474), is read as MySQL reads it first. A key that is an expression is
 /// matched with a whole select item or `ORDER BY` key alone. Each reading below, and each refusal,
 /// was run on MySQL 8.4, which rejects each refused query but the five said to be its.
 #[test]
@@ -1647,7 +1648,7 @@ fn a_grouped_query_is_read_as_mysql_reads_it() {
         ("SELECT id AS dept, COUNT(*) AS n FROM Emp GROUP BY id HAVING dept > 2", "SELECT id AS dept, COUNT(*) AS n FROM Emp GROUP BY id HAVING id > 2"),
         // A GROUP BY key that is the column of that name: the column, `Emp.dept`.
         ("SELECT id AS dept, COUNT(*) AS n FROM Emp GROUP BY dept, id HAVING dept > 2", "SELECT id AS dept, COUNT(*) AS n FROM Emp GROUP BY dept, id HAVING Emp.dept > 2"),
-        // An ORDER BY with no LIMIT whose keys MySQL takes is dropped.
+        // An ORDER BY with no LIMIT whose keys MySQL takes is no part of the plan.
         ("SELECT dept FROM Emp GROUP BY dept ORDER BY COUNT(*) DESC", "SELECT dept FROM Emp GROUP BY dept"),
         ("SELECT COUNT(*) AS n FROM Emp GROUP BY dept ORDER BY dept", "SELECT COUNT(*) AS n FROM Emp GROUP BY dept"),
         ("SELECT id FROM Emp GROUP BY id ORDER BY name", "SELECT id FROM Emp GROUP BY id"),

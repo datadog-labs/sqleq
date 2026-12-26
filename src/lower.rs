@@ -989,10 +989,140 @@ pub fn lower_query(cat: &Catalog, fns: &Fns, q: &Query) -> Result<(Value, Vec<St
     Ok((rel, cols.into_iter().map(|(_, ty)| ty).collect()))
 }
 
+/// [`lower_query`], and the query's final ordering `order` resolved against what it lowered to
+/// ([`final_order`]): `order` is the `ORDER BY` the query ended in before the rewrites that drop
+/// one ran (`crate::order::aside`), or `None` of a query that ended in none. The relation and the
+/// types are [`lower_query`]'s, whatever `order` is: reading the ordering refuses nothing.
+pub(crate) fn lower_query_ordered<'o>(
+    cat: &Catalog,
+    fns: &Fns,
+    q: &Query,
+    order: Option<&'o crate::order::Final>,
+) -> Result<(Value, Vec<String>, crate::order::Side<'o>)> {
+    let (body, out_cols, sortable) = lower_query_body(cat, fns, q, &[])?;
+    let side = match order {
+        None => crate::order::Side::None,
+        Some(order) => final_order(cat, fns, q, order, &body, &out_cols, sortable.as_ref()),
+    };
+    let rel = apply_pagination(cat, fns, q, body, &out_cols, sortable.as_ref())?;
+    Ok((rel, out_cols.into_iter().map(|(_, ty)| ty).collect(), side))
+}
+
+/// A top-level query's final ordering, key by key, against the body the query lowered to: `body`
+/// with the output columns `out_cols`, and `sortable` the scope of its `FROM` where it is a select
+/// with one.
+///
+/// Each key is resolved to the output column it sorts by, in this order:
+///
+/// 1. by PostgreSQL's rule for a key ([`resolve_order_key`]): a position, or a bare name an output
+///    column has. Over the lowered output columns, so under a `SELECT *` too.
+/// 2. a column of the `FROM` clause (`t.a`, or a bare name no output column has) is the output
+///    column that holds the same value: both are lowered in the select's `FROM` scope, where a
+///    column is one level of one relation, so two that lower alike are the same value on every row
+///    ([`grouped_position`] argues it for a grouped select). In the MySQL dialect only of a plain
+///    select, and only where every select item MySQL may take the key for is of the key's value
+///    ([`mysql_key_items_agree`]).
+/// 3. any other expression is the select item written as it, where the text places it there
+///    (`normalize::order_key_positions`, which knows what MySQL makes of one).
+///
+/// A key none of them places is one no returned column is found to hold ([`crate::order::Key::at`]
+/// is `None`). Where a column holds one value twice (`SELECT a, a`), the first position stands
+/// for both, so `ORDER BY 1` and `ORDER BY 2` are one key.
+///
+/// A key that orders nothing ([`DeadKeys`]) is marked as one ([`crate::order::Key::dead`]), where
+/// a row slice's `Sort` leaves it out, for the same reason and under the same conditions: a plain
+/// select, not in the MySQL dialect.
+///
+/// Nothing here refuses the query. A clause that cannot be read (`USING`, a position outside the
+/// list, a name two output columns have) is [`crate::order::Side::Unread`], and a key whose value
+/// does not lower is one no column holds: PostgreSQL may reject the query for it, which the
+/// lowering has never checked of an `ORDER BY` nothing takes a slice of.
+fn final_order<'o>(
+    cat: &Catalog,
+    fns: &Fns,
+    q: &Query,
+    order: &'o crate::order::Final,
+    body: &Value,
+    out_cols: &OutCols,
+    sortable: Option<&SortScope>,
+) -> crate::order::Side<'o> {
+    use crate::casts::unwrap_nested;
+    use crate::order::{Key, Side};
+    use sqlparser::ast::OrderByKind;
+
+    let OrderByKind::Expressions(keys) = &order.clause.kind else { return Side::Unread };
+    let mysql = crate::dialect::current().is_mysql();
+    // What each output column holds over the `FROM` scope, where the select has one and says.
+    let (scope, held, mut dead): (Option<&Scope>, Vec<Option<Value>>, Option<DeadKeys>) = match sortable {
+        Some(SortScope { scope, outputs: SortOutputs::Widened }) => {
+            let (targets, source) = split_projection(body, out_cols, scope.base);
+            let dead = (!mysql).then(|| DeadKeys::of(cat, scope.base, &source));
+            (Some(scope), targets.into_iter().map(Some).collect(), dead)
+        }
+        Some(SortScope { scope, outputs: SortOutputs::Distinct(outputs) }) if !mysql => {
+            (Some(scope), outputs.iter().cloned().map(Some).collect(), None)
+        }
+        Some(SortScope { scope, outputs: SortOutputs::Grouped(items) }) if !mysql => (Some(scope), items.clone(), None),
+        _ => (None, Vec::new(), None),
+    };
+    let held = if held.len() == out_cols.len() { held } else { Vec::new() };
+    // The select the clause is of, where it is the outermost query's own.
+    let select = match q.body.as_ref() {
+        SetExpr::Select(s) if order.depth == 0 => Some(s.as_ref()),
+        _ => None,
+    };
+    let mysql_takes = |scope: &Scope, e: &Expr| {
+        select.is_some_and(|s| mysql_key_items_agree(cat, scope, fns, s, e).is_ok())
+    };
+    // The first output column that holds `v`, and the first that holds what column `i` does.
+    let holds = |v: &Value| held.iter().position(|h| h.as_ref() == Some(v));
+    let first = |i: usize| held.get(i).and_then(Option::as_ref).and_then(holds).unwrap_or(i);
+
+    let mut out = Vec::with_capacity(keys.len());
+    for (key, written) in keys.iter().zip(&order.written) {
+        if key.with_fill.is_some() {
+            return Side::Unread;
+        }
+        let Ok(ord) = ord_string(&key.options) else { return Side::Unread };
+        let Ok(resolved) = resolve_order_key(&key.expr, out_cols, "ORDER BY") else { return Side::Unread };
+        let (at, value) = match resolved {
+            OrderKey::Output(i) => (Some(first(i)), held.get(i).cloned().flatten()),
+            OrderKey::Input(e) => {
+                let column = matches!(unwrap_nested(e), Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+                let value = match scope {
+                    Some(scope) if column && (!mysql || mysql_takes(scope, e)) => lower_expr(cat, scope, fns, e).ok(),
+                    _ => None,
+                };
+                let at = value.as_ref().and_then(holds).or((*written).filter(|&i| i < out_cols.len())).map(first);
+                (at, value.or_else(|| at.and_then(|i| held.get(i).cloned().flatten())))
+            }
+        };
+        // No key is asked once the keys before it leave no two rows tied; a key the filter holds
+        // to one value orders nothing; any other orders, and counts as kept where its value is
+        // known.
+        let orders_nothing = dead.as_mut().is_some_and(|dead| dead.total || value.as_ref().is_some_and(|v| dead.is(v)));
+        out.push(Key { at, ty: at.map(|i| out_cols[i].1.clone()), ord, expr: &key.expr, dead: orders_nothing });
+    }
+    Side::Keys(out)
+}
+
 /// Lower a query in an enclosing context (`outer` = visible enclosing bindings, empty at top level),
 /// returning the relation and its output columns. The output columns are needed when the query is a
 /// derived table or subquery so the enclosing query can resolve its columns.
 fn lower_query_ctx(cat: &Catalog, fns: &Fns, q: &Query, outer: &[Binding]) -> Result<(Value, OutCols)> {
+    let (rel, out_cols, sortable) = lower_query_body(cat, fns, q, outer)?;
+    let rel = apply_pagination(cat, fns, q, rel, &out_cols, sortable.as_ref())?;
+    Ok((rel, out_cols))
+}
+
+/// [`lower_query_ctx`] up to the query's body: what it lowers to before [`apply_pagination`] reads
+/// its `ORDER BY` and its row slice, with the scope a key of them is lowered in.
+fn lower_query_body(
+    cat: &Catalog,
+    fns: &Fns,
+    q: &Query,
+    outer: &[Binding],
+) -> Result<(Value, OutCols, Option<SortScope>)> {
     // `normalize::inline_ctes` replaces every binding it can with its definition and leaves the
     // `WITH` in place when one is recursive or writes. Nothing here reads a binding, so lowering past
     // it would resolve its name as whatever base table has that name, and drop its effect.
@@ -1009,9 +1139,7 @@ fn lower_query_ctx(cat: &Catalog, fns: &Fns, q: &Query, outer: &[Binding]) -> Re
         ));
     }
     let ord = OrderCtx::Known(q.order_by.as_ref());
-    let (rel, out_cols, sortable) = lower_setexpr_ctx(cat, fns, q.body.as_ref(), outer, ord)?;
-    let rel = apply_pagination(cat, fns, q, rel, &out_cols, sortable.as_ref())?;
-    Ok((rel, out_cols))
+    lower_setexpr_ctx(cat, fns, q.body.as_ref(), outer, ord)
 }
 
 /// Wrap a lowered body in the prover's `Sort` when the query takes a row slice.
@@ -1931,7 +2059,7 @@ fn grouped_position(
 ///
 /// `USING <operator>` is refused: its direction is whatever the operator's btree class says, and
 /// reading it as the ascending default would let `USING >` prove equal to `ASC`.
-fn ord_string(o: &sqlparser::ast::OrderByOptions) -> Result<String> {
+pub(crate) fn ord_string(o: &sqlparser::ast::OrderByOptions) -> Result<String> {
     use sqlparser::ast::OrderBySort;
     let desc = match &o.sort {
         None | Some(OrderBySort::Asc) => false,

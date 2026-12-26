@@ -177,6 +177,11 @@ fn main() -> ExitCode {
             // pair in Postgres: the question is asked of the text as Postgres reads it.
             if !dialect.is_mysql() && sqleq::reflexive(&src) {
                 eprintln!("{}", sqleq::REFLEXIVE_NOTE);
+                // And where the two sides are one query but for an `ORDER BY` each ends in, which
+                // the comparison leaves out, whether the two order their rows alike.
+                if let Some(note) = sqleq::reflexive_order(&src).and_then(sqleq::Order::note) {
+                    eprintln!("{note}");
+                }
             }
             eprintln!("{e}");
             ExitCode::FAILURE
@@ -278,7 +283,12 @@ fn run_csv(
         // question of the rows that do would be work for an answer nothing reads.
         let refl = outcome.is_err() && corpus::reflexive(row);
         reflexive += usize::from(refl);
-        detail.push(corpus::record(row, &outcome, refl));
+        let order = match &outcome {
+            Ok(input) => sqleq::Order::of_plan(input),
+            Err(_) if refl => corpus::reflexive_order(row),
+            Err(_) => None,
+        };
+        detail.push(corpus::record(row, &outcome, refl, order));
         match &outcome {
             Ok(input) => {
                 let path = outdir.join(format!("{}.json", row.name()));

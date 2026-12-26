@@ -109,20 +109,33 @@ def lowered(r):
     return bool(r.get("lowered"))
 
 
+def rows_alone(word, r):
+    """The answer of a proof whose word ends in `-unordered`, or None for any other word: sqleq
+    proved the same rows and does not show their order the same. The engines compare two results
+    in order only where both queries end in an `ORDER BY` (../compare/lib/engines/base.py), so the
+    reason `one-side` (one query ends in one, the other in none) is a proof of all they compare,
+    and any other reason is not."""
+    if not isinstance(word, str) or not word.endswith("-unordered"):
+        return None
+    order = r.get("order")
+    return "proved" if isinstance(order, dict) and order.get("reason") == "one-side" else "unknown"
+
+
 def ans_sqleq_solver(r):
     if not lowered(r):
         return "unsupported", None
     b = r.get("s_bucket")
-    a = {"proved": "proved", "proved-literal": "proved", "no-proof": "unknown", "timeout": "timeout",
-         "unsupported": "unsupported"}.get(b, "error")
+    a = rows_alone(b, r) or {"proved": "proved", "proved-literal": "proved", "no-proof": "unknown", "timeout": "timeout",
+                             "unsupported": "unsupported"}.get(b, "error")
     return a, (r.get("lower_wall") or 0) + (r.get("s_ms") or 0) / 1000
 
 
 def ans_qed(r):
     if not lowered(r):
         return "unsupported", None
-    a = {"provable": "proved", "unprovable": "unknown", "timeout": "timeout",
-         "refused": "unsupported"}.get(r.get("status"), "error")
+    s = r.get("status")
+    a = rows_alone(s, r) or {"provable": "proved", "unprovable": "unknown", "timeout": "timeout",
+                             "refused": "unsupported"}.get(s, "error")
     return a, (r.get("lower_wall") or 0) + (r.get("prove_wall") or 0)
 
 
@@ -130,7 +143,9 @@ def ans_cvc5(r):
     if not lowered(r):
         return "unsupported", None
     b, note = r.get("c_bucket"), r.get("c_note") or ""
-    if b in ("proved", "proved-literal"):
+    if rows_alone(b, r):
+        a = rows_alone(b, r)
+    elif b in ("proved", "proved-literal"):
         a = "proved"
     elif b == "model":
         a = "refuted"
@@ -157,6 +172,8 @@ def ans_bounded(r):
     k = bounded_k(r)
     if b == "model":
         a = "refuted"
+    elif rows_alone(b, r):
+        a = rows_alone(b, r)
     elif b == "proved-literal":
         a = "proved"
     elif b == "no-model":

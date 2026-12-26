@@ -361,6 +361,11 @@ fn no_default_keyword(st: &Statement) -> Result<()> {
     Ok(())
 }
 
+/// Whether `st` is a statement [`reduce`] reduces: a `DELETE`, an `UPDATE` or an `INSERT`.
+pub fn is_dml(st: &Statement) -> bool {
+    as_delete(st).is_some() || as_update(st).is_some() || as_insert(st).is_some()
+}
+
 /// The `DELETE` a statement is, if it is one.
 ///
 /// Two shapes reach here. A bare `DELETE` is a [`Statement::Delete`]; one under a `WITH` is a

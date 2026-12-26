@@ -47,6 +47,11 @@ use crate::check::util::tail;
 
 pub const PROVED: &str = "proved";
 pub const PROVED_LITERAL: &str = "proved-literal";
+/// `proved` and `proved-literal`, of a pair whose two final orderings the frontend does not show
+/// the same ([`Case::unordered`]): the encoding compares two bags, so each is a proof of the rows
+/// and says nothing of their order (#474).
+pub const PROVED_UNORDERED: &str = "proved-unordered";
+pub const PROVED_LITERAL_UNORDERED: &str = "proved-literal-unordered";
 /// cvc5 found a database on which its encodings of the two queries differ.
 pub const MODEL: &str = "model";
 /// `unknown`, or a pair whose two queries return rows of different sorts, which the encoding
@@ -65,8 +70,31 @@ pub const TIMEOUT: &str = "timeout";
 pub const ERROR: &str = "error";
 /// Never answered.
 pub const MISSING: &str = "missing";
-pub const ORDER: [&str; 10] =
-    [PROVED, PROVED_LITERAL, MODEL, PROVED_SETS, MODEL_SETS, NO_PROOF, UNSUPPORTED, TIMEOUT, ERROR, MISSING];
+pub const ORDER: [&str; 12] = [
+    PROVED,
+    PROVED_LITERAL,
+    PROVED_UNORDERED,
+    PROVED_LITERAL_UNORDERED,
+    MODEL,
+    PROVED_SETS,
+    MODEL_SETS,
+    NO_PROOF,
+    UNSUPPORTED,
+    TIMEOUT,
+    ERROR,
+    MISSING,
+];
+
+/// `bucket` as it is said of a pair whose order the frontend does not show the same: a proof
+/// becomes a proof of the rows, and every other bucket is what it was. `proved-sets` claims
+/// nothing to begin with.
+fn unordered(bucket: &'static str) -> &'static str {
+    match bucket {
+        PROVED => PROVED_UNORDERED,
+        PROVED_LITERAL => PROVED_LITERAL_UNORDERED,
+        other => other,
+    }
+}
 /// cvc5-bounded: no database with at most the bound's rows in each table tells the two encodings
 /// apart. Not a proof.
 pub const NO_MODEL: &str = "no-model";
@@ -78,7 +106,8 @@ pub const UNKNOWN: &str = "unknown";
 /// `--expect pinned` a pair's `cvc5-bound:` line says it instead: a `no-model` is only true of one
 /// bound.
 pub const DEFAULT_BOUND: u32 = 3;
-pub const BOUNDED_ORDER: [&str; 8] = [PROVED_LITERAL, MODEL, NO_MODEL, UNKNOWN, UNSUPPORTED, TIMEOUT, ERROR, MISSING];
+pub const BOUNDED_ORDER: [&str; 9] =
+    [PROVED_LITERAL, PROVED_LITERAL_UNORDERED, MODEL, NO_MODEL, UNKNOWN, UNSUPPORTED, TIMEOUT, ERROR, MISSING];
 
 /// The note of a model the driver does not call exact: its reason (`model_inexact`; a driver
 /// older than that field had one reason only), then the rows.
@@ -142,6 +171,7 @@ fn bounded_bucket_of(rec: &Value) -> &'static str {
 
 /// One cvc5-bounded row, bucketed onto its case.
 pub fn attach_bounded(case: &mut Case, rec: &Value) {
+    let rows_only = case.unordered();
     let slot = case.cvc5_slot(true);
     *slot.raw = Some(rec.clone());
     *slot.verdict = rec.get("verdict").and_then(Value::as_str).map(str::to_string);
@@ -171,6 +201,9 @@ pub fn attach_bounded(case: &mut Case, rec: &Value) {
         _ if rec.get("verdict").and_then(Value::as_str) == Some("EQ") => "the driver proved: it was not run with --bound".into(),
         _ => text("error").or_else(|| text("refused")).map(|s| tail(&s)).unwrap_or_default(),
     };
+    if rows_only {
+        bucket = unordered(bucket);
+    }
     *slot.bucket = Some(bucket.to_string());
 }
 
@@ -212,6 +245,9 @@ pub fn attach(case: &mut Case, rec: &Value, sets: bool) {
     // A proof or a model that landed on the boundary is still a claim.
     if flag("killed") && !matches!(bucket, PROVED | PROVED_LITERAL | MODEL | PROVED_SETS | MODEL_SETS) {
         bucket = TIMEOUT;
+    }
+    if case.unordered() {
+        bucket = unordered(bucket);
     }
     case.c_bucket = Some(bucket.to_string());
     let text = |k: &str| rec.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
@@ -426,6 +462,51 @@ mod tests {
             assert_eq!(c.c_bucket.as_deref(), Some(want), "{rec}");
             assert_eq!(c.c_note, note, "{rec}");
         }
+    }
+
+    /// On a pair whose two final orderings the frontend does not show the same, either axis's
+    /// proof is one of the rows (#474). A model is a model, and `proved-sets` claims nothing.
+    #[test]
+    fn a_proof_of_a_pair_whose_order_is_not_shown_the_same_is_of_the_rows() {
+        let unordered = || {
+            let mut c = Case::new("x", "x");
+            c.order = Some(crate::Order::Unordered(crate::Unordered::Differs));
+            c
+        };
+        let rows = [
+            (json!({"verdict": "EQ"}), false, PROVED_UNORDERED),
+            (json!({"verdict": "EQ", "literal": true}), false, PROVED_LITERAL_UNORDERED),
+            (json!({"verdict": "NEQ", "model": {"tables": []}, "counterexample": "t=[(1)]"}), false, MODEL),
+            (json!({"verdict": "UNKNOWN"}), false, NO_PROOF),
+            (json!({"verdict": "EQ", "semantics": "sets"}), true, PROVED_SETS),
+            (json!({"verdict": "EQ", "literal": true, "semantics": "sets"}), true, PROVED_LITERAL_UNORDERED),
+        ];
+        for (rec, sets, want) in rows {
+            let mut c = unordered();
+            attach(&mut c, &rec, sets);
+            assert_eq!(c.c_bucket.as_deref(), Some(want), "{rec}");
+        }
+        let bounded = [
+            (json!({"verdict": "EQ", "literal": true, "bound": 3}), PROVED_LITERAL_UNORDERED),
+            (json!({"verdict": "BOUNDED", "bound": 3}), NO_MODEL),
+            (json!({"verdict": "NEQ", "model": {"tables": []}, "bound": 1}), MODEL),
+        ];
+        for (rec, want) in bounded {
+            let mut c = unordered();
+            attach_bounded(&mut c, &rec);
+            assert_eq!(c.b_bucket.as_deref(), Some(want), "{rec}");
+        }
+        // Shown the same, a proof is a proof.
+        let mut c = Case::new("x", "x");
+        c.order = Some(crate::Order::Same);
+        attach(&mut c, &json!({"verdict": "EQ"}), false);
+        assert_eq!(c.c_bucket.as_deref(), Some(PROVED));
+        for bucket in [PROVED_UNORDERED, PROVED_LITERAL_UNORDERED] {
+            assert!(ORDER.contains(&bucket));
+            assert!(crate::check::suite::words("cvc5").contains(&bucket));
+        }
+        assert!(BOUNDED_ORDER.contains(&PROVED_LITERAL_UNORDERED));
+        assert!(crate::check::suite::words("cvc5-bounded").contains(&PROVED_LITERAL_UNORDERED));
     }
 
     /// Under set semantics a proof and a model are words of their own, which neither claim nor
