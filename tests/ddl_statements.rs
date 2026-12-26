@@ -1491,8 +1491,9 @@ fn a_plan_names_what_it_lacks_only_of_the_tables_a_model_holds() {
         assert_eq!(schema(&v, "u")["left_out"], Value::Null, "{v}");
     }
     // Under an inferred catalog nothing the DDL says is carried, and the plan says that of every
-    // table the DDL says something of.
-    let src = "CREATE TABLE t (id INTEGER, a INTEGER CHECK (a > 0)); CREATE TABLE u (id INTEGER);
+    // table the DDL says something of. What a column's type holds counts (#470), so the table of
+    // which nothing is said has a type that holds its values to nothing.
+    let src = "CREATE TABLE t (id INTEGER, a INTEGER CHECK (a > 0)); CREATE TABLE u (id NUMERIC);
                SELECT t.id FROM t, u WHERE t.id <= u.id;
                SELECT t.id FROM t, u WHERE false;";
     let inferred = lower_with(src, CatalogSource::Inferred).unwrap();
@@ -1682,4 +1683,232 @@ fn a_foreign_key_postgres_may_not_hold_is_left_out() {
     let [v, w] = lowered(ddl, "SELECT id FROM t", "SELECT id FROM t WHERE id > 1");
     assert_eq!(schema(&v, "t")["references"], Value::Null);
     assert_eq!(schema(&w, "t")["references"], Value::Null);
+}
+
+/// What `t.c`'s declared type holds, as the plan says it of a pair that reads the table: the
+/// entry of `"limits"` for the second column of `t (id INTEGER, c <ty>)`, without its `column`.
+fn limit_of_column(prelude: &str, ty: &str) -> Value {
+    let ddl = format!("{prelude}CREATE TABLE t (id INTEGER, c {ty});");
+    let [pair, raw] = lowered(&ddl, "SELECT id FROM t", "SELECT id FROM t WHERE id > 0");
+    assert_eq!(schema(&pair, "t")["limits"], schema(&raw, "t")["limits"], "{ddl}");
+    let limits = schema(&pair, "t")["limits"].as_array().cloned().unwrap_or_default();
+    // `id` is an INTEGER, and says so, whatever `c` is.
+    assert_eq!(limits.first(), Some(&json!({ "column": 0, "bits": 32 })), "{ddl}");
+    let mut of_c = limits.into_iter().filter(|l| l["column"] == 1);
+    let entry = of_c.next().map_or(Value::Null, |mut l| {
+        l.as_object_mut().unwrap().remove("column");
+        l
+    });
+    assert_eq!(of_c.next(), None, "{ddl}");
+    entry
+}
+
+/// The plan says what each column's declared type holds of the values its type in the plan has
+/// (#470): a `numeric`'s precision and scale, a `varchar`'s length, an integer's width. The IR's
+/// `REAL`, `VARCHAR` and `INTEGER` say none of it, and sqleq-cvc5 took `19/4` for a
+/// `NUMERIC(2,0)` column, which PostgreSQL stores as 5.
+#[test]
+fn a_plan_says_what_each_columns_declared_type_holds() {
+    for (ty, expected) in [
+        ("NUMERIC(2,0)", json!({ "numeric": [2, 0] })),
+        ("NUMERIC(8, 2)", json!({ "numeric": [8, 2] })),
+        ("DECIMAL(8,2)", json!({ "numeric": [8, 2] })),
+        ("DEC(8,2)", json!({ "numeric": [8, 2] })),
+        ("numeric(5)", json!({ "numeric": [5, 0] })),
+        ("NUMERIC(1000, 1000)", json!({ "numeric": [1000, 1000] })),
+        ("VARCHAR(8)", json!({ "length": 8 })),
+        ("CHARACTER VARYING(8)", json!({ "length": 8 })),
+        ("CHAR VARYING(8)", json!({ "length": 8 })),
+        ("SMALLINT", json!({ "bits": 16 })),
+        ("INT2", json!({ "bits": 16 })),
+        ("SMALLSERIAL", json!({ "bits": 16 })),
+        ("INT", json!({ "bits": 32 })),
+        ("INTEGER", json!({ "bits": 32 })),
+        ("INT4", json!({ "bits": 32 })),
+        ("SERIAL", json!({ "bits": 32 })),
+        ("BIGINT", json!({ "bits": 64 })),
+        ("INT8", json!({ "bits": 64 })),
+        ("BIGSERIAL", json!({ "bits": 64 })),
+        // A type that holds its values to nothing the plan could say: every number, every string.
+        ("NUMERIC", Value::Null),
+        ("DECIMAL", Value::Null),
+        ("VARCHAR", Value::Null),
+        ("TEXT", Value::Null),
+        // And one whose values the plan's type is not the limit's: opaque, or a type of its own.
+        ("DOUBLE PRECISION", Value::Null),
+        ("NUMERIC(8,2)[]", Value::Null),
+        ("BOOLEAN", Value::Null),
+        ("DATE", Value::Null),
+        ("CHAR(3)", Value::Null),
+        // A precision PostgreSQL has not got is not one it holds a column to.
+        ("NUMERIC(1001)", Value::Null),
+        ("NUMERIC(0)", Value::Null),
+    ] {
+        assert_eq!(limit_of_column("", ty), expected, "{ty}");
+    }
+    // A domain's column holds what the domain's type does, through a domain over a domain.
+    let domains = "CREATE DOMAIN price AS NUMERIC(8,2); CREATE DOMAIN sale AS price; CREATE DOMAIN code AS VARCHAR(4);\n";
+    assert_eq!(limit_of_column(domains, "price"), json!({ "numeric": [8, 2] }));
+    assert_eq!(limit_of_column(domains, "sale"), json!({ "numeric": [8, 2] }));
+    assert_eq!(limit_of_column(domains, "code"), json!({ "length": 4 }));
+}
+
+/// A scale below zero, which PostgreSQL 15 reads: the hundreds. Only raw DDL is read a statement
+/// at a time, so it is the reading that is asked.
+#[test]
+fn a_numeric_scale_below_zero_is_read_where_the_parser_reads_it() {
+    let ddl = "CREATE TABLE t (id INTEGER, c NUMERIC(3, -2));";
+    match lower_with_ddl("SELECT id FROM t;\nSELECT id FROM t WHERE id > 0;", ddl, CatalogSource::Declared) {
+        Ok(v) => {
+            let limits = schema(&v, "t")["limits"].as_array().cloned().unwrap_or_default();
+            assert!(limits.contains(&json!({ "column": 1, "numeric": [3, -2] })), "{limits:?}");
+        }
+        // A parser that does not read it leaves the table unread, and says nothing of it.
+        Err(e) => assert!(e.to_string().contains('t'), "{e}"),
+    }
+}
+
+/// A limit is said of the tables a model holds, and of the columns as the DDL declares them. A
+/// table no query reads has none in the plan. Under an inferred catalog the plan's columns are
+/// the ones the queries name, typed by their use, so no limit is carried and the table is one the
+/// plan lacks something of, as it is for a constraint (#462).
+#[test]
+fn a_limit_is_said_of_the_tables_a_model_holds_and_of_none_under_an_inferred_catalog() {
+    let ddl = "CREATE TABLE t (id INTEGER, c NUMERIC(2,0)); CREATE TABLE u (id SMALLINT, s VARCHAR(3));";
+    let [v, _] = lowered(ddl, "SELECT c FROM t", "SELECT c FROM t WHERE c > 4");
+    assert_eq!(schema(&v, "t")["limits"], json!([{ "column": 0, "bits": 32 }, { "column": 1, "numeric": [2, 0] }]));
+    assert_eq!(schema(&v, "u")["limits"], Value::Null);
+    assert_eq!(schema(&v, "t")["left_out"], Value::Null);
+    let inferred = lower_with_ddl("SELECT c FROM t;\nSELECT c FROM t WHERE c > 4;", ddl, CatalogSource::Inferred)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let t = schema(&inferred, "t");
+    assert_eq!(t["limits"], Value::Null);
+    assert_eq!(t["left_out"].as_array().map(Vec::len), Some(1), "{t}");
+    // A table whose types hold their values to nothing is said nothing of.
+    let free = "CREATE TABLE t (id TEXT, c NUMERIC);";
+    let inferred = lower_with_ddl("SELECT c FROM t;\nSELECT c FROM t WHERE c > 4;", free, CatalogSource::Inferred)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(schema(&inferred, "t")["left_out"], Value::Null);
+}
+
+/// A limit is asserted of every row, so it is read through a domain only where the column's type
+/// can be nothing but that domain (#470). `Domains::resolve` goes by the last part of a name:
+/// `CREATE DOMAIN s1.status AS varchar(1)` beside `CREATE TYPE status AS ENUM ('active', 'off')`
+/// made a column `status` a string of one character, and `a = 'active'` was proved to return no
+/// row. Such a column has no limit, and the plan says it lacks one.
+#[test]
+fn a_limit_is_read_through_a_domain_only_where_the_name_is_no_other_types() {
+    // The domain, and a domain over it.
+    assert_eq!(limit_of_column("CREATE DOMAIN amount AS NUMERIC(8,2); ", "amount"), json!({ "numeric": [8, 2] }));
+    let over = "CREATE DOMAIN amount AS NUMERIC(8,2); CREATE DOMAIN price AS amount; ";
+    assert_eq!(limit_of_column(over, "price"), json!({ "numeric": [8, 2] }));
+    // A bare `serial` is an integer with a sequence before PostgreSQL looks any type up.
+    assert_eq!(limit_of_column("CREATE DOMAIN serial AS SMALLINT; ", "serial"), json!({ "bits": 32 }));
+    for (prelude, ty) in [
+        // Another type of the name, in whatever schema: the engine may resolve the column to it.
+        ("CREATE SCHEMA s1; CREATE DOMAIN s1.status AS VARCHAR(1); CREATE TYPE status AS ENUM ('active', 'off'); ", "status"),
+        ("CREATE DOMAIN status AS VARCHAR(1); CREATE TYPE s1.status AS ENUM ('active', 'off'); ", "status"),
+        ("CREATE DOMAIN status AS VARCHAR(1); CREATE TABLE s1.status (x INTEGER); ", "status"),
+        // A name the column does not spell as the domain was created: with a schema, or in another case.
+        ("CREATE DOMAIN status AS VARCHAR(1); ", "public.status"),
+        ("CREATE DOMAIN s1.status AS VARCHAR(1); ", "status"),
+        ("CREATE DOMAIN \"Status\" AS VARCHAR(1); ", "status"),
+        // One step of two that is not known.
+        ("CREATE DOMAIN s1.code AS VARCHAR(1); CREATE DOMAIN status AS code; ", "status"),
+    ] {
+        let ddl = format!("{prelude}CREATE TABLE t (id INTEGER, c {ty});");
+        for v in lowered(&ddl, "SELECT id FROM t", "SELECT id FROM t WHERE id > 0") {
+            let t = schema(&v, "t");
+            assert_eq!(t["limits"], json!([{ "column": 0, "bits": 32 }]), "{ddl}");
+            assert!(t["left_out"].to_string().contains("may be a domain's or another's"), "{ddl}: {t}");
+        }
+    }
+}
+
+/// A statement that alters a partitioned table alters its partitions with it, and the reader
+/// follows no statement from a table to its partitions. A partition attached before kept the
+/// `varchar(2)` its parent was altered away from, and what a `varchar(2)` holds was asserted of
+/// its rows (#470); it kept a `NOT NULL` its parent dropped the same way. So it is no longer read
+/// once such a statement comes, and a pair over it is refused under the declared catalog.
+#[test]
+fn a_partition_is_not_read_once_its_parent_is_altered() {
+    let attached = "CREATE TABLE p (k INTEGER, a VARCHAR(2) NOT NULL) PARTITION BY LIST (k);
+                    CREATE TABLE c (k INTEGER, a VARCHAR(2) NOT NULL);
+                    ALTER TABLE p ATTACH PARTITION c DEFAULT;";
+    let (q0, q1) = ("SELECT a FROM c", "SELECT a FROM c WHERE k > 0");
+    let read = |ddl: &str| {
+        for v in lowered(ddl, q0, q1) {
+            let c = schema(&v, "c");
+            assert_eq!(c["limits"], json!([{ "column": 0, "bits": 32 }, { "column": 1, "length": 2 }]), "{ddl}");
+            assert_eq!(c["nullable"], json!([true, false]), "{ddl}");
+            // Its bound, which the plan does not carry.
+            assert_eq!(c["left_out"].as_array().map(Vec::len), Some(1), "{ddl}: {c}");
+        }
+    };
+    read(attached);
+    // What only adds a fact, or changes nothing that is read, leaves the partition as it was read.
+    for more in [
+        "ALTER TABLE p ADD CONSTRAINT positive CHECK (k > 0);",
+        "ALTER TABLE p ALTER COLUMN k SET NOT NULL;",
+        "ALTER TABLE p OWNER TO someone;",
+        "CREATE TABLE d (k INTEGER, a VARCHAR(2) NOT NULL); ALTER TABLE p ATTACH PARTITION d FOR VALUES IN (1);",
+    ] {
+        read(&format!("{attached} {more}"));
+    }
+    for more in [
+        "ALTER TABLE p ALTER COLUMN a TYPE VARCHAR(9);",
+        "ALTER TABLE p ALTER COLUMN a DROP NOT NULL;",
+        "ALTER TABLE p ALTER COLUMN a SET DEFAULT 'x';",
+        "ALTER TABLE p ADD COLUMN b INTEGER;",
+    ] {
+        let ddl = format!("{attached} {more}");
+        for r in both(&ddl, q0, q1) {
+            assert!(matches!(r, Err(FrontendError::Unsupported(_) | FrontendError::Schema(_))), "{ddl}: {r:?}");
+        }
+    }
+    // Through a partition that is itself partitioned.
+    let nested = "CREATE TABLE p (k INTEGER, a VARCHAR(2)) PARTITION BY LIST (k);
+                  CREATE TABLE m (k INTEGER, a VARCHAR(2)) PARTITION BY LIST (k);
+                  CREATE TABLE c (k INTEGER, a VARCHAR(2));
+                  ALTER TABLE m ATTACH PARTITION c DEFAULT;
+                  ALTER TABLE p ATTACH PARTITION m DEFAULT;
+                  ALTER TABLE p ALTER COLUMN a TYPE VARCHAR(9);";
+    for r in both(nested, q0, q1) {
+        assert!(matches!(r, Err(FrontendError::Unsupported(_) | FrontendError::Schema(_))), "{r:?}");
+    }
+    // Each partition is within its bound, the second attached as the first is.
+    let two = "CREATE TABLE p (k INTEGER, a INTEGER) PARTITION BY LIST (k);
+               CREATE TABLE b (k INTEGER, a INTEGER); CREATE TABLE c (k INTEGER, a INTEGER);
+               ALTER TABLE p ATTACH PARTITION b FOR VALUES IN (1);
+               ALTER TABLE p ATTACH PARTITION c FOR VALUES IN (2);";
+    for v in lowered(two, q0, q1) {
+        assert_eq!(schema(&v, "c")["left_out"].as_array().map(Vec::len), Some(1), "{v}");
+    }
+    // And once, where the DDL does not declare the table it is attached to.
+    let orphan = "CREATE TABLE c (k INTEGER, a INTEGER); ALTER TABLE p ATTACH PARTITION c DEFAULT;";
+    for v in lowered(orphan, q0, q1) {
+        assert_eq!(schema(&v, "c")["left_out"].as_array().map(Vec::len), Some(1), "{v}");
+    }
+}
+
+/// The same of a type made by a statement the parser rejects, which only raw DDL carries: a
+/// `CREATE TYPE` by its words, a relation by its name. A rejected statement that makes no type
+/// leaves a domain's limit where it was.
+#[test]
+fn a_statement_the_parser_rejects_may_make_a_type_of_a_domains_name() {
+    let limits = |ddl: &str| -> Value {
+        let v = lower_with_ddl("SELECT id FROM t;\nSELECT id FROM t WHERE id > 0;", ddl, CatalogSource::Declared)
+            .unwrap_or_else(|e| panic!("{e}\n{ddl}"));
+        schema(&v, "t")["limits"].clone()
+    };
+    let domain = "CREATE DOMAIN \"Status\" AS VARCHAR(1); CREATE TABLE t (id INTEGER, c \"Status\");";
+    let both = json!([{ "column": 0, "bits": 32 }, { "column": 1, "length": 1 }]);
+    let id_alone = json!([{ "column": 0, "bits": 32 }]);
+    assert_eq!(limits(domain), both);
+    // The parser reads no `CREATE TYPE .. AS RANGE`, and no `INCLUDING` in a `LIKE`.
+    assert_eq!(limits(&format!("CREATE TYPE status AS RANGE (subtype = integer); {domain}")), id_alone);
+    assert_eq!(limits(&format!("CREATE TABLE o (x INTEGER); CREATE TABLE status (LIKE o INCLUDING ALL); {domain}")), id_alone);
+    // Another name, and a statement that makes no type.
+    assert_eq!(limits(&format!("CREATE TYPE span AS RANGE (subtype = integer); {domain}")), both);
+    assert_eq!(limits(&format!("{domain} ALTER TABLE t ADD CONSTRAINT u UNIQUE (id) WITH (fillfactor='90');")), both);
 }

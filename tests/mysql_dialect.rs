@@ -2958,3 +2958,37 @@ fn reserved_words_are_in_order_and_of_one_case() {
         assert!(!words.contains(&word), "{word}");
     }
 }
+
+/// What each column of a MySQL table holds is said in the plan (#470), and an integer's width is
+/// the one MySQL declares: the text the catalog reads says `INT` of every integer type, and a
+/// `TINYINT` holds no 128 where a `BIGINT` holds 2^40. `DECIMAL` is MySQL's `DECIMAL(10,0)`.
+#[test]
+fn a_mysql_column_holds_what_its_own_type_does() {
+    let limits = |ty: &str| -> Value {
+        let ddl = format!("CREATE TABLE t (id INT PRIMARY KEY, c {ty});");
+        let plan = mysql_over(&ddl, "SELECT id FROM t", "SELECT id FROM t WHERE TRUE").unwrap_or_else(|e| panic!("{ty}: {e}"));
+        let t = plan["schemas"].as_array().unwrap().iter().find(|s| s["name"] == "t").expect("t");
+        let limits = t["limits"].as_array().cloned().unwrap_or_default();
+        assert_eq!(limits.first(), Some(&serde_json::json!({ "column": 0, "bits": 32 })), "{ty}");
+        limits.into_iter().find(|l| l["column"] == 1).unwrap_or(Value::Null)
+    };
+    use serde_json::json;
+    for (ty, expected) in [
+        ("TINYINT", json!({ "column": 1, "bits": 8 })),
+        ("SMALLINT", json!({ "column": 1, "bits": 16 })),
+        ("MEDIUMINT", json!({ "column": 1, "bits": 24 })),
+        ("INT", json!({ "column": 1, "bits": 32 })),
+        ("INTEGER", json!({ "column": 1, "bits": 32 })),
+        ("BIGINT", json!({ "column": 1, "bits": 64 })),
+        ("DECIMAL", json!({ "column": 1, "numeric": [10, 0] })),
+        ("DECIMAL(5)", json!({ "column": 1, "numeric": [5, 0] })),
+        ("DECIMAL(8,2)", json!({ "column": 1, "numeric": [8, 2] })),
+        ("NUMERIC(8,2)", json!({ "column": 1, "numeric": [8, 2] })),
+        ("VARCHAR(4)", json!({ "column": 1, "length": 4 })),
+        // A TEXT is held to a count of bytes, which no limit of the plan's says.
+        ("TEXT", Value::Null),
+        ("DATE", Value::Null),
+    ] {
+        assert_eq!(limits(ty), expected, "{ty}");
+    }
+}

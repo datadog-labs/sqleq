@@ -677,6 +677,46 @@ pub struct Schema {
     /// the databases a proof is about. `sqleq-cvc5` does: a model that holds [`LeftOut::rows`] rows
     /// of the table may break the constraint, and is then a candidate, not a database of the pair.
     pub left_out: Vec<LeftOut>,
+    /// Parallel to `types`, or shorter: what the column's declared type holds of the values its
+    /// type here has (`"limits"`, #470). `None`, or past the end, is a column held to nothing.
+    /// Read by `sqleq-cvc5` alone: it claims no model with a value outside one, and may hold
+    /// every row to them, which every database of the pair meets, but for the `NaN` a PostgreSQL
+    /// `numeric` holds above its numbers: no proof rests on a precision there. An entry that
+    /// does not read, or is not of its column's type, is in `left_out` instead.
+    pub limits: Vec<Option<Limit>>,
+}
+
+/// What a column's declared type holds, in the plan as one entry of a schema's `"limits"`:
+/// `{"column": k, "numeric": [precision, scale]}` of a REAL, `{"column": k, "length": n}` of a
+/// VARCHAR, `{"column": k, "bits": b}` of an INTEGER (the frontend's `types::Limit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// A whole multiple of `10^-scale`, below `10^(precision - scale)` in absolute value: the
+    /// numbers of the column. PostgreSQL's holds `NaN` beside them, MySQL's nothing else.
+    Numeric { precision: u32, scale: i32 },
+    /// A string of at most so many characters.
+    Length(u64),
+    /// A two's complement integer of so many bits.
+    Bits(u32),
+}
+
+impl Limit {
+    /// The limit `e` states for a column of type `ty`, or `None` for an entry that states none
+    /// this reader knows, or one of another type's.
+    fn parse(e: &Value, ty: Type) -> Option<Limit> {
+        if let Some(numeric) = e.get("numeric") {
+            let [precision, scale] = numeric.as_array()?.as_slice() else { return None };
+            let precision = u32::try_from(precision.as_u64()?).ok().filter(|p| (1..=1000).contains(p))?;
+            let scale = i32::try_from(scale.as_i64()?).ok().filter(|s| (-1000..=1000).contains(s))?;
+            return (ty == Type::Real).then_some(Limit::Numeric { precision, scale });
+        }
+        if let Some(length) = e.get("length") {
+            let length = length.as_u64().filter(|n| *n >= 1)?;
+            return (ty == Type::Varchar).then_some(Limit::Length(length));
+        }
+        let bits = u32::try_from(e.get("bits")?.as_u64()?).ok().filter(|b| matches!(b, 8 | 16 | 24 | 32 | 64))?;
+        (ty == Type::Integer).then_some(Limit::Bits(bits))
+    }
 }
 
 /// A constraint the plan does not carry: what it is, in words for a reader, and the fewest rows of
@@ -803,7 +843,25 @@ impl Schema {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Schema { name, types, key, nullable, opaque_identity, violations, references, unique, left_out })
+        // A limit said twice of one column is read as neither: which of the two the engine
+        // holds the column to is not known here.
+        let mut limits: Vec<Option<Limit>> = vec![None; width];
+        let mut said = vec![false; width];
+        for e in v.get("limits").and_then(Value::as_array).into_iter().flatten() {
+            let column = e.get("column").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()).filter(|c| *c < width);
+            match column.and_then(|c| Limit::parse(e, types[c]).map(|l| (c, l))) {
+                Some((c, limit)) if !said[c] => {
+                    limits[c] = Some(limit);
+                    said[c] = true;
+                }
+                Some((c, _)) => {
+                    limits[c] = None;
+                    unread("what a column's declared type holds, which is said twice", 1);
+                }
+                None => unread("what a column's declared type holds, which is not read", 1),
+            }
+        }
+        Ok(Schema { name, types, key, nullable, opaque_identity, violations, references, unique, left_out, limits })
     }
 
     /// The key groups Postgres enforces on every row: non-empty, with every column NOT NULL. A

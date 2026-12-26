@@ -65,6 +65,15 @@ pub struct Table {
     /// tell an `interval day` column, which keeps only the days of a value stored in it, from a
     /// plain `interval` one ([`dml`][crate::dml]).
     pub declared_types: Vec<String>,
+    /// Parallel to `cols`: what the column's declared type holds of the values its type in `cols`
+    /// has ([`crate::types::Limit`]): a `numeric(8,2)`'s scale and precision, a `varchar(8)`'s
+    /// length, a `smallint`'s range. `None` for a type without one, and where no DDL declared the
+    /// column; a table built without DDL to read has none at all.
+    ///
+    /// Direction matters for soundness, as for [`Table::nullable`]: `sqleq-cvc5` may hold every
+    /// row to a limit, so a false one could turn a non-equivalence into a proof, and a missing
+    /// one only lets a model stand that the engine does not hold.
+    pub limits: Vec<Option<crate::types::Limit>>,
     /// Parallel to `cols`: `false` only where the DDL proves the column cannot be NULL.
     ///
     /// Direction matters for soundness. `NOT NULL` *shrinks* the space of instances the prover
@@ -546,6 +555,13 @@ pub struct Domains {
     any_altered: bool,
     /// The names any creation of which states a constraint.
     constrained: Vec<String>,
+    /// The name each domain is created under, by its key: see [`Domains::known`].
+    names: HashMap<String, Vec<ObjectName>>,
+    /// The keys something that is no domain the reader has makes a type under: a `CREATE TYPE`, a
+    /// table or a view (whose rows are of a type of its name), a domain the parser rejects.
+    others: Vec<String>,
+    /// Whether a statement the parser rejected may make a type under a name that was not read.
+    any_other: bool,
 }
 
 /// The types Postgres 17 predefines in `pg_catalog`, but arrays: the names a domain of the same name
@@ -658,9 +674,27 @@ impl Domains {
         let mut bases: HashMap<String, Option<DataType>> = HashMap::new();
         let mut creations: HashMap<String, Vec<(DataType, bool)>> = HashMap::new();
         let mut constrained = Vec::new();
+        let mut names: HashMap<String, Vec<ObjectName>> = HashMap::new();
+        let mut others = Vec::new();
         for st in statements {
-            let Statement::CreateDomain(d) = st else { continue };
+            let d = match st {
+                Statement::CreateDomain(d) => d,
+                Statement::CreateType { name, .. } => {
+                    others.push(domain_key(name));
+                    continue;
+                }
+                Statement::CreateTable(ct) => {
+                    others.push(domain_key(&ct.name));
+                    continue;
+                }
+                Statement::CreateView(v) => {
+                    others.push(domain_key(&v.name));
+                    continue;
+                }
+                _ => continue,
+            };
             let key = domain_key(&d.name);
+            names.entry(key.clone()).or_default().push(d.name.clone());
             let volatile = d.default.as_ref().is_some_and(|e| !stable_default(e));
             creations.entry(key.clone()).or_default().push((d.data_type.clone(), volatile));
             if !d.constraints.is_empty() {
@@ -670,7 +704,75 @@ impl Domains {
             let base = usable.then(|| d.data_type.clone());
             bases.entry(key).and_modify(|b| *b = None).or_insert(base);
         }
-        Domains { bases, creations, altered: Vec::new(), any_altered: false, constrained }
+        Domains { bases, creations, altered: Vec::new(), any_altered: false, constrained, names, others, any_other: false }
+    }
+
+    /// A statement the parser rejected: what it may make a type under ([`Domains::known`]).
+    /// `CREATE TYPE` and `CREATE DOMAIN` by their words, and a relation by what the reader of
+    /// rejected statements says it creates (`rejected_ddl::read`), whose rows are of a type of
+    /// its name.
+    fn rejected(&mut self, sql: &str) {
+        let mut words = sql.split_whitespace();
+        if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("create")) {
+            return;
+        }
+        let kind = words.next().unwrap_or_default().to_ascii_lowercase();
+        if kind == "type" || kind == "domain" {
+            let name = words.next().unwrap_or_default();
+            let last = name.rsplit('.').next().unwrap_or(name);
+            let last = last.split('(').next().unwrap_or(last).trim_end_matches(';').trim_matches('"');
+            match last.is_empty() {
+                true => self.any_other = true,
+                false => self.others.push(last.to_lowercase()),
+            }
+            return;
+        }
+        for r in crate::rejected_ddl::read(sql) {
+            match r {
+                Rejection::Created(n) | Rejection::CreatedTemp(n) => self.others.push(domain_key(&n)),
+                Rejection::AnyTable => self.any_other = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// The type a column declared as `dt` holds, where that is known exactly: `dt` itself where it
+    /// names no domain the reader follows, and the type a domain is over only where the name can
+    /// be no other type's. `None` is a name [`Domains::resolve`] follows to a domain and that the
+    /// engine may resolve to something else.
+    ///
+    /// [`Domains::resolve`] goes by the last part of a name, lower-cased, which is right on the
+    /// side it serves: a column read as its domain's base type is refused or approximated as that
+    /// type is. What a type *holds* is asserted of every row (`types::Limit`), so the name has to
+    /// be the domain and nothing else (#470): `CREATE DOMAIN s1.status AS varchar(1)` beside
+    /// `CREATE TYPE status AS ENUM ('active')` made a column `status` a string of one character,
+    /// and `a = 'active'` was proved to return no row. So the domain is created once, under one
+    /// unqualified name, the column spells it the same way after folding, and nothing else of the
+    /// DDL makes a type of that name in any schema: with one type of the name in the whole DDL,
+    /// the search path finds that one or none. A bare `serial` is never a domain: PostgreSQL
+    /// reads it as an integer with a sequence before it looks a type up.
+    pub fn known<'a>(&'a self, mut dt: &'a DataType) -> Option<&'a DataType> {
+        for _ in 0..=self.bases.len() {
+            let DataType::Custom(name, modifiers) = dt else { return Some(dt) };
+            if crate::types::limit_of(dt).is_some() {
+                return Some(dt);
+            }
+            let key = domain_key(name);
+            let Some(Some(base)) = self.bases.get(&key).filter(|_| modifiers.is_empty()) else { return Some(dt) };
+            let one = |n: &ObjectName| match n.0.as_slice() {
+                [part] => part.as_ident().map(crate::dml::fold_ident),
+                _ => None,
+            };
+            let made = match self.names.get(&key).map(Vec::as_slice) {
+                Some([made]) => one(made),
+                _ => None,
+            };
+            if made.is_none() || made != one(name) || self.any_other || self.others.contains(&key) {
+                return None;
+            }
+            dt = base;
+        }
+        None
     }
 
     /// Whether a column declared as `dt` may be held to a constraint of a domain: one it names
@@ -936,6 +1038,10 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 ///   beside the statement's other operations, and on a table that does not resolve or is unread.
 /// * A key added to a partitioned table alone (`ALTER TABLE ONLY`) is not read: the partitions,
 ///   whose rows the table reads, need not have it.
+/// * A table attached as a partition is read as it was declared, with its bound among what the
+///   plan lacks, until a statement alters the partitioned table in a way that may lose a fact
+///   (a column's type, a `NOT NULL` dropped, a default, a column added): the partition's columns
+///   change with it, and the partition is then unread ([`Builder::attached`]).
 /// * A table a trigger or rule names is marked ([`Table::has_trigger`]), and no DML on it is reduced;
 ///   a rule `ON SELECT` makes it a view, unread. `DROP TRIGGER`, `DISABLE TRIGGER` and `DROP RULE`
 ///   are not followed: the mark stays.
@@ -989,6 +1095,11 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
             _ => {}
         }
     }
+    for d in ddl {
+        if let Ddl::Rejected(sql) = d {
+            domains.rejected(sql);
+        }
+    }
     let created = crate::collation::created(parsed.iter().copied());
     let rows = RowTypes::of(ddl);
     let mut b = Builder {
@@ -998,6 +1109,7 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
         rows,
         clashed: Vec::new(),
         also: Vec::new(),
+        attached: Vec::new(),
         search_path: false,
         search_path_at: 0,
         unsupported: None,
@@ -1205,6 +1317,14 @@ struct Builder {
     clashed: Vec<Vec<String>>,
     /// The qualified names the DDL gave a table it declared bare ([`Catalog::also`]).
     also: Vec<Vec<String>>,
+    /// Each `ATTACH PARTITION` so far, as (the partitioned relation, the partition), by their
+    /// places in `rels`. A statement that alters a partitioned table alters its partitions with
+    /// it: their columns' types, their `NOT NULL`s, their defaults, their constraints. This
+    /// reader follows no statement from a table to its partitions, so a partition is no longer
+    /// read once such a statement comes ([`Builder::unread_partitions`]). A partition kept the
+    /// `varchar(2)` its parent was altered away from, and what a `varchar(2)` holds was asserted
+    /// of it (#470); it kept a `NOT NULL` its parent dropped likewise.
+    attached: Vec<(usize, usize)>,
     /// The DDL has set a search path (`Rejection::SearchPath`). Postgres then looks a bare name up
     /// along that path, which this reader does not follow: so from that statement on, a name that
     /// more than one relation answers to is no relation's ([`Builder::resolve`],
@@ -1298,6 +1418,22 @@ impl Builder {
 
     fn unread(&mut self, i: usize) {
         self.rels[i].table = None;
+    }
+
+    /// The partitions attached to the relation at `i`, and theirs, are no longer read: a
+    /// statement has altered `i` in a way that may have altered them ([`Builder::attached`]).
+    fn unread_partitions(&mut self, i: usize) {
+        let mut seen = vec![i];
+        let mut todo = vec![i];
+        while let Some(parent) = todo.pop() {
+            for (p, c) in self.attached.clone() {
+                if p == parent && !seen.contains(&c) {
+                    seen.push(c);
+                    todo.push(c);
+                    self.unread(c);
+                }
+            }
+        }
     }
 
     /// Every table whose columns are read.
@@ -1510,6 +1646,7 @@ impl Builder {
                 path,
                 cols: Vec::new(),
                 declared_types: Vec::new(),
+                limits: Vec::new(),
                 nullable: Vec::new(),
                 opaque_identity: Vec::new(),
                 keys: Vec::new(),
@@ -1548,8 +1685,18 @@ impl Builder {
             // `sqleq-solver` reads is `opaque_identity`'s alone: `IDENTITY_OPAQUE` also names a type
             // with no `=`.
             b.table.opaque_identity.push(crate::types::untag(&cty) == IDENTITY_OPAQUE && opaque_identity(&rendered));
-            b.table.cols.push((cname, cty));
+            b.table.cols.push((cname.clone(), cty));
             b.table.declared_types.push(rendered);
+            // What the type holds, where the type is known exactly. Where a name is followed to a
+            // domain that it may not be, the column is held to something the plan cannot say.
+            match self.domains.known(&c.data_type) {
+                Some(known) => b.table.limits.push(crate::types::limit_of(known)),
+                None => {
+                    b.table.limits.push(None);
+                    let what = format!("column {cname} is of a type that may be a domain's or another's: what it holds");
+                    b.table.stated.other.push((what, 1));
+                }
+            }
             b.table.collations.push(collation);
             b.not_null.push(implies_not_null(c));
             b.defaults.push(column_default(c));
@@ -1710,6 +1857,25 @@ impl Builder {
                 self.inherited_from(parent);
             }
         }
+        // So is `ATTACH PARTITION` about the partition, whether or not the altered table is still
+        // read: its rows are within its bound from then on, and the statements that alter the
+        // partitioned table alter it ([`Builder::attached`]).
+        let attaches = |op: &Op| matches!(op, Op::AttachPartitionOf { .. } | Op::DetachPartitionOf { .. });
+        if !at.operations.iter().all(|op| only_adds_facts(op) || attaches(op)) {
+            for parent in self.targets(&at.name) {
+                self.unread_partitions(parent);
+            }
+        }
+        // Where the altered table does not resolve, the statement is read as a rejected one
+        // below, which says the same of the partition.
+        if self.resolve(&at.name).is_some() {
+            for op in &at.operations {
+                if let Op::AttachPartitionOf { partition, .. } = op {
+                    self.rejected(Rejection::Constrained(partition.clone()));
+                    self.rejected(Rejection::Attached(at.name.clone(), partition.clone()));
+                }
+            }
+        }
         if let Some(i) = self.resolve(&at.name) {
             self.named_as(i, &at.name);
         }
@@ -1774,6 +1940,8 @@ impl Builder {
                     }
                 }
                 op if changes_nothing_read(op) => {}
+                // Read above. The partitioned table's rows are its partitions' from here on.
+                Op::AttachPartitionOf { .. } => self.unread(i),
                 _ => {
                     self.unread(i);
                     unmodeled = true;
@@ -1818,11 +1986,25 @@ impl Builder {
                 if targets.is_empty() {
                     self.drop_keys_named(&n);
                 }
-                targets.into_iter().for_each(|i| self.unread(i));
+                for i in targets {
+                    self.unread_partitions(i);
+                    self.unread(i);
+                }
+            }
+            Rejection::Attached(parent, partition) => {
+                for p in self.targets(&parent) {
+                    for c in self.targets(&partition) {
+                        if p != c && !self.attached.contains(&(p, c)) {
+                            self.attached.push((p, c));
+                        }
+                    }
+                }
             }
             Rejection::Default(n, col) => {
                 let col = crate::dml::fold_ident(&col);
                 for i in self.targets(&n) {
+                    // A partitioned table's default is its partitions' columns' too.
+                    self.unread_partitions(i);
                     let Some(t) = self.table(i) else { continue };
                     match t.table.cols.iter().position(|(c, _)| *c == col) {
                         Some(c) => t.defaults[c] = ColumnDefault::Own(false),
@@ -2533,6 +2715,7 @@ pub fn add_system_columns(cat: &mut Catalog, queries: &[Query]) {
             }
             t.cols.push((s.to_string(), Ty::Opaque.sql().to_string()));
             t.declared_types.push(String::new());
+            t.limits.push(None);
             t.nullable.push(true);
             t.opaque_identity.push(false);
             // A system column is never written, so no `INSERT` can omit it; the value is the

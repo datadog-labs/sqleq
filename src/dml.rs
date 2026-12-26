@@ -1702,6 +1702,7 @@ mod tests {
                 path: name.split('.').map(str::to_string).collect(),
                 cols: cols.iter().map(|c| (c.to_string(), "INTEGER".to_string())).collect(),
                 declared_types: vec!["INTEGER".to_string(); cols.len()],
+                limits: vec![None; cols.len()],
                 nullable: vec![true; cols.len()],
                 opaque_identity: vec![false; cols.len()],
                 row_determined: cols.iter().map(|c| !vol.contains(c)).collect(),

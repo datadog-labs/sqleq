@@ -351,7 +351,11 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
         // it under or without, so the tables are matched by the last part of the name: at worst
         // one more model is a candidate.
         let last = |name: &str| name.rsplit('.').next().unwrap_or(name).to_lowercase();
-        let says = |t: &catalog::Table| t.stated != catalog::Stated::default() || t.nullable.iter().any(|n| !n);
+        // A declared type that holds its values to something is among what the DDL says: the
+        // inferred column is not held to it (#470).
+        let says = |t: &catalog::Table| {
+            t.stated != catalog::Stated::default() || t.nullable.iter().any(|n| !n) || t.limits.iter().any(Option::is_some)
+        };
         // A relation whose columns the reader lost, or a view: what the DDL holds its rows to is
         // not known.
         let unread = declared.unread.iter().filter_map(|p| p.last()).map(|p| p.to_lowercase());
@@ -414,7 +418,8 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
     for t in &declared.tables {
         let Some(si) = at(&t.name).filter(|&si| held.contains(&si)) else { continue };
         if !aligned(si, t) {
-            if t.stated != catalog::Stated::default() {
+            // Nor is what its columns' types hold (#470).
+            if t.stated != catalog::Stated::default() || t.limits.iter().any(Option::is_some) {
                 let what = "the plan's table is not the DDL's, column for column: none of its constraints is carried";
                 left_out[si].push(lacks(what.to_string(), 1));
             }
@@ -486,6 +491,42 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
         let unique: Vec<&Vec<usize>> = t.keys.iter().filter(|k| !k.is_empty() && k.iter().any(nullable)).collect();
         if !unique.is_empty() {
             input["schemas"][si]["unique"] = json!(unique);
+        }
+    }
+    // What each column's declared type holds of the values its type in the plan has
+    // (`types::Limit`, #470), where the plan's type is the one the limit is of, for the tables a
+    // model holds. MySQL's integers
+    // are all `INT` in the text the catalog read, so their widths are the reader's own, and the
+    // catalog's 32 bits are not said of any of them: a limit narrower than the engine's is one a
+    // proof could wrongly rest on.
+    let mysql = dialect::current().is_mysql();
+    let widths = if mysql { mysql::widths() } else { Vec::new() };
+    for t in &declared.tables {
+        let Some(si) = at(&t.name).filter(|&si| held.contains(&si) && aligned(si, t)) else { continue };
+        // One for each column, or none is read: a limit of another column's is a false one.
+        if t.limits.len() != t.cols.len() {
+            continue;
+        }
+        let bytes = widths.iter().find(|(table, _)| t.path.last() == Some(table)).map(|(_, bytes)| bytes);
+        let mut limits = Vec::new();
+        for k in 0..t.cols.len() {
+            use types::Limit;
+            let limit = t.limits.get(k).copied().flatten();
+            limits.push(match (schemas[si]["types"][k].as_str(), limit) {
+                (Some("REAL"), Some(Limit::Numeric { precision, scale })) => {
+                    json!({ "column": k, "numeric": [precision, scale] })
+                }
+                (Some("VARCHAR"), Some(Limit::Length(n))) => json!({ "column": k, "length": n }),
+                (Some("INTEGER"), _) if mysql => match bytes.and_then(|b| b.get(k).copied().flatten()) {
+                    Some(bytes) => json!({ "column": k, "bits": 8 * u32::from(bytes) }),
+                    None => continue,
+                },
+                (Some("INTEGER"), Some(Limit::Bits(bits))) => json!({ "column": k, "bits": bits }),
+                _ => continue,
+            });
+        }
+        if !limits.is_empty() {
+            input["schemas"][si]["limits"] = json!(limits);
         }
     }
 }
