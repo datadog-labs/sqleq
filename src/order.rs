@@ -53,7 +53,9 @@
 //! A key that orders nothing is no key (`lower::DeadKeys`): `ORDER BY tenant, id` under `WHERE
 //! tenant = $1` is `ORDER BY id`. So an ordering whose every key orders nothing is no ordering,
 //! and a query with one beside a query with none is [`Order::Same`]. Beside a query that ends in
-//! an `ORDER BY` of its own it is one ordering of two that differ.
+//! an `ORDER BY` of its own it is one ordering of two that differ, unless the two are the same as
+//! written: two orderings that sort the same columns the same way are one, whatever in them
+//! orders nothing, so they are compared as written first and without those keys after.
 //!
 //! [`Unordered::OneSide`] is said by the text alone: exactly one of the two queries ends in an
 //! `ORDER BY`. A reader that compares two results in order only where both queries end in one
@@ -277,6 +279,8 @@ pub(crate) struct Key<'a> {
     pub ord: String,
     /// The key as written.
     pub expr: &'a Expr,
+    /// Whether the key orders nothing in its own query (`lower::DeadKeys`).
+    pub dead: bool,
 }
 
 /// One query's final ordering, resolved.
@@ -284,7 +288,7 @@ pub(crate) struct Key<'a> {
 pub(crate) enum Side<'a> {
     /// The query ends in no `ORDER BY`.
     None,
-    /// Its keys that order something, in clause order.
+    /// Its keys, in clause order, those that order nothing among them ([`Key::dead`]).
     Keys(Vec<Key<'a>>),
     /// It ends in one that was not read: `ORDER BY … USING`, a position outside the select list, a
     /// name two output columns have.
@@ -317,42 +321,61 @@ pub(crate) fn compare(sides: [&Side; 2], taken: &Aside, varies: bool) -> Option<
     if written[0] != written[1] {
         let ordered = if written[0] { sides[0] } else { sides[1] };
         return Some(match keys(ordered) {
-            Some([]) => Order::Same,
+            Some(keys) if keys.iter().all(|k| k.dead) => Order::Same,
             _ => Order::Unordered(Unordered::OneSide),
         });
     }
     let (Some(a), Some(b)) = (keys(sides[0]), keys(sides[1])) else {
         return Some(Order::Unordered(Unordered::NotCompared));
     };
-    if a.len() != b.len() {
-        return Some(Order::Unordered(Unordered::Differs));
-    }
-    let mut compared = true;
-    for (x, y) in a.iter().zip(b) {
-        if x.ord != y.ord {
-            return Some(Order::Unordered(Unordered::Differs));
+    // Two lists of keys, key for key.
+    let key_for_key = |a: &[&Key], b: &[&Key]| {
+        if a.len() != b.len() {
+            return Order::Unordered(Unordered::Differs);
         }
-        match (x.at, y.at) {
-            (Some(i), Some(j)) if i != j => return Some(Order::Unordered(Unordered::Differs)),
-            // One column of both results. Of one query it is one column, of one type and one
-            // collation; of two, the two columns hold the same values, and sort alike where they
-            // are of one type that reads no collation the two could differ in.
-            (Some(_), Some(_)) => {
-                let string = |ty: &Option<String>| ty.as_deref().is_none_or(|ty| ty == "VARCHAR");
-                if !one_body && (x.ty != y.ty || (varies && string(&x.ty))) {
-                    compared = false;
+        let mut compared = true;
+        for (x, y) in a.iter().zip(b) {
+            if x.ord != y.ord {
+                return Order::Unordered(Unordered::Differs);
+            }
+            match (x.at, y.at) {
+                (Some(i), Some(j)) if i != j => return Order::Unordered(Unordered::Differs),
+                // One column of both results. Of one query it is one column, of one type and one
+                // collation; of two, the two columns hold the same values, and sort alike where
+                // they are of one type that reads no collation the two could differ in.
+                (Some(_), Some(_)) => {
+                    let string = |ty: &Option<String>| ty.as_deref().is_none_or(|ty| ty == "VARCHAR");
+                    if !one_body && (x.ty != y.ty || (varies && string(&x.ty))) {
+                        compared = false;
+                    }
+                }
+                // A key no returned column holds: the same value on both sides only where it is
+                // one expression over one query.
+                _ => {
+                    if !(one_body && x.expr == y.expr) {
+                        compared = false;
+                    }
                 }
             }
-            // A key no returned column holds: the same value on both sides only where it is one
-            // expression over one query.
-            _ => {
-                if !(one_body && x.expr == y.expr) {
-                    compared = false;
-                }
-            }
         }
+        if compared {
+            Order::Same
+        } else {
+            Order::Unordered(Unordered::NotCompared)
+        }
+    };
+    // As written, the two orderings are one: the same columns sorted the same way, whatever in
+    // them orders nothing. A key that orders nothing in one query may not be known to in the
+    // other (a key, say, that only one of them shows to hold a single row), and with the same
+    // rows it orders nothing there either.
+    let (all_a, all_b): (Vec<&Key>, Vec<&Key>) = (a.iter().collect(), b.iter().collect());
+    if key_for_key(&all_a, &all_b) == Order::Same {
+        return Some(Order::Same);
     }
-    Some(if compared { Order::Same } else { Order::Unordered(Unordered::NotCompared) })
+    // Else each without the keys that order nothing in it.
+    let live = |k: &&Key| !k.dead;
+    let (live_a, live_b): (Vec<&Key>, Vec<&Key>) = (a.iter().filter(live).collect(), b.iter().filter(live).collect());
+    Some(key_for_key(&live_a, &live_b))
 }
 
 /// The finding for a pair nothing lowered, read off the two trees with their final orderings in
@@ -375,7 +398,7 @@ pub(crate) fn of_trees(a: &Query, b: &Query) -> Option<Order> {
             if key.with_fill.is_some() {
                 return Side::Unread;
             }
-            out.push(Key { at: *at, ty: None, ord, expr: &key.expr });
+            out.push(Key { at: *at, ty: None, ord, expr: &key.expr, dead: false });
         }
         Side::Keys(out)
     }
@@ -601,11 +624,17 @@ mod tests {
     #[test]
     fn one_side_is_said_of_the_text() {
         let taken = aside(&queries("SELECT a FROM t ORDER BY a", "SELECT a FROM t ORDER BY b"));
-        let key = Expr::Identifier("a".into());
-        let live = Side::Keys(vec![Key { at: Some(0), ty: Some("INTEGER".into()), ord: "ASC NULLS LAST".into(), expr: &key }]);
+        let (key, other) = (Expr::Identifier("a".into()), Expr::Identifier("b".into()));
+        let side = |at: usize, expr, dead| {
+            Side::Keys(vec![Key { at: Some(at), ty: Some("INTEGER".into()), ord: "ASC NULLS LAST".into(), expr, dead }])
+        };
+        let (live, dead) = (side(0, &key, false), side(0, &key, true));
         // Both end in one, and the second's keys all order nothing.
-        let dead = Side::Keys(Vec::new());
-        assert_eq!(compare([&live, &dead], &taken, false), Some(Order::Unordered(Unordered::Differs)));
+        let elsewhere = side(1, &other, true);
+        assert_eq!(compare([&live, &elsewhere], &taken, false), Some(Order::Unordered(Unordered::Differs)));
+        assert_eq!(compare([&dead, &elsewhere], &taken, false), Some(Order::Same));
+        // The same key on both sides is one ordering, though only one query shows it orders nothing.
+        assert_eq!(compare([&live, &dead], &taken, false), Some(Order::Same));
         assert_eq!(compare([&dead, &dead], &taken, false), Some(Order::Same));
         // One ends in one, which orders nothing: no ordering at all.
         let taken = aside(&queries("SELECT a FROM t ORDER BY a", "SELECT a FROM t"));

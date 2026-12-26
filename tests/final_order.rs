@@ -158,6 +158,34 @@ fn an_ordering_that_orders_nothing_is_none() {
     assert_eq!(postgres("SELECT a, b FROM t WHERE a = 3 AND b = 4 ORDER BY a", "SELECT a, b FROM t WHERE a = 3 AND b = 4 ORDER BY b"), SAME);
 }
 
+/// One ordering written on both sides is the same ordering, though only one query shows that a key
+/// of it orders nothing: the other reads the same rows through a derived table, where the filter
+/// and the table's key are out of the frontend's sight.
+#[test]
+fn one_ordering_is_the_same_whichever_query_shows_a_key_orders_nothing() {
+    for (a, b) in [
+        // `id` is the key, so `id = 3` is at most one row.
+        ("SELECT id, a FROM t WHERE id = 3 ORDER BY a", "SELECT id, a FROM (SELECT id, a FROM t WHERE id = 3) m ORDER BY a"),
+        // The filter holds `a` to one value.
+        ("SELECT a, b FROM t WHERE a = 3 ORDER BY a, b", "SELECT a, b FROM (SELECT a, b FROM t WHERE a = 3) m ORDER BY a, b"),
+        // No two rows tie on `id`.
+        ("SELECT id, a FROM t ORDER BY id, a", "SELECT id, a FROM (SELECT id, a FROM t) m ORDER BY id, a"),
+    ] {
+        assert_eq!(postgres(a, b), SAME, "{a}\n{b}");
+        assert_eq!(postgres(b, a), SAME, "{b}\n{a}");
+    }
+    // Without the key that orders nothing they are one ordering too.
+    assert_eq!(
+        postgres("SELECT a, b FROM t WHERE a = 3 ORDER BY a, b", "SELECT a, b FROM (SELECT a, b FROM t WHERE a = 3) m ORDER BY b"),
+        SAME
+    );
+    // Another key on the other side is another ordering, as far as the frontend sees.
+    assert_eq!(
+        postgres("SELECT id, a FROM t WHERE id = 3 ORDER BY a", "SELECT id, a FROM (SELECT id, a FROM t WHERE id = 3) m ORDER BY id"),
+        DIFFERS
+    );
+}
+
 /// Two orderings the frontend does not compare: a key no returned column holds over two bodies, a
 /// key it does not read, and a string where a column of the pair declares a collation.
 #[test]

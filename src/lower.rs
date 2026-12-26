@@ -1029,8 +1029,9 @@ pub(crate) fn lower_query_ordered<'o>(
 /// is `None`). Where a column holds one value twice (`SELECT a, a`), the first position stands
 /// for both, so `ORDER BY 1` and `ORDER BY 2` are one key.
 ///
-/// A key that orders nothing ([`DeadKeys`]) is left out, as it is of a row slice's `Sort`, for the
-/// same reason and under the same conditions: a plain select, not in the MySQL dialect.
+/// A key that orders nothing ([`DeadKeys`]) is marked as one ([`crate::order::Key::dead`]), where
+/// a row slice's `Sort` leaves it out, for the same reason and under the same conditions: a plain
+/// select, not in the MySQL dialect.
 ///
 /// Nothing here refuses the query. A clause that cannot be read (`USING`, a position outside the
 /// list, a name two output columns have) is [`crate::order::Side::Unread`], and a key whose value
@@ -1097,14 +1098,10 @@ fn final_order<'o>(
             }
         };
         // No key is asked once the keys before it leave no two rows tied; a key the filter holds
-        // to one value orders nothing; any other is kept, and counts as kept where its value is
+        // to one value orders nothing; any other orders, and counts as kept where its value is
         // known.
-        if let Some(dead) = dead.as_mut() {
-            if dead.total || value.as_ref().is_some_and(|v| dead.is(v)) {
-                continue;
-            }
-        }
-        out.push(Key { at, ty: at.map(|i| out_cols[i].1.clone()), ord, expr: &key.expr });
+        let orders_nothing = dead.as_mut().is_some_and(|dead| dead.total || value.as_ref().is_some_and(|v| dead.is(v)));
+        out.push(Key { at, ty: at.map(|i| out_cols[i].1.clone()), ord, expr: &key.expr, dead: orders_nothing });
     }
     Side::Keys(out)
 }

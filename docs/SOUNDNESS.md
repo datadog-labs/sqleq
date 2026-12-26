@@ -54,7 +54,9 @@ What counts as the same keys:
   written out.
 - A key that orders nothing is no key (`lower::DeadKeys`): one that a `WHERE` holds to a single
   value, and one after a key no two rows tie on. An `ORDER BY` whose every key orders nothing is no
-  ordering: beside a query that ends in none the pair is `same`.
+  ordering: beside a query that ends in none the pair is `same`. Two orderings written the same
+  way are one, whatever in them orders nothing: they are compared as written first, and only
+  where they differ without those keys.
 - Two queries that are one text are ordered alike, whatever their keys.
 - `same` over two different queries rests on the proof it comes with: the key is the same
   column of both results, the proof says the two columns hold the same values, and one direction
