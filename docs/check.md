@@ -215,8 +215,20 @@ that claims equivalence says so:
 
 Every other word is unchanged: `no-proof`, `model`, `counterexample`, `timeout` and a refusal say
 what they said. `sqleq-fuzz` states its word itself, from the same finding, so `--axes fuzz` alone
-gives it; it compares the two results as bags, and finding no difference in the rows it says it
-did not compare their order.
+gives it.
+
+The fuzzer also looks for the order. Where the two results are the same rows it compares them
+as lists, by the columns each query sorts by, and an instance on which one query's rows come in
+an order the other's `ORDER BY` rules out is a word of its own, `counterexample-order`
+([fuzz.md](fuzz.md#the-order-of-the-rows)):
+
+- It refutes the pair as ordered results: under `--portfolio` the case is `not-equivalent`.
+- It says the rows are the same on that instance, so it contradicts no `-unordered` word:
+  `proved-unordered` beside `counterexample-order` is a pair shown to return the same rows in
+  two orders, and no alarm.
+- It is found whatever the frontend's finding. On a case whose finding is `same` a proof claims
+  the order too, and a `counterexample-order` beside it is an [alarm](#alarms): the frontend's
+  comparison of the two orderings or the fuzzer's reading of the two lists is wrong.
 
 - **An `-unordered` word is no pass.** Under `--expect equivalent` (the default) a case passes on
   `proved`, `proved-literal` or `provable`, and under `--portfolio` on `equivalent`. So a pair
@@ -225,7 +237,8 @@ did not compare their order.
 - **It still claims the same rows.** One beside a `counterexample` or a cvc5 `model` is an
   [alarm](#alarms), as a plain proof is.
 - **It is no finding that the orders differ.** `not-compared` least of all: the frontend did not
-  read a key, and the two lists may be one.
+  read a key, and the two lists may be one. The finding that they differ is the fuzzer's
+  `counterexample-order`.
 - **`--order ignore`** is the comparison of before: the finding is not read, no word ends in
   `-unordered`, and the exit code is as it was. It is passed down to `sqleq-fuzz`.
 
@@ -476,7 +489,7 @@ parameter binding:
 | verdict | when |
 |---|---|
 | `alarm` | Under one parameter binding, a backend claims equivalence and another refutes it — in practice, a prover proved the pair (or the frontend found its two sides one query) and sqleq-fuzz found a counterexample, or, over the same plan, cvc5 found a `model`. One of them is wrong. |
-| `not-equivalent` | sqleq-fuzz found an instance on which the two sides differ. |
+| `not-equivalent` | sqleq-fuzz found an instance on which the two sides differ: in their rows (`counterexample`), or, with the same rows, in the order they come in (`counterexample-order`, [The order of the rows](#the-order-of-the-rows)). |
 | `equivalent` | sqleq-solver or the QED prover proved the pair (`proved` or `proved-literal`), or the frontend found its two sides one query — lowered to the same IR (`emit-reflexive`), or refused but normalized to the same tree (`reflexive`) — under index binding: the claim `provable` makes. |
 | `equivalent-unordered` | The same, of a case whose results are not shown to come in the same order: the answers end in `-unordered`, and the pair is proved to return the same rows ([The order of the rows](#the-order-of-the-rows)). Decisive, so the case is not re-run; not `equivalent`, so `--expect equivalent` fails on it. |
 | `not-equivalent-gather` | sqleq-fuzz found an instance on which the two sides differ under the gather rule (`counterexample-gather`), and nothing was decided under index binding. |
@@ -537,7 +550,9 @@ proof (`proved` or `proved-literal`), or the frontend's finding that the two sid
 same rows, against a sqleq-fuzz `counterexample`; a proof or that finding
 against a cvc5 `model`, which refutes the plan they were reached on; or a Lean proof
 (`proved-gather` or `no-witness`, or either one's `-generated` or `-computed` form) against a
-sqleq-fuzz `counterexample-gather`. cvc5's own `proved` counts here, experimental as it is: it is a
+sqleq-fuzz `counterexample-gather`; or a proof or that finding in its plain form, which claims
+the order of the rows as well, against a sqleq-fuzz `counterexample-order` (an `-unordered` form
+claims the rows alone, and meets it in no alarm). cvc5's own `proved` counts here, experimental as it is: it is a
 claim, and a counterexample beside it is worth knowing about. Every run that asks
 both sides compares them, with or without `--portfolio`, by the same rule its `alarm` verdict uses,
 and under the same parameter binding only. Each alarm is printed by name with the answers that met,

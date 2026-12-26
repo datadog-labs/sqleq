@@ -6,7 +6,7 @@
 -- dialect: mysql
 -- truth: equivalent-unordered
 -- expect frontend: emit-reflexive-unordered
--- expect fuzz: no-counterexample-unordered
+-- expect fuzz: counterexample-order
 -- expect sqleq-solver: proved-literal-unordered
 -- origin: issues #473 and #474: the ORDER BY a query ends in is no part of the plan, so the two
 --   sides are one plan, and were proved equivalent though they return their rows in two orders

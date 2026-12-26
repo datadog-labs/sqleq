@@ -138,7 +138,7 @@ use sqlparser::parser::Parser;
 use catalog::{parse_declare, FnDecl};
 pub use dialect::Dialect;
 pub use error::{FrontendError, Result};
-pub use order::{Order, Unordered};
+pub use order::{Order, Orderings, SortKeys, Unordered};
 pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
 
 /// The dialect every parse in this crate goes through, named once because the choice is load-bearing
@@ -913,6 +913,7 @@ fn emit(
     // off the columns the two queries lowered to, and written last, so that no check below reads
     // a plan with a field in it they have never seen.
     let ordered = order::compare([&order0, &order1], order, collation::varies(catalog));
+    let widths = [types0.len(), types1.len()];
 
     let mut input = json!({ "schemas": schemas, "queries": [q0, q1], "help": ["", ""] });
     // Whether the two queries are one plan that Postgres runs alike, which lets the three checks below
@@ -962,8 +963,11 @@ fn emit(
     }
     // Only of a pair with a final ordering, so that every other plan is what it always was. No
     // prover reads the field; `sqleq-check` does, for what a proof of this plan says ([`order`]).
+    // With it, the returned columns each query sorts by, for a tool that runs the pair and reads
+    // the two lists ([`order::Orderings`]).
     if let Some(ordered) = ordered {
-        input["order"] = ordered.to_json();
+        let sorted = [order::SortKeys::of(&order0, widths[0]), order::SortKeys::of(&order1, widths[1])];
+        input["order"] = order::Orderings { order: ordered, sorted }.to_json();
     }
     Ok(input)
 }
@@ -1511,14 +1515,27 @@ pub fn reflexive_order(src: &str) -> Option<Order> {
 /// frontend cannot read is still told what was not compared. `None` where neither query ends in
 /// an `ORDER BY`.
 pub fn pair_order(src: &str, dialect: Dialect) -> Option<Order> {
+    pair_orderings(src, dialect).map(|found| found.order)
+}
+
+/// [`pair_order`], and with it the returned columns each query sorts by ([`Orderings`]), for a
+/// tool that compares the two lists it gets from running the pair.
+///
+/// The columns are the plan's, and only of a plan lowered against the tables as they are declared:
+/// a catalog inferred from the pair's own text gives a table the columns the pair names and no
+/// others, so a `SELECT *` there is not the one the database returns, and its positions are not
+/// handed on. A pair that lowers under no catalog has none either: its finding
+/// is read off the text, where a key's place among the columns the database returns is not
+/// settled (a `SELECT *` has as many as the table). A tool told none compares the rows alone.
+pub fn pair_orderings(src: &str, dialect: Dialect) -> Option<Orderings> {
     let sources: &[CatalogSource] = if dialect.is_mysql() { &CATALOG_SOURCES[..1] } else { &CATALOG_SOURCES };
     for source in sources {
         if let Ok(plan) = lower_with_dialect(src, *source, dialect) {
-            return Order::of_plan(&plan);
+            return Orderings::of_lowered(&plan, *source);
         }
     }
     let _entered = dialect::enter(dialect);
-    text_order(src).unwrap_or_else(|| order::of_source(src, dialect.is_mysql()))
+    text_order(src).unwrap_or_else(|| order::of_source(src, dialect.is_mysql())).map(Orderings::unread)
 }
 
 /// The catalogs [`pair_order`] tries, in order.

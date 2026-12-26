@@ -23,7 +23,7 @@ the options ../../verieql-comparison/run_sqleq.sh gives it:
 | qed          | `--prover $QED_PROVER`, `$QED_SOLVERS` first on PATH      | `status`: provable EQ; unprovable UNKNOWN; timeout; refused UNSUPPORTED |
 | cvc5         | `--cvc5-bin`, `-t` such that cvc5's own limit is T (1.25 T) | `c_bucket`: proved, proved-literal EQ; model NEQ; no-proof, unknown UNKNOWN; timeout; unsupported |
 | cvc5-bounded | the same, and `--cvc5-bound $CVC5_BOUND`                  | `b_bucket`: model NEQ; no-model BOUNDED; timeout or unknown with every database up to k >= 1 rows a table ruled out BOUNDED, else TIMEOUT or UNKNOWN; proved-literal EQ; unsupported |
-| fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; no-counterexample, no-counterexample-unordered UNKNOWN; timeout; error ERROR; any other word UNSUPPORTED |
+| fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; counterexample-order NEQ or UNKNOWN (below); no-counterexample, no-counterexample-unordered UNKNOWN; timeout; error ERROR; any other word UNSUPPORTED |
 
 A pair the frontend does not lower is UNSUPPORTED for the four provers (TIMEOUT or ERROR when the
 frontend ran out of time or failed), with the frontend's reason in `note`. Anything else is ERROR.
@@ -36,6 +36,11 @@ by the suite's rule, which compares two results in order only where both queries
 `ORDER BY`: the reason `one-side` (one query ends in one, the other in none) is EQ, any other
 reason UNKNOWN. `note` has the word and the reason. The fuzzer's `no-counterexample-unordered` is
 UNKNOWN, as `no-counterexample` is.
+
+**The same rows in another order.** The fuzzer's `counterexample-order` is an instance on which
+the two queries returned the same rows, and one of them in an order the other's `ORDER BY` never
+gives. By the same rule it is NEQ where both queries end in an `ORDER BY`, with the instance as
+`cex`, and UNKNOWN under the reason `one-side`, where the suite compares no order.
 
 `seconds` is sqleq-check's count, as ../../verieql-comparison/compare.py reads it: the lowering
 (`lower_wall`) and the axis's own time (`s_ms`, `prove_wall`, `c_ms`, `b_ms`); for the fuzzer its
@@ -56,7 +61,8 @@ has it as sqleq wrote it, either way:
   is a fraction as a division, a DATE as day 0 (1970-01-01) plus its number, a TIME as so many
   seconds past midnight. A column of another type (a TIMESTAMP, say) leaves `cex` null.
 - the fuzzer's `t=[(…); (…)]`, its literals as they are, unless it also names a clock or
-  parameters: then rows alone are not the counterexample.
+  parameters: then rows alone are not the counterexample. Of a `counterexample-order` they are
+  the instance that follows `order: …  |  `.
 """
 import json
 import os
@@ -176,11 +182,26 @@ def ans_bounded(r):
                                                 "note": "" if verdict in ("EQ", "NEQ") else r.get("b_note") or ""}
 
 
+ORDER_CEX = "counterexample-order"   # the fuzzer's: the same rows, as two lists
+
+
+def fuzz_order(r):
+    """The reason in the finding the fuzzer reports about the order of the pair's two lists."""
+    order = (r.get("f_raw") or {}).get("order") if isinstance(r.get("f_raw"), dict) else None
+    return order.get("reason") if isinstance(order, dict) else None
+
+
+def order_instance(text):
+    """The instance of the fuzzer's `order: <which list breaks which ORDER BY>  |  <the instance>`."""
+    return text.partition("  |  ")[2] if text.startswith("order: ") else text
+
+
 def ans_fuzz(r):
     w = r.get("f_verdict")
-    if w == "counterexample":
+    one_side = w == ORDER_CEX and fuzz_order(r) == "one-side"
+    if w == "counterexample" or (w == ORDER_CEX and not one_side):
         verdict = "NEQ"
-    elif w in ("no-counterexample", "no-counterexample" + UNORDERED):
+    elif w in ("no-counterexample", "no-counterexample" + UNORDERED) or one_side:
         verdict = "UNKNOWN"
     elif w == "timeout":
         verdict = "TIMEOUT"
@@ -189,12 +210,13 @@ def ans_fuzz(r):
     else:   # no-tables, no-schema, nondet-skip, not-comparable, param-misaligned, the gather rule's two: no answer about the pair
         verdict = "UNSUPPORTED"
     note = "" if verdict == "NEQ" else r.get("f_note") or ""
-    if verdict == "UNKNOWN":
+    if one_side:
+        note = ("counterexample-order (one-side): the same rows in another order, where one query alone ends in an "
+                "ORDER BY, and the suite compares no order there; " + note)
+    elif verdict == "UNKNOWN":
         said = "no counterexample in the fuzzer's trials"
         if w.endswith(UNORDERED):   # it compared the rows alone: the fuzzer's own finding is in its `order`
-            order = (r.get("f_raw") or {}).get("order") if isinstance(r.get("f_raw"), dict) else None
-            reason = order.get("reason") if isinstance(order, dict) else None
-            said += f", which compared the rows and not their order ({reason or 'no reason given'})"
+            said += f", which compared the rows and not their order ({fuzz_order(r) or 'no reason given'})"
         note = "; ".join(x for x in (said, note) if x)
     return verdict, float(r.get("f_ms") or 0) / 1000, {"raw": w, "note": note}
 
@@ -390,8 +412,8 @@ def counterexample(axis, r, item):
         if not model:
             raise NoStatements("sqleq-check's row has no counterexample")
         tables = tables_of(item["path"], os.environ.get("SUITE_SUITE"))
-        if axis == "fuzz":
-            return {"cex": fuzz_cex(model, tables, mysql), "model": model}
+        if axis == "fuzz":   # of a counterexample in the order, the instance after the sentence that says so
+            return {"cex": fuzz_cex(order_instance(model), tables, mysql), "model": model}
         if raw.get("model_exact") is False:
             # The driver's reason (`model_inexact`); one older than that field had a single reason.
             why = raw.get("model_inexact") or "it values a symbol that is no table"

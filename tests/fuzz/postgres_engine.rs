@@ -13,7 +13,7 @@
 //! Each test starts a private cluster. Without a PostgreSQL 17 (`$SQLEQ_PG_BIN`, or `postgres` on
 //! `PATH`) the tests are skipped, unless `$SQLEQ_PG_REQUIRED` is set, as CI sets it.
 
-use sqleq::fuzz::pg::{test_pair_pg, Outcome, Server};
+use sqleq::fuzz::pg::{test_pair_pg, test_pair_pg_sorted, Outcome, Server};
 use sqleq::fuzz::{Config, Verdict};
 
 /// The budget `sqleq-check` passes.
@@ -1666,4 +1666,155 @@ fn a_grouping_column_postgres_17_misreads_is_not_compared() {
         ddl,
         "NOT-EQUIVALENT"
     );
+}
+
+// -- The order of the rows (#474) ---------------------------------------------------------------
+
+/// The pair as `sqleq-fuzz` runs it: the two lists read by the columns the frontend finds each
+/// query to sort by. With the finding, and `None` when no Postgres is there to ask.
+fn sorted_as_found(a: &str, b: &str, ddl: &str) -> Option<(Verdict, Option<sqleq::Orderings>)> {
+    let found = sqleq::pair_orderings(&format!("{ddl};\n{a};\n{b};"), sqleq::Dialect::Postgres);
+    let unsorted = [None, None];
+    let sort = found.as_ref().map_or(&unsorted, |found| &found.sorted);
+    let server = server()?;
+    let mut client = server.worker(0).expect("connect");
+    Some((test_pair_pg_sorted(&mut client, a, b, ddl, CFG, sort).verdict, found))
+}
+
+/// The pair's label with the two lists read by the columns given, `a`'s then `b`'s, from 0.
+fn sorted_by(a: &str, b: &str, ddl: &str, columns: [Option<&[usize]>; 2], width: usize) -> Option<String> {
+    let keys = |c: Option<&[usize]>| c.map(|c| sqleq::SortKeys { columns: c.to_vec(), width });
+    let server = server()?;
+    let mut client = server.worker(0).expect("connect");
+    let o = test_pair_pg_sorted(&mut client, a, b, ddl, CFG, &[keys(columns[0]), keys(columns[1])]);
+    Some(o.verdict.label().split(':').next().unwrap_or_default().to_string())
+}
+
+/// Two queries that return the same rows as two lists are told apart, with the instance: two
+/// orderings, and an ordering on one side only. Without the columns the engine compares the rows
+/// alone, as before.
+#[test]
+fn the_same_rows_in_another_order_are_a_counterexample_of_their_own() {
+    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT)";
+    for (a, b, order) in [
+        ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY a DESC", sqleq::Unordered::Differs),
+        ("SELECT a, b FROM t ORDER BY a, b", "SELECT a, b FROM t ORDER BY b, a", sqleq::Unordered::Differs),
+        ("SELECT a, b FROM t ORDER BY b NULLS FIRST", "SELECT a, b FROM t ORDER BY b", sqleq::Unordered::Differs),
+        ("SELECT id, a FROM t ORDER BY a", "SELECT id, a FROM t", sqleq::Unordered::OneSide),
+        ("SELECT id, a FROM t", "SELECT id, a FROM t ORDER BY 2 DESC", sqleq::Unordered::OneSide),
+        // A longer ordering is another: the rows that tie on `a` come in the order of `id` in
+        // one list alone.
+        ("SELECT id, a FROM t ORDER BY a", "SELECT id, a FROM t ORDER BY a, id DESC", sqleq::Unordered::Differs),
+    ] {
+        let Some((v, found)) = sorted_as_found(a, b, ddl) else { return };
+        assert_eq!(found.as_ref().map(|f| f.order), Some(sqleq::Order::Unordered(order)), "\n  A: {a}\n  B: {b}");
+        let Verdict::NotEquivalentOrder(witness) = &v else { panic!("{}\n  A: {a}\n  B: {b}", v.label()) };
+        assert!(witness.starts_with("order: the same rows, and ") && witness.contains("  |  t=["), "{witness}");
+        assert_eq!(v.label(), "NOT-EQUIVALENT-ORDER");
+        // The label is the same whatever the frontend found: it is a difference the engine saw.
+        assert_eq!(v.label_ordered(found.map(|f| f.order)), "NOT-EQUIVALENT-ORDER");
+        assert_kind!(a, b, ddl, "NO-COUNTEREXAMPLE");
+    }
+    // Which list breaks which ordering is said, and by which columns.
+    let (a, b) = ("SELECT id, a FROM t", "SELECT id, a FROM t ORDER BY 2 DESC");
+    if let Some((Verdict::NotEquivalentOrder(witness), _)) = sorted_as_found(a, b, ddl) {
+        assert!(witness.contains("A's are not in the order of B's ORDER BY (column 2 of the result)"), "{witness}");
+    }
+}
+
+/// Rows that tie on every key may come in either order, and are no difference: only the keys
+/// are read. Nor is a key spelled another way, nor one that orders nothing.
+#[test]
+fn rows_that_tie_and_orderings_that_are_one_are_no_difference_in_order() {
+    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT)";
+    for (a, b) in [
+        // The second reads its rows in another order before it sorts them, so the ties differ.
+        ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM (SELECT a, b FROM t ORDER BY b DESC, id DESC) s ORDER BY a"),
+        ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY 1 ASC NULLS LAST"),
+        ("SELECT id, a FROM t ORDER BY id", "SELECT id, a FROM t ORDER BY id, a DESC"),
+        ("SELECT id, a FROM t WHERE a = 3 ORDER BY a, id", "SELECT id, a FROM t WHERE a = 3 ORDER BY id"),
+    ] {
+        let Some((v, found)) = sorted_as_found(a, b, ddl) else { return };
+        assert_eq!(found.as_ref().map(|f| f.order), Some(sqleq::Order::Same), "\n  A: {a}\n  B: {b}");
+        assert!(found.is_some_and(|f| f.sorted.iter().all(Option::is_some)), "the two lists are read\n  A: {a}\n  B: {b}");
+        assert_eq!(v.label(), "NO-COUNTEREXAMPLE", "\n  A: {a}\n  B: {b}");
+    }
+    // The ties do differ on some instance: read by a column that is no key, the two lists are two.
+    let (a, b) = ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM (SELECT a, b FROM t ORDER BY b DESC, id DESC) s ORDER BY a");
+    if let Some(got) = sorted_by(a, b, ddl, [Some(&[0, 1]), None], 2) {
+        assert_eq!(got, "NOT-EQUIVALENT-ORDER");
+    }
+}
+
+/// The keys are compared under Postgres's `=`, as the sort compares them: `2.0` where the other
+/// list has `2.00` is the same value at that place.
+#[test]
+fn a_key_spelled_two_ways_is_one_value_to_the_order() {
+    let ddl = "CREATE TABLE t (id INT PRIMARY KEY)";
+    let side = |first: &str, second: &str| {
+        format!("SELECT x.n FROM (VALUES ({first}), ({second})) AS x(n), (SELECT count(*) FROM t) AS c ORDER BY 1")
+    };
+    let (a, b) = (side("2.0", "2.00"), side("2.00", "2.0"));
+    if let Some(got) = sorted_by(&a, &b, ddl, [Some(&[0]), Some(&[0])], 1) {
+        assert_eq!(got, "NO-COUNTEREXAMPLE");
+    }
+    // Two values are two.
+    let (a, b) = (side("2.0", "3.0"), side("3.0", "2.0").replace("ORDER BY 1", "ORDER BY 1 DESC"));
+    if let Some(got) = sorted_by(&a, &b, ddl, [Some(&[0]), Some(&[0])], 1) {
+        assert_eq!(got, "NOT-EQUIVALENT-ORDER");
+    }
+}
+
+/// Where nothing is said of the order: a difference in the rows, which is the stronger finding;
+/// a trial that compares the number of rows alone; two key columns of two types; a result of
+/// another width than the columns were read against; a pair of mutations.
+#[test]
+fn the_order_is_read_only_of_the_same_rows_as_two_lists_of_one_type() {
+    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT)";
+    let one = Some(&[0usize][..]);
+    for (a, b, columns, width, want) in [
+        // The rows differ on some instance, whatever the order of the ones that agree.
+        ("SELECT a FROM t ORDER BY a", "SELECT a FROM t WHERE a > 0 ORDER BY a DESC", [one, one], 1, "NOT-EQUIVALENT"),
+        // A cut among tied rows: only the number of rows is compared, and no order.
+        ("SELECT id FROM t ORDER BY a LIMIT 2", "SELECT id FROM t ORDER BY a DESC LIMIT 2", [one, one], 1, "NO-COUNTEREXAMPLE"),
+        // The same text in two types: an integer does not sort as its text does.
+        ("SELECT a FROM t ORDER BY a", "SELECT a::text FROM t ORDER BY 1 DESC", [one, one], 1, "NO-COUNTEREXAMPLE"),
+        // Columns read against a result of three columns say nothing of one of two.
+        ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY a DESC", [one, one], 3, "NO-COUNTEREXAMPLE"),
+        // No columns, no reading.
+        ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY a DESC", [None, None], 2, "NO-COUNTEREXAMPLE"),
+        // Two statements return no list.
+        ("DELETE FROM t WHERE a = 1 RETURNING id", "DELETE FROM t WHERE 1 = a RETURNING id", [one, one], 1, "NO-COUNTEREXAMPLE"),
+    ] {
+        if let Some(got) = sorted_by(a, b, ddl, columns, width) {
+            assert_eq!(got, want, "\n  A: {a}\n  B: {b}");
+        }
+    }
+}
+
+/// PostgreSQL 17 drops a grouping column its `WHERE` holds to one value from the sort of a level
+/// with grouping sets (#433), so the list it returns there is not the statement's, and is not
+/// read: beside the same rows sorted a level up, which 17 sorts right, it is no counterexample.
+/// The rows are still compared.
+#[test]
+fn a_level_postgres_17_sorts_wrongly_is_not_read_for_its_order() {
+    let ddl = "CREATE TABLE t (a INT, b INT)";
+    let grouped = "SELECT a, b, count(*) FROM t WHERE a = 7 GROUP BY CUBE (a, b)";
+    let a = format!("{grouped} ORDER BY a NULLS FIRST, b NULLS FIRST");
+    let b = format!("SELECT * FROM ({grouped}) AS s ORDER BY a NULLS FIRST, b NULLS FIRST");
+    let both = Some(&[0usize, 1][..]);
+    if let Some(got) = sorted_by(&a, &b, ddl, [both, both], 3) {
+        assert_eq!(got, "NO-COUNTEREXAMPLE");
+    }
+    // Without the pin 17 sorts the level as written, and it is read.
+    let grouped = "SELECT a, b, count(*) FROM t GROUP BY CUBE (a, b)";
+    let a = format!("{grouped} ORDER BY a NULLS FIRST, b NULLS FIRST");
+    let b = format!("SELECT * FROM ({grouped}) AS s ORDER BY a NULLS FIRST, b NULLS FIRST");
+    if let Some(got) = sorted_by(&a, &b, ddl, [both, both], 3) {
+        assert_eq!(got, "NO-COUNTEREXAMPLE");
+    }
+    let b = format!("SELECT * FROM ({grouped}) AS s ORDER BY a NULLS LAST, b NULLS FIRST");
+    if let Some(got) = sorted_by(&a, &b, ddl, [both, both], 3) {
+        assert_eq!(got, "NOT-EQUIVALENT-ORDER");
+    }
 }

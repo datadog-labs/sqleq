@@ -107,12 +107,20 @@ pub fn reflexive_order(row: &Row) -> Option<crate::Order> {
 /// about the order of the row's two lists, under the first catalog the row lowers against, off
 /// its text where it lowers under none, and off its tokens where the text is not read either.
 pub fn pair_order(row: &Row) -> Option<crate::Order> {
+    pair_orderings(row).map(|found| found.order)
+}
+
+/// [`crate::pair_orderings`] for a corpus row: [`pair_order`], and the returned columns each of
+/// its two queries sorts by where the row lowers.
+pub fn pair_orderings(row: &Row) -> Option<crate::Orderings> {
     for source in crate::CATALOG_SOURCES {
         if let Ok(plan) = lower(row, source) {
-            return crate::Order::of_plan(&plan);
+            return crate::Orderings::of_lowered(&plan, source);
         }
     }
-    crate::text_order(&src_of(row)).unwrap_or_else(|| crate::order::of_texts(&row.a, &row.b, false))
+    crate::text_order(&src_of(row))
+        .unwrap_or_else(|| crate::order::of_texts(&row.a, &row.b, false))
+        .map(crate::Orderings::unread)
 }
 
 /// [`reflexive`] with an explicit rewrite set, for attributing a verdict — see [`crate::Rewrites`].

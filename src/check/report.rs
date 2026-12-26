@@ -636,7 +636,7 @@ pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64) {
         println!("  {v:<22} {n:>5}");
     }
     println!("{}", rule(c));
-    for word in ["counterexample", "counterexample-gather"] {
+    for word in ["counterexample", "counterexample-order", "counterexample-gather"] {
         for x in scored.iter().filter(|x| x.f_verdict.as_deref() == Some(word)) {
             println!("{}", c.dim(&format!("  {word:<22}       {}", x.name)));
         }

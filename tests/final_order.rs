@@ -13,7 +13,10 @@
 //! `ORDER BY`. Each row of that rule is here, in PostgreSQL and in MySQL, with the spellings of one
 //! ordering that are still found the same.
 
-use sqleq::{lower_with_dialect, pair_order, reflexive, reflexive_order, CatalogSource, Dialect, Order, Unordered};
+use sqleq::{
+    lower_with_dialect, pair_order, pair_orderings, reflexive, reflexive_order, CatalogSource, Dialect, Order, Orderings,
+    SortKeys, Unordered,
+};
 
 const T: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, s VARCHAR(20));\n\
                  CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);";
@@ -33,8 +36,12 @@ fn found(dialect: Dialect, ddl: &str, a: &str, b: &str) -> Option<Order> {
     let mut out = None;
     for (i, src) in [pair(ddl, a, b), pair(ddl, b, a)].iter().enumerate() {
         let plan = lower_with_dialect(src, CatalogSource::Declared, dialect).unwrap_or_else(|e| panic!("{a}\n{b}\n  refused: {e}"));
+        // The field is the finding, and with it the columns each query sorts by.
+        let read = Orderings::of_plan(&plan);
+        assert_eq!(plan.get("order").cloned(), read.as_ref().map(Orderings::to_json), "the plan's field\n{a}\n{b}");
+        assert_eq!(pair_orderings(src, dialect), read, "pair_orderings\n{a}\n{b}");
         let order = Order::of_plan(&plan);
-        assert_eq!(plan.get("order").cloned(), order.map(Order::to_json), "the plan's field\n{a}\n{b}");
+        assert_eq!(read.map(|read| read.order), order, "the finding\n{a}\n{b}");
         assert_eq!(pair_order(src, dialect), order, "pair_order\n{a}\n{b}");
         if i == 1 {
             assert_eq!(order, out, "the finding depends on which query is first\n{a}\n{b}");
@@ -217,10 +224,80 @@ fn the_plans_are_as_they_were() {
     let plain = plan("SELECT a FROM t", "SELECT a FROM t");
     assert_eq!(differs["queries"], plain["queries"]);
     assert!(plain.get("order").is_none());
+    assert_eq!(differs["order"]["sorted"][0], serde_json::json!({"columns": [0], "of": 1}));
     // The field comes with a final ordering alone, so every other plan is byte for byte as before.
     let mut without = differs.clone();
     without.as_object_mut().unwrap().remove("order");
     assert_eq!(without, plain);
+}
+
+/// Beside the finding the plan names the returned columns each query sorts by, for a tool that
+/// runs the pair and reads the two lists: the keys the ordering leads with that are columns of
+/// the result, as positions from 0, and how many columns the result has.
+#[test]
+fn the_plan_names_the_columns_each_query_sorts_by() {
+    let keys = |dialect: Dialect, a: &str, b: &str| -> [Option<Vec<usize>>; 2] {
+        let src = pair(T, a, b);
+        let plan = lower_with_dialect(&src, CatalogSource::Declared, dialect).unwrap_or_else(|e| panic!("{a}\n{b}\n  refused: {e}"));
+        let read = Orderings::of_plan(&plan).unwrap_or_else(|| panic!("no finding\n{a}\n{b}"));
+        assert_eq!(pair_orderings(&src, dialect), Some(read.clone()), "{a}\n{b}");
+        read.sorted.map(|k| k.map(|k| k.columns))
+    };
+    let pg = |a: &str, b: &str| keys(Dialect::Postgres, a, b);
+    let at = |columns: &[usize]| Some(columns.to_vec());
+    for (a, b, want) in [
+        // By name, by position, by alias, qualified, and under a `*`.
+        ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY 2 DESC, 1", [at(&[0]), at(&[1, 0])]),
+        ("SELECT a AS x, b FROM t ORDER BY x", "SELECT a, b FROM t ORDER BY t.b", [at(&[0]), at(&[1])]),
+        ("SELECT * FROM t ORDER BY b, id", "SELECT * FROM t ORDER BY s", [at(&[2, 0]), at(&[3])]),
+        // A name the select list gives is the output column, whatever column of the table has it.
+        ("SELECT b AS a, a AS b FROM t ORDER BY a", "SELECT b, a FROM t ORDER BY a", [at(&[0]), at(&[1])]),
+        // One side only.
+        ("SELECT a, b FROM t ORDER BY b", "SELECT a, b FROM t", [at(&[1]), None]),
+        // The keys up to the first that is no returned column: a list sorted by `a, id` is
+        // sorted by `a`, and one sorted by `id` first is read by nothing.
+        ("SELECT a, b FROM t ORDER BY a, id, b", "SELECT a, b FROM t ORDER BY id, a", [at(&[0]), None]),
+        ("SELECT a, b FROM t ORDER BY a + 1", "SELECT a, b FROM t ORDER BY b", [None, at(&[1])]),
+        // A key that orders nothing is one the query sorts by all the same.
+        ("SELECT id, a FROM t WHERE a = 3 ORDER BY a, id", "SELECT id, a FROM t WHERE a = 3 ORDER BY id", [at(&[1, 0]), at(&[0])]),
+        // Of a set operation, and with a count beside it.
+        ("SELECT a FROM t UNION SELECT a FROM u ORDER BY 1", "SELECT a FROM u UNION SELECT a FROM t ORDER BY a DESC", [at(&[0]), at(&[0])]),
+        ("SELECT id, a FROM t ORDER BY id LIMIT 3", "SELECT id, a FROM t ORDER BY id DESC LIMIT 3", [at(&[0]), at(&[0])]),
+    ] {
+        assert_eq!(pg(a, b), want, "{a}\n{b}");
+    }
+    // The field: the finding as before, and `sorted` beside it.
+    let src = pair(T, "SELECT a, b FROM t ORDER BY b", "SELECT a, b FROM t");
+    let plan = lower_with_dialect(&src, CatalogSource::Declared, Dialect::Postgres).unwrap();
+    let field = serde_json::json!({"finding": "unordered", "reason": "one-side", "sorted": [{"columns": [1], "of": 2}, null]});
+    assert_eq!(plan["order"], field);
+    assert_eq!(Order::of_plan(&plan), ONE_SIDE, "a reader of the finding alone reads it as before");
+    // No `sorted` where neither query sorts by a column it returns first.
+    let src = pair(T, "SELECT a FROM t ORDER BY id", "SELECT a FROM t ORDER BY id DESC");
+    let plan = lower_with_dialect(&src, CatalogSource::Declared, Dialect::Postgres).unwrap();
+    assert!(plan["order"].get("sorted").is_none(), "{}", plan["order"]);
+    // A pair with no DDL lowers against a catalog inferred from its own text, whose `t` holds the
+    // columns the pair names and no others, in an order of its own. Its `*` is not the table's,
+    // so the plan's columns are the plan's alone: the finding is handed on, and no column.
+    let undeclared =
+        pair("", "SELECT * FROM t WHERE b > 0 ORDER BY b, a", "SELECT * FROM t WHERE b > 0 ORDER BY b DESC, a");
+    assert!(lower_with_dialect(&undeclared, CatalogSource::Declared, Dialect::Postgres).is_err());
+    let plan = lower_with_dialect(&undeclared, CatalogSource::Inferred, Dialect::Postgres).unwrap();
+    assert!(plan["order"].get("sorted").is_some(), "{}", plan["order"]);
+    let unread = Orderings { order: Order::Unordered(Unordered::Differs), sorted: [None, None] };
+    assert_eq!(pair_orderings(&undeclared, Dialect::Postgres), Some(unread));
+    assert_eq!(pair_order(&undeclared, Dialect::Postgres), DIFFERS);
+    // Columns that are not of the result are none: a tool reads no list by them.
+    let odd = serde_json::json!({"order": {"finding": "same", "sorted": [{"columns": [2], "of": 2}, {"columns": [], "of": 2}]}});
+    assert_eq!(Orderings::of_plan(&odd), Some(Orderings { order: Order::Same, sorted: [None, None] }));
+    let read = serde_json::json!({"order": {"finding": "same", "sorted": [{"columns": [1, 0], "of": 2}, null]}});
+    let want = Orderings { order: Order::Same, sorted: [Some(SortKeys { columns: vec![1, 0], width: 2 }), None] };
+    assert_eq!(Orderings::of_plan(&read), Some(want.clone()));
+    assert_eq!(want.to_json(), read["order"]);
+    // In MySQL a name is the select list's alias first, as there.
+    let my = |a: &str, b: &str| keys(Dialect::MySql, a, b);
+    assert_eq!(my("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY 2 DESC"), [at(&[0]), at(&[1])]);
+    assert_eq!(my("SELECT a AS x, b FROM t ORDER BY x", "SELECT a, b FROM t"), [at(&[0]), None]);
 }
 
 /// A statement that changes a table returns no list, and has no final ordering.

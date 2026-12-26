@@ -184,14 +184,16 @@ These are the words `sqleq-check` reports: an answer per axis for each pair, and
 | `proved-gather` | Lean | equivalent under the gather rule for parameters, a different binding from the others' ([`docs/LEAN.md`](docs/LEAN.md)) | equivalent under index binding |
 | `counterexample` | `sqleq-fuzz` | not equivalent, and here is the instance that shows it | — |
 | `counterexample-gather` | `sqleq-fuzz` | not equivalent under the gather rule, the binding Lean proves under, and here is the instance | not equivalent under index binding |
+| `counterexample-order` | `sqleq-fuzz` | not equivalent as ordered results: here is an instance on which the two queries return the same rows, and one of them in an order the other's `ORDER BY` rules out ([how it is found](docs/fuzz.md#the-order-of-the-rows)) | a difference in the rows |
 | `no-counterexample`, `no-counterexample-gather` | `sqleq-fuzz` | no divergence on the instances it tried | **not** a proof |
-| `no-counterexample-unordered` | `sqleq-fuzz` | no divergence in the rows on the instances it tried, for a pair whose results are not shown to come in the same order; it compared the rows and not their order | **not** a proof |
+| `no-counterexample-unordered` | `sqleq-fuzz` | no divergence on the instances it tried, in the rows or in the order of the columns the queries sort by, for a pair whose results are not shown to come in the same order | **not** a proof |
 | `no-proof`, `unprovable` | any prover (`unprovable` is the QED prover's word) | this prover did not get there | **not** "not equivalent" |
 | `timeout` | any axis | it ran out of time | **not** a claim about the pair |
 | `refused`, `no-plan`, `unsupported` | the frontend, a prover | it declined to lower the pair rather than guess | **not** a claim about the pair |
 
 Under `--portfolio` each pair gets one verdict: `alarm` (a proof *and* a counterexample under the
-same parameter binding — one backend is wrong), `not-equivalent`, `equivalent`,
+same parameter binding — one backend is wrong), `not-equivalent` (a counterexample, in the rows
+or in their order), `equivalent`,
 `equivalent-unordered` (proved the same rows, their order not shown the same),
 `not-equivalent-gather`, `equivalent-gather`, `equivalent-gather-generated` or
 `equivalent-gather-computed` (the claims under the gather rule), `timeout` (nothing decisive, and a backend was cut off) or `undecided`.

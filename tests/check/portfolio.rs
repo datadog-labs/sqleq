@@ -365,8 +365,19 @@ fn a_proof_of_the_rows_alone_is_its_own_verdict_and_not_equivalent_enough() {
     let (ran, c) = p.case(&["--expect", "report-only"]);
     assert_eq!((ran.code, verdict(&c)), (1, "alarm"), "{}{}", ran.out, ran.err);
 
+    // The same rows as two lists, on an instance the fuzzer found: not one query for the other,
+    // and no contradiction of a proof of the rows.
+    p.set("FAKE_FUZZ", "NOT-EQUIVALENT-ORDER").set("FAKE_FUZZ_ORDER", "differs");
+    let (ran, c) = p.case(&["--expect", "report-only"]);
+    assert_eq!((ran.code, verdict(&c)), (0, "not-equivalent"), "{}{}", ran.out, ran.err);
+    assert_eq!(c["f_verdict"], "counterexample-order", "{c}");
+    assert_eq!(c["f_raw"]["order"], c["order"], "the fuzzer's own finding\n{c}");
+    assert_eq!(strings(&c["portfolio"]["by"]), ["fuzz"]);
+    assert_eq!(p.run(&[]).code, 1, "not equivalent enough for the default policy");
+
     // `--order ignore`: the finding is not read, the fuzzer is told not to state one, and the
     // words and the exit code are those of before.
+    p.set("FAKE_FUZZ_ORDER", "");
     let log = f.path().join("fuzz.argv");
     p.set("FAKE_FUZZ", "NO-COUNTEREXAMPLE").set("FAKE_FUZZ_ARGV", &log.to_string_lossy());
     let (ran, c) = p.case(&["--order", "ignore"]);
@@ -393,6 +404,15 @@ fn a_pair_ordered_alike_is_equivalent_as_before() {
     assert_eq!(c["s_bucket"], "proved", "{c}");
     assert_eq!(c["order"], serde_json::json!({"finding": "same"}), "{c}");
     assert!(!ran.out.contains("unordered"), "{}", ran.out);
+
+    // The fuzzer reads the two lists all the same, and one that breaks the other's ordering
+    // contradicts the proof: it is of the rows and of their order.
+    p.set("FAKE_FUZZ", "NOT-EQUIVALENT-ORDER").set("FAKE_FUZZ_ORDER", "same");
+    let (ran, c) = p.case(&["--expect", "report-only"]);
+    assert_eq!((ran.code, verdict(&c)), (1, "alarm"), "{}{}", ran.out, ran.err);
+    assert_eq!(c["f_verdict"], "counterexample-order", "{c}");
+    assert_eq!(c["f_raw"]["order"], serde_json::json!({"finding": "same"}), "{c}");
+    assert_eq!(strings(&c["portfolio"]["by"]), ["fuzz", "sqleq-solver"]);
 }
 
 /// A refused pair whose two sides are one query but for the `ORDER BY` each ends in: the frontend

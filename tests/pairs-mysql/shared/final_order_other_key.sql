@@ -6,7 +6,7 @@
 -- dialect: mysql
 -- truth: equivalent-unordered
 -- expect frontend: emit-reflexive-unordered
--- expect fuzz: no-counterexample-unordered
+-- expect fuzz: counterexample-order
 -- expect sqleq-solver: proved-literal-unordered
 -- origin: issues #473 and #474: two sides that sort by two columns are one plan, and one list
 --   only where the two columns order the rows alike

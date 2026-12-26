@@ -16,9 +16,12 @@
 //! Options: `--jobs N` (or `-j N`), `--trials N`, `--rows N`, `--seed N`,
 //! `--engine postgres|duckdb|mysql` (default `$SQLEQ_FUZZ_ENGINE`, else `postgres`; see
 //! `sqleq::fuzz::pg`, and `sqleq::fuzz::my` for MySQL, which reads the pair as MySQL does), and
-//! `--order compare|ignore` (default `compare`: a pair with no counterexample whose two queries
-//! the frontend does not show ordered alike is `NO-COUNTEREXAMPLE-UNORDERED`, see
-//! `sqleq::pair_order`; `ignore` says `NO-COUNTEREXAMPLE` of it, as before #474). Any
+//! `--order compare|ignore` (default `compare`: where a query of the pair ends in an `ORDER BY`,
+//! the two lists are compared as well as the two bags, by the columns the frontend finds each
+//! query to sort by, see `sqleq::pair_orderings`; the same rows in an order the other query's
+//! `ORDER BY` never gives are `NOT-EQUIVALENT-ORDER`, and a pair with no counterexample whose two
+//! queries the frontend does not show ordered alike is `NO-COUNTEREXAMPLE-UNORDERED`; `ignore`
+//! compares the rows alone and says `NO-COUNTEREXAMPLE`, as before #474). Any
 //! verdict exits 0; an input that cannot be read, a missing argument, or an engine this build has
 //! not got, exits 1; no mode, an unknown one, an unknown engine, or an unknown `--order`, prints the
 //! usage and exits 2. A
@@ -61,10 +64,12 @@ options:
                  with the `duckdb` feature); or mysql (a build with the `mysql` feature), the
                  MySQL 8.4 server $SQLEQ_MYSQL_URL names, which reads the pair as MySQL does
                  and compares SELECT pairs only
-  --order O      compare (default): where a query ends in an ORDER BY and the frontend does not
-                 show the two results ordered alike, no counterexample is
-                 NO-COUNTEREXAMPLE-UNORDERED, with the reason on an `order:` line; ignore: it is
-                 NO-COUNTEREXAMPLE, as the rows alone are compared";
+  --order O      compare (default): where a query ends in an ORDER BY, the order of the rows is
+                 compared too. The same rows in an order the other query's ORDER BY never gives
+                 are NOT-EQUIVALENT-ORDER; no counterexample, where the frontend does not show
+                 the two results ordered alike, is NO-COUNTEREXAMPLE-UNORDERED, with the reason
+                 on an `order:` line. ignore: the rows alone are compared, and no counterexample
+                 is NO-COUNTEREXAMPLE";
 
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -182,7 +187,7 @@ fn guarded(f: impl FnOnce() -> Verdict) -> Verdict {
     })
 }
 
-/// The pair as the frontend is handed it, for the finding about its order ([`order_of`]).
+/// The pair as the frontend is handed it, for the finding about its order ([`orderings_of`]).
 enum Text<'a> {
     /// A pair file's own text.
     File(&'a str),
@@ -190,25 +195,26 @@ enum Text<'a> {
     Row(usize, &'a str, &'a str, &'a str),
 }
 
-/// What the frontend finds about the order of the pair's two lists (`sqleq::pair_order`), for a
-/// verdict that found no counterexample; `None` for any other verdict, which the order does not
-/// bear on, and where `ordered` is off (`--order ignore`).
+/// What the frontend finds about the order of the pair's two lists, and the columns it finds each
+/// query to sort by (`sqleq::pair_orderings`): `None` of a pair neither query of which ends in an
+/// `ORDER BY`, and where `ordered` is off (`--order ignore`). Read before the pair is run, since
+/// the engine compares the two lists by those columns.
 ///
 /// The pair is read as the engine's dialect reads it: MySQL's for the MySQL engine, PostgreSQL's
 /// for the other two. A panic in the frontend is a defect in it and no finding about the pair.
-fn order_of(v: &Verdict, text: &Text, engine: &str, ordered: bool) -> Option<sqleq::Order> {
-    if !ordered || !v.found_none() {
+fn orderings_of(text: &Text, engine: &str, ordered: bool) -> Option<sqleq::Orderings> {
+    if !ordered {
         return None;
     }
     let found = || match (text, engine) {
-        (Text::File(src), "mysql") => sqleq::pair_order(src, sqleq::Dialect::MySql),
-        (Text::File(src), _) => sqleq::pair_order(src, sqleq::Dialect::Postgres),
+        (Text::File(src), "mysql") => sqleq::pair_orderings(src, sqleq::Dialect::MySql),
+        (Text::File(src), _) => sqleq::pair_orderings(src, sqleq::Dialect::Postgres),
         // MySQL's reader takes the DDL where the pair is.
         (Text::Row(_, a, b, ddl), "mysql") => {
             let end = |s: &str| s.trim().trim_end_matches(';').to_string();
-            sqleq::pair_order(&format!("{};\n{};\n{};", end(ddl), end(a), end(b)), sqleq::Dialect::MySql)
+            sqleq::pair_orderings(&format!("{};\n{};\n{};", end(ddl), end(a), end(b)), sqleq::Dialect::MySql)
         }
-        (Text::Row(index, a, b, ddl), _) => sqleq::corpus::pair_order(&sqleq::corpus::Row {
+        (Text::Row(index, a, b, ddl), _) => sqleq::corpus::pair_orderings(&sqleq::corpus::Row {
             index: *index,
             a: a.to_string(),
             b: b.to_string(),
@@ -217,6 +223,16 @@ fn order_of(v: &Verdict, text: &Text, engine: &str, ordered: bool) -> Option<sql
     };
     catch_unwind(AssertUnwindSafe(found)).unwrap_or(None)
 }
+
+/// The finding a verdict is reported with: the frontend's, for the two verdicts the order of the
+/// two lists bears on, no counterexample and a counterexample in the order; `None` for any other.
+fn order_of(v: &Verdict, found: &Option<sqleq::Orderings>) -> Option<sqleq::Order> {
+    let bears = v.found_none() || matches!(v, Verdict::NotEquivalentOrder(_));
+    found.as_ref().filter(|_| bears).map(|found| found.order)
+}
+
+/// No sort columns: what an engine is handed for a pair whose order is not read.
+static UNSORTED: [Option<sqleq::SortKeys>; 2] = [None, None];
 
 /// Where the pairs run: in-process DuckDB, a private Postgres cluster with a database per worker,
 /// or a MySQL server that is already up, with a connection per worker.
@@ -302,8 +318,17 @@ impl Worker {
     }
 
     /// The pair's verdict, what it rests on beyond the DDL as written ([`pg::Timing::caveat`]), and
-    /// how many trials it was given ([`pg::Timing::trials`]).
-    fn test(&mut self, a: &str, b: &str, ddl: &str, cfg: Config) -> (Verdict, Option<String>, usize) {
+    /// how many trials it was given ([`pg::Timing::trials`]). `sort` is the returned columns each
+    /// query sorts by, for the two lists to be compared by ([`orderings_of`]); the DuckDB engine
+    /// compares the rows alone.
+    fn test(
+        &mut self,
+        a: &str,
+        b: &str,
+        ddl: &str,
+        cfg: Config,
+        sort: &[Option<sqleq::SortKeys>; 2],
+    ) -> (Verdict, Option<String>, usize) {
         match self {
             #[cfg(feature = "duckdb")]
             Worker::Duck => (guarded_test(a, b, ddl, cfg), None, cfg.total_trials()),
@@ -311,7 +336,7 @@ impl Worker {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let v = guarded(|| {
-                    let o = pg::test_pair_pg(client, a, b, ddl, cfg);
+                    let o = pg::test_pair_pg_sorted(client, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     o.verdict
@@ -327,7 +352,7 @@ impl Worker {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let v = guarded(|| {
-                    let o = my::test_pair_mysql(session, a, b, ddl, cfg);
+                    let o = my::test_pair_mysql_sorted(session, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     o.verdict
@@ -404,7 +429,9 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
             let started = std::time::Instant::now();
             let (label, partial, caveat, trials, order) = match row.and_then(|r| corpus.get(r).map(|pair| (r, pair))) {
                 Some((r, (a, b, ddl))) => {
-                    let (v, caveat, trials) = worker.test(a, b, ddl, cfg);
+                    let found = orderings_of(&Text::Row(r, a, b, ddl), &engine, ordered);
+                    let sort = found.as_ref().map_or(&UNSORTED, |found| &found.sorted);
+                    let (v, caveat, trials) = worker.test(a, b, ddl, cfg, sort);
                     if worker.lost() {
                         // Not a verdict on the pair, and none of the rows this worker would
                         // have drawn next would get one: they are left out, and the run fails.
@@ -413,7 +440,7 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
                         break;
                     }
                     let p = v.partial().map(|(ok, e)| (ok, e.to_string()));
-                    let order = order_of(&v, &Text::Row(r, a, b, ddl), &engine, ordered);
+                    let order = order_of(&v, &found);
                     (v.label_ordered(order), p, caveat, trials, order)
                 }
                 None => ("NO-ROW".to_string(), None, None, cfg.total_trials(), None),
@@ -451,7 +478,8 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
                 o.insert("caveat".to_string(), serde_json::json!(c));
             }
             // What the frontend finds about the order of the two lists, where no counterexample
-            // was found and a query ends in an `ORDER BY`: the plan's own `order` field.
+            // was found, or one in the order alone, and a query ends in an `ORDER BY`: the plan's
+            // own `order` field.
             if let Some(order) = order {
                 o.insert("order".to_string(), order.to_json());
             }
@@ -541,17 +569,19 @@ fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result
 }
 
 /// Test one pair on `engine` and print its report. `text` is the pair as the frontend reads it,
-/// for what it finds about the order of the two lists ([`order_of`]).
+/// for what it finds about the order of the two lists ([`orderings_of`]).
 fn test_one(a: &str, b: &str, ddl: &str, cfg: Config, engine: &str, text: &Text, ordered: bool) -> Result<(), String> {
     let runner = Runner::start(engine, 1)?;
-    let (v, caveat, _) = runner.worker(0)?.test(a, b, ddl, cfg);
-    report(&v, &runner.engine(), caveat.as_deref(), order_of(&v, text, engine, ordered));
+    let found = orderings_of(text, engine, ordered);
+    let sort = found.as_ref().map_or(&UNSORTED, |found| &found.sorted);
+    let (v, caveat, _) = runner.worker(0)?.test(a, b, ddl, cfg, sort);
+    report(&v, &runner.engine(), caveat.as_deref(), order_of(&v, &found));
     Ok(())
 }
 
 fn report(v: &Verdict, engine: &str, caveat: Option<&str>, order: Option<sqleq::Order>) {
     println!("{}", v.label_ordered(order));
-    if let Verdict::NotEquivalent(ce) | Verdict::NotEquivalentGather(ce) = v {
+    if let Verdict::NotEquivalent(ce) | Verdict::NotEquivalentGather(ce) | Verdict::NotEquivalentOrder(ce) = v {
         println!("counterexample: {ce}");
     }
     // The same fact `csv` mode records as `ok_trials` / `trial_error`: the label is the finding,
@@ -564,9 +594,16 @@ fn report(v: &Verdict, engine: &str, caveat: Option<&str>, order: Option<sqleq::
     if let Some(c) = caveat {
         println!("caveat: {c}");
     }
-    // Why the label ends in `-UNORDERED`, as the frontend's own note spells it.
-    if let Some(note) = order.and_then(sqleq::Order::note) {
-        println!("{note}");
+    // Why the label ends in `-UNORDERED`, as the frontend's own note spells it; and with a
+    // counterexample in the order, what the frontend had found of the two orders, the same or not.
+    match order {
+        Some(order) if matches!(v, Verdict::NotEquivalentOrder(_)) => println!("{}", order.line()),
+        Some(order) => {
+            if let Some(note) = order.note() {
+                println!("{note}");
+            }
+        }
+        None => {}
     }
 }
 

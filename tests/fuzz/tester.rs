@@ -55,8 +55,9 @@ fn nonequivalent_filter_is_flagged() {
 
 #[test]
 fn order_by_only_is_bag_equivalent() {
-    // The tester compares two results as bags: an ORDER BY-only difference is no counterexample
-    // in the rows.
+    // The DuckDB engine compares two results as bags: an ORDER BY-only difference is no
+    // counterexample in the rows. (The Postgres and MySQL engines read the two lists as well,
+    // where they are told which columns each query sorts by: `tests/fuzz/postgres_engine.rs`.)
     let ddl = "CREATE TABLE t (a INTEGER, b INTEGER)";
     let (a, b) = ("SELECT a, b FROM t", "SELECT a, b FROM t ORDER BY a DESC");
     assert_eq!(label(a, b, ddl), "NO-COUNTEREXAMPLE");

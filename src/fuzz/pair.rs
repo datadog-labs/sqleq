@@ -99,6 +99,12 @@ pub enum Verdict {
     ParamMisaligned(String),
     /// A counterexample instance was found (carries a human-readable description).
     NotEquivalent(String),
+    /// An instance on which the two queries returned the same rows, and one of them in an order
+    /// the other's final `ORDER BY` never gives (carries which, and the instance): the two bags
+    /// are one and the two lists are not (`order_broken`). Found only where the caller says
+    /// which columns each query sorts by ([`crate::Orderings`]), and reported only where no
+    /// instance told the rows apart.
+    NotEquivalentOrder(String),
     /// No counterexample found within the trial budget.
     NoCounterexample,
     /// No counterexample found, but only some trials ran: `ok` of them really compared both sides.
@@ -128,6 +134,7 @@ impl Verdict {
             // first `:` sees `PARAM-MISALIGNED` and one that reads the whole string sees why.
             Verdict::ParamMisaligned(d) => format!("PARAM-MISALIGNED:{d}"),
             Verdict::NotEquivalent(_) => "NOT-EQUIVALENT".to_string(),
+            Verdict::NotEquivalentOrder(_) => "NOT-EQUIVALENT-ORDER".to_string(),
             Verdict::NoCounterexample | Verdict::NoCounterexamplePartial { .. } => {
                 "NO-COUNTEREXAMPLE".to_string()
             }
@@ -150,8 +157,9 @@ impl Verdict {
     /// two queries returned the same rows and nothing of the order they came in. Where a query ends
     /// in an `ORDER BY` and the frontend does not show the two lists ordered alike, no
     /// counterexample is `NO-COUNTEREXAMPLE-UNORDERED`: the word every other part of sqleq puts on
-    /// such a pair (#474). A counterexample is one whatever the order, and the gather verdicts are
-    /// about `INSERT`s, which return no list.
+    /// such a pair (#474). A counterexample is one whatever the frontend finds, in the rows or in
+    /// their order ([`Verdict::NotEquivalentOrder`]), and the gather verdicts are about `INSERT`s,
+    /// which return no list.
     pub fn label_ordered(&self, order: Option<crate::Order>) -> String {
         match order {
             Some(crate::Order::Unordered(_)) if self.found_none() => "NO-COUNTEREXAMPLE-UNORDERED".to_string(),
@@ -167,6 +175,44 @@ impl Verdict {
             _ => None,
         }
     }
+}
+
+/// The first place at which `other`, the list one query returned, does not hold what `own`, the
+/// other query's list, holds in the columns `own`'s query sorts by (`keys`): `None` where there
+/// is none, and where the two lists are not of one size and of the width the columns were read
+/// against, which is no result to say this of. `differ` says whether two cells of a column hold
+/// two values.
+///
+/// The two lists are taken to hold the same rows, which the caller has checked. `own` is sorted by
+/// those columns, and so is every list its query can return: the database may put two rows in
+/// either order only where they tie on every key, and then they hold the same values in these
+/// columns. So each of those lists holds the same key values at each place, and a list that holds
+/// another at some place is one the query never returns. Rows that tie change nothing here, since
+/// only the keys are read.
+pub(crate) fn order_broken<C>(
+    own: &[Vec<C>],
+    other: &[Vec<C>],
+    keys: &crate::SortKeys,
+    differ: impl Fn(usize, &C, &C) -> bool,
+) -> Option<usize> {
+    let read = |rows: &[Vec<C>]| rows.iter().all(|r| r.len() == keys.width);
+    if own.len() != other.len() || !read(own) || !read(other) || keys.columns.iter().any(|&k| k >= keys.width) {
+        return None;
+    }
+    own.iter().zip(other).position(|(x, y)| keys.columns.iter().any(|&k| differ(k, &x[k], &y[k])))
+}
+
+/// What a [`Verdict::NotEquivalentOrder`] carries: which query's order the other's list broke
+/// (`sorted` is `A` or `B`, `other` the other), by which columns, counted from 1, and the
+/// instance.
+pub(crate) fn order_witness(sorted: &str, other: &str, keys: &crate::SortKeys, instance: &str) -> String {
+    let columns: Vec<String> = keys.columns.iter().map(|k| (k + 1).to_string()).collect();
+    let noun = if columns.len() == 1 { "column" } else { "columns" };
+    format!(
+        "order: the same rows, and {other}'s are not in the order of {sorted}'s ORDER BY ({noun} {} of the result)  |  \
+         {instance}",
+        columns.join(", ")
+    )
 }
 
 /// Whether a side is a *query* — something with rows to read — as opposed to a statement whose
