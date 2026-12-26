@@ -1008,6 +1008,94 @@ pub(crate) fn lower_query_ordered<'o>(
     Ok((rel, out_cols.into_iter().map(|(_, ty)| ty).collect(), side))
 }
 
+/// [`lower_query`] of `q`, a query of `width` columns, with the values of `keys` as columns after
+/// its own, in that order: keys of its final ordering as [`final_order`] resolved them, each a
+/// column `q` returns ([`crate::order::Key::at`]) or a value its select list can take
+/// ([`crate::order::Key::add`]). For a pair whose order is [`crate::order::Order::Keys`]: a proof
+/// of the two queries so lowered is a proof that they return the same rows with the same values
+/// of those keys.
+///
+/// A value no column holds is added to the select list as one more item, under a name nothing
+/// in the query has, and the query is lowered as any other is. That is the query the `ORDER BY`
+/// already makes of it: PostgreSQL and MySQL compute such a key beside the select items and drop
+/// it after the sort. The item is read in the scope of the `FROM` clause, as the key was
+/// ([`resolve_order_key`] has it an input expression), and comes after the items there are, so
+/// no position and no name of the query means anything else than it did. A column `q` returns is
+/// read again above the lowered query, which leaves every one of its rows as it is.
+///
+/// Whatever the lowering refuses of the widened query is refused here, and the caller then
+/// keeps the pair as it lowered without the keys.
+pub(crate) fn lower_query_keyed(
+    cat: &Catalog,
+    fns: &Fns,
+    q: &Query,
+    width: usize,
+    keys: &[&crate::order::Key],
+) -> Result<(Value, Vec<String>)> {
+    let mut wide = q.clone();
+    // A name no identifier of the query or of a key holds, whatever its case.
+    let text = keys.iter().fold(q.to_string(), |text, key| format!("{text} {}", key.expr)).to_lowercase();
+    let stem = (0..).map(|n| format!("sqleq_order_key_{n}_")).find(|stem| !text.contains(stem)).unwrap_or_default();
+    let mut places = Vec::with_capacity(keys.len());
+    let mut added = 0;
+    for key in keys {
+        let Some(i) = key.at else {
+            let SetExpr::Select(select) = wide.body.as_mut() else {
+                return Err(unsupported("an ORDER BY key that is not an output column, of a query that is no select"));
+            };
+            select.projection.push(SelectItem::ExprWithAlias {
+                expr: key.expr.clone(),
+                alias: sqlparser::ast::Ident::new(format!("{stem}{added}")),
+            });
+            places.push(width + added);
+            added += 1;
+            continue;
+        };
+        places.push(i);
+    }
+    let (rel, types) = lower_query(cat, fns, &wide)?;
+    if types.len() != width + added || places.iter().any(|&i| i >= types.len()) {
+        return Err(unsupported("an ORDER BY key added to the select list, which changed the query's other columns"));
+    }
+    // Every key was added, in order: the widened query is the answer.
+    if added == keys.len() {
+        return Ok((rel, types));
+    }
+    let columns: Vec<usize> = (0..width).chain(places).collect();
+    let target: Vec<Value> = columns.iter().map(|&i| json!({ "column": i, "type": types[i] })).collect();
+    let types = columns.iter().map(|&i| types[i].clone()).collect();
+    Ok((json!({ "project": { "target": target, "source": rel } }), types))
+}
+
+/// Whether `e` holds a parameter anywhere in it: `$N` as written, or the constant `qpN` the
+/// inference modes put in its place.
+///
+/// PostgreSQL gives a parameter its type where it first meets it, and reads a select list before
+/// the `WHERE` clause and an `ORDER BY` after it. So a sort key moved into the select list
+/// ([`lower_query_keyed`]) can type a parameter the `WHERE` clause also holds, and the query
+/// would no longer be the one that was written. A key with a parameter in it stays where it is.
+fn holds_parameter(e: &Expr) -> bool {
+    use sqlparser::ast::{Visit, Visitor};
+    struct Parameters;
+    impl Visitor for Parameters {
+        type Break = ();
+        fn pre_visit_expr(&mut self, e: &Expr) -> std::ops::ControlFlow<()> {
+            let numbered = |name: &str| {
+                let digits = name.strip_prefix("qp").or_else(|| name.strip_prefix("QP"));
+                digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            };
+            match e {
+                Expr::Value(v) if matches!(v.value, SqlValue::Placeholder(_)) => std::ops::ControlFlow::Break(()),
+                Expr::Function(f) if f.name.0.last().and_then(|p| p.as_ident()).is_some_and(|id| numbered(&id.value)) => {
+                    std::ops::ControlFlow::Break(())
+                }
+                _ => std::ops::ControlFlow::Continue(()),
+            }
+        }
+    }
+    e.visit(&mut Parameters).is_break()
+}
+
 /// A top-level query's final ordering, key by key, against the body the query lowered to: `body`
 /// with the output columns `out_cols`, and `sortable` the scope of its `FROM` where it is a select
 /// with one.
@@ -1028,6 +1116,14 @@ pub(crate) fn lower_query_ordered<'o>(
 /// A key none of them places is one no returned column is found to hold ([`crate::order::Key::at`]
 /// is `None`). Where a column holds one value twice (`SELECT a, a`), the first position stands
 /// for both, so `ORDER BY 1` and `ORDER BY 2` are one key.
+///
+/// Such a key is one the select list can take ([`crate::order::Key::add`], with the type of its
+/// value) where the clause is a plain select's own, the outermost query's, and the key lowers in
+/// the scope of its `FROM`: the value [`sort_sandwich`] widens a slice's projection with, which
+/// [`lower_query_keyed`] adds as an item. In the MySQL dialect only a column MySQL reads as the
+/// lowering does (2. above): what MySQL makes of a name inside a longer key is not followed.
+/// No key that holds a parameter ([`holds_parameter`]): as a select item it would be read
+/// before the `WHERE` clause, where the engine types a parameter it has not met.
 ///
 /// A key that orders nothing ([`DeadKeys`]) is marked as one ([`crate::order::Key::dead`]), where
 /// a row slice's `Sort` leaves it out, for the same reason and under the same conditions: a plain
@@ -1074,6 +1170,11 @@ fn final_order<'o>(
     let mysql_takes = |scope: &Scope, e: &Expr| {
         select.is_some_and(|s| mysql_key_items_agree(cat, scope, fns, s, e).is_ok())
     };
+    // The scope a key the select list can take is lowered in: a plain select's own clause's.
+    let plain = match sortable {
+        Some(SortScope { scope, outputs: SortOutputs::Widened }) if select.is_some() => Some(scope),
+        _ => None,
+    };
     // The first output column that holds `v`, and the first that holds what column `i` does.
     let holds = |v: &Value| held.iter().position(|h| h.as_ref() == Some(v));
     let first = |i: usize| held.get(i).and_then(Option::as_ref).and_then(holds).unwrap_or(i);
@@ -1085,8 +1186,8 @@ fn final_order<'o>(
         }
         let Ok(ord) = ord_string(&key.options) else { return Side::Unread };
         let Ok(resolved) = resolve_order_key(&key.expr, out_cols, "ORDER BY") else { return Side::Unread };
-        let (at, value) = match resolved {
-            OrderKey::Output(i) => (Some(first(i)), held.get(i).cloned().flatten()),
+        let (at, value, add) = match resolved {
+            OrderKey::Output(i) => (Some(first(i)), held.get(i).cloned().flatten(), None),
             OrderKey::Input(e) => {
                 let column = matches!(unwrap_nested(e), Expr::Identifier(_) | Expr::CompoundIdentifier(_));
                 let value = match scope {
@@ -1094,14 +1195,20 @@ fn final_order<'o>(
                     _ => None,
                 };
                 let at = value.as_ref().and_then(holds).or((*written).filter(|&i| i < out_cols.len())).map(first);
-                (at, value.or_else(|| at.and_then(|i| held.get(i).cloned().flatten())))
+                let add = match plain {
+                    Some(scope) if at.is_none() && (!mysql || value.is_some()) && !holds_parameter(e) => {
+                        value.clone().or_else(|| lower_expr(cat, scope, fns, e).ok()).map(|v| ty_of(&v))
+                    }
+                    _ => None,
+                };
+                (at, value.or_else(|| at.and_then(|i| held.get(i).cloned().flatten())), add)
             }
         };
         // No key is asked once the keys before it leave no two rows tied; a key the filter holds
         // to one value orders nothing; any other orders, and counts as kept where its value is
         // known.
         let orders_nothing = dead.as_mut().is_some_and(|dead| dead.total || value.as_ref().is_some_and(|v| dead.is(v)));
-        out.push(Key { at, ty: at.map(|i| out_cols[i].1.clone()), ord, expr: &key.expr, dead: orders_nothing });
+        out.push(Key { at, ty: at.map(|i| out_cols[i].1.clone()), ord, expr: &key.expr, dead: orders_nothing, add });
     }
     Side::Keys(out)
 }

@@ -111,6 +111,14 @@ order; `proved-unordered` the rows alone, for a pair the frontend does not show 
   it contradicts nothing, and is no evidence for the truth either, so the pair needs an
   `argument:`.
 
+Where the two sides sort by values they do not return (`SELECT a FROM t ORDER BY b`), the plan
+carries those values as columns (the frontend's finding `keys`), and the words are the plain
+ones: `proved` is a proof of the rows and of the keys they are sorted by, and `no-proof` says
+nothing, of the rows either. So such a pair pins `proved` under `truth: equivalent`, and
+`no-proof` where the two keys are not one value, whichever truth it has; cvc5's `model` there is
+of the plan, keys and all, and may differ in a key alone
+(`ordering/final_order_hidden_key_other_column.sql`).
+
 `equivalent-unordered` is stated under `binding: index` only: the gather bindings are about two
 `INSERT`s, which return no list.
 

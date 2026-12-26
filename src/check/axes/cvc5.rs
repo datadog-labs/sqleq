@@ -109,6 +109,13 @@ pub const DEFAULT_BOUND: u32 = 3;
 pub const BOUNDED_ORDER: [&str; 9] =
     [PROVED_LITERAL, PROVED_LITERAL_UNORDERED, MODEL, NO_MODEL, UNKNOWN, UNSUPPORTED, TIMEOUT, ERROR, MISSING];
 
+/// The note of a model of a plan that carries the pair's sort keys ([`Case::keyed`]): the two
+/// queries of the plan differ on it, and the pair's may not. It is a `model` all the same, a
+/// refutation of the plan under the plan's own reading, which a proof of that plan contradicts.
+fn keyed_model(rows: &Option<String>) -> String {
+    format!("of the plan with the sort keys as columns, where a key alone may differ: {}", rows.as_deref().unwrap_or_default())
+}
+
 /// The note of a model the driver does not call exact: its reason (`model_inexact`; a driver
 /// older than that field had one reason only), then the rows.
 fn candidate(why: &Option<String>, rows: &Option<String>) -> String {
@@ -172,6 +179,7 @@ fn bounded_bucket_of(rec: &Value) -> &'static str {
 /// One cvc5-bounded row, bucketed onto its case.
 pub fn attach_bounded(case: &mut Case, rec: &Value) {
     let rows_only = case.unordered();
+    let keyed = case.keyed();
     let slot = case.cvc5_slot(true);
     *slot.raw = Some(rec.clone());
     *slot.verdict = rec.get("verdict").and_then(Value::as_str).map(str::to_string);
@@ -184,6 +192,7 @@ pub fn attach_bounded(case: &mut Case, rec: &Value) {
     let bound = rec.get("bound").and_then(Value::as_u64);
     let rows = |n: u64| if n == 1 { "1 row".to_string() } else { format!("{n} rows") };
     *slot.note = match bucket {
+        MODEL if keyed => keyed_model(&text("counterexample")),
         MODEL => text("counterexample").unwrap_or_default(),
         NO_MODEL => format!("none with at most {} a table", rows(bound.unwrap_or(0))),
         UNKNOWN if rec.get("model").is_some() => {
@@ -252,6 +261,7 @@ pub fn attach(case: &mut Case, rec: &Value, sets: bool) {
     case.c_bucket = Some(bucket.to_string());
     let text = |k: &str| rec.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
     case.c_note = match bucket {
+        MODEL | MODEL_SETS if case.keyed() => keyed_model(&text("counterexample")),
         MODEL | MODEL_SETS => text("counterexample").unwrap_or_default(),
         NO_PROOF if rec.get("model").is_some() => {
             candidate(&text("model_inexact"), &text("counterexample"))
@@ -507,6 +517,40 @@ mod tests {
         }
         assert!(BOUNDED_ORDER.contains(&PROVED_LITERAL_UNORDERED));
         assert!(crate::check::suite::words("cvc5-bounded").contains(&PROVED_LITERAL_UNORDERED));
+    }
+
+    /// A plan that carries the values its two queries sort by (#474): a proof of it is a proof
+    /// of the pair, with no `-unordered` on it. A model of it is a `model`, of the plan as every
+    /// model is, and its note says that the two may differ on it in a key alone.
+    #[test]
+    fn a_plan_with_the_sort_keys_in_it_is_answered_in_the_plain_words() {
+        let keyed = || {
+            let mut c = Case::new("x", "x");
+            c.order = Some(crate::Order::Keys);
+            c
+        };
+        let model = json!({"verdict": "NEQ", "model": {"tables": []}, "counterexample": "t=[(1)]"});
+        let mut c = keyed();
+        attach(&mut c, &model, false);
+        assert_eq!(c.c_bucket.as_deref(), Some(MODEL));
+        assert_eq!(c.c_note, "of the plan with the sort keys as columns, where a key alone may differ: t=[(1)]");
+        let mut c = keyed();
+        attach_bounded(&mut c, &json!({"verdict": "NEQ", "model": {"tables": []}, "counterexample": "t=[(1)]", "bound": 1}));
+        assert_eq!(c.b_bucket.as_deref(), Some(MODEL));
+        assert!(c.b_note.starts_with("of the plan with the sort keys as columns") && c.b_note.ends_with("t=[(1)]"), "{}", c.b_note);
+        for (rec, want) in [(json!({"verdict": "EQ"}), PROVED), (json!({"verdict": "EQ", "literal": true}), PROVED_LITERAL)] {
+            let mut c = keyed();
+            attach(&mut c, &rec, false);
+            assert_eq!(c.c_bucket.as_deref(), Some(want), "{rec}");
+        }
+        let mut c = keyed();
+        attach_bounded(&mut c, &json!({"verdict": "BOUNDED", "bound": 3}));
+        assert_eq!(c.b_bucket.as_deref(), Some(NO_MODEL));
+        // On a pair with no sort key in its plan the note is the rows.
+        let mut c = Case::new("x", "x");
+        c.order = Some(crate::Order::Same);
+        attach(&mut c, &model, false);
+        assert_eq!((c.c_bucket.as_deref(), c.c_note.as_str()), (Some(MODEL), "t=[(1)]"));
     }
 
     /// Under set semantics a proof and a model are words of their own, which neither claim nor

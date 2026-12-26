@@ -212,6 +212,16 @@ impl Case {
         matches!(self.order, Some(crate::Order::Unordered(_)))
     }
 
+    /// Whether the plan carries the values the two queries sort by as columns after their own
+    /// ([`crate::Order::Keys`]). A proof of it is a proof of the pair, rows and order. An
+    /// instance on which its two queries differ (a cvc5 `model`) is not one on which the pair's
+    /// do: the two may differ there in a key alone, and two queries can return one list sorted
+    /// by two values (by a `numeric` column `n` and by `n + 1`). It refutes the plan, as every
+    /// model does, and so contradicts a proof of that plan.
+    pub fn keyed(&self) -> bool {
+        matches!(self.order, Some(crate::Order::Keys))
+    }
+
     /// `word`, a word that claims the two queries equivalent, as this case's axis says it:
     /// with [`UNORDERED`] on the end where the case is [`Case::unordered`].
     pub fn claim(&self, word: &str) -> String {
@@ -632,6 +642,10 @@ pub fn lower(
         if case.dialect.is_mysql() {
             argv.extend([s("--dialect"), s(case.dialect.name())]);
         }
+        // Where no order is read, the plan is of the rows alone: no sort key is in it to prove.
+        if !ordered {
+            argv.extend([s("--order"), s("ignore")]);
+        }
         argv.extend([sql_name, json_name.clone()]);
         let fr = run_cmd(&argv, workdir, timeout, &[]);
         case.lower_wall = fr.wall;
@@ -719,6 +733,9 @@ fn lower_row(
     };
     let mut argv = vec![frontend.to_string()];
     argv.extend(flags);
+    if !ordered {
+        argv.extend(["--order".to_string(), "ignore".to_string()]);
+    }
     argv.extend([
         "--csv".to_string(),
         csv.to_string_lossy().into_owned(),

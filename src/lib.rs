@@ -138,7 +138,7 @@ use sqlparser::parser::Parser;
 use catalog::{parse_declare, FnDecl};
 pub use dialect::Dialect;
 pub use error::{FrontendError, Result};
-pub use order::{Order, Orderings, SortKeys, Unordered};
+pub use order::{rows_alone, Order, Orderings, RowsAlone, SortKeys, Unordered};
 pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
 
 /// The dialect every parse in this crate goes through, named once because the choice is load-bearing
@@ -912,62 +912,94 @@ fn emit(
     // Whether the two results come in one order, where a query ends in an `ORDER BY`: read here,
     // off the columns the two queries lowered to, and written last, so that no check below reads
     // a plan with a field in it they have never seen.
-    let ordered = order::compare([&order0, &order1], order, collation::varies(catalog));
+    let found = order::compare([&order0, &order1], order, collation::varies(catalog));
     let widths = [types0.len(), types1.len()];
 
-    let mut input = json!({ "schemas": schemas, "queries": [q0, q1], "help": ["", ""] });
-    // Whether the two queries are one plan that Postgres runs alike, which lets the three checks below
-    // pass a read they would otherwise refuse: one plan computes one thing however `=` or a collation
-    // is read. Not where the lowering dropped a subquery's `ORDER BY`, on either side. Postgres hands
-    // the rows on in that order, and a `DISTINCT`, a `GROUP BY`, a set operation, `min` or `max` above
-    // keeps whichever of two values `=` calls equal it reads first or last, so two queries that sort
-    // a subquery in two orders lower to one plan and can still return `2.0` and `2.00`, which a cast
-    // to text tells apart. See `lower::apply_pagination`, and `dml`, which never makes the exception.
-    // Unless the two trees lowered are one tree, whose dropped orderings are then the same: that is
-    // the claim `reflexive` makes, resting on the same normalizations.
-    let one_plan = input["queries"][0] == input["queries"][1]
-        && (queries[0] == queries[1] || !queries.iter().any(lower::drops_subquery_order));
-    // An inferred parameter narrower than the type Postgres gives it at its first use. With no
-    // exception for one plan: the order Postgres types a parameter in is the statement's, so two
-    // queries that lower to one plan can still type it two ways.
-    param_types::refuse_narrowed(&input, inferred_params)?;
-    // A column under a collation that may make `=` not identity, and, where a column the pair reads
-    // declares a collation, an operation that reads one its symbol does not name. Before the check
-    // below, which also sees the first, for the message.
-    collation::refuse(catalog, &input, one_plan)?;
-    // A `citext` or `char(n)` value has an `=` no prover's equality can stand for, and two `numeric`,
-    // float, `interval` or `jsonb` values that `=` calls equal can still print differently. Checked
-    // on the lowered queries, so a column that neither query reads costs nothing, and neither does a
-    // pair whose two queries are one plan.
-    types::refuse_unfaithful(&input, one_plan)?;
-    // The same, for a value an `UPDATE` or an `INSERT` stores in a column of another type, through a
-    // cast the plan does not spell out. Before the check below, which then finds such a value read
-    // by its spelling already.
-    dml::refuse_observed_stores(&mut input, stores, &[types0, types1])?;
-    equality::refuse_observed(&mut input, one_plan)?;
-    // Nothing downstream re-checks the variable numbering, and getting it wrong yields a proof about
-    // the wrong query rather than an error. See [`verify`].
-    verify::check_levels(&input)?;
-    // The parameters whose `=` is identity, for `sqleq-solver`, read before the declared types the
-    // columns carry are erased. Only where there is one, as `opaque_identity` is; free for the qed
-    // axis and the JVM bridge, which read no such key.
-    let identity = param_types::identity_params(&input);
-    if !identity.is_empty() {
-        input["identity_params"] = json!(identity);
-    }
-    types::rename_emitted_types(&mut input);
-    // Last, on the plan as the provers will read it: whether every operation in it is one MySQL
-    // computes as the plan says. See [`mysql`].
-    if dialect::current().is_mysql() {
-        mysql::check_plan(&mut input)?;
-    }
+    // The plan of two lowered queries, whose columns are of the types `types`, through every check
+    // a plan passes before it is one.
+    let plan = |q0: Value, q1: Value, types: [Vec<String>; 2]| -> Result<Value> {
+        let mut input = json!({ "schemas": schemas, "queries": [q0, q1], "help": ["", ""] });
+        // Whether the two queries are one plan that Postgres runs alike, which lets the three checks below
+        // pass a read they would otherwise refuse: one plan computes one thing however `=` or a collation
+        // is read. Not where the lowering dropped a subquery's `ORDER BY`, on either side. Postgres hands
+        // the rows on in that order, and a `DISTINCT`, a `GROUP BY`, a set operation, `min` or `max` above
+        // keeps whichever of two values `=` calls equal it reads first or last, so two queries that sort
+        // a subquery in two orders lower to one plan and can still return `2.0` and `2.00`, which a cast
+        // to text tells apart. See `lower::apply_pagination`, and `dml`, which never makes the exception.
+        // Unless the two trees lowered are one tree, whose dropped orderings are then the same: that is
+        // the claim `reflexive` makes, resting on the same normalizations.
+        let one_plan = input["queries"][0] == input["queries"][1]
+            && (queries[0] == queries[1] || !queries.iter().any(lower::drops_subquery_order));
+        // An inferred parameter narrower than the type Postgres gives it at its first use. With no
+        // exception for one plan: the order Postgres types a parameter in is the statement's, so two
+        // queries that lower to one plan can still type it two ways.
+        param_types::refuse_narrowed(&input, inferred_params)?;
+        // A column under a collation that may make `=` not identity, and, where a column the pair reads
+        // declares a collation, an operation that reads one its symbol does not name. Before the check
+        // below, which also sees the first, for the message.
+        collation::refuse(catalog, &input, one_plan)?;
+        // A `citext` or `char(n)` value has an `=` no prover's equality can stand for, and two `numeric`,
+        // float, `interval` or `jsonb` values that `=` calls equal can still print differently. Checked
+        // on the lowered queries, so a column that neither query reads costs nothing, and neither does a
+        // pair whose two queries are one plan.
+        types::refuse_unfaithful(&input, one_plan)?;
+        // The same, for a value an `UPDATE` or an `INSERT` stores in a column of another type, through a
+        // cast the plan does not spell out. Before the check below, which then finds such a value read
+        // by its spelling already.
+        dml::refuse_observed_stores(&mut input, stores, &types)?;
+        equality::refuse_observed(&mut input, one_plan)?;
+        // Nothing downstream re-checks the variable numbering, and getting it wrong yields a proof about
+        // the wrong query rather than an error. See [`verify`].
+        verify::check_levels(&input)?;
+        // The parameters whose `=` is identity, for `sqleq-solver`, read before the declared types the
+        // columns carry are erased. Only where there is one, as `opaque_identity` is; free for the qed
+        // axis and the JVM bridge, which read no such key.
+        let identity = param_types::identity_params(&input);
+        if !identity.is_empty() {
+            input["identity_params"] = json!(identity);
+        }
+        types::rename_emitted_types(&mut input);
+        // Last, on the plan as the provers will read it: whether every operation in it is one MySQL
+        // computes as the plan says. See [`mysql`].
+        if dialect::current().is_mysql() {
+            mysql::check_plan(&mut input)?;
+        }
+        Ok(input)
+    };
+    // Two orderings that pair off key for key, some of the keys values no returned column holds
+    // ([`order::Order::Keys`]): the pair is lowered again with each such key as a column after
+    // the query's own, and that is the plan, so that a proof of it covers the keys. Where it
+    // does not lower, or a check above refuses it, the plan is the pair's own, as it would have
+    // been, and its order was not compared.
+    let keyed = found.as_ref().filter(|found| found.order == order::Order::Keys && order::keyed()).and_then(|found| {
+        let side = |i: usize, side: &order::Side| {
+            let order::Side::Keys(keys) = side else { return None };
+            let keys: Vec<&order::Key> = found.add[i].iter().map(|&k| keys.get(k)).collect::<Option<_>>()?;
+            lower::lower_query_keyed(catalog, decls, &queries[i], widths[i], &keys).ok()
+        };
+        let ((k0, t0), (k1, t1)) = (side(0, &order0)?, side(1, &order1)?);
+        // Each pair of keys is two columns of one type, as the comparison had it.
+        if t0.len() <= widths[0] || t0[widths[0]..] != t1[widths[1]..] {
+            return None;
+        }
+        Some((plan(k0, k1, [t0, t1]).ok()?, found.add[0].len()))
+    });
+    let ordered = found.map(|found| match found.order {
+        order::Order::Keys if keyed.is_none() => order::Order::Unordered(order::Unordered::NotCompared),
+        kept => kept,
+    });
+    let (mut input, added) = match keyed {
+        Some((input, added)) => (input, Some(added)),
+        None => (plan(q0, q1, [types0, types1])?, None),
+    };
     // Only of a pair with a final ordering, so that every other plan is what it always was. No
     // prover reads the field; `sqleq-check` does, for what a proof of this plan says ([`order`]).
     // With it, the returned columns each query sorts by, for a tool that runs the pair and reads
-    // the two lists ([`order::Orderings`]).
+    // the two lists ([`order::Orderings`]), and how many columns each query has after its own,
+    // which are its keys (`added`, under [`order::Order::Keys`]).
     if let Some(ordered) = ordered {
         let sorted = [order::SortKeys::of(&order0, widths[0]), order::SortKeys::of(&order1, widths[1])];
-        input["order"] = order::Orderings { order: ordered, sorted }.to_json();
+        input["order"] = order::Orderings { order: ordered, sorted, added: added.unwrap_or(0) }.to_json();
     }
     Ok(input)
 }
@@ -1795,23 +1827,31 @@ fn table_reads(q: &sqlparser::ast::Query) -> Vec<String> {
 /// Whether `q` calls a function on [`VOLATILE_FUNCTIONS`] anywhere, in an expression or as a table
 /// function, matched on the unqualified name.
 fn calls_volatile(q: &sqlparser::ast::Query) -> bool {
-    use sqlparser::ast::{Expr, ObjectName, TableFactor, Visit, Visitor};
-    fn volatile_name(name: &ObjectName) -> bool {
-        name.0.last().and_then(|p| p.as_ident()).is_some_and(|id| is_volatile(&id.value))
+    calls(q, &is_volatile)
+}
+
+/// Whether `node`, a query or an expression, calls a function `named` takes by its unqualified
+/// name, anywhere in it, in an expression or as a table function.
+pub(crate) fn calls<T: sqlparser::ast::Visit>(node: &T, named: &dyn Fn(&str) -> bool) -> bool {
+    use sqlparser::ast::{Expr, ObjectName, TableFactor, Visitor};
+    struct Calls<'a>(&'a dyn Fn(&str) -> bool);
+    impl Calls<'_> {
+        fn takes(&self, name: &ObjectName) -> bool {
+            name.0.last().and_then(|p| p.as_ident()).is_some_and(|id| (self.0)(&id.value))
+        }
     }
-    struct Calls;
-    impl Visitor for Calls {
+    impl Visitor for Calls<'_> {
         type Break = ();
         fn pre_visit_expr(&mut self, e: &Expr) -> std::ops::ControlFlow<()> {
             match e {
-                Expr::Function(f) if volatile_name(&f.name) => std::ops::ControlFlow::Break(()),
+                Expr::Function(f) if self.takes(&f.name) => std::ops::ControlFlow::Break(()),
                 _ => std::ops::ControlFlow::Continue(()),
             }
         }
         fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> std::ops::ControlFlow<()> {
             match tf {
                 TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. }
-                    if volatile_name(name) =>
+                    if self.takes(name) =>
                 {
                     std::ops::ControlFlow::Break(())
                 }
@@ -1819,7 +1859,7 @@ fn calls_volatile(q: &sqlparser::ast::Query) -> bool {
             }
         }
     }
-    q.visit(&mut Calls).is_break()
+    node.visit(&mut Calls(named)).is_break()
 }
 
 /// Split the preprocessor `.sql` format into its function declarations, its declared catalog and its

@@ -121,6 +121,14 @@ def rows_alone(word, r):
     return "proved" if isinstance(order, dict) and order.get("reason") == "one-side" else "unknown"
 
 
+def keyed(r):
+    """Whether the row's plan carries the values the two queries sort by as columns (sqleq-check's
+    finding `keys`): a proof of it is of the two lists, and a model of it may differ in a sort key
+    alone, which is no difference in what the two queries return."""
+    order = r.get("order")
+    return isinstance(order, dict) and order.get("finding") == "keys"
+
+
 def ans_sqleq_solver(r):
     if not lowered(r):
         return "unsupported", None
@@ -148,7 +156,7 @@ def ans_cvc5(r):
     elif b in ("proved", "proved-literal"):
         a = "proved"
     elif b == "model":
-        a = "refuted"
+        a = "unknown" if keyed(r) else "refuted"
     elif b == "timeout" or note.startswith("TIMEOUT"):
         a = "timeout"
     elif b in ("no-proof", "unknown"):
@@ -171,7 +179,7 @@ def ans_bounded(r):
     b = r.get("b_bucket")
     k = bounded_k(r)
     if b == "model":
-        a = "refuted"
+        a = "unknown" if keyed(r) else "refuted"
     elif rows_alone(b, r):
         a = rows_alone(b, r)
     elif b == "proved-literal":

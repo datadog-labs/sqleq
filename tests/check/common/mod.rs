@@ -96,7 +96,7 @@ all=" $* "
 pos=""; skip=""
 for a in "$@"; do
     if [ -n "$skip" ]; then skip=""; continue; fi
-    case "$a" in --dialect) skip=1 ;; --*) ;; *) pos="$pos $a" ;; esac
+    case "$a" in --dialect|--order) skip=1 ;; --*) ;; *) pos="$pos $a" ;; esac
 done
 set -- $pos
 # A single pair refuses as the real binary does: the refusal last on stderr, after the reflexive

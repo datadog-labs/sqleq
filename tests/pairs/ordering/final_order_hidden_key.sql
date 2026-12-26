@@ -5,14 +5,14 @@
 
 -- truth: equivalent
 -- expect frontend: emit
--- expect fuzz: no-counterexample-unordered
--- expect qed: proved-unordered
--- expect sqleq-solver: proved-unordered
--- expect cvc5: proved-unordered
+-- expect fuzz: no-counterexample
+-- expect qed: proved
+-- expect sqleq-solver: proved
+-- expect cvc5: proved
 -- expect lean: unsupported
--- origin: issue #474: both sides sort by b, which neither returns. The frontend does not compare
---   a key that is no returned column of two different queries, so its proof is of the rows
---   alone: less than is true here
+-- origin: issue #474: both sides sort by b, which neither returns. The plan carries b as a
+--   column after a on each side, so a proof of it says the two results hold the same rows with
+--   the same sort keys: the same list
 -- argument: WHERE true keeps every row, and both sides sort by t.b
 create table "t" ("id" INTEGER PRIMARY KEY, "a" INTEGER, "b" INTEGER);
 SELECT "a" FROM "t" ORDER BY "b";

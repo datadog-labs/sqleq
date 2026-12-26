@@ -195,11 +195,22 @@ equivalence.
 
 A query that ends in an `ORDER BY` returns a list. For a pair in which one does, the frontend
 compares the two final orderings and says what it found
-([SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)): `same`, or `unordered` with a reason,
-`one-side` (one query ends in an `ORDER BY`, the other in none), `differs` (the keys do) or
-`not-compared`. The finding is the case's `order` in the JSON (`{"finding": "unordered",
+([SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)): `same`, `keys`, or `unordered` with a
+reason, `one-side` (one query ends in an `ORDER BY`, the other in none), `differs` (the keys do)
+or `not-compared`. The finding is the case's `order` in the JSON (`{"finding": "unordered",
 "reason": "differs"}`; absent where neither query ends in an `ORDER BY`), and the per-case line of
-such a case is marked `≈`.
+an `unordered` case is marked `≈`.
+
+`keys` is two orderings by values the queries do not return (`SELECT a FROM t ORDER BY b`). The
+frontend puts those values into the plan as columns, so a proof of the plan covers them, and the
+case's words are the plain ones:
+
+- A proof is `proved`: the same rows with the same sort keys, so the same list.
+- No proof is `no-proof`, and the pair is undecided. The rows alone were not compared, so it is
+  not `proved-unordered` either.
+- A cvc5 `model` of such a plan is a model of the plan, as always: the two queries may differ
+  on it in a sort key alone, and its note says so. It is an [alarm](#alarms) beside a proof of
+  the same plan, and no finding about the pair's rows.
 
 No prover sees the ordering, so on an `unordered` case a proof is of the rows, and every word
 that claims equivalence says so:
@@ -240,7 +251,8 @@ an order the other's `ORDER BY` rules out is a word of its own, `counterexample-
   read a key, and the two lists may be one. The finding that they differ is the fuzzer's
   `counterexample-order`.
 - **`--order ignore`** is the comparison of before: the finding is not read, no word ends in
-  `-unordered`, and the exit code is as it was. It is passed down to `sqleq-fuzz`.
+  `-unordered`, no sort key is put into a plan, and the exit code is as it was. It is passed
+  down to `sqleq-frontend` and to `sqleq-fuzz`.
 
 > **`no-proof` and `unprovable` are not `non-equivalent`.** Neither prover is complete, so either
 > means "not proven equivalent" and nothing more. For a definite counterexample ask the `fuzz` axis

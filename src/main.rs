@@ -29,6 +29,10 @@
 //! `--dialect postgres` is the default. The MySQL dialect reads its schema from the input's
 //! `CREATE TABLE`s only, so it goes with none of the flags above.
 //!
+//! `--order ignore` lowers each pair as its rows alone: where two queries sort by values they do
+//! not return, the plan does not carry those values ([`sqleq::rows_alone`]). `--order compare` is
+//! the default. It goes with every mode that lowers.
+//!
 //! `--csv <corpus.csv> -o <dir>` is the batch form: every row of the corpus is lowered directly,
 //! reading its DDL out of the row, and no `.sql` intermediate is written. `--report <report.json>`
 //! adds every row's outcome and the refusal histogram; `--limit N` stops after the first N rows.
@@ -47,9 +51,9 @@ use std::process::ExitCode;
 
 use sqleq::{corpus, CatalogSource, Dialect};
 
-const USAGE: &str = "usage: sqleq-frontend [--infer|--infer-seeded] [--ddl <schema.sql>] <input.sql> [out.json]
-       sqleq-frontend --dialect mysql <input.sql> [out.json]
-       sqleq-frontend [--infer|--infer-seeded] --csv <corpus.csv> -o <dir> [--report <report.json>] [--limit N]
+const USAGE: &str = "usage: sqleq-frontend [--infer|--infer-seeded] [--ddl <schema.sql>] [--order compare|ignore] <input.sql> [out.json]
+       sqleq-frontend --dialect mysql [--order compare|ignore] <input.sql> [out.json]
+       sqleq-frontend [--infer|--infer-seeded] [--order compare|ignore] --csv <corpus.csv> -o <dir> [--report <report.json>] [--limit N]
        sqleq-frontend --sqlsolver --ir <input.json> [--name <id>] [-o <job.jsonl>]
 
 Lowers a SQL pair to prover input. To check pairs end to end, run sqleq-check.";
@@ -98,6 +102,15 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+    };
+    // `--order ignore`: every plan below is of its pair's rows alone, until `main` returns.
+    let _rows_alone = match opt("--order").as_deref() {
+        None | Some("compare") => None,
+        Some("ignore") => Some(sqleq::rows_alone()),
+        Some(other) => {
+            eprintln!("--order {other}: not one of compare, ignore");
+            return ExitCode::from(2);
+        }
     };
     let ddl_path = opt("--ddl");
     let csv_path = opt("--csv");

@@ -225,13 +225,29 @@ the command line, the IR or the library's API.
     plan, in a new `order` field: `{"finding": "same"}`, or `{"finding": "unordered", "reason":
     …}` with the reason `one-side` (one query ends in an `ORDER BY`, the other in none), `differs`
     (a key's column, direction, placement of NULLs, or the number of keys) or `not-compared` (a
-    key no returned column holds, a key it does not read, a string under a declared collation).
+    key it does not read, a key no returned column holds that it cannot add to the plan, a key
+    that calls a volatile function such as `random()`, a string under a declared collation).
     A plan of a pair in which neither query ends in one has no such field and is byte for byte
     what it was. One ordering spelled two ways (`ORDER BY a`, `ORDER BY 1`, `ORDER BY t.a`) is
     `same`, and a key that orders nothing is no key. A refused pair that is one query says it on
     stderr, `order: unordered (<reason>)`, after the reflexive note. Beside the finding the
     field lists the columns of its result each query sorts by (`sorted`), which no prover reads
     and the fuzzer compares the two lists by.
+  - **Sort keys a query does not return are proved.** Where the two orderings pair off key for
+    key, in direction and placement of NULLs, and some key is a value its query does not return
+    (`SELECT a FROM t ORDER BY b`), the finding is `{"finding": "keys", "added": n}` and the
+    plan is of the pair with those `n` values as columns after each query's own: `SELECT a FROM
+    t ORDER BY b` is lowered as `SELECT a, b FROM t`. A proof of that plan says the two results
+    hold the same rows with the same sort keys, which is the same list, so its word is a plain
+    `proved`. A plan that is not proved leaves the pair undecided. A cvc5 `model` of it refutes
+    that plan, as every model does, and its note says the two queries may differ on it in a key
+    alone; the benchmark drivers answer UNKNOWN for it.
+    Only a key of a plain select is added (in MySQL only a column), of the type of the key it is
+    paired with, with no parameter in it (as a select item it could type the parameter
+    differently), and only one that orders something (after a unique `id`, no further key does);
+    where the pair with the keys does not lower or is refused by a check, the plan is the pair's
+    own and the finding `not-compared`. `sqleq-frontend --order ignore` adds no key, and
+    `sqleq-check --order ignore` passes it down.
   - **`sqleq-check`** puts the finding on every word that claims equivalence of an `unordered`
     pair: `proved-unordered` and `proved-literal-unordered` (sqleq-solver, sqlsolver-jvm, cvc5,
     cvc5-bounded), the status `provable-unordered` (QED), `emit-reflexive-unordered` and
@@ -248,7 +264,8 @@ the command line, the IR or the library's API.
     `NOT-EQUIVALENT-ORDER` (`counterexample-order` in `sqleq-check`), with the instance. It is
     looked for whatever the frontend found, so it also checks a `same`. `ORDER BY a` against
     `ORDER BY a DESC` is refuted by two rows; rows that tie refute nothing; a sort key that no
-    returned column holds is not compared. Where no instance tells the rows or the lists apart
+    returned column holds is not compared (on a `keys` pair the verdict is `NO-COUNTEREXAMPLE`,
+    with a last line `order: keys`). Where no instance tells the rows or the lists apart
     and the finding is `unordered`, it prints `NO-COUNTEREXAMPLE-UNORDERED` and an `order:` line,
     on its own or under `sqleq-check`; `--order ignore` compares no list and prints
     `NO-COUNTEREXAMPLE`. A query that sorts a level over grouping sets with a pinned column is
@@ -261,8 +278,8 @@ the command line, the IR or the library's API.
     `expect fuzz: counterexample-order` stands for its `witness:`. A `counterexample-order`
     contradicts `truth: equivalent`.
   - **The library** has `sqleq::Order`, `sqleq::Unordered`, `sqleq::Orderings`,
-    `sqleq::SortKeys`, `sqleq::pair_order`, `sqleq::pair_orderings` and
-    `sqleq::reflexive_order`; the fuzz engines have `test_pair_pg_sorted` and
+    `sqleq::SortKeys`, `sqleq::pair_order`, `sqleq::pair_orderings`,
+    `sqleq::reflexive_order` and `sqleq::rows_alone`; the fuzz engines have `test_pair_pg_sorted` and
     `test_pair_mysql_sorted`, which take the columns to compare the lists by, and
     `Verdict::NotEquivalentOrder`.
   - **The benchmark drivers** (`bench/suite`, `bench/verieql-comparison`) count an `-unordered`

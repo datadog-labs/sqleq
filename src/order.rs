@@ -40,15 +40,29 @@
 //!   sorts by one output position, in one direction, with NULLs at one end, on a column of one
 //!   type. A proof says the two results hold the same rows, column for column, so sorting both by
 //!   the same columns gives two lists that differ at most in the places of rows that tie on every
-//!   key, which no `ORDER BY` settles. A key that is no output column counts only where the two
-//!   queries are one tree but for their final orderings and the two keys are one expression: the
-//!   same expression over the same query is the same value on every row.
+//!   key, which no `ORDER BY` settles. A key that is no output column is the other's where the
+//!   two queries are one tree but for their final orderings and the two keys are one expression:
+//!   the same expression over the same query is the same value on every row. One that calls a
+//!   function whose value differs from call to call is not ([`volatile`]): `ORDER BY random()`
+//!   is the order of one query only where the two are one query, final orderings and all.
+//! * [`Order::Keys`]: the two orderings pair off key for key in the same way, in direction and
+//!   NULLs, and of some pair a key is a value its query does not return, which reading the two
+//!   queries does not show to be the other key's. That is left to the provers: the pair is
+//!   lowered with the two values of each such pair of keys as one more column of each query,
+//!   after its own (`lower::lower_query_keyed`), and the plan's `order.added` says how many. A
+//!   proof of that plan says the two results hold the same rows with the same values of those
+//!   keys, so the two lists differ at most in the places of rows that tie on every key, as under
+//!   [`Order::Same`]. A plan that is not proved says nothing of the rows alone, which nothing
+//!   then compared. Only a key its query's select list can take is added: one of a plain select
+//!   (no `DISTINCT`, no grouping, no set operation) that lowers there, of the type the other key
+//!   has. Where the pair with the keys does not lower, or a check refuses it that passes the
+//!   pair without them, the plan is the pair's own and the finding [`Unordered::NotCompared`].
 //! * [`Order::Unordered`] otherwise, with the reason: one query ends in an `ORDER BY` and the
 //!   other in none ([`Unordered::OneSide`]); both do, and the two orderings differ in a key's
 //!   column, its direction, its NULLs or the number of keys ([`Unordered::Differs`]); both do, and
 //!   the frontend did not compare them ([`Unordered::NotCompared`]): a key no returned column
-//!   holds, a key it does not read, one column of two types, or a string under two collations it
-//!   cannot tell apart.
+//!   holds and the select list cannot take, a key it does not read, one column of two types, or
+//!   a string under two collations it cannot tell apart.
 //!
 //! A key that orders nothing is no key (`lower::DeadKeys`): `ORDER BY tenant, id` under `WHERE
 //! tenant = $1` is `ORDER BY id`. So an ordering whose every key orders nothing is no ordering,
@@ -69,6 +83,8 @@
 //! then look at the two lists it gets: `sqleq-fuzz` checks that the other query's rows hold the
 //! same values in those columns, place by place ([`Orderings`]). No prover reads them.
 
+use std::cell::Cell;
+
 use serde_json::{json, Value};
 use sqlparser::ast::{Expr, OrderBy, OrderByKind, Query, SetExpr};
 use sqlparser::keywords::Keyword;
@@ -81,6 +97,10 @@ pub enum Order {
     /// The two queries order their rows alike: a proof of the pair's plan is a proof of the two
     /// lists, up to rows that tie on every key.
     Same,
+    /// The two queries order their rows by keys that pair off, some of them values a query does
+    /// not return: the plan carries those as columns after each query's own, so a proof of it is
+    /// a proof of the two lists as [`Order::Same`]'s is. See the module docs.
+    Keys,
     /// The frontend does not show the two orders the same: a proof of the pair's plan is a proof
     /// of the rows, and says nothing of their order.
     Unordered(Unordered),
@@ -124,11 +144,16 @@ const UNORDERED_NOTE: &str = "order: unordered";
 /// itself never writes it: a pair it refuses with nothing to say of its order gets no line.
 const SAME_NOTE: &str = "order: same";
 
+/// The line that says the plan carries the keys the two queries sort by ([`Order::Keys`]), as
+/// [`SAME_NOTE`] says they are the same.
+const KEYS_NOTE: &str = "order: keys";
+
 impl Order {
     /// The finding as a plan's `order.finding` spells it.
     pub fn finding(self) -> &'static str {
         match self {
             Order::Same => "same",
+            Order::Keys => "keys",
             Order::Unordered(_) => "unordered",
         }
     }
@@ -136,7 +161,7 @@ impl Order {
     /// The reason of an [`Order::Unordered`].
     pub fn reason(self) -> Option<Unordered> {
         match self {
-            Order::Same => None,
+            Order::Same | Order::Keys => None,
             Order::Unordered(why) => Some(why),
         }
     }
@@ -144,7 +169,7 @@ impl Order {
     /// The plan's top-level `order` field.
     pub fn to_json(self) -> Value {
         match self {
-            Order::Same => json!({ "finding": self.finding() }),
+            Order::Same | Order::Keys => json!({ "finding": self.finding() }),
             Order::Unordered(why) => json!({ "finding": self.finding(), "reason": why.name() }),
         }
     }
@@ -157,27 +182,32 @@ impl Order {
         let reason = field.get("reason").and_then(Value::as_str).and_then(Unordered::parse);
         Some(match field.get("finding").and_then(Value::as_str) {
             Some("same") => Order::Same,
+            Some("keys") => Order::Keys,
             _ => Order::Unordered(reason.unwrap_or(Unordered::NotCompared)),
         })
     }
 
     /// The line that says an order is unordered where there is no plan to say it: `None` of
-    /// [`Order::Same`], which needs no line.
+    /// [`Order::Same`] and [`Order::Keys`], which need no line.
     pub fn note(self) -> Option<String> {
         self.reason().map(|why| format!("{UNORDERED_NOTE} ({})", why.name()))
     }
 
-    /// The finding as one line, whichever it is: [`Order::note`], or `order: same`. For a tool
-    /// that reports a difference in the order of a pair's rows (`sqleq-fuzz`), where that the
-    /// frontend had shown the two orders the same is as much to the point as that it had not.
+    /// The finding as one line, whichever it is: [`Order::note`], `order: same` or `order: keys`.
+    /// For a tool that reports a difference in the order of a pair's rows (`sqleq-fuzz`), where
+    /// that the frontend had shown the two orders the same is as much to the point as that it
+    /// had not.
     pub fn line(self) -> String {
-        self.note().unwrap_or_else(|| SAME_NOTE.to_string())
+        self.note().unwrap_or_else(|| if self == Order::Keys { KEYS_NOTE } else { SAME_NOTE }.to_string())
     }
 
     /// The finding a line of [`Order::note`] or of [`Order::line`] states, if `line` is one.
     pub fn of_note(line: &str) -> Option<Order> {
         if line.trim() == SAME_NOTE {
             return Some(Order::Same);
+        }
+        if line.trim() == KEYS_NOTE {
+            return Some(Order::Keys);
         }
         let reason = line.trim().strip_prefix(UNORDERED_NOTE)?.trim().strip_prefix('(')?.strip_suffix(')')?;
         Some(Order::Unordered(Unordered::parse(reason).unwrap_or(Unordered::NotCompared)))
@@ -236,18 +266,26 @@ pub struct Orderings {
     pub order: Order,
     /// Each query's sort columns, in the pair's order.
     pub sorted: [Option<SortKeys>; 2],
+    /// How many columns each query of the plan has after its own, which hold the values it sorts
+    /// by ([`Order::Keys`]): 0 under any other finding. The positions and the width in `sorted`
+    /// are of the query's own columns, which come first.
+    pub added: usize,
 }
 
 impl Orderings {
     /// A finding with no sort columns read: for a pair that has no plan.
     pub(crate) fn unread(order: Order) -> Orderings {
-        Orderings { order, sorted: [None, None] }
+        Orderings { order, sorted: [None, None], added: 0 }
     }
 
-    /// The plan's top-level `order` field: [`Order::to_json`], and under `sorted` each query's
-    /// [`SortKeys`] (`null` of a query with none), where either has any.
+    /// The plan's top-level `order` field: [`Order::to_json`], under `added` the number of key
+    /// columns of an [`Order::Keys`] plan, and under `sorted` each query's [`SortKeys`] (`null`
+    /// of a query with none), where either has any.
     pub fn to_json(&self) -> Value {
         let mut field = self.order.to_json();
+        if self.order == Order::Keys {
+            field["added"] = json!(self.added);
+        }
         if self.sorted.iter().any(Option::is_some) {
             field["sorted"] = Value::Array(self.sorted.iter().map(|k| k.as_ref().map_or(Value::Null, SortKeys::to_json)).collect());
         }
@@ -259,7 +297,8 @@ impl Orderings {
     pub fn of_plan(plan: &Value) -> Option<Orderings> {
         let order = Order::of_plan(plan)?;
         let side = |i: usize| plan["order"].get("sorted").and_then(|k| k.get(i)).and_then(SortKeys::of_json);
-        Some(Orderings { order, sorted: [side(0), side(1)] })
+        let added = plan["order"].get("added").and_then(Value::as_u64).filter(|_| order == Order::Keys).unwrap_or(0);
+        Some(Orderings { order, sorted: [side(0), side(1)], added: added as usize })
     }
 
     /// [`Orderings::of_plan`] for a tool that runs the pair on a database: of a plan lowered
@@ -278,6 +317,35 @@ impl Orderings {
             crate::CatalogSource::Declared | crate::CatalogSource::InferredSeeded => found,
         })
     }
+}
+
+thread_local! {
+    static KEYED: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether the lowering this thread is in puts into a plan the sort keys no returned column
+/// holds ([`Order::Keys`]): it does, outside [`rows_alone`].
+pub(crate) fn keyed() -> bool {
+    KEYED.with(Cell::get)
+}
+
+/// What [`rows_alone`] hands back: plans carry sort keys again when it is dropped.
+pub struct RowsAlone(bool);
+
+impl Drop for RowsAlone {
+    fn drop(&mut self) {
+        KEYED.with(|c| c.set(self.0));
+    }
+}
+
+/// Until the value returned is dropped, every pair this thread lowers is lowered as its rows
+/// alone: no sort key is added to a plan, and a pair whose order would be [`Order::Keys`] is
+/// [`Unordered::NotCompared`], with the plan it had before any key was read. For a caller that
+/// compares no order (`sqleq-check --order ignore`), to whom the keys are columns to prove for
+/// nothing.
+#[must_use = "plans carry sort keys again when this is dropped"]
+pub fn rows_alone() -> RowsAlone {
+    RowsAlone(KEYED.with(|c| c.replace(false)))
 }
 
 /// Whether `q` has an `ORDER BY` with a key in it.
@@ -384,6 +452,15 @@ pub(crate) fn aside(queries: &[Query]) -> Aside {
     Aside { sides, one_body: unordered(a) == unordered(b), one_query: a == b }
 }
 
+/// Whether a key, as written, calls a function whose value differs from one call to the next
+/// (`VOLATILE_FUNCTIONS`), anywhere in it: such a key is no one value of a row, so two queries
+/// that sort by it are not shown to sort alike, though they spell it alike. The lowering refuses
+/// every such call, so no plan carries one; this is for a key nothing lowers. In the MySQL
+/// dialect every key is read, and of its functions that list has none.
+fn volatile(key: &Expr) -> bool {
+    crate::calls(key, &crate::lower::is_volatile)
+}
+
 /// One key of a final ordering, as far as it was resolved.
 #[derive(Clone, Debug)]
 pub(crate) struct Key<'a> {
@@ -398,6 +475,37 @@ pub(crate) struct Key<'a> {
     pub expr: &'a Expr,
     /// Whether the key orders nothing in its own query (`lower::DeadKeys`).
     pub dead: bool,
+    /// The type of the key's value, where no returned column holds it and the query's select
+    /// list can take it as one more item (`lower::final_order`): `None` of any other key.
+    pub add: Option<String>,
+}
+
+impl Key<'_> {
+    /// The type the key's value has as a column after its query's own: the returned column's it
+    /// sorts by, which is then there twice, or the value's the select list can take.
+    fn column(&self) -> Option<&str> {
+        match self.at {
+            Some(_) => self.ty.as_deref(),
+            None => self.add.as_deref(),
+        }
+    }
+}
+
+/// What [`compare`] finds of two final orderings.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Found {
+    /// The finding.
+    pub order: Order,
+    /// Under [`Order::Keys`], the keys whose values the plan is to carry: for each query, in the
+    /// pair's order, their places among its keys ([`Side::Keys`]), the n-th of one paired with
+    /// the n-th of the other. Empty under any other finding.
+    pub add: [Vec<usize>; 2],
+}
+
+impl Found {
+    fn of(order: Order) -> Found {
+        Found { order, add: [Vec::new(), Vec::new()] }
+    }
 }
 
 /// One query's final ordering, resolved.
@@ -416,7 +524,7 @@ pub(crate) enum Side<'a> {
 /// that a column the pair reads declares a collation (`collation::varies`): two columns of equal
 /// strings may then sort in two orders, and which collation an output column sorts under is not
 /// followed. See the module docs.
-pub(crate) fn compare(sides: [&Side; 2], taken: &Aside, varies: bool) -> Option<Order> {
+pub(crate) fn compare(sides: [&Side; 2], taken: &Aside, varies: bool) -> Option<Found> {
     fn keys<'s, 'k>(side: &'s Side<'k>) -> Option<&'s [Key<'k>]> {
         match side {
             Side::None => Some(&[]),
@@ -429,7 +537,7 @@ pub(crate) fn compare(sides: [&Side; 2], taken: &Aside, varies: bool) -> Option<
     }
     // One query is ordered as itself, read or not.
     if taken.one_query {
-        return Some(Order::Same);
+        return Some(Found::of(Order::Same));
     }
     let one_body = taken.one_body;
     // An `ORDER BY` on one side only: the other query returns its rows in no order of its own, so
@@ -437,62 +545,76 @@ pub(crate) fn compare(sides: [&Side; 2], taken: &Aside, varies: bool) -> Option<
     let written = [taken.sides[0].is_some(), taken.sides[1].is_some()];
     if written[0] != written[1] {
         let ordered = if written[0] { sides[0] } else { sides[1] };
-        return Some(match keys(ordered) {
+        return Some(Found::of(match keys(ordered) {
             Some(keys) if keys.iter().all(|k| k.dead) => Order::Same,
             _ => Order::Unordered(Unordered::OneSide),
-        });
+        }));
     }
     let (Some(a), Some(b)) = (keys(sides[0]), keys(sides[1])) else {
-        return Some(Order::Unordered(Unordered::NotCompared));
+        return Some(Found::of(Order::Unordered(Unordered::NotCompared)));
     };
-    // Two lists of keys, key for key.
-    let key_for_key = |a: &[&Key], b: &[&Key]| {
+    // Two lists of keys, each key with its place in its query's clause, key for key.
+    let key_for_key = |a: &[(usize, &Key)], b: &[(usize, &Key)]| {
         if a.len() != b.len() {
-            return Order::Unordered(Unordered::Differs);
+            return Found::of(Order::Unordered(Unordered::Differs));
         }
+        let string = |ty: Option<&str>| ty.is_none_or(|ty| ty == "VARCHAR");
         let mut compared = true;
-        for (x, y) in a.iter().zip(b) {
+        let mut add = [Vec::new(), Vec::new()];
+        for ((i, x), (j, y)) in a.iter().zip(b) {
             if x.ord != y.ord {
-                return Order::Unordered(Unordered::Differs);
+                return Found::of(Order::Unordered(Unordered::Differs));
             }
             match (x.at, y.at) {
-                (Some(i), Some(j)) if i != j => return Order::Unordered(Unordered::Differs),
+                (Some(i), Some(j)) if i != j => return Found::of(Order::Unordered(Unordered::Differs)),
                 // One column of both results. Of one query it is one column, of one type and one
                 // collation; of two, the two columns hold the same values, and sort alike where
                 // they are of one type that reads no collation the two could differ in.
                 (Some(_), Some(_)) => {
-                    let string = |ty: &Option<String>| ty.as_deref().is_none_or(|ty| ty == "VARCHAR");
-                    if !one_body && (x.ty != y.ty || (varies && string(&x.ty))) {
+                    if !one_body && (x.ty != y.ty || (varies && string(x.ty.as_deref()))) {
                         compared = false;
                     }
                 }
-                // A key no returned column holds: the same value on both sides only where it is
-                // one expression over one query.
-                _ => {
-                    if !(one_body && x.expr == y.expr) {
-                        compared = false;
+                // A key no returned column holds, of one query or of both. It is the same value
+                // on both sides where it is one expression over one query, and a value at all.
+                _ if one_body && x.expr == y.expr && !volatile(x.expr) => {}
+                // Else whether it is is the provers' to say, of the two values as columns: where
+                // each can be one, and the two are of one type that sorts in one order.
+                _ => match (x.column(), y.column()) {
+                    (Some(tx), Some(ty)) if tx == ty && !(varies && string(Some(tx))) => {
+                        add[0].push(*i);
+                        add[1].push(*j);
                     }
-                }
+                    _ => compared = false,
+                },
             }
         }
-        if compared {
-            Order::Same
-        } else {
-            Order::Unordered(Unordered::NotCompared)
+        match (compared, add[0].is_empty()) {
+            (false, _) => Found::of(Order::Unordered(Unordered::NotCompared)),
+            (true, true) => Found::of(Order::Same),
+            (true, false) => Found { order: Order::Keys, add },
         }
     };
     // As written, the two orderings are one: the same columns sorted the same way, whatever in
     // them orders nothing. A key that orders nothing in one query may not be known to in the
     // other (a key, say, that only one of them shows to hold a single row), and with the same
     // rows it orders nothing there either.
-    let (all_a, all_b): (Vec<&Key>, Vec<&Key>) = (a.iter().collect(), b.iter().collect());
-    if key_for_key(&all_a, &all_b) == Order::Same {
-        return Some(Order::Same);
+    let all_a: Vec<(usize, &Key)> = a.iter().enumerate().collect();
+    let all_b: Vec<(usize, &Key)> = b.iter().enumerate().collect();
+    let written = key_for_key(&all_a, &all_b);
+    if written.order == Order::Same {
+        return Some(written);
     }
-    // Else each without the keys that order nothing in it.
-    let live = |k: &&Key| !k.dead;
-    let (live_a, live_b): (Vec<&Key>, Vec<&Key>) = (a.iter().filter(live).collect(), b.iter().filter(live).collect());
-    Some(key_for_key(&live_a, &live_b))
+    // Else each without the keys that order nothing in it. Where that reading pairs the keys
+    // off, the ones to carry are its own, which are the fewer to prove equal: `ORDER BY id, b`
+    // and `ORDER BY id, c` are one order by a unique `id`. Where it does not (the two queries
+    // show different keys to order nothing), the keys as written are, if those pair off: a
+    // proof then shows them equal whatever they order.
+    let live = |k: &(usize, &Key)| !k.1.dead;
+    let live_a: Vec<(usize, &Key)> = all_a.iter().copied().filter(live).collect();
+    let live_b: Vec<(usize, &Key)> = all_b.iter().copied().filter(live).collect();
+    let lived = key_for_key(&live_a, &live_b);
+    Some(if matches!(lived.order, Order::Unordered(_)) && written.order == Order::Keys { written } else { lived })
 }
 
 /// The finding for a pair nothing lowered, read off the two trees with their final orderings in
@@ -515,12 +637,12 @@ pub(crate) fn of_trees(a: &Query, b: &Query) -> Option<Order> {
             if key.with_fill.is_some() {
                 return Side::Unread;
             }
-            out.push(Key { at: *at, ty: None, ord, expr: &key.expr, dead: false });
+            out.push(Key { at: *at, ty: None, ord, expr: &key.expr, dead: false, add: None });
         }
         Side::Keys(out)
     }
     let (x, y) = (side(&taken.sides[0]), side(&taken.sides[1]));
-    compare([&x, &y], &taken, !taken.one_body)
+    compare([&x, &y], &taken, !taken.one_body).map(|found| found.order)
 }
 
 /// The finding for a pair nothing lowered and whose keys nothing here reads: for a pair in MySQL,
@@ -531,7 +653,7 @@ pub(crate) fn of_unread(queries: &[Query]) -> Option<Order> {
     let taken = aside(queries);
     let side = |taken: &Option<Final>| if taken.is_some() { Side::Unread } else { Side::None };
     let (x, y) = (side(&taken.sides[0]), side(&taken.sides[1]));
-    compare([&x, &y], &taken, true)
+    compare([&x, &y], &taken, true).map(|found| found.order)
 }
 
 /// The tokens of `text` in the dialect, without its spaces and comments: `None` of text that does
@@ -668,14 +790,16 @@ mod tests {
     fn a_plan_field_and_a_note_read_back() {
         for order in [
             Order::Same,
+            Order::Keys,
             Order::Unordered(Unordered::OneSide),
             Order::Unordered(Unordered::Differs),
             Order::Unordered(Unordered::NotCompared),
         ] {
             assert_eq!(Order::of_plan(&json!({ "order": order.to_json() })), Some(order));
+            assert_eq!(Order::of_note(&order.line()), Some(order));
             match order.note() {
                 Some(line) => assert_eq!(Order::of_note(&line), Some(order)),
-                None => assert_eq!(order, Order::Same),
+                None => assert!(matches!(order, Order::Same | Order::Keys)),
             }
         }
         assert_eq!(Order::of_plan(&json!({ "queries": [] })), None);
@@ -701,6 +825,28 @@ mod tests {
     fn one_query_is_ordered_as_itself() {
         assert_eq!(finding("SELECT * FROM t ORDER BY b", "SELECT * FROM t ORDER BY b"), Some(Order::Same));
         assert_eq!(finding("SELECT a FROM t ORDER BY b DESC", "SELECT a FROM t ORDER BY b DESC"), Some(Order::Same));
+        assert_eq!(finding("SELECT a FROM t ORDER BY random()", "SELECT a FROM t ORDER BY random()"), Some(Order::Same));
+    }
+
+    /// One expression over one query is one value on every row, unless it calls a function whose
+    /// value differs from call to call: two queries that sort by `random()` sort alike only
+    /// where they are one query.
+    #[test]
+    fn a_volatile_key_is_no_value_two_queries_share() {
+        let not_compared = Some(Order::Unordered(Unordered::NotCompared));
+        assert_eq!(finding("SELECT a FROM t ORDER BY b + 1, a", "SELECT a FROM t ORDER BY b + 1, 1"), Some(Order::Same));
+        for key in ["random()", "b + random()", "(SELECT random())", "pg_catalog.random()", "gen_random_uuid()"] {
+            let (a, b) = (format!("SELECT a FROM t ORDER BY {key}, a"), format!("SELECT a FROM t ORDER BY {key}, 1"));
+            assert_eq!(finding(&a, &b), not_compared, "{key}");
+            assert!(volatile(&queries(&a, &b)[0].order_by.as_ref().map(first_key).unwrap()), "{key}");
+        }
+    }
+
+    fn first_key(clause: &OrderBy) -> Expr {
+        match &clause.kind {
+            OrderByKind::Expressions(keys) => keys[0].expr.clone(),
+            OrderByKind::All(_) => panic!("ORDER BY ALL"),
+        }
     }
 
     #[test]
@@ -743,8 +889,16 @@ mod tests {
         let taken = aside(&queries("SELECT a FROM t ORDER BY a", "SELECT a FROM t ORDER BY b"));
         let (key, other) = (Expr::Identifier("a".into()), Expr::Identifier("b".into()));
         let side = |at: usize, expr, dead| {
-            Side::Keys(vec![Key { at: Some(at), ty: Some("INTEGER".into()), ord: "ASC NULLS LAST".into(), expr, dead }])
+            Side::Keys(vec![Key {
+                at: Some(at),
+                ty: Some("INTEGER".into()),
+                ord: "ASC NULLS LAST".into(),
+                expr,
+                dead,
+                add: None,
+            }])
         };
+        let compare = |sides, taken: &Aside, varies| compare(sides, taken, varies).map(|found| found.order);
         let (live, dead) = (side(0, &key, false), side(0, &key, true));
         // Both end in one, and the second's keys all order nothing.
         let elsewhere = side(1, &other, true);
