@@ -358,10 +358,70 @@ of two tables one of which lacks a `CHECK` is still a `model` when that table is
 a table that lacks only a uniqueness may hold one row.
 
 No proof reads `left_out`: a constraint left out only widens the databases a proof is about.
-What the list does not cover is what a type holds: `varchar(n)`'s length, an integer's range, a
-`numeric`'s scale ([below](#what-the-encoding-approximates)). A `model` is a database of the pair
-as far as the frontend read its DDL, and whether it refutes the pair is still for an engine to
-say.
+A `model` is a database of the pair as far as the frontend read its DDL, and whether it refutes
+the pair is still for an engine to say.
+
+### What a column's declared type holds
+
+The plan's types say `REAL` of a `numeric(2,0)`, `VARCHAR` of a `varchar(8)` and `INTEGER` of a
+`smallint`, and a cvc5 real, string or integer is any of them. The engine holds less: it rounds a
+number to its column's scale as it stores it and refuses one with more digits than the precision,
+refuses a string longer than its `varchar(n)`, and an integer outside its type's range. So cvc5
+answered `credits > 4` against `credits >= 5` over a `NUMERIC(2,0)` column with `19/4`, which
+PostgreSQL stores as 5, and the two queries return the same rows of every table the pair can
+hold (#470). `x >= 100 AND x < 200` over a `NUMERIC(3,1)`, `s LIKE '____'` over a `VARCHAR(3)`
+and `x > 32767` over a `SMALLINT`, each against a query with no row, were refuted the same way.
+
+The plan therefore says what each column's declared type holds, as `limits` in the table's
+schema, beside `left_out`:
+
+| Declared | Entry | Holds |
+|---|---|---|
+| `NUMERIC(p, s)`, `DECIMAL`, `DEC` | `{"column": k, "numeric": [p, s]}` | the whole multiples of `10^-s` below `10^(p-s)` in absolute value |
+| `VARCHAR(n)`, `CHARACTER VARYING(n)` | `{"column": k, "length": n}` | the strings of at most `n` characters |
+| `SMALLINT`, `INTEGER`, `BIGINT`, the `SERIAL`s | `{"column": k, "bits": b}` | the two's complement integers of `b` bits |
+
+A domain's column holds what the domain's type does. MySQL's `TINYINT` to `BIGINT` are 8, 16, 24,
+32 and 64 bits, and its bare `DECIMAL` is `DECIMAL(10,0)`. A bare `numeric`, a `text` and a type
+the plan gives another type than these three have no entry.
+
+No proof needs the limits, so the first question is asked without them, as it always was. A model
+with a value outside one is not reported. The problem is asked again, within what is left of the
+time, with every row of every table held to its columns' limits: `unsat` there is a proof, since
+every database of the pair meets them, and `sat` is a database the engine holds as it is
+written. Bounded model finding carries the limits on to the larger sizes once one model has
+broken them. Under an inferred catalog the plan's columns are typed by their use, so no limit is
+carried, and a table whose DDL declares one is on `left_out` whole.
+
+One part of a limit is not a fact of every database. A PostgreSQL `numeric(p, s)` column holds
+`NaN` beside its numbers, and PostgreSQL orders `NaN` above every one of them: `x >= 100` returns
+the row of a `NUMERIC(3,1)` column whose `x` is `NaN`, just where the precision says there is
+nothing. A proof resting on the precision's upper bound would be a false one. The rest of a limit
+does hold of a database with a `NaN` in it, read as a number above all the others: such a number
+is on every scale, and it is below no bound. So in PostgreSQL mode the question asked again
+leaves that upper bound out, and its `unsat` is a proof. If its model still holds a number past a
+column's precision, the question is asked a third time with the bound in, over every database of
+numbers. A model there is a database, and is reported. `unsat` there is reported as no answer
+(`the queries agree on every database of numbers their columns hold, and cvc5 tells them apart
+with 100 in column 1 of reading, a NUMERIC(3,1): past its precision, where the column holds NaN
+alone`): a `NaN` in that place tells `x >= 100` from a query with no row, and does not tell
+`x >= 100 AND x < 200` from one. MySQL's `DECIMAL` has no `NaN`, and its precision is asserted
+with the rest.
+
+Direction matters. A limit narrower than the engine's would be a false fact for a proof to rest
+on, so one is read only off a type known exactly (`types::limit_of`), and MySQL's integer widths
+off its own reader, which writes every one of them as `INT`. Two readings of the catalog that
+are harmless for a type are not for a limit, and were tightened with it. A column's type is
+followed to a domain by the last part of its name; a limit is read through the domain only where
+the name can be no other type's: the domain is created once, under one unqualified name the
+column spells the same way, and nothing else of the DDL makes a type of that name
+(`Domains::known`). Any other such column has no limit, and its table says so on `left_out`. And
+a table attached as a partition is no longer read once a statement alters the partitioned table
+(`ALTER TABLE p ALTER COLUMN a TYPE varchar(9)` changes the partition's column with it): a pair
+over it is refused. What is still not said of a value:
+that a PostgreSQL `numeric` column's may be `NaN` (no model holds one, so a pair that differs
+only there gets no answer), the ranges of `DATE` and `TIMESTAMP`, and the bytes a MySQL `TEXT`
+holds.
 
 Each relational operator is one term over its inputs:
 
@@ -430,7 +490,9 @@ Where this encoding departs from the Java translator, deliberately:
 A proof holds, and a model is a database, under these readings of the IR's types:
 
 * `INTEGER`, `DATE`, `TIME` and `TIMESTAMP` are cvc5 integers: unbounded, so no overflow and no
-  `infinity`. A model may use a value Postgres has not got.
+  `infinity`. A model's rows hold only integers of their columns' widths
+  ([above](#what-a-columns-declared-type-holds)); a date or a timestamp of a model may be one
+  Postgres has not got, and so may a number a query computes.
 * `REAL` is a cvc5 real: an exact rational, so `2.0` and `2.00` are one value where Postgres prints
   them apart. Its `=` and its order are cvc5's. Its arithmetic is not. Postgres's `numeric` has
   `NaN`, `Infinity` and `-Infinity`, which a real has not, and `x * 0 = 0`, `x - x = 0` and
@@ -439,7 +501,8 @@ A proof holds, and a model is a database, under these readings of the IR's types
   which the encoding keeps only that a sum and a product commute. Integer arithmetic is cvc5's own.
   `SUM` over a REAL is still a sum of reals, associative and commutative as `numeric`'s is; a proof
   that rests on the value of a sum over rows holding `NaN` or opposite infinities is beyond this
-  reading.
+  reading. A real has no scale either, and a `numeric(p, s)` column stores only numbers of its
+  own: a model's rows hold those ([above](#what-a-columns-declared-type-holds)).
 * `VARCHAR` is a cvc5 string, so `=` is identity: a deterministic collation. Its order is code
   point order only where the frontend emitted a native comparison, which it does under the `C` and
   `POSIX` collations alone (`src/collation.rs`); `MIN`, `MAX` and a row slice ordered by a string
@@ -455,7 +518,8 @@ A proof holds, and a model is a database, under these readings of the IR's types
   alphabet is wider than an engine's: it has U+0000, which PostgreSQL's text does not hold, and
   the surrogates U+D800 to U+DFFF, which are no characters. A proof over the wider alphabet is a
   proof; a model with such a string is not a database, and is asked for again without them (see
-  "A model's strings are the engine's" below).
+  "A model's strings are the engine's" below). Nor has a cvc5 string a longest length, which a
+  `varchar(n)` column has ([above](#what-a-columns-declared-type-holds)).
 * The opaque `VARBINARY` and `INTERVAL` are uninterpreted sorts whose `=` is identity, which
   Postgres's is not (`'1 day' = '24 hours'`; `0 = -0` for `double precision`). A `VARBINARY`
   annotation on a value the encoding computed from typed operands -- a `COALESCE` over a REAL and
@@ -560,6 +624,17 @@ Any other text, and the conversion of a value that is not a literal, stays unint
   database is among those it quantifies over, and `sat` is a model the engine can load. Only that
   second question carries the constraint, so no other pair pays for it. cvc5 does not always
   finish it: `s > 'a'` against `s >= 'a' || U+0001` is `timeout` unbounded.
+* **A model's values are ones their columns hold** (#470). A model with a number off its
+  `numeric(p, s)` column's scale or past its precision, a string longer than its `varchar(n)`, or
+  an integer outside its type's range is not reported: the engine stores another value, or
+  refuses the row. The problem is asked again with every row held to those limits
+  ([What a column's declared type holds](#what-a-columns-declared-type-holds)), and a model that
+  also holds a string outside the engine's alphabet once more, with both. Only the questions
+  asked again carry the constraints. cvc5 need not finish them within the time, and the answer is
+  then `timeout` where it had been a `model` of a row the engine does not hold. A pair that cvc5
+  tells apart only past the precision of a PostgreSQL `numeric` column has no answer at all
+  (`no-proof`, or `unknown` on the bounded axis): no number is there, and the column's `NaN` is,
+  which the encoding has not got.
 * **A model is checked by the driver, not by cvc5's `check-models`** (#419). cvc5 can answer `sat`
   with a model that does not satisfy what was asserted. Its own check reports that by an internal
   error raised through the C API, which ends the process and the driver with it: the case was an

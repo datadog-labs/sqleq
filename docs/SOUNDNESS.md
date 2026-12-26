@@ -464,6 +464,11 @@ type's. Both provers read REAL as exact rational arithmetic and any type's `=` a
 - **`numeric` is REAL, but its division is not exact, and REAL has no scale.** Addition,
   subtraction and multiplication of finite numerics are exact; division rounds to a finite scale
   (`1 / 3.0 * 3.0` is `0.99…990`), so `/` over a REAL is the uninterpreted `q_arith_div_real_real`.
+  A `numeric(p, s)` column stores only numbers of its scale and precision, which widens what a
+  proof is about and nothing more. A counterexample is another matter: the plan says what each
+  column's declared type holds (`limits`), and `sqleq-cvc5` claims no model with a value outside
+  it ([CVC5.md](CVC5.md#what-a-columns-declared-type-holds), #470). It proves nothing from a
+  PostgreSQL precision's upper bound, which the column's `NaN` (next) is above.
 - **`numeric` has `NaN`, `Infinity` and `-Infinity`, which REAL has not.** They are values of the
   type (`NaN` in any `numeric` column, the infinities in an unconstrained one), `NaN = NaN` holds
   and `NaN` sorts above every other value, so `=` and the order still behave as an order does. The

@@ -69,6 +69,7 @@ mod tests {
             references: vec![],
             unique: vec![],
             left_out: vec![],
+            limits: vec![],
         }];
         let ics = Ics::from_schemas(&schemas);
         assert_eq!(ics.keys.get("t"), Some(&vec![vec![0]]));

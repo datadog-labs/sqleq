@@ -1303,3 +1303,246 @@ fn a_constraint_the_plan_carries_and_nothing_reads_is_one_it_lacks() {
         other => panic!("{other:?}"),
     }
 }
+
+/// `t(id INTEGER, x <ty>)`, both nullable, no key, with `x` held to what its declared type holds
+/// (`Schema::limits`, #470): `{"numeric": [2, 0]}`, `{"length": 3}`, `{"bits": 16}`.
+fn limited(ty: &str, limit: Value) -> Vec<Value> {
+    let mut t = table("t", &["INTEGER", ty], &[true, true], &[]);
+    let mut entry = limit;
+    entry["column"] = json!(1);
+    t["limits"] = json!([entry]);
+    vec![t]
+}
+
+/// `SELECT id FROM t WHERE x <op> <value>`, and `SELECT id FROM t WHERE false`.
+fn ids_where(op: &str, ty: &str, value: &str) -> Value {
+    project(filter(scan(0), pred(op, vec![col(1, ty), lit(value, ty)])), vec![col(0, "INTEGER")])
+}
+fn no_ids() -> Value {
+    project(filter(scan(0), lit("false", "BOOLEAN")), vec![col(0, "INTEGER")])
+}
+
+/// The `x` of a model of `t` with one row.
+fn the_x(model: &Model) -> String {
+    let rows = &model.tables[0].rows;
+    assert_eq!(rows.len(), 1, "{}", model.summary());
+    rows[0].0[1].clone().expect("a value")
+}
+
+/// #470: `x > 4` and `x >= 5` part on a number between the two, and a `NUMERIC(2,0)` column holds
+/// none: PostgreSQL rounds `19/4` to 5 as it stores it. The pair was refuted on that row, the
+/// model called exact. Held to the column's scale, it is proved, and no database up to the bound
+/// tells the two apart.
+#[test]
+fn a_numeric_column_holds_only_the_numbers_of_its_scale() {
+    let (above, from) = (ids_where(">", "REAL", "4"), ids_where(">=", "REAL", "5"));
+    let scale_0 = || limited("REAL", json!({ "numeric": [2, 0] }));
+    assert_eq!(run(Semantics::Bags, scale_0(), above.clone(), from.clone()), Ok(Outcome::Equivalent));
+    assert_eq!(run(Semantics::Sets, scale_0(), above.clone(), from.clone()), Ok(Outcome::Equivalent));
+    assert_eq!(bounded(scale_0(), above.clone(), from.clone(), 3), Ok(Bounded::NoModel { rows: 3 }));
+    // A column held to nothing takes the number between: a bare `numeric` holds it.
+    let bare = vec![table("t", &["INTEGER", "REAL"], &[true, true], &[])];
+    match run(Semantics::Bags, bare, above.clone(), from) {
+        Ok(Outcome::Different { model, exact: true }) => assert!(the_x(&model).contains('/'), "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+    // A pair that differs, differs on a number the column holds: 5, and no other.
+    let from_6 = ids_where(">=", "REAL", "6");
+    match run(Semantics::Bags, scale_0(), above.clone(), from_6.clone()) {
+        Ok(Outcome::Different { model, exact: true }) => assert_eq!(the_x(&model), "5", "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+    match bounded(scale_0(), above, from_6, 3) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => assert_eq!(the_x(&model), "5", "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+    // Two digits after the point: nothing between 1 and 1.01.
+    let scale_2 = || limited("REAL", json!({ "numeric": [8, 2] }));
+    let (above_1, from_101) = (ids_where(">", "REAL", "1"), ids_where(">=", "REAL", "1.01"));
+    assert_eq!(run(Semantics::Bags, scale_2(), above_1.clone(), from_101), Ok(Outcome::Equivalent));
+    match run(Semantics::Bags, scale_2(), above_1, ids_where(">=", "REAL", "1.02")) {
+        Ok(Outcome::Different { model, exact: true }) => assert_eq!(the_x(&model), "101/100", "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A `NUMERIC(3,1)` holds no number of three digits before the point: PostgreSQL refuses 100
+/// (`numeric field overflow`), and no model has one. That is no proof of `x >= 100` against no
+/// row at all, though: the column holds `NaN`, which PostgreSQL orders above every number, and
+/// `x >= 100` returns a row of it. So the answer is neither, and says what it is: the queries
+/// agree on every database of numbers. Nothing is below every number, and `x <= -100` is proved.
+/// MySQL's `DECIMAL(3,1)` has no `NaN`, and there both are proved.
+///
+/// And the scale may be negative, or above the precision, as PostgreSQL 15 has them: a
+/// `NUMERIC(3,-2)` holds the hundreds below 100000, and a `NUMERIC(2,4)` the ten-thousandths
+/// below a hundredth.
+#[test]
+fn a_numeric_column_holds_only_the_numbers_of_its_precision() {
+    let none = no_ids();
+    let run = |limit: Value, a: Value| run(Semantics::Bags, limited("REAL", limit), a, none.clone());
+    let mysql = |limit: Value, a: Value| {
+        let input = as_mysql(limited("REAL", limit), a, none.clone());
+        solo(|| check(&input, &opts(Semantics::Bags)))
+    };
+    let only_a_nan = |got: Result<Outcome, Failure>, column: &str| match got {
+        Ok(Outcome::Unknown(why)) => {
+            assert!(why.contains("every database of numbers") && why.contains(column) && why.contains("NaN"), "{why}")
+        }
+        other => panic!("{other:?}"),
+    };
+    let tenths = json!({ "numeric": [3, 1] });
+    only_a_nan(run(tenths.clone(), ids_where(">=", "REAL", "100")), "in column 1 of t, a NUMERIC(3,1)");
+    assert_eq!(mysql(tenths.clone(), ids_where(">=", "REAL", "100")), Ok(Outcome::Equivalent));
+    assert_eq!(run(tenths.clone(), ids_where("<=", "REAL", "-100")), Ok(Outcome::Equivalent));
+    assert_eq!(mysql(tenths.clone(), ids_where("<=", "REAL", "-100")), Ok(Outcome::Equivalent));
+    // A pair that differs, differs on a number the column holds, in either dialect.
+    for got in [run(tenths.clone(), ids_where(">", "REAL", "99.8")), mysql(tenths.clone(), ids_where(">", "REAL", "99.8"))] {
+        match got {
+            Ok(Outcome::Different { model, exact: true }) => assert_eq!(the_x(&model), "999/10", "{}", model.summary()),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Under bounded model finding likewise: no model is claimed, and no size is called checked
+    // that a `NaN` may tell the queries apart at.
+    match bounded(limited("REAL", tenths.clone()), ids_where(">=", "REAL", "100"), none.clone(), 2) {
+        Ok(Bounded::Unknown { why, checked: Some(0) }) => assert!(why.contains("NaN"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let input = as_mysql(limited("REAL", tenths), ids_where(">=", "REAL", "100"), none.clone());
+    let at_3 = Options { bound: Some(3), ..opts(Semantics::Bags) };
+    assert_eq!(solo(|| check_bounded(&input, &at_3)), Ok(Bounded::NoModel { rows: 3 }));
+
+    let hundreds = json!({ "numeric": [3, -2] });
+    let between = pred("AND", vec![
+        pred(">", vec![col(1, "REAL"), lit("0", "REAL")]),
+        pred("<", vec![col(1, "REAL"), lit("100", "REAL")]),
+    ]);
+    let between = project(filter(scan(0), between), vec![col(0, "INTEGER")]);
+    assert_eq!(run(hundreds.clone(), between), Ok(Outcome::Equivalent));
+    only_a_nan(run(hundreds.clone(), ids_where(">=", "REAL", "100000")), "a NUMERIC(3,-2)");
+    assert_eq!(mysql(hundreds.clone(), ids_where(">=", "REAL", "100000")), Ok(Outcome::Equivalent));
+    match run(hundreds, ids_where(">", "REAL", "99800")) {
+        Ok(Outcome::Different { model, exact: true }) => assert_eq!(the_x(&model), "99900", "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+    let small = json!({ "numeric": [2, 4] });
+    only_a_nan(run(small.clone(), ids_where(">=", "REAL", "0.01")), "a NUMERIC(2,4)");
+    assert_eq!(mysql(small.clone(), ids_where(">=", "REAL", "0.01")), Ok(Outcome::Equivalent));
+    match run(small, ids_where(">", "REAL", "0.0098")) {
+        Ok(Outcome::Different { model, exact: true }) => assert_eq!(the_x(&model), "99/10000", "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A `VARCHAR(3)` holds no string of four characters: PostgreSQL refuses `'AAAA'` (`value too
+/// long`), on which `x LIKE '____'` was refuted against no row at all.
+#[test]
+fn a_varchar_column_holds_only_strings_of_its_length() {
+    let four = ids_where("LIKE", "VARCHAR", "____");
+    let three = || limited("VARCHAR", json!({ "length": 3 }));
+    assert_eq!(run(Semantics::Bags, three(), four.clone(), no_ids()), Ok(Outcome::Equivalent));
+    assert_eq!(bounded(three(), four.clone(), no_ids(), 2), Ok(Bounded::NoModel { rows: 2 }));
+    let length = |model: &Model| the_x(model).chars().count() - 2;
+    match run(Semantics::Bags, limited("VARCHAR", json!({ "length": 4 })), four.clone(), no_ids()) {
+        Ok(Outcome::Different { model, exact: true }) => assert_eq!(length(&model), 4, "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+    // `x LIKE '___%'` is of three characters or more, and here of three.
+    let from_three = ids_where("LIKE", "VARCHAR", "___%");
+    match bounded(three(), from_three, no_ids(), 2) {
+        Ok(Bounded::Different { model, exact: true, rows: 1 }) => assert_eq!(length(&model), 3, "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A `SMALLINT` holds no 32768, which PostgreSQL refuses (`smallint out of range`), and MySQL's
+/// `TINYINT` no 128. A `BIGINT` holds both.
+#[test]
+fn an_integer_column_holds_only_the_integers_of_its_width() {
+    let none = no_ids();
+    let run = |bits: u32, a: Value| run(Semantics::Bags, limited("INTEGER", json!({ "bits": bits })), a, none.clone());
+    for (bits, most) in [(8, "127"), (16, "32767"), (24, "8388607"), (32, "2147483647"), (64, "9223372036854775807")] {
+        let least = format!("-{}", most.parse::<i128>().unwrap() + 1);
+        assert_eq!(run(bits, ids_where(">", "INTEGER", most)), Ok(Outcome::Equivalent), "{bits}");
+        assert_eq!(run(bits, ids_where("<", "INTEGER", &least)), Ok(Outcome::Equivalent), "{bits}");
+        match run(bits, ids_where(">=", "INTEGER", most)) {
+            Ok(Outcome::Different { model, exact: true }) => assert_eq!(the_x(&model), most, "{}", model.summary()),
+            other => panic!("{bits}: {other:?}"),
+        }
+        match run(bits, ids_where("<=", "INTEGER", &least)) {
+            Ok(Outcome::Different { model, exact: true }) => assert_eq!(the_x(&model), least, "{}", model.summary()),
+            other => panic!("{bits}: {other:?}"),
+        }
+    }
+    match run(64, ids_where(">", "INTEGER", "32767")) {
+        Ok(Outcome::Different { exact: true, .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    let limit = |bits: u32| limited("INTEGER", json!({ "bits": bits }));
+    assert_eq!(bounded(limit(16), ids_where(">", "INTEGER", "32767"), no_ids(), 3), Ok(Bounded::NoModel { rows: 3 }));
+}
+
+/// The first question is the one it always was: a table's values are held to their columns'
+/// limits only when it is asked again, after a model with a value outside one.
+#[test]
+fn the_first_question_takes_no_limit() {
+    let schemas = limited("REAL", json!({ "numeric": [2, 0] }));
+    let queries = [ids_where(">", "REAL", "4"), ids_where(">=", "REAL", "5")];
+    let input = Input::parse(&json!({ "schemas": schemas, "queries": queries })).expect("well-formed");
+    let text = solo(|| smt2(&input, &opts(Semantics::Bags))).expect("encoded");
+    assert!(!text.contains("every value is one"), "{text}");
+    assert!(!text.contains("is_int"), "{text}");
+}
+
+/// A model may break the engine's alphabet and its column's length at once, and is asked about
+/// once for each: between `'a'` and `'b'` cvc5 takes `a` and U+0000, then `a` and U+0001, and a
+/// `VARCHAR(1)` holds neither, nor any other string between the two.
+#[test]
+fn a_model_is_held_to_the_alphabet_and_to_the_limits_together() {
+    let one = limited("VARCHAR", json!({ "length": 1 }));
+    let (after_a, from_b) = (ids_where(">", "VARCHAR", "a"), ids_where(">=", "VARCHAR", "b"));
+    assert_eq!(run(Semantics::Bags, one.clone(), after_a.clone(), from_b.clone()), Ok(Outcome::Equivalent));
+    assert_eq!(bounded(one, after_a, from_b, 1), Ok(Bounded::NoModel { rows: 1 }));
+}
+
+/// A limit the reader cannot place is a constraint the plan lacks (`Schema::left_out`): one of
+/// another type's, one of a column the table does not have, one in a spelling it does not know,
+/// and two said of one column. None of them is asserted, and a model of the table is a candidate.
+#[test]
+fn a_limit_that_does_not_read_is_left_out() {
+    let parsed = |limits: Value| {
+        let mut t = table("t", &["INTEGER", "REAL"], &[true, true], &[]);
+        t["limits"] = limits;
+        let queries = [ids_where(">", "REAL", "4"), ids_where(">=", "REAL", "5")];
+        Input::parse(&json!({ "schemas": [t], "queries": queries })).expect("well-formed")
+    };
+    for limits in [
+        json!([{ "column": 1, "bits": 16 }]),
+        json!([{ "column": 1, "length": 3 }]),
+        json!([{ "column": 0, "numeric": [2, 0] }]),
+        json!([{ "column": 2, "numeric": [2, 0] }]),
+        json!([{ "column": 1, "numeric": [0, 0] }]),
+        json!([{ "column": 1, "numeric": [2] }]),
+        json!([{ "column": 0, "bits": 12 }]),
+        json!([{ "column": 1, "digits": 2 }]),
+        json!([{ "numeric": [2, 0] }]),
+    ] {
+        let input = parsed(limits.clone());
+        assert_eq!(input.schemas[0].limits, [None, None], "{limits}");
+        assert_eq!(input.schemas[0].left_out.len(), 1, "{limits}");
+    }
+    let twice = parsed(json!([{ "column": 1, "numeric": [2, 0] }, { "column": 1, "numeric": [3, 0] }]));
+    assert_eq!(twice.schemas[0].limits, [None, None]);
+    assert_eq!(twice.schemas[0].left_out.len(), 1);
+    match solo(|| check(&twice, &opts(Semantics::Bags))) {
+        Ok(Outcome::Different { model, exact: false }) => assert_eq!(model.left_out.len(), 1, "{:?}", model.left_out),
+        other => panic!("{other:?}"),
+    }
+    // One that reads is the column's, and nothing is left out.
+    let read = parsed(json!([{ "column": 0, "bits": 32 }, { "column": 1, "numeric": [2, 0] }]));
+    assert_eq!(read.schemas[0].left_out, []);
+    assert_eq!(
+        read.schemas[0].limits,
+        [Some(sqleq::ir::Limit::Bits(32)), Some(sqleq::ir::Limit::Numeric { precision: 2, scale: 0 })]
+    );
+}

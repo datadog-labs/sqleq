@@ -45,16 +45,22 @@
 //! Postgres's is not (`'1 day' = '24 hours'`). A cvc5 string's characters end at U+2FFFF, where
 //! SMT-LIB's alphabet does, and Postgres's run to U+10FFFF, so a proof may also rest on there
 //! being no character above U+2FFFF (see `string`). A proof holds under these readings; a model is
-//! a database under them, and may use a value Postgres has not got (a 40-digit integer, say). The
-//! harness therefore calls a `sat` answer a `model`, not a `counterexample`. A string is not such
-//! a value: a model with a character the engine's text does not hold (U+0000 in PostgreSQL, a
-//! surrogate anywhere) is asked for again without it (see `solve`).
+//! a database under them, and a query may compute over it a value Postgres has not got (a sum
+//! past its integer's range, say). The harness therefore calls a `sat` answer a `model`, not a
+//! `counterexample`. What a row of a table holds is not left to these readings. A model with a
+//! character the engine's text does not hold (U+0000 in PostgreSQL, a surrogate anywhere), or
+//! with a value its column's declared type does not (`19/4` in a `NUMERIC(2,0)`, a fourth
+//! character in a `VARCHAR(3)`, 32768 in a `SMALLINT`: the plan's `limits`), is asked for again
+//! with every row held to them (see `solve`): no answer there is a proof, since every database
+//! the engine holds meets them, and an answer is a database it does hold. The precision of a
+//! PostgreSQL `numeric` is the exception, its column holding `NaN` above every number: it is
+//! held in a model and never rested on in a proof.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use cvc5::{Kind, Solver, Sort, Term, TermManager};
-use crate::ir::{AggCall, Expr, Input, JoinKind, Reference, Relation, Schema, SortKey, TranslateError, Type};
+use crate::ir::{AggCall, Expr, Input, JoinKind, Limit, Reference, Relation, Schema, SortKey, TranslateError, Type};
 
 /// Bag semantics, SQL's own, where a row's multiplicity is how often it occurs; or set semantics,
 /// an approximation under which `UNION ALL`, `EXCEPT ALL` and duplicates in general collapse, which
@@ -230,11 +236,54 @@ pub enum Outcome {
 
 /// Encode `input` under `opts` and ask cvc5.
 pub fn check(input: &Input, opts: &Options) -> R<Outcome> {
-    solve(input, opts, None)
+    solve(input, opts, None, &mut Held::default())
 }
 
-/// One question, asked a second time when the answer is a model the engine cannot hold: with
-/// `sizes`, the tables at those sizes ([`check_bounded`]).
+/// What the tables of a problem are held to beyond what the plan's types say, each a fact of
+/// every database an engine holds: see [`solve`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Held {
+    /// Every string is over the engine's alphabet ([`Encoder::assert_alphabet`]).
+    characters: bool,
+    /// Every value is one its column's declared type holds ([`Encoder::assert_limits`]), as far
+    /// as that is a fact of every database: all of it but the precision of a PostgreSQL
+    /// `numeric(p, s)`, whose column also holds `NaN`, above every number.
+    limits: bool,
+    /// Every number is within its column's precision too: so is every database of numbers, and
+    /// not one with a `NaN`. A model under it is a database; no model under it is no proof
+    /// ([`solve`]). Only a PostgreSQL plan is ever held to it apart from `limits`.
+    numbers: bool,
+}
+
+/// One of the things [`Held`] holds a table to, as a model's value breaks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    Characters,
+    Limits,
+    Numbers,
+}
+
+impl Held {
+    fn has(self, hold: Hold) -> bool {
+        match hold {
+            Hold::Characters => self.characters,
+            Hold::Limits => self.limits,
+            Hold::Numbers => self.numbers,
+        }
+    }
+
+    fn add(&mut self, hold: Hold) {
+        match hold {
+            Hold::Characters => self.characters = true,
+            Hold::Limits => self.limits = true,
+            Hold::Numbers => self.numbers = true,
+        }
+    }
+}
+
+/// One question, asked again when the answer is a model the engine cannot hold: with `sizes`,
+/// the tables at those sizes ([`check_bounded`]). `held` is what the tables are held to from the
+/// first question on, and on return also what a model's values made it hold them to.
 ///
 /// cvc5's strings are over an alphabet wider than an engine's text: U+0000 to U+2FFFF, where
 /// PostgreSQL's text holds no U+0000 and no engine's a surrogate. A proof over the wider alphabet
@@ -245,27 +294,64 @@ pub fn check(input: &Input, opts: &Options) -> R<Outcome> {
 /// of every table held to the engine's alphabet ([`Encoder::assert_alphabet`]), within what is
 /// left of the time: `unsat` there is a proof too, since every database is among those it
 /// quantifies over, and a model is a database. Only the second question pays for the constraint.
-fn solve(input: &Input, opts: &Options, sizes: Option<&[u32]>) -> R<Outcome> {
+///
+/// So it is with what a column's declared type holds (#470). The plan says `REAL` of a
+/// `numeric(2,0)` column, and cvc5 answered `credits > 4` against `credits >= 5` with `19/4`,
+/// which PostgreSQL stores as 5: the two queries return the same rows of every table the pair
+/// can hold. A model with a value off its column's scale, past its precision, longer than its
+/// `varchar(n)` or outside its integer type's range is not claimed either, and the problem is
+/// asked again with every row held to those limits ([`Encoder::assert_limits`]).
+///
+/// One limit is no fact of every database. A PostgreSQL `numeric(3,1)` column holds `NaN`, which
+/// PostgreSQL orders above every number, so `level >= 100` returns a row of it, and `unsat` under
+/// `level < 100` would be a false proof. Every other limit holds of a database with a `NaN` in
+/// it (read the `NaN` as a number above all the others, on every scale), so the second question
+/// leaves the upper bound of a PostgreSQL precision out, and `unsat` there is a proof. A model
+/// of it with a number past its column's precision is no database either: the question is asked
+/// once more with the bound in, which is every database of numbers. A model there is a database. `unsat` there
+/// says the queries agree on every database without a `NaN`, and is reported as no answer, with
+/// the value cvc5 told them apart at. MySQL's `DECIMAL` has no `NaN`, and its precision is
+/// asserted with the rest.
+///
+/// A model that breaks all three is asked about three times more at most.
+fn solve(input: &Input, opts: &Options, sizes: Option<&[u32]>, held: &mut Held) -> R<Outcome> {
     let t0 = std::time::Instant::now();
-    let mut e = Encoder::new(opts)?;
-    e.sizes = sizes.map(<[u32]>::to_vec).unwrap_or_default();
-    let first = e.check(input)?;
-    if e.unheld.is_none() {
-        return Ok(first);
-    }
-    drop(e);
-    let mut again = opts.clone();
-    if let Some(ms) = opts.timeout_ms {
-        let left = ms.saturating_sub(t0.elapsed().as_millis() as u64);
-        if left == 0 {
-            return Ok(Outcome::Unknown("TIMEOUT".into()));
+    let mut asked = false;
+    // The value past its column's precision that the last model held: see `Hold::Numbers`.
+    let mut past = None;
+    loop {
+        let mut o = opts.clone();
+        if let (true, Some(ms)) = (asked, opts.timeout_ms) {
+            let left = ms.saturating_sub(t0.elapsed().as_millis() as u64);
+            if left == 0 {
+                return Ok(Outcome::Unknown("TIMEOUT".into()));
+            }
+            o.timeout_ms = Some(left);
         }
-        again.timeout_ms = Some(left);
+        let mut e = Encoder::new(&o)?;
+        e.sizes = sizes.map(<[u32]>::to_vec).unwrap_or_default();
+        e.held = *held;
+        let answer = e.check(input)?;
+        asked = true;
+        match e.unheld.take() {
+            Some((hold, what)) if !held.has(hold) => {
+                held.add(hold);
+                if hold == Hold::Numbers {
+                    past = Some(what);
+                }
+            }
+            // No database of numbers tells the queries apart, and one with a `NaN` may.
+            None if held.numbers && matches!(answer, Outcome::Equivalent) => {
+                let what = past.unwrap_or_default();
+                return Ok(Outcome::Unknown(format!(
+                    "the queries agree on every database of numbers their columns hold, and cvc5 tells them \
+                     apart with {what}: past its precision, where the column holds NaN alone"
+                )));
+            }
+            // Held to it already, and the model breaks it all the same: the answer says so.
+            _ => return Ok(answer),
+        }
     }
-    let mut e = Encoder::new(&again)?;
-    e.sizes = sizes.map(<[u32]>::to_vec).unwrap_or_default();
-    e.held = true;
-    e.check(input)
 }
 
 /// What bounded model finding said of a pair: a model with at most `rows` rows in each table the
@@ -307,6 +393,11 @@ pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
     let read = probe.queried.clone();
     drop(probe);
     let (mut unknown, mut checked) = (None, None);
+    // Once a model of some size held a value its column cannot, the larger sizes are asked with
+    // the limits from their first question: an equivalent pair would else pay, at every size up
+    // to the bound, for a model that is thrown away. The alphabet is not carried, since its
+    // regular expressions cost a question more than a discarded model does.
+    let mut limits = false;
     for k in 0..=n {
         let mut level_unknown = false;
         for sizes in level(read.len(), k) {
@@ -322,7 +413,10 @@ pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
             for (t, size) in read.iter().zip(&sizes) {
                 all[*t] = *size;
             }
-            match solve(input, &o, Some(&all))? {
+            let mut held = Held { characters: false, limits, numbers: false };
+            let answer = solve(input, &o, Some(&all), &mut held)?;
+            limits = held.limits;
+            match answer {
                 Outcome::Equivalent => {}
                 Outcome::Different { model, exact } => return Ok(Bounded::Different { model, exact, rows: k }),
                 // cvc5's limit is what was left of the whole budget, so nothing is left after it
@@ -467,10 +561,11 @@ struct Encoder {
     exact: bool,
     /// The dialect the plan was lowered under: whose strings a table holds ([`Encoder::alphabet`]).
     dialect: crate::Dialect,
-    /// Whether the tables' strings are held to the engine's characters
-    /// ([`Encoder::assert_alphabet`]): the second question [`solve`] asks, after a model with a
-    /// string the engine cannot hold.
-    held: bool,
+    /// What the tables are held to beyond the plan's types: their strings to the engine's
+    /// characters ([`Encoder::assert_alphabet`]), their values to what each column's declared
+    /// type holds ([`Encoder::assert_limits`]). A question [`solve`] asks again, after a model
+    /// with a value the engine cannot hold.
+    held: Held,
     /// Under bounded model finding, the row constants of each table of so many rows, by schema
     /// index ([`Encoder::bounded_table`]); empty for every other table.
     row_constants: Vec<Vec<Term>>,
@@ -478,10 +573,14 @@ struct Encoder {
     /// fewest rows that can break it, what it is): a model with so many rows of the table may
     /// break one ([`Model::left_out`]).
     skipped: BTreeSet<(usize, u64, String)>,
-    /// The first string of the model just read that the engine cannot hold, as `U+0000 in t`, and
-    /// the characters of the table being read that it cannot ([`Encoder::string_text`]).
-    unheld: Option<String>,
+    /// The first value of the model just read that the engine cannot hold, with which of the two
+    /// it breaks: a string, as `U+0000 in t`, or a value past its column's limit, as
+    /// `19/4 in column 1 of t, a NUMERIC(2,0)`. And those of the table being read: the characters
+    /// the engine's text does not hold ([`Encoder::string_text`]), the cells outside their
+    /// column's limit ([`Encoder::cells_of`]).
+    unheld: Option<(Hold, String)>,
     unheld_characters: Vec<u32>,
+    unheld_values: Vec<(String, usize, Limit)>,
     /// Under bounded model finding, the rows each table holds, by schema index: a table of `n` rows
     /// is `n` row constants ([`Encoder::bounded_table`]). Empty when the tables are unbounded.
     sizes: Vec<u32>,
@@ -537,11 +636,12 @@ impl Encoder {
             check_models: opts.check_models,
             exact: true,
             dialect: crate::Dialect::default(),
-            held: false,
+            held: Held::default(),
             row_constants: Vec::new(),
             skipped: BTreeSet::new(),
             unheld: None,
             unheld_characters: Vec::new(),
+            unheld_values: Vec::new(),
             sizes: Vec::new(),
             outer: Vec::new(),
             depth: 0,
@@ -581,8 +681,11 @@ impl Encoder {
         let eq = self.tm.mk_term(Kind::Equal, &[q1.term.clone(), q2.term.clone()])?;
         let differ = self.tm.mk_term(Kind::Not, &[eq])?;
         // Once every table is declared.
-        if self.held {
+        if self.held.characters {
             self.assert_alphabet(&input.schemas)?;
+        }
+        if self.held.limits || self.held.numbers {
+            self.assert_limits(&input.schemas)?;
         }
         for (_, c) in &self.constraints {
             self.solver.assert_formula(c.clone())?;
@@ -609,11 +712,15 @@ impl Encoder {
             let model = self.model(&input.schemas)?;
             // No model is claimed of a database the engine cannot hold. The note stays, for
             // `solve` to ask again.
-            if let Some(what) = &self.unheld {
-                return Ok(Outcome::Unknown(format!(
-                    "cvc5's model holds a string {} cannot: {what}",
-                    engine_name(self.dialect)
-                )));
+            if let Some((hold, what)) = &self.unheld {
+                return Ok(Outcome::Unknown(match hold {
+                    Hold::Characters => {
+                        format!("cvc5's model holds a string {} cannot: {what}", engine_name(self.dialect))
+                    }
+                    Hold::Limits | Hold::Numbers => {
+                        format!("cvc5's model holds a value its column cannot: {what}")
+                    }
+                }));
             }
             let exact = self.exact && model.left_out.is_empty();
             return Ok(Outcome::Different { model, exact });
@@ -1794,6 +1901,116 @@ impl Encoder {
                 self.and(within)?
             };
             self.constraints.push((format!("{name}: every string is one {} holds", engine_name(self.dialect)), holds));
+        }
+        Ok(())
+    }
+
+    /// Whether `value`, a column's value that is not NULL, is one a column of that limit holds:
+    ///   `(and (is_int (* 100.0 v)) (< (- 1000000.0) v) (< v 1000000.0))` of a `NUMERIC(8,2)`,
+    ///   `(<= (str.len v) 8)` of a `VARCHAR(8)`, `(and (<= (- 32768) v) (<= v 32767))` of a
+    /// `SMALLINT`.
+    /// Asserted of every row by [`Self::assert_limits`], and asked of a model's cell, which is
+    /// a constant, so that it simplifies to `true` or `false` ([`Self::cells_of`]).
+    ///
+    /// Without `precise`, a `NUMERIC`'s upper bound is left out: what is left holds of a
+    /// PostgreSQL column with a `NaN` in it, which is above every number, on every scale, and
+    /// below none ([`solve`]).
+    fn fits(&mut self, value: Term, limit: Limit, precise: bool) -> R<Term> {
+        // 10^n as a real, for any n: `1000.0`, or `(/ 1 1000)`.
+        let power = |e: &mut Encoder, n: i64| -> R<Term> {
+            let digits = format!("1{}", "0".repeat(n.unsigned_abs() as usize));
+            let text = if n < 0 { format!("1/{digits}") } else { digits };
+            e.tm.mk_real_from_str(&text).map_err(|_| Failure::Cvc5(format!("the real {text}")))
+        };
+        match limit {
+            Limit::Numeric { precision, scale } => {
+                let scaled = if scale == 0 {
+                    value.clone()
+                } else {
+                    let unit = power(self, i64::from(scale))?;
+                    self.tm.mk_term(Kind::Mult, &[unit, value.clone()])?
+                };
+                let whole = self.tm.mk_term(Kind::IsInteger, &[scaled])?;
+                let bound = power(self, i64::from(precision) - i64::from(scale))?;
+                let least = self.tm.mk_term(Kind::Neg, std::slice::from_ref(&bound))?;
+                let above = self.tm.mk_term(Kind::Lt, &[least, value.clone()])?;
+                if !precise {
+                    return self.and(vec![whole, above]);
+                }
+                let below = self.tm.mk_term(Kind::Lt, &[value, bound])?;
+                self.and(vec![whole, above, below])
+            }
+            Limit::Length(n) => {
+                let length = self.tm.mk_term(Kind::StringLength, &[value])?;
+                let most = self.integer(&n.to_string())?;
+                Ok(self.tm.mk_term(Kind::Leq, &[length, most])?)
+            }
+            Limit::Bits(bits) => {
+                let half = 1i128 << (bits.clamp(1, 64) - 1);
+                let (least, most) = (self.integer(&(-half).to_string())?, self.integer(&(half - 1).to_string())?);
+                let above = self.tm.mk_term(Kind::Leq, &[least, value.clone()])?;
+                let below = self.tm.mk_term(Kind::Leq, &[value, most])?;
+                self.and(vec![above, below])
+            }
+        }
+    }
+
+    /// The integer constant `text` spells.
+    fn integer(&mut self, text: &str) -> R<Term> {
+        self.tm.mk_integer_from_str(text).map_err(|_| Failure::Cvc5(format!("the integer {text}")))
+    }
+
+    /// Every value of every table is one its column's declared type holds ([`Schema::limits`]),
+    /// for a question [`solve`] asks again (#470). As [`Self::assert_alphabet`]: a table of row
+    /// constants takes a fact for each row, and any other table an emptiness,
+    ///   `(= (bag.filter (lambda (t) (or (and (nullable.is_some t.j) (not F)) ..)) T) empty)`,
+    /// with `F` what [`Self::fits`] says of `(nullable.val t.j)`.
+    ///
+    /// Every database of the pair meets it: the engine rounds a number to its column's scale as
+    /// it stores it, and refuses a string longer than its `varchar(n)`, an integer outside its
+    /// type's range. So `unsat` under it is a proof. A number with more digits than the precision
+    /// is refused too, and MySQL's `DECIMAL` holds nothing else; PostgreSQL's `numeric` holds
+    /// `NaN`, above every number, so its precision is asserted only where [`Held::numbers`] says
+    /// to, and `unsat` under that is no proof ([`solve`]).
+    fn assert_limits(&mut self, schemas: &[Schema]) -> R<()> {
+        let precise = self.held.numbers || self.dialect.is_mysql();
+        for (i, s) in schemas.iter().enumerate() {
+            let Some((name, t)) = self.tables[i].clone() else { continue };
+            let limited: Vec<(usize, Limit)> =
+                s.limits.iter().enumerate().filter_map(|(j, l)| l.map(|l| (j, l))).filter(|(j, _)| *j < s.types.len()).collect();
+            if limited.is_empty() {
+                continue;
+            }
+            // Whether the row `x` holds a value outside its column's limit.
+            let outside = |e: &mut Encoder, x: &Term| -> R<Term> {
+                let mut any = Vec::with_capacity(limited.len());
+                for &(j, limit) in &limited {
+                    let cell = e.select(x.clone(), j)?;
+                    let some = e.is_some(cell.clone())?;
+                    let value = e.val(cell)?;
+                    let fits = e.fits(value, limit, precise)?;
+                    let fits = e.not(fits)?;
+                    any.push(e.and(vec![some, fits])?);
+                }
+                e.or(any)
+            };
+            let rows = self.row_constants[i].clone();
+            let holds = if rows.is_empty() {
+                let elem = self.elem_of(&t)?;
+                let x = self.var(elem, "h")?;
+                let body = outside(self, &x)?;
+                let p = self.lambda(&[x], body)?;
+                let strangers = self.tm.mk_term(self.filter_kind(), &[p, t])?;
+                self.is_empty(strangers)?
+            } else {
+                let mut within = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let out = outside(self, r)?;
+                    within.push(self.not(out)?);
+                }
+                self.and(within)?
+            };
+            self.constraints.push((format!("{name}: every value is one its column's declared type holds"), holds));
         }
         Ok(())
     }
@@ -3301,9 +3518,18 @@ impl Encoder {
             let Some((name, t)) = self.tables[i].clone() else { continue };
             let value = self.solver.get_value(t)?;
             let mut rows = Vec::new();
-            self.rows_of(&value, &mut rows)?;
+            let limits = schemas.get(i).map(|s| s.limits.clone()).unwrap_or_default();
+            self.rows_of(&value, &limits, &mut rows)?;
             if let Some(c) = self.unheld_characters.drain(..).next() {
-                self.unheld.get_or_insert(format!("U+{c:04X} in {name}"));
+                self.unheld.get_or_insert((Hold::Characters, format!("U+{c:04X} in {name}")));
+            }
+            if let Some((text, j, limit)) = self.unheld_values.drain(..).next() {
+                let what = format!("{text} in column {j} of {name}, {}", limit_name(limit));
+                // Held to its scale already: the number is past its precision, which a PostgreSQL
+                // column is not held to with the rest.
+                let numeric = matches!(limit, Limit::Numeric { .. });
+                let hold = if self.held.limits && numeric && !self.dialect.is_mysql() { Hold::Numbers } else { Hold::Limits };
+                self.unheld.get_or_insert((hold, what));
             }
             if rows.is_empty() && !self.queried.contains(&i) {
                 continue;
@@ -3330,45 +3556,56 @@ impl Encoder {
     /// Expand a collection value: `bag.empty`, `bag` (a row with a multiplicity) and
     /// `bag.union_disjoint`, or `set.empty`, `set.singleton`, `set.insert` and `set.union` -- the
     /// shapes a value takes. Anything else is not a value, and a bug rather than a limitation.
-    fn rows_of(&mut self, value: &Term, rows: &mut Vec<(Vec<Option<String>>, u64)>) -> R<()> {
+    fn rows_of(
+        &mut self,
+        value: &Term,
+        limits: &[Option<Limit>],
+        rows: &mut Vec<(Vec<Option<String>>, u64)>,
+    ) -> R<()> {
         match value.kind() {
             Kind::BagEmpty | Kind::SetEmpty => Ok(()),
             Kind::BagMake => {
                 let n = value.child(1)?;
                 let n: u64 = n.integer_value()?.parse().map_err(|_| Failure::Cvc5(format!("multiplicity {n} in a model")))?;
                 if n > 0 {
-                    let cells = self.cells_of(&value.child(0)?)?;
+                    let cells = self.cells_of(&value.child(0)?, limits)?;
                     rows.push((cells, n));
                 }
                 Ok(())
             }
             Kind::SetSingleton => {
-                let cells = self.cells_of(&value.child(0)?)?;
+                let cells = self.cells_of(&value.child(0)?, limits)?;
                 rows.push((cells, 1));
                 Ok(())
             }
             Kind::BagUnionDisjoint | Kind::SetUnion => {
                 for i in 0..value.num_children() {
-                    self.rows_of(&value.child(i)?, rows)?;
+                    self.rows_of(&value.child(i)?, limits, rows)?;
                 }
                 Ok(())
             }
             Kind::SetInsert => {
                 let n = value.num_children();
                 for i in 0..n - 1 {
-                    let cells = self.cells_of(&value.child(i)?)?;
+                    let cells = self.cells_of(&value.child(i)?, limits)?;
                     rows.push((cells, 1));
                 }
-                self.rows_of(&value.child(n - 1)?, rows)
+                self.rows_of(&value.child(n - 1)?, limits, rows)
             }
             k => Err(Failure::Cvc5(format!("a model value of kind {}: {value}", cvc5::kind_to_string(k)))),
         }
     }
 
-    fn cells_of(&mut self, tuple: &Term) -> R<Vec<Option<String>>> {
+    /// The cells of a row of a model, `None` for a NULL. `limits` is what each column's declared
+    /// type holds ([`Schema::limits`]): a cell outside its column's is noted for
+    /// [`Encoder::check`], which then claims no model. Whether it is outside is asked of cvc5
+    /// ([`Self::fits`] of the constant, simplified), so that the check and the assertion
+    /// [`Self::assert_limits`] makes are one definition, and no number is read here that cvc5
+    /// holds exactly and this would round.
+    fn cells_of(&mut self, tuple: &Term, limits: &[Option<Limit>]) -> R<Vec<Option<String>>> {
         let fields = tuple.tuple_value()?;
         let mut out = Vec::with_capacity(fields.len());
-        for f in fields {
+        for (j, f) in fields.into_iter().enumerate() {
             let is_some = self.is_some(f.clone())?;
             let is_some = self.solver.simplify(is_some, false)?;
             if !is_some.is_boolean_value() {
@@ -3381,6 +3618,14 @@ impl Encoder {
             let v = self.val(f)?;
             let v = self.solver.simplify(v, false)?;
             let text = if v.is_string_value() { self.string_text(&v)? } else { scalar_text(&v) };
+            if let Some(limit) = limits.get(j).copied().flatten() {
+                let fits = self.fits(v, limit, true)?;
+                let fits = self.solver.simplify(fits, false)?;
+                // One cvc5 gives no constant for is not known to fit.
+                if !(fits.is_boolean_value() && fits.boolean_value()?) {
+                    self.unheld_values.push((text.clone(), j, limit));
+                }
+            }
             out.push(Some(text));
         }
         Ok(out)
@@ -4026,6 +4271,16 @@ fn escape(text: &[char]) -> Option<(u32, usize)> {
         return Some((c, n + 4));
     }
     Some((hex(text.get(2..6)?)?, 6))
+}
+
+/// A limit as the DDL would declare it, for a note: `a NUMERIC(8,2)`, `a VARCHAR(8)`, `a 16-bit
+/// integer`.
+fn limit_name(limit: Limit) -> String {
+    match limit {
+        Limit::Numeric { precision, scale } => format!("a NUMERIC({precision},{scale})"),
+        Limit::Length(n) => format!("a VARCHAR({n})"),
+        Limit::Bits(bits) => format!("a {bits}-bit integer"),
+    }
 }
 
 /// A model scalar as text: integers and reals as cvc5 prints them, booleans as `true`/`false`,

@@ -401,6 +401,47 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A cvc5 model's values are ones their columns hold** (#470). The plan says `REAL` of a
+  `NUMERIC(2,0)` column and nothing of its scale, so `sqleq-cvc5` answered `SELECT course_id FROM
+  course WHERE credits > 4` against `... WHERE credits >= 5` with a row whose `credits` is `19/4`,
+  and `model_exact: true`. PostgreSQL stores that row with 5, and the two queries are equivalent.
+  The same held of a precision (`x >= 100 AND x < 200` over a `NUMERIC(3,1)`), of a `VARCHAR(n)`'s
+  length (`s LIKE '____'` over a `VARCHAR(3)`) and of an integer's range (`x > 32767` over a
+  `SMALLINT`; `x + x > 254` over MySQL's `TINYINT`), each against a query with no row: the engine
+  refuses the model's row. The plan now carries what each column's declared type holds, as
+  `limits` in the table's schema (`types::Limit`, read where the catalog reads the column, a
+  domain followed to its type; MySQL's integer widths from its own reader, which writes each of
+  them as `INT`). `sqleq-cvc5` claims no model with a value outside its column's limit: it asks
+  the problem again with every row held to them (`Encoder::assert_limits`), where `unsat` is a
+  proof, since every database meets them, and a model is one the engine holds as written. The
+  first question is unchanged, so a pair whose model is within the limits, or that has none, pays
+  nothing; bounded model finding carries the limits on to the larger sizes. The pairs above are
+  now `proved`, and `no-model` on the bounded axis, but for the precision's. A filter no row can
+  fail is proved to change nothing: `seq <= 9223372036854775807` over a `BIGINT`, which the
+  model's row failed with 9223372036854775808. A PostgreSQL `numeric(p, s)` column holds `NaN`
+  beside its numbers, above every one of them (`x >= 100` returns its row), so the upper bound of
+  a precision is no fact of every database there: it is left out of the question a proof may come
+  from, and asserted only in a further one whose model is a database of numbers and whose `unsat`
+  is reported as no answer, with the value cvc5 told the queries apart at (`no-proof`; `unknown`
+  on the bounded axis). MySQL's `DECIMAL` has no `NaN`, and its precision proves. A limit is
+  asserted of every row, so it is read only off a type known exactly: through a domain only where
+  the column's type can be nothing but that domain (`Domains::known`; a column `status` beside
+  `CREATE DOMAIN s1.status AS varchar(1)` and `CREATE TYPE status AS ENUM (..)` has none, and its
+  table is on `left_out`). Under an inferred catalog no limit is carried and a table that declares
+  one is on `left_out` whole. Still not said of a value: that a PostgreSQL `numeric`'s may be
+  `NaN`, the ranges of `DATE` and `TIMESTAMP`, the bytes of a MySQL `TEXT`.
+- **A partition is not read once its partitioned table is altered** (#470). `ALTER TABLE p ALTER
+  COLUMN a TYPE varchar(9)` changes the column of every partition of `p`, and `... DROP NOT NULL`
+  drops theirs, but the reader follows no statement from a table to its partitions: a table attached
+  with `ATTACH PARTITION` kept the type and the `NOT NULL` it was declared with. `SELECT a FROM c
+  WHERE a IS NULL` was proved to return no row of a partition `c` whose parent had dropped the `NOT
+  NULL`, and with a column's limits in the plan `a = 'abc'` was proved to return none of one still
+  read as `varchar(2)`. The catalog now remembers each `ATTACH PARTITION` (`Builder::attached`), and
+  a statement that alters the partitioned table in a way that may lose a fact leaves its partitions
+  unread, theirs included: a pair over one is refused (`unknown table c (declared, but its columns
+  are not read)`). A statement that only adds a fact, or attaches another partition, leaves them
+  read. Every partition attached is now on `left_out` for its bound, where the second one attached
+  to a table was not, and a model with a row outside its bound was called exact.
 - **A cvc5 model with rows a constraint the plan lacks may refuse is a candidate** (#462). In
   MySQL mode, `CHECK (CASE WHEN team > 0 THEN 'pos' ELSE 'neg' END = 'POS')` holds exactly of a
   row with `team > 0`, and does not lower. The plan carried nothing of it, so `sqleq-cvc5`

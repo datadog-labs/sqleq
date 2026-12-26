@@ -368,6 +368,7 @@ pub(crate) fn is_own_text() -> bool {
 pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
     DECLARED.with(|d| d.set(Declared::NONE));
     LEFT_OUT.with(|l| l.borrow_mut().clear());
+    WIDTHS.with(|w| w.borrow_mut().clear());
     let tokens = guard(src)?;
     // Read to the end: the parser's own loop stops at an unquoted `END`, which MySQL takes for a
     // column label as it takes any word that is not reserved ([`crate::parse`]).
@@ -826,6 +827,11 @@ fn create_table(table: &CreateTable, tables: &mut BTreeSet<String>, created: &mu
         let key: Vec<String> = key.iter().map(|c| quoted(c)).collect();
         parts.push(format!("{} ({})", if *primary { "PRIMARY KEY" } else { "UNIQUE" }, key.join(", ")));
     }
+    let bytes = |kind: &Option<Stored>| match kind {
+        Some(Stored::Int(bytes)) => Some(*bytes),
+        _ => None,
+    };
+    WIDTHS.with(|w| w.borrow_mut().push((name.value.clone(), kinds.iter().map(bytes).collect())));
     let own = Parent {
         columns: columns.iter().map(|(c, ..)| c.clone()).zip(kinds).collect(),
         keys: keys.iter().map(|(_, key)| key.clone()).collect(),
@@ -3582,6 +3588,26 @@ pub(crate) fn left_out() -> Vec<(String, String)> {
 
 fn leave_out(table: &str, what: String) {
     LEFT_OUT.with(|l| l.borrow_mut().push((table.to_string(), what)));
+}
+
+thread_local! {
+    /// The bytes of each integer column of the pair [`read`] last read on this thread, by table, in
+    /// the order the columns are declared: see [`widths`].
+    static WIDTHS: RefCell<Vec<(String, Vec<Option<u8>>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The integer columns of the pair [`read`] last read on this thread, as (the table, the bytes of
+/// each of its columns in the order declared, `None` for a column that is no integer): 1 for a
+/// `TINYINT`, 2 for a `SMALLINT`, 3 for a `MEDIUMINT`, 4 for an `INT` and 8 for a `BIGINT`, all
+/// signed, the unsigned ones not being read (#470).
+///
+/// The PostgreSQL text says `INT` of every one of them ([`column_type`]), since MySQL computes on
+/// them all in 64 bits, so the catalog cannot tell a `TINYINT` from a `BIGINT`. What a column
+/// stores is its own type's range: MySQL refuses 128 for a `TINYINT` under its default
+/// `sql_mode`. The plan says so of each column all the same (`lib::attach_constraints`), and a
+/// model with a value outside the range is not one the engine holds.
+pub(crate) fn widths() -> Vec<(String, Vec<Option<u8>>)> {
+    WIDTHS.with(|w| w.borrow().clone())
 }
 
 thread_local! {

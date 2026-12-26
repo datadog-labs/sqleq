@@ -52,6 +52,9 @@ pub enum Rejection {
     /// `ATTACH PARTITION` names, whose rows are within its bound from then on. No fact is lost, and
     /// none is read either (`catalog::Stated`).
     Constrained(ObjectName),
+    /// `ALTER TABLE parent ATTACH PARTITION partition`, as (parent, partition): from then on a
+    /// statement that alters the parent alters the partition with it (`catalog::Builder::attached`).
+    Attached(ObjectName, ObjectName),
     /// The same, of a table whose name is not readable: any of them may be the one.
     ConstrainedAny,
     /// `CREATE DOMAIN` the parser rejects: a column of this type may be held to the domain's
@@ -388,7 +391,8 @@ impl Reader<'_> {
         // The partition's rows are within its bound from here on; the partitioned table's own
         // keys and NOT NULLs already cover them.
         if self.words(&["ATTACH", "PARTITION"]) {
-            return Some(vec![Rejection::Constrained(self.name()?)]);
+            let partition = self.name()?;
+            return Some(vec![Rejection::Constrained(partition.clone()), Rejection::Attached(table, partition)]);
         }
         // What changes neither the table's columns nor what they hold: clustering, storage,
         // partitions (whose rows a partitioned table's own keys and NOT NULLs already cover),
@@ -660,8 +664,11 @@ mod tests {
     /// it: the table is named, for a model that holds a row of it (#462).
     #[test]
     fn a_rejected_constraint_names_the_table_it_holds() {
+        assert_eq!(
+            read("ALTER TABLE ONLY p ATTACH PARTITION c FOR VALUES FROM (1) TO (10)"),
+            [Rejection::Constrained(name("c")), Rejection::Attached(name("p"), name("c"))]
+        );
         for (sql, table) in [
-            ("ALTER TABLE ONLY p ATTACH PARTITION c FOR VALUES FROM (1) TO (10)", "c"),
             ("ALTER TABLE t ADD CONSTRAINT nn NOT NULL a", "t"),
             ("ALTER TABLE t ADD CONSTRAINT k UNIQUE (a) WITH (fillfactor=70) USING INDEX TABLESPACE x", "t"),
             ("ALTER TABLE ONLY s.t ADD PRIMARY KEY (a) WITH (fillfactor = '90')", "s.t"),

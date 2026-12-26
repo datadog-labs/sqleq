@@ -383,6 +383,77 @@ pub fn scalar_class(name: &str) -> Option<Scalar> {
     })
 }
 
+/// What a column's declared type holds of the values the IR's type has: the IR says `REAL`,
+/// `VARCHAR` or `INTEGER` of a column and nothing of its scale, its length or its width (#470).
+///
+/// No proof needs one: what holds of every real holds of those a `numeric(2,0)` stores. A model
+/// does. cvc5 took `19/4` for a `numeric(2,0)` column, which PostgreSQL stores as 5, and
+/// `credits > 4` and `credits >= 5` then differed on a row no table of the pair holds. The plan
+/// carries the limit for `sqleq-cvc5` (`lib::attach_constraints`), which claims no model with a
+/// value outside it.
+///
+/// Direction matters for soundness. `sqleq-cvc5` may assert a limit of every row, and a proof
+/// then rests on it, so one narrower than the engine's would prove a pair that differs. A limit
+/// is therefore read off a type known exactly ([`limit_of`]); any other type has none, which
+/// costs a model its claim and nothing else.
+///
+/// A limit says which numbers, strings and integers a column holds. A PostgreSQL `numeric(p, s)`
+/// column holds one thing more, `NaN`, which PostgreSQL orders above every number: the precision
+/// is a bound on its numbers and not on its values, and `sqleq-cvc5` rests no proof on it there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// `NUMERIC(precision, scale)`: the whole multiples of `10^-scale` that are below
+    /// `10^(precision - scale)` in absolute value. PostgreSQL rounds a value to the scale as it
+    /// stores it, and refuses one that then has more digits; so does MySQL under its default
+    /// `sql_mode`. The scale may be negative, or above the precision (PostgreSQL 15), and the
+    /// same rule holds.
+    Numeric { precision: u64, scale: i64 },
+    /// `VARCHAR(n)`: at most so many characters. A longer string is refused where it is stored,
+    /// or cut to that length when what is over is spaces.
+    Length(u64),
+    /// A two's complement integer of so many bits: from `-2^(bits-1)` to `2^(bits-1) - 1`.
+    Bits(u8),
+}
+
+/// The [`Limit`] of a column declared as `dt` in PostgreSQL, a domain already followed to its base
+/// (`catalog::Domains::resolve`). `None` for a type without one (`text`, a bare `numeric`) and
+/// for every spelling PostgreSQL does not read as written here: an integer with a display width,
+/// a length with a unit, a precision outside 1 to 1000.
+///
+/// MySQL's integers are not read here. Its reader writes each of them as `INT`
+/// (`mysql::column_type`), whatever its width, so their limits come from `mysql::stored`.
+pub fn limit_of(dt: &DataType) -> Option<Limit> {
+    use sqlparser::ast::{CharacterLength, ExactNumberInfo};
+    match dt {
+        DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
+            let (precision, scale) = match *info {
+                ExactNumberInfo::None => return None,
+                ExactNumberInfo::Precision(p) => (p, 0),
+                ExactNumberInfo::PrecisionAndScale(p, s) => (p, s),
+            };
+            ((1..=1000).contains(&precision) && (-1000..=1000).contains(&scale)).then_some(Limit::Numeric { precision, scale })
+        }
+        DataType::Varchar(length) | DataType::CharacterVarying(length) | DataType::CharVarying(length) => match length {
+            Some(CharacterLength::IntegerLength { length, unit: None }) if *length >= 1 => Some(Limit::Length(*length)),
+            _ => None,
+        },
+        DataType::SmallInt(None) | DataType::Int2(None) => Some(Limit::Bits(16)),
+        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => Some(Limit::Bits(32)),
+        DataType::BigInt(None) | DataType::Int8(None) => Some(Limit::Bits(64)),
+        // `serial` is no type of the parser's: an integer column with a sequence for its default.
+        DataType::Custom(name, modifiers) if modifiers.is_empty() => match name.0.as_slice() {
+            [part] => match part.as_ident().filter(|i| i.quote_style.is_none())?.value.to_ascii_uppercase().as_str() {
+                "SMALLSERIAL" | "SERIAL2" => Some(Limit::Bits(16)),
+                "SERIAL" | "SERIAL4" => Some(Limit::Bits(32)),
+                "BIGSERIAL" | "SERIAL8" => Some(Limit::Bits(64)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The types whose `=` is not equality on what a query can observe, with the reason. Each is its own
 /// name in the catalog and in the lowering, and [`refuse_unfaithful`] refuses any plan that carries a
 /// value of one.
@@ -2169,5 +2240,30 @@ mod tests {
         kept(json!({ "operator": "IN", "operand": [a.clone()], "query": { "scan": 0 }, "type": "BOOLEAN" }));
         kept(json!({ "operator": "IS NULL", "operand": [a.clone()], "type": "BOOLEAN" }));
         kept(json!({ "operator": "AND", "operand": [plain("=", a.clone(), b.clone()), plain("<", a, b)], "type": "BOOLEAN" }));
+    }
+    /// A limit is read off a type PostgreSQL holds a column to exactly, and off nothing else: one
+    /// narrower than the engine's would be a false fact for sqleq-cvc5 to rest a proof on (#470).
+    #[test]
+    fn a_limit_is_read_off_a_type_known_exactly() {
+        use sqlparser::dialect::PostgreSqlDialect;
+        let limit = |ty: &str| {
+            let sql = format!("CREATE TABLE t (c {ty})");
+            let parsed = crate::parse::sql(&PostgreSqlDialect {}, &sql).unwrap_or_else(|e| panic!("{ty}: {e}"));
+            let sqlparser::ast::Statement::CreateTable(ct) = &parsed[0] else { panic!("{ty}") };
+            limit_of(&ct.columns[0].data_type)
+        };
+        assert_eq!(limit("NUMERIC(8,2)"), Some(Limit::Numeric { precision: 8, scale: 2 }));
+        assert_eq!(limit("DECIMAL(5)"), Some(Limit::Numeric { precision: 5, scale: 0 }));
+        assert_eq!(limit("VARCHAR(8)"), Some(Limit::Length(8)));
+        assert_eq!(limit("SMALLINT"), Some(Limit::Bits(16)));
+        assert_eq!(limit("serial"), Some(Limit::Bits(32)));
+        assert_eq!(limit("BIGSERIAL"), Some(Limit::Bits(64)));
+        // No limit: a type without one, a spelling that is not PostgreSQL's, a type of the user's.
+        for ty in ["NUMERIC", "TEXT", "VARCHAR", "INT(11)", "TINYINT", "MEDIUMINT", "\"serial\"", "s.serial", "NVARCHAR(8)"] {
+            assert_eq!(limit(ty), None, "{ty}");
+        }
+        for ty in ["NUMERIC(1001,0)", "NUMERIC(0)", "NUMERIC(5,1001)"] {
+            assert_eq!(limit(ty), None, "{ty}");
+        }
     }
 }

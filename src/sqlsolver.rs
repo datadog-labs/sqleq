@@ -160,6 +160,7 @@ fn ddl_from_ir(input: &Value) -> (String, bool) {
             cols,
             // Like `row_determined`: nothing reads it here, and no DDL spelled the types.
             declared_types: vec![String::new(); n_declared],
+            limits: vec![None; n_declared],
             nullable,
             // Like `row_determined`: nothing reads it here, and the conservative value costs nothing.
             opaque_identity: vec![false; n_declared],

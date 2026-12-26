@@ -1727,6 +1727,8 @@ pub fn build_inferred(
             cols,
             // No DDL was read, so no type was spelled. No DML reduction runs on this catalog.
             declared_types: vec![String::new(); n],
+            // No DDL was read, so no column's type is known to hold its values to anything.
+            limits: vec![None; n],
             nullable: vec![true; n],
             // No DDL was read, so no column is known to be of a type whose `=` is identity.
             opaque_identity: vec![false; n],
