@@ -18,12 +18,14 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "drivers"))
 import items          # noqa: E402
+import pin            # noqa: E402
 import record         # noqa: E402
 import rows           # noqa: E402
 import run_suite      # noqa: E402
@@ -49,6 +51,14 @@ def lines(path):
 def read(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
+
+
+def write_counters(cgroup, usec, kills):
+    """The counters of a slot's cgroup as the kernel writes them: totals since it was made."""
+    with open(os.path.join(cgroup, "cpu.stat"), "w") as f:
+        f.write(f"usage_usec {usec}\nuser_usec 1\n")
+    with open(os.path.join(cgroup, "memory.events"), "w") as f:
+        f.write(f"low 0\noom 0\noom_kill {kills}\n")
 
 
 class Pass(unittest.TestCase):
@@ -324,19 +334,13 @@ class Rows(unittest.TestCase):
     def test_a_row_has_what_the_slots_cgroup_counted_since_the_row_before(self):
         tmp = tempfile.mkdtemp(prefix="suite-rows-test-")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-
-        def counted(usec, kills):
-            with open(os.path.join(tmp, "cpu.stat"), "w") as f:
-                f.write(f"usage_usec {usec}\nuser_usec 1\n")
-            with open(os.path.join(tmp, "memory.events"), "w") as f:
-                f.write(f"low 0\noom 0\noom_kill {kills}\n")
-        counted(1_000_000, 2)
+        write_counters(tmp, usec=1_000_000, kills=2)
         os.environ["SUITE_CGROUP"] = tmp
         self.addCleanup(os.environ.pop, "SUITE_CGROUP")
         out = rows.Rows(os.path.join(tmp, "out.jsonl"))
-        counted(1_500_000, 2)
+        write_counters(tmp, usec=1_500_000, kills=2)
         out.emit("a.sql", "EQ", 0.4)
-        counted(4_000_000, 3)
+        write_counters(tmp, usec=4_000_000, kills=3)
         out.emit("b.sql", "ERROR", 2.0, note="killed\nand more")
         a, b = lines(os.path.join(tmp, "out.jsonl"))
         self.assertEqual((a["cpu_seconds"], a["oom_kills"], a["peak_kb"]), (0.5, 0, None))
@@ -345,6 +349,67 @@ class Rows(unittest.TestCase):
         with self.assertRaises(ValueError):
             out.emit("c.sql", "PROVED", 0.1)
         out.out.close()
+
+
+class Stats(unittest.TestCase):
+    """The lines of stats.tsv. A plain directory stands for the slot's cgroup, and slot_worker.run is called in
+    this process. It finds a row for every pair, so it starts no driver."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="suite-stats-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cgroup = os.path.join(self.tmp, "s00")
+        os.makedirs(self.cgroup)
+        write_counters(self.cgroup, usec=1_000_000, kills=2)   # what the slot had counted before the first step
+        with open(os.path.join(self.cgroup, "memory.peak"), "w") as f:
+            f.write("8000000000\n")   # the slot's peak of all time, which is no step's
+        self.addCleanup(setattr, pin, "CG", pin.CG)
+        self.addCleanup(setattr, run_suite, "subprocess", run_suite.subprocess)
+        pin.CG = self.tmp
+
+    def step(self, tool, answers, usec=1_000_000, kills=2, slots=("s00",)):
+        """Run a step whose rows are `answers` in every slot and which leaves the slot's counters at `usec` and `kills`."""
+        def worker(command, **_):
+            step_dir = command[-1]
+            write_counters(os.path.join(self.tmp, os.path.basename(step_dir)), usec, kills)
+            run_suite.write_lines(os.path.join(step_dir, "out.jsonl"), [{"case": str(i), **row} for i, row in enumerate(answers)])
+            rc = slot_worker.run(step_dir)
+            return types.SimpleNamespace(returncode=rc, poll=lambda: rc)
+        run_suite.subprocess = types.SimpleNamespace(Popen=worker, DEVNULL=None)
+        run = {"suite": self.tmp, "t": 1, "grace": 0, "slots": {"pin": "cgroup", "tmp": os.path.join(self.tmp, "slot-tmp")}}
+        run_suite.write_lines(os.path.join(self.tmp, "items", "set", tool + ".jsonl"),
+                              [{"case": str(i), "slot": slot} for slot in slots for i in range(len(answers))])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_suite.try_step(run, self.tmp, "set", tool, [], {}, dict.fromkeys(slots, []), 1, {}), [])
+
+    def figures(self):
+        """[(tool, peak memory, out-of-memory kills, CPU time)] of the lines of stats.tsv."""
+        stats = [line.split("\t") for line in read(os.path.join(self.tmp, "stats.tsv")).splitlines()]
+        return [(line[1], *line[10:]) for line in stats]
+
+    def test_a_step_after_one_with_a_kill_has_a_line_of_its_own_figures(self):
+        self.step("killed", [{"peak_kb": 2000}], usec=6_000_000, kills=4)
+        self.step("calm", [{"peak_kb": 10}], usec=6_020_000, kills=4)
+        self.assertEqual(self.figures(), [("killed", "2048000", "2", "5000000"), ("calm", "10240", "0", "20000")])
+
+    def test_the_peak_of_a_step_is_the_largest_of_its_rows_that_have_one(self):
+        self.step("some", [{"peak_kb": 1}, {"peak_kb": None}, {"died": True}, {"peak_kb": "damaged"}, {"peak_kb": 3}, {"peak_kb": 2}])
+        self.step("none", [{"peak_kb": None}, {"died": True}])
+        self.assertEqual(self.figures(), [("some", "3072", "0", "0"), ("none", "-", "0", "0")])
+
+    def test_every_slot_has_its_own_figures(self):
+        os.makedirs(os.path.join(self.tmp, "s01"))
+        write_counters(os.path.join(self.tmp, "s01"), usec=0, kills=0)
+        self.step("both", [{"peak_kb": 1}], usec=6_000_000, kills=4, slots=("s00", "s01"))
+        self.assertEqual(self.figures(), [("both", "1024", "2", "5000000"), ("both", "1024", "4", "6000000")])
+
+    def test_a_counter_missing_before_or_after_a_step_has_no_figure(self):
+        os.remove(os.path.join(self.cgroup, "memory.events"))
+        self.step("first", [{}], usec=1_500_000)
+        self.assertEqual(self.figures(), [("first", "-", "-", "500000")])
+        before = pin.counters("cgroup", "s00")
+        shutil.rmtree(self.cgroup)
+        self.assertEqual(pin.counted_since("cgroup", "s00", before), (None, None))
 
 
 class Items(unittest.TestCase):
