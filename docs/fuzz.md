@@ -339,11 +339,13 @@ frontend reads no SQLite ([#484](https://github.com/datadog-labs/sqleq/issues/48
   `pow`, `ceil`), so a side that calls one is an `ERROR`, SQLite's own.
 - **The clock is not read.** SQLite gives no way to hold it. A side that reads it
   (`CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `date('now')`, a date function with no
-  time value, which means now) is `NOT-COMPARABLE`, and so is one that reads the machine's time
-  zone (`'localtime'`, `'utc'`). Where the word is not in the text (`date(c)` over a column
-  that holds `'now'`, `date('n' || 'ow')`), the function itself refuses it: `date`, `time`,
-  `datetime`, `julianday`, `unixepoch`, `strftime` and `timediff` are replaced, on the pair's
-  connection, by ones that refuse those arguments and hand every other call to SQLite's own.
+  time value, which means now, and one whose time value is `'subsec'` or `'subsecond'`, which
+  means now as well and is a modifier in any other place) is `NOT-COMPARABLE`, and so is one
+  that reads the machine's time zone (`'localtime'`, `'utc'`). Where the word is not in the text
+  (`date(c)` over a column that holds `'now'`, `date('n' || 'ow')`, `'now'` followed by a NUL,
+  where SQLite stops reading), the function itself refuses it: `date`, `time`, `datetime`,
+  `julianday`, `unixepoch`, `strftime` and `timediff` are replaced, on the pair's connection, by
+  ones that refuse those arguments and hand every other call to SQLite's own.
 - **A side is cut and read as SQLite does.** `file` cuts the file into statements as SQLite's
   lexer does: `"…"`, `` `…` `` and `[…]` quote a name, `''` is the only escape in a string, and
   a `;` ends a statement whatever parentheses it is in. Text that SQLite and the parser may read
