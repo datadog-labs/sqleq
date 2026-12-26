@@ -11,7 +11,9 @@ use serde::Serialize;
 
 use crate::check::axes::{cvc5, fuzz, lean, solver};
 use crate::check::portfolio;
-use crate::check::case::{Case, LOWERED, PANIC, PROVABLE, REFUSED, STATUS_ORDER, TIMEOUT, UNPROVABLE};
+use crate::check::case::{
+    Case, LOWERED, PANIC, PROVABLE, PROVABLE_UNORDERED, REFUSED, STATUS_ORDER, TIMEOUT, UNPROVABLE,
+};
 use crate::check::pinned::Pinned;
 use crate::check::suite::{self, Judgement};
 
@@ -52,6 +54,8 @@ fn rule(c: Color) -> String {
 pub fn fmt_status(c: Color, status: &str) -> String {
     let glyph = match status {
         PROVABLE => "✓",
+        // The same rows, proved; the same order, not shown.
+        PROVABLE_UNORDERED => "≈",
         UNPROVABLE => "✗",
         TIMEOUT => "⏱",
         REFUSED => "⚠",
@@ -62,7 +66,7 @@ pub fn fmt_status(c: Color, status: &str) -> String {
     let s = format!("{glyph} {status}");
     match status {
         PROVABLE => c.green(&s),
-        UNPROVABLE | TIMEOUT | REFUSED => c.yellow(&s),
+        PROVABLE_UNORDERED | UNPROVABLE | TIMEOUT | REFUSED => c.yellow(&s),
         LOWERED => c.dim(&s),
         _ => c.red(&s),
     }
@@ -106,6 +110,7 @@ pub fn fmt_verdict(c: Color, v: &str) -> String {
         match v {
             portfolio::ALARM => "‼",
             portfolio::NOT_EQUIVALENT | portfolio::NOT_EQUIVALENT_GATHER => "✗",
+            portfolio::EQUIVALENT_UNORDERED => "≈",
             portfolio::TIMEOUT => "⏱",
             portfolio::UNDECIDED => "·",
             _ => "✓",
@@ -113,7 +118,10 @@ pub fn fmt_verdict(c: Color, v: &str) -> String {
     );
     match v {
         portfolio::ALARM => c.red(&c.bold(&s)),
-        portfolio::NOT_EQUIVALENT | portfolio::NOT_EQUIVALENT_GATHER | portfolio::TIMEOUT => c.yellow(&s),
+        portfolio::NOT_EQUIVALENT
+        | portfolio::NOT_EQUIVALENT_GATHER
+        | portfolio::EQUIVALENT_UNORDERED
+        | portfolio::TIMEOUT => c.yellow(&s),
         portfolio::UNDECIDED => c.dim(&s),
         _ => c.green(&s),
     }
@@ -323,6 +331,22 @@ pub fn print_portfolio(c: Color, cases: &[Case], backends: &[&str], deadline: f6
              that no backend decided the pair in time -- neither is `not-equivalent`."
         )
     );
+    print_unordered_note(c, count(portfolio::EQUIVALENT_UNORDERED), "equivalent-unordered");
+}
+
+/// What a `-unordered` word says, under the section that counted `n` of them as `word`.
+fn print_unordered_note(c: Color, n: usize, word: &str) {
+    if n == 0 {
+        return;
+    }
+    println!(
+        "{}",
+        c.dim(&format!(
+            "  note  `{word}` ({n}): the two queries return the same rows, and one ends in an ORDER BY\n        \
+             the frontend does not show the same on both sides, so nothing shows they return them\n        \
+             in one order. It is not a proof of equivalence; --order ignore compares the rows alone."
+        ))
+    );
 }
 
 /// Counts by (proved, trivial), for the run's prover. `capability` is the headline: how many pairs
@@ -414,6 +438,7 @@ pub fn print_summary(c: Color, cases: &[Case], wall: f64, primary: Option<&str>)
         println!("  {:<13} {provable}/{total}  ({pct:.1}%)", c.bold("proved"));
         print_capability(c, cases, primary);
     }
+    print_unordered_note(c, count(PROVABLE_UNORDERED), PROVABLE_UNORDERED);
     println!("  {:<13} {wall:.2}s", c.dim("wall time"));
     if !cases.is_empty() {
         let avg = cases.iter().map(|x| x.wall).sum::<f64>() / cases.len() as f64;
@@ -521,6 +546,8 @@ pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, imp: &st
              like its UNKNOWN; only its EQ is a claim, and\n        sqleq-fuzz remains the only disprover here."
         )
     );
+    let unordered = [solver::PROVED_UNORDERED, solver::PROVED_LITERAL_UNORDERED];
+    print_unordered_note(c, unordered.iter().filter_map(|b| counts.get(b)).sum(), solver::PROVED_UNORDERED);
     if qed {
         println!(
             "{}",
@@ -566,6 +593,7 @@ pub fn print_solver_line(c: Color, case: &Case, name_w: usize) {
     let bucket = case.s_bucket.as_deref().unwrap_or("");
     let glyph = match bucket {
         solver::PROVED | solver::PROVED_LITERAL => "✓",
+        solver::PROVED_UNORDERED | solver::PROVED_LITERAL_UNORDERED => "≈",
         solver::NO_PROOF => "✗",
         solver::UNSUPPORTED => "⚠",
         solver::TIMEOUT => "⏱",
@@ -574,7 +602,11 @@ pub fn print_solver_line(c: Color, case: &Case, name_w: usize) {
     let s = format!("{glyph} {bucket}");
     let s = match bucket {
         solver::PROVED | solver::PROVED_LITERAL => c.green(&s),
-        solver::NO_PROOF | solver::UNSUPPORTED | solver::TIMEOUT => c.yellow(&s),
+        solver::PROVED_UNORDERED
+        | solver::PROVED_LITERAL_UNORDERED
+        | solver::NO_PROOF
+        | solver::UNSUPPORTED
+        | solver::TIMEOUT => c.yellow(&s),
         _ => c.red(&s),
     };
     let note = if case.s_note.is_empty() { String::new() } else { format!("  {}", c.dim(&format!("— {}", case.s_note))) };
@@ -777,6 +809,8 @@ pub fn print_pinned(c: Color, pinned: &[Pinned], cases: &[Case], axes: &[&str]) 
     let name_w = pinned.iter().map(|p| name_of(p).chars().count()).max().unwrap_or(10).min(64);
     let truth = |t: Option<&str>| match t {
         Some(suite::EQUIVALENT) => "EQ",
+        // The same rows, and not one list.
+        Some(suite::EQUIVALENT_UNORDERED) => "EQ-U",
         Some(suite::NOT_EQUIVALENT) => "NEQ",
         _ => "?",
     };
@@ -891,6 +925,8 @@ pub struct VerdictCounts {
     #[serde(rename = "not-equivalent")]
     pub not_equivalent: usize,
     pub equivalent: usize,
+    #[serde(rename = "equivalent-unordered")]
+    pub equivalent_unordered: usize,
     #[serde(rename = "not-equivalent-gather")]
     pub not_equivalent_gather: usize,
     #[serde(rename = "equivalent-gather")]
@@ -925,6 +961,7 @@ impl PortfolioMeta {
                 }
                 portfolio::NOT_EQUIVALENT => counts.not_equivalent += 1,
                 portfolio::EQUIVALENT => counts.equivalent += 1,
+                portfolio::EQUIVALENT_UNORDERED => counts.equivalent_unordered += 1,
                 portfolio::NOT_EQUIVALENT_GATHER => counts.not_equivalent_gather += 1,
                 portfolio::EQUIVALENT_GATHER => counts.equivalent_gather += 1,
                 portfolio::EQUIVALENT_GATHER_GENERATED => counts.equivalent_gather_generated += 1,

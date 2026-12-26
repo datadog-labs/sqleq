@@ -106,6 +106,17 @@ means the two sides were identical and no solving happened. An `EQ` with no labe
 rather than being quietly downgraded, so the inflation this guards against cannot come back as an
 undercount.
 
+### An `EQ` is about the rows
+
+Neither driver sees the `ORDER BY` a query ends in: a plan carries one only where a slice reads
+it. So an `EQ` says the two plans return the same rows, and what it says of a pair in which a
+query ends in an `ORDER BY` depends on what the frontend found about the two orderings, which the
+plan states beside its queries (`order`; [SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)).
+Where it shows them the same, or neither query ends in one, the bucket is `proved` or
+`proved-literal`. Where it does not, `sqleq-check` writes `proved-unordered` or
+`proved-literal-unordered`: a proof of the rows, which does not pass `--expect equivalent`. The
+drivers themselves answer `EQ` either way, and so does `sqleq-solver` run by hand on a plan.
+
 ## The SQLSolver pass in `sqleq-check`
 
 Without `--portfolio`, `sqleq-check` asks `sqleq-solver` (or, with `--sqlsolver-jvm`, the fork)

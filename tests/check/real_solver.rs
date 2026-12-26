@@ -114,6 +114,7 @@ fn a_portfolio_asks_it_per_case() {
         fuzz_seed: 0,
         lean: None,
         timeout: 30.0,
+        ordered: true,
         smt_timeout_ms: None,
         keep_dir: None,
         catalog: None,

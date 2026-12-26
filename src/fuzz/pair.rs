@@ -137,6 +137,28 @@ impl Verdict {
         }
     }
 
+    /// Whether the verdict is that no counterexample was found under index binding: the one
+    /// verdict the order of the two lists bears on ([`Verdict::label_ordered`]).
+    pub fn found_none(&self) -> bool {
+        matches!(self, Verdict::NoCounterexample | Verdict::NoCounterexamplePartial { .. })
+    }
+
+    /// [`Verdict::label`], for a pair whose two final orderings the frontend finds `order`
+    /// ([`crate::pair_order`]).
+    ///
+    /// The two outputs are compared as sorted multisets, so a trial on which they agree says the
+    /// two queries returned the same rows and nothing of the order they came in. Where a query ends
+    /// in an `ORDER BY` and the frontend does not show the two lists ordered alike, no
+    /// counterexample is `NO-COUNTEREXAMPLE-UNORDERED`: the word every other part of sqleq puts on
+    /// such a pair (#474). A counterexample is one whatever the order, and the gather verdicts are
+    /// about `INSERT`s, which return no list.
+    pub fn label_ordered(&self, order: Option<crate::Order>) -> String {
+        match order {
+            Some(crate::Order::Unordered(_)) if self.found_none() => "NO-COUNTEREXAMPLE-UNORDERED".to_string(),
+            _ => self.label(),
+        }
+    }
+
     /// For a partially-run pair, how many trials compared both sides and what the last error was.
     pub fn partial(&self) -> Option<(usize, &str)> {
         match self {

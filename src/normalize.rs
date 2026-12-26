@@ -1550,8 +1550,10 @@ impl VisitorMut for CollapseRepeatedCast {
 /// This pass has no types, so it cannot tell a `max` over integers, where the member kept is the
 /// only one there is, from one over `numeric`, and takes every one of them to observe the order. The
 /// outermost query's own `ORDER BY` has nothing above it, and each of these acts on its level's rows
-/// before that level's `ORDER BY` sorts them, so it is dead unless the first kind is present. That is
-/// the one the lowering drops without a trace too (`lower::apply_pagination`).
+/// before that level's `ORDER BY` sorts them, so it is dead unless the first kind is present: no row
+/// of the result depends on it. That is the one the lowering leaves out of the plan too
+/// (`lower::apply_pagination`). The order it puts the rows in is another matter, which neither
+/// path decides here: the two clauses are taken aside first and compared (`crate::order`).
 ///
 /// Only query-level orderings. `ORDER BY` inside a window spec or an ordered-set aggregate is part
 /// of that operator's value and lives on a different node.
@@ -2892,6 +2894,14 @@ fn safe_to_strip_where(names: &[ObjectName], one_table: &dyn Fn(&str, &[String])
 /// keys it can match, so an ordering it cannot analyse blocks the strip rather than being assumed
 /// harmless.
 fn order_positions(q: &Query) -> Option<Vec<usize>> {
+    order_key_positions(q)?.into_iter().collect()
+}
+
+/// [`order_positions`] key by key: for each `ORDER BY` key of this query, the position in its
+/// select list of the column it sorts by, or `None` of a key that is not one of the columns the
+/// query returns, as far as the text says. `None` for the whole clause where the text places no
+/// key at all: the body is no plain select, or its select list has a `*`.
+pub(crate) fn order_key_positions(q: &Query) -> Option<Vec<Option<usize>>> {
     let Some(order_by) = &q.order_by else { return Some(Vec::new()) };
     let OrderByKind::Expressions(keys) = &order_by.kind else { return None };
     let SetExpr::Select(select) = &*q.body else { return None };
@@ -2993,7 +3003,7 @@ fn order_positions(q: &Query) -> Option<Vec<usize>> {
                 _ => true,
             }
     };
-    keys.iter().map(|key| position(key).filter(|&i| !quotient(i))).collect()
+    Some(keys.iter().map(|key| position(key).filter(|&i| !quotient(i))).collect())
 }
 
 #[cfg(test)]

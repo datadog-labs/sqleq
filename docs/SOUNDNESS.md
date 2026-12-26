@@ -21,6 +21,63 @@ compares numbers by value and a value with no `=` by its text. What the rule doe
 is putting one such value for the other *inside* an operation that can tell them apart, such as a cast
 to text; how the frontend keeps that out is [below](#values-that--calls-equal-and-that-are-still-two-values).
 
+### And the order they come in
+
+A query that ends in an `ORDER BY` returns a list, and a pair in which one does is answered about
+the list. There `provable`, `proved`, `reflexive` and `equivalent` mean the same rows in the same
+order, up to the order of rows that tie on every sort key, which no `ORDER BY` fixes. Where sqleq
+shows the rows the same and does not show the two results ordered alike, every part of it says so
+in its word, which ends in `-unordered`: `proved-unordered`, `provable-unordered`,
+`reflexive-unordered`, `no-counterexample-unordered`, and `equivalent-unordered` for the pair.
+That is a proof of the rows, and neither a proof nor a refutation of their order.
+
+The provers never see the ordering. A plan carries an `ORDER BY` only where a slice or a
+`DISTINCT ON` reads it; the one a query ends in changes no row, so `SELECT a FROM t ORDER BY a` and
+`SELECT a FROM t ORDER BY a DESC` lower to one plan and normalize to one tree. The frontend
+therefore takes the two final orderings aside before anything rewrites them, resolves each key as
+the lowering resolves it, and compares the two (`src/order.rs`). What it finds is the plan's
+`order` field, and a line beside the reflexive note for a pair it refuses:
+
+| the two queries | `order` | a proof of the plan shows |
+|---|---|---|
+| neither ends in an `ORDER BY` | no field | the rows, which is all the queries return |
+| both do, by the same keys: key by key the same returned column, direction and placement of NULLs | `same` | the rows and their order |
+| one does, the other does not | `unordered`, reason `one-side` | the rows |
+| both do, and the keys differ in a column, a direction, a placement of NULLs or their number | `unordered`, reason `differs` | the rows |
+| both do, and the frontend does not compare them | `unordered`, reason `not-compared` | the rows |
+
+What counts as the same keys:
+
+- One ordering may be spelled several ways. `ORDER BY a`, `ORDER BY 1`, `ORDER BY t.a` and
+  `ORDER BY x` under `a AS x` are one key, the returned column it sorts by, and so is a key
+  under `SELECT *`. Directions and the placement of NULLs are compared with their defaults
+  written out.
+- A key that orders nothing is no key (`lower::DeadKeys`): one that a `WHERE` holds to a single
+  value, and one after a key no two rows tie on. An `ORDER BY` whose every key orders nothing is no
+  ordering: beside a query that ends in none the pair is `same`.
+- Two queries that are one text are ordered alike, whatever their keys.
+- `same` over two different queries rests on the proof it comes with: the key is the same
+  column of both results, the proof says the two columns hold the same values, and one direction
+  over the same values is one order, up to ties.
+
+What is not compared: a key that no returned column holds (`SELECT a FROM t ORDER BY b`), unless
+the two queries are one text but for their orderings and the key is one expression in both; a key
+the frontend does not read (`ORDER BY a USING <`); one returned column of two types; and a string
+key of two different queries where a column the pair reads declares a collation, since two columns
+of equal strings may then sort in two orders. A pair in MySQL that the lowering refuses is read
+off its text alone, where MySQL's own rules for a key's name are not followed, so two orderings
+there are not compared either.
+
+A slice does not settle the order of what it returns: `ORDER BY a OFFSET 0` and
+`ORDER BY a DESC OFFSET 0` are one plan, since `OFFSET 0` drops nothing, and two lists. So the
+rule covers every `ORDER BY` a query ends in, sliced or not. A statement that changes a table
+returns no list, and has no finding.
+
+`sqleq-check` puts the finding on every axis's word, and its default policy passes only a pair
+shown equivalent as lists ([check.md](check.md#the-order-of-the-rows)). `sqleq-fuzz` compares the
+two results as bags of rows and says `NO-COUNTEREXAMPLE-UNORDERED` where the same finding is
+`unordered` ([fuzz.md](fuzz.md)); it does not yet look for two lists that differ.
+
 ## The frontend refuses rather than guess
 
 The provers are taken to be sound: each proves only genuinely equivalent pairs **given faithful IR**
@@ -71,8 +128,10 @@ just duplicates, and an uninterpreted aggregate admits more behaviours than the 
 fewer. `DISTINCT ON` over an aggregate query or under a set operation is still refused. Both rest on
 one assumption the IR cannot avoid, and it is the one way either lowering can yield a proof the
 database does not license; see [below](#a-row-slice-is-taken-as-deterministic). An `ORDER BY` without
-a slice is dropped, but a subquery's still reaches what reads the subquery's rows, and the frontend
-takes it to; see [below](#a-subquerys-order-by-is-observable).
+a slice is no part of the plan. The one a query ends in orders the result, which the frontend
+compares apart from the plan ([above](#and-the-order-they-come-in)); a subquery's still reaches
+what reads the subquery's rows, and the frontend takes it to; see
+[below](#a-subquerys-order-by-is-observable).
 
 Refusing has a price, and it is paid deliberately. The set-returning-function guard, for instance,
 gives up proofs the frontend once made, on pairs whose two sides are textually identical — which is
@@ -1180,7 +1239,9 @@ anything (`reflexive`), and stripping an `ORDER BY` nothing reads is one of thos
 (`normalize::strip_dead_order_by`). It has no types, so it cannot tell a `max` over integers from one
 over `numeric`, and keeps every subquery's `ORDER BY` wherever any of the constructs above appears.
 The outermost query's own `ORDER BY` has nothing above it: it is dead, and dropped on both paths,
-unless that query takes a slice or `DISTINCT ON`.
+unless that query takes a slice or `DISTINCT ON`. Dead to the rows, that is: it still orders the
+result, and whether the two sides order it alike is found before either path drops it
+([above](#and-the-order-they-come-in)).
 
 Dead means that it only orders, and two kinds of key do more. A set-returning function in a key
 returns a row for each value it yields, so `ORDER BY unnest(a)` multiplies the rows. An aggregate in
@@ -1715,7 +1776,7 @@ compared with a date (the first table below).
 | `a DIV b`, `a % b`, `MOD(a, b)` of two numbers | `DIV`: the quotient cut toward zero to an integer (`-7 DIV 2` is `-3`), an error past a `BIGINT`; `%`: the remainder, of the dividend's sign (`-7 % 2` is `-1`), an integer of two integers and a decimal of the larger scale otherwise (`5.5 % 2` is `1.5`); NULL of a zero divisor | `q_my_intdiv`, `q_my_mod`: functions read as nothing more, wherever a value is read |
 | `a / b` of a number of scale 0 (an integer, a sum of integers, a count, a `DECIMAL(p, 0)`) by any number, and `AVG(x)` of an integer column, shown as a select item and passed on as it is to the result | the quotient rounded to four places past the point, whatever the divisor's scale (`1 / 3` and `1 / 3.00` are `0.3333`); `AVG(x)` is `SUM(x) / COUNT(x)`, to the last digit it keeps; NULL of a zero divisor | `q_my_div(a, b)`, `q_my_div(SUM(x), COUNT(x))`: a function read as nothing more, which nothing in the plan reads |
 | `ROUND(x)` and `ROUND(x, n)`, `n` a whole number from 0 to 3 written out: of a division written in the call (`ROUND(a / b, 2)`, `ROUND(AVG(x), 2)`) whose dividend and divisor are of scale 0; of an integer; of any other exact number (a `DECIMAL`, a sum of them) | rounded half away from zero. Of a division written in the call, the quotient rounded off the digits MySQL keeps of it, not off the four it shows (`ROUND(2499 / 20000, 2)` is `0.12`, of `0.124950000`, where the quotient is shown as `0.1250`), the same wherever the call stands: a select item, a condition, a key of `GROUP BY` or `ORDER BY`, the argument of an aggregate, a set operation, a subquery, a derived table MySQL writes first; NULL of a zero divisor. Of an integer, the integer, a `BIGINT`. Of a `DECIMAL`, the number rounded exactly, to `n` digits or to its own where it has fewer | `q_my_round_div_<n>(a, b)`, with no quotient in the plan; the integer; `q_my_round_dec_<n>(x)`: functions read as nothing more, exact numbers of that scale, read wherever a value is |
-| `ORDER BY` without a `LIMIT` | read: a key written as a select item, and holding no query, is that item, where a column the key names alone is the item's column of that name and one it names by a table is of that table (`ORDER BY COUNT(id)` is the item `COUNT(s.id)`, `ORDER BY t.id` not the item `p.id`); of the rest, an error where a key names nothing (1054) or a column two tables have (1052), holds an aggregate in a select that groups nothing (3029), is, in a grouped select, not one value in each group (1055), or reads, in a `SELECT DISTINCT`, a column its select list does not hold (3065); in a derived table, a `WITH` query and a scalar subquery with a `LIMIT` read so as well, and in a subquery of `IN` or `EXISTS`, a scalar subquery without a `LIMIT` or a branch of a set operation dropped once its names are read | nothing, since it changes no row the query returns; a key the frontend cannot read, or that MySQL may reject at the top, is refused, in a subquery too |
+| `ORDER BY` without a `LIMIT` | read: a key written as a select item, and holding no query, is that item, where a column the key names alone is the item's column of that name and one it names by a table is of that table (`ORDER BY COUNT(id)` is the item `COUNT(s.id)`, `ORDER BY t.id` not the item `p.id`); of the rest, an error where a key names nothing (1054) or a column two tables have (1052), holds an aggregate in a select that groups nothing (3029), is, in a grouped select, not one value in each group (1055), or reads, in a `SELECT DISTINCT`, a column its select list does not hold (3065); in a derived table, a `WITH` query and a scalar subquery with a `LIMIT` read so as well, and in a subquery of `IN` or `EXISTS`, a scalar subquery without a `LIMIT` or a branch of a set operation dropped once its names are read | nothing, since it changes no row the query returns: the one a query ends in is compared with the other query's apart from the plan, as in PostgreSQL ([above](#and-the-order-they-come-in)); a key the frontend cannot read, or that MySQL may reject at the top, is refused, in a subquery too |
 
 ### What is refused, by name
 

@@ -152,6 +152,7 @@ is `src/main.rs`'s module doc.
 |---|---|---|
 | `proved` | `EQ` | `unsat`: no database the encoding admits distinguishes the two queries. |
 | `proved-literal` | `EQ`, `literal` | The two IR trees were identical (tier 0); never a proof. |
+| `proved-unordered`, `proved-literal-unordered` | the same two | The same two, of a pair in which a query ends in an `ORDER BY` the frontend does not show the same on both sides (the plan's `order`): the encoding has no final ordering, so the claim is of the rows ([check.md](check.md#the-order-of-the-rows)). |
 | `model` | `NEQ` with an exact model | `sat`: a database on which the two encodings differ, with no uninterpreted symbol in the problem and no constraint the plan lacks that its rows may break. Refutes the plan (the suite's `ir` binding): an alarm against a proof over the same plan; no verdict on its own. |
 | `no-proof` | `UNKNOWN`; `NEQ` with a model that is not exact; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, or one whose rows may break a constraint the plan lacks (`tests/pairs/constraints/expression_unique_index.sql`, equivalent through a unique index the plan does not carry, is one), kept in the note as a candidate with the reason; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER); or a column of a date, a time or a timestamp on one side against one of another type on the other, which share the sort `Int` but which Postgres never compares (below). |
 | `unsupported` | `NOTRANS`, `NOIR` | The plan was not encoded: the reason, in `sqleq-solver`'s spelling where it is the IR reader's (`correlated`, `unsupported-sort`, `aggregate:ARRAY_AGG`), else `unsupported:<what>`. |
@@ -215,6 +216,7 @@ sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 
 | `no-model` | `BOUNDED` | No database of at most `N` rows in each table the queries read, and the rows above in the tables a reference reaches, tells the two encodings apart. **Not a proof**: a pair may differ only on more rows. |
 | `unknown` | `UNKNOWN`; `NEQ` with a model that is not exact, or with no model | cvc5 gave up on some size (the note says up to which size every database was `unsat`), or a candidate model (under uninterpreted symbols, or of a plan that lacks a constraint its rows may break), or rows the encoding cannot compare. |
 | `proved-literal` | `EQ`, `literal` | The two plans are one. |
+| `proved-literal-unordered` | `EQ`, `literal` | The two plans are one, and the two queries are not shown to return their rows in one order (as the cvc5 axis's). |
 
 `unsupported`, `timeout` and `error` are the cvc5 axis's; a search that runs out of time before
 the bound is a `timeout`, wherever its clock stopped, with the note saying up to which size every

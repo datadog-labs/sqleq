@@ -59,6 +59,7 @@ mod lower;
 // comment here would have rustdoc resolve that documentation's links from this file.
 pub mod mysql;
 mod normalize;
+mod order;
 /// Where the parameter assumption is checked: `$N` on one side is `$N` on the other.
 mod params;
 mod param_types;
@@ -137,6 +138,7 @@ use sqlparser::parser::Parser;
 use catalog::{parse_declare, FnDecl};
 pub use dialect::Dialect;
 pub use error::{FrontendError, Result};
+pub use order::{Order, Unordered};
 pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
 
 /// The dialect every parse in this crate goes through, named once because the choice is load-bearing
@@ -282,10 +284,10 @@ fn lower_pair(
 ) -> Result<(Value, catalog::Catalog)> {
     // 1-2. Split out the `declare ... function` DSL lines, parse, build the declared catalog, reduce
     //      the DML, collect the two queries.
-    let (fns, declared, queries, seen, stores, unread) =
+    let (fns, declared, queries, seen, stores, unread, order) =
         parse_input(src, ddl_catalog, source.seeds_declared())?;
     // 3-5. Infer, apply what inference concluded, and lower.
-    let (input, misaligned) = pipeline(queries, &fns, &declared, &stores, source, Align::Check(&seen))?;
+    let (input, misaligned) = pipeline(queries, &fns, &declared, &stores, &order, source, Align::Check(&seen))?;
     // 6. The pair lowers, and the plan may not hold everything the queries compute: a call or an
     //    `ORDER BY` key that changes the rows, in a place the lowering does not read (see
     //    `parse_input`). Raised here, so that a pair refused for something else keeps its reason.
@@ -730,6 +732,7 @@ fn pipeline(
     fns: &HashMap<String, FnDecl>,
     declared: &catalog::Catalog,
     stores: &[dml::Stores; 2],
+    order: &order::Aside,
     source: CatalogSource,
     align: Align,
 ) -> Result<(Value, Option<FrontendError>)> {
@@ -810,24 +813,26 @@ fn pipeline(
         let narrowed = collation::narrow(catalog, &queries);
         normalize::strip_locks_on_equal_subqueries(&mut queries, narrowed.as_ref().unwrap_or(catalog), &decls);
     }
-    match emit(catalog, &decls, &queries, stores, &inferred_params) {
+    match emit(catalog, &decls, &queries, stores, order, &inferred_params) {
         Ok(input) => Ok((input, misaligned)),
         // The pair does not lower. A refusal this misalignment could have manufactured yields to it; a
         // refusal it could not have is what the row reports. See `params::root_cause_lowered`.
         Err(e) => Err(params::root_cause_lowered(misaligned, e, || {
-            lowers_with_split_params(&pristine, fns, declared, stores, source)
+            lowers_with_split_params(&pristine, fns, declared, stores, order, source)
         })),
     }
 }
 
 /// Steps 4-5: the schemas both queries are lowered against, the two lowered queries, and the check
 /// that the result numbers its variables the way the prover reads them. `stores` says where a
-/// reduced `UPDATE` or `INSERT` stores each query's outputs ([`dml::reduce`]).
+/// reduced `UPDATE` or `INSERT` stores each query's outputs ([`dml::reduce`]), and `order` what
+/// `ORDER BY` each query ended in before the rewrites dropped it ([`order::aside`]).
 fn emit(
     catalog: &catalog::Catalog,
     decls: &HashMap<String, FnDecl>,
     queries: &[sqlparser::ast::Query],
     stores: &[dml::Stores; 2],
+    order: &order::Aside,
     inferred_params: &BTreeSet<String>,
 ) -> Result<Value> {
     // The collations of tables neither query names cannot reach the pair; see `collation::narrow`.
@@ -861,8 +866,12 @@ fn emit(
             schema
         })
         .collect();
-    let (q0, types0) = lower::lower_query(catalog, decls, &queries[0])?;
-    let (q1, types1) = lower::lower_query(catalog, decls, &queries[1])?;
+    let (q0, types0, order0) = lower::lower_query_ordered(catalog, decls, &queries[0], order.sides[0].as_ref())?;
+    let (q1, types1, order1) = lower::lower_query_ordered(catalog, decls, &queries[1], order.sides[1].as_ref())?;
+    // Whether the two results come in one order, where a query ends in an `ORDER BY`: read here,
+    // off the columns the two queries lowered to, and written last, so that no check below reads
+    // a plan with a field in it they have never seen.
+    let ordered = order::compare([&order0, &order1], order, collation::varies(catalog));
 
     let mut input = json!({ "schemas": schemas, "queries": [q0, q1], "help": ["", ""] });
     // Whether the two queries are one plan that Postgres runs alike, which lets the three checks below
@@ -910,6 +919,11 @@ fn emit(
     if dialect::current().is_mysql() {
         mysql::check_plan(&mut input)?;
     }
+    // Only of a pair with a final ordering, so that every other plan is what it always was. No
+    // prover reads the field; `sqleq-check` does, for what a proof of this plan says ([`order`]).
+    if let Some(ordered) = ordered {
+        input["order"] = ordered.to_json();
+    }
     Ok(input)
 }
 
@@ -929,10 +943,11 @@ fn lowers_with_split_params(
     fns: &HashMap<String, FnDecl>,
     declared: &catalog::Catalog,
     stores: &[dml::Stores; 2],
+    order: &order::Aside,
     source: CatalogSource,
 ) -> bool {
     match infer::split_params(queries) {
-        Some(split) => pipeline(split, fns, declared, stores, source, Align::Skip).is_ok(),
+        Some(split) => pipeline(split, fns, declared, stores, order, source, Align::Skip).is_ok(),
         None => false,
     }
 }
@@ -948,6 +963,8 @@ fn lowers_with_split_params(
 /// the lowering does not read: a set-returning call in an expression, or an `ORDER BY` key that
 /// multiplies or collapses the rows (`lower::set_returning_call`, `lower::order_by_changes_rows`).
 /// Held as the refusal it is, for [`lower_inner`] to raise once the pair has otherwise lowered.
+///
+/// And the `ORDER BY` each query ended in, before the rewrites that drop one ran ([`order::aside`]).
 type ParsedInput = (
     HashMap<String, FnDecl>,
     catalog::Catalog,
@@ -955,6 +972,7 @@ type ParsedInput = (
     Vec<BTreeSet<u32>>,
     [dml::Stores; 2],
     Option<FrontendError>,
+    order::Aside,
 );
 
 /// The head of [`parse_input`]: the `declare ... function` DSL lines split off, the rest parsed.
@@ -1418,6 +1436,85 @@ pub fn reflexive_with(src: &str, rewrites: Rewrites) -> bool {
     }
 }
 
+/// What a pair [`reflexive`] settles says of the order of its rows: `None` where neither query
+/// ends in an `ORDER BY`, and of a pair [`reflexive`] does not settle. See [`Order`].
+///
+/// [`reflexive`] compares the two queries without the `ORDER BY` each ends in, where nothing reads
+/// it (`normalize::strip_dead_order_by`): `SELECT … ORDER BY a` and `SELECT … ORDER BY a DESC` are
+/// one tree to it, and return two lists. This reads the two clauses it set aside, on the trees
+/// the same normalizations leave with them in place: one query is ordered as itself, and two
+/// that differ only in how they spell one ordering are told by the select-list position of each
+/// key (`order::of_trees`).
+pub fn reflexive_order(src: &str) -> Option<Order> {
+    let (a, b, kept) = normalized(src, Rewrites::ALL)?;
+    if a != b {
+        return None;
+    }
+    let [x, y] = kept?;
+    order::of_trees(&x, &y)
+}
+
+/// What the frontend finds about the order of a pair's rows ([`Order`]), for a tool that reads the
+/// pair itself and has no plan of it: `sqleq-fuzz`, which says `NO-COUNTEREXAMPLE-UNORDERED` of a
+/// pair whose two lists it compared as bags and the frontend does not show ordered alike.
+///
+/// It is the finding of the plan the pair lowers to, under the first catalog it lowers against:
+/// the declared one, then the two inferred ones ([`CatalogSource`]), which a pair with a `$N`
+/// needs. `sqleq-frontend` is given one catalog, so a pair that lowers under two could in
+/// principle be found two ways; the finding reads the keys' positions, directions and column
+/// types, and the declared columns are the same under all three.
+///
+/// A pair that lowers under none has no plan, and the finding is read off the text
+/// (`text_order`), or, where the frontend's parser does not read the text either, off its tokens
+/// (`order::of_source`): the tool runs the pair whatever the frontend makes of it, so a pair the
+/// frontend cannot read is still told what was not compared. `None` where neither query ends in
+/// an `ORDER BY`.
+pub fn pair_order(src: &str, dialect: Dialect) -> Option<Order> {
+    let sources: &[CatalogSource] = if dialect.is_mysql() { &CATALOG_SOURCES[..1] } else { &CATALOG_SOURCES };
+    for source in sources {
+        if let Ok(plan) = lower_with_dialect(src, *source, dialect) {
+            return Order::of_plan(&plan);
+        }
+    }
+    let _entered = dialect::enter(dialect);
+    text_order(src).unwrap_or_else(|| order::of_source(src, dialect.is_mysql()))
+}
+
+/// The catalogs [`pair_order`] tries, in order.
+const CATALOG_SOURCES: [CatalogSource; 3] =
+    [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred];
+
+/// The finding for a pair that does not lower, read off its two queries as they are written, in
+/// the dialect entered.
+///
+/// In PostgreSQL, off the trees [`reflexive`] compares, with the `ORDER BY` each ends in left in
+/// place (`order::of_trees`): a key is placed by the text alone, so only what the text settles is
+/// the same order. In MySQL, and of a pair those normalizations decline, nothing here reads a key:
+/// one query is ordered as itself, and any other final ordering was not compared
+/// (`order::of_unread`).
+///
+/// The outer `None` is of text the dialect's reader does not take: there is no tree to read then,
+/// and the caller reads the tokens.
+fn text_order(src: &str) -> Option<Option<Order>> {
+    use sqlparser::ast::Statement;
+    let mysql = dialect::current().is_mysql();
+    if !mysql {
+        if let Some((_, _, kept)) = normalized(src, Rewrites::ALL) {
+            return Some(kept.and_then(|[x, y]| order::of_trees(&x, &y)));
+        }
+    }
+    let statements = if mysql { mysql::read(src).ok()? } else { parse_statements(src).ok()?.1 };
+    // The queries among the statements: a pair of two, or no pair to find an order of.
+    let queries: Vec<sqlparser::ast::Query> = statements
+        .into_iter()
+        .filter_map(|st| match st {
+            Statement::Query(q) => Some(*q),
+            _ => None,
+        })
+        .collect();
+    Some(order::of_unread(&queries))
+}
+
 /// The two sides as [`reflexive_with`] compares them, rendered back to SQL. For reading hits by
 /// hand: a `bool` says a pair collapsed but not to what, and an attribution that surprises you is
 /// only answerable by looking at the tree. `None` whenever [`reflexive_with`] would not compare them.
@@ -1432,6 +1529,17 @@ fn normalized_pair(
     src: &str,
     rewrites: Rewrites,
 ) -> Option<(sqlparser::ast::Statement, sqlparser::ast::Statement)> {
+    normalized(src, rewrites).map(|(a, b, _)| (a, b))
+}
+
+/// [`normalized_pair`], and beside it the two queries under the same rewrites with the `ORDER BY`
+/// each ends in left in place, for [`reflexive_order`]: `None` of a pair of statements that are
+/// not queries, and of one neither side of which ends in an `ORDER BY`.
+#[allow(clippy::type_complexity)]
+fn normalized(
+    src: &str,
+    rewrites: Rewrites,
+) -> Option<(sqlparser::ast::Statement, sqlparser::ast::Statement, Option<[sqlparser::ast::Query; 2]>)> {
     let Ok((fns, mut statements)) = parse_statements(src) else {
         return None;
     };
@@ -1477,7 +1585,7 @@ fn normalized_pair(
     }
     if !rest.iter().all(|st| matches!(st, sqlparser::ast::Statement::Query(_))) {
         let mut it = rest.into_iter();
-        return Some((it.next()?, it.next()?));
+        return Some((it.next()?, it.next()?, None));
     }
     // Both sides are queries, so the query-level normalizations apply too — in `parse_input`'s order,
     // which two of them depend on (see the comments there).
@@ -1499,6 +1607,8 @@ fn normalized_pair(
     if rewrites.has(Rewrites::STRIP_IDENTICAL_LOCKS) {
         normalize::strip_identical_locks(&mut queries);
     }
+    // As in `parse_input`: the `ORDER BY` each query ends in, before the two strips can drop it.
+    let order = order::aside(&queries);
     if rewrites.has(Rewrites::STRIP_IDENTICAL_PAGINATION) {
         normalize::strip_identical_pagination(&mut queries);
     }
@@ -1510,14 +1620,28 @@ fn normalized_pair(
     {
         normalize::strip_dead_order_by(&mut queries);
     }
-    if rewrites.has(Rewrites::STRIP_SCHEMA) {
-        normalize::strip_schema(&mut queries);
+    // The same queries with those clauses put back, under the rewrites the compared ones still
+    // get: a second pair, so that the compared one is what it was before anything read the order.
+    let mut kept = (!order.is_empty()).then(|| {
+        let mut kept = queries.clone();
+        for (q, taken) in kept.iter_mut().zip(&order.sides) {
+            if let Some(taken) = taken {
+                order::restore(q, taken);
+            }
+        }
+        kept
+    });
+    for queries in [Some(&mut queries), kept.as_mut()].into_iter().flatten() {
+        if rewrites.has(Rewrites::STRIP_SCHEMA) {
+            normalize::strip_schema(queries);
+        }
+        if rewrites.has(Rewrites::CANONICAL_ALIASES) {
+            normalize::canonical_aliases(queries);
+        }
     }
-    if rewrites.has(Rewrites::CANONICAL_ALIASES) {
-        normalize::canonical_aliases(&mut queries);
-    }
+    let kept = kept.and_then(|kept| <[sqlparser::ast::Query; 2]>::try_from(kept).ok());
     let mut it = queries.into_iter().map(|q| sqlparser::ast::Statement::Query(Box::new(q)));
-    Some((it.next()?, it.next()?))
+    Some((it.next()?, it.next()?, kept))
 }
 
 /// Whether [`normalize::inline_ctes`] would evaluate a volatile call in `q` more times than Postgres
@@ -1709,6 +1833,9 @@ fn parse_input(
             decl.ret = types::RECORD.to_string();
         }
     }
+    // A `DELETE`, an `UPDATE` or an `INSERT` returns no list: the query it is reduced to has no
+    // final ordering, whatever `ORDER BY` its source ends in ([`order`]).
+    let returns_rows = !statements.iter().any(dml::is_dml);
     let stores = dml::reduce(&catalog, &mut statements)?;
     // Then the normalizations, which are rewrites of a correct tree rather than repairs of a
     // wrong one — so each carries its equivalence argument and that argument's guards.
@@ -1771,6 +1898,11 @@ fn parse_input(
     // After `inline_ctes`, so a lock clause inside a `WITH` binding sits on the derived table that
     // replaced it and is compared in the position lowering will see it.
     normalize::strip_identical_locks(&mut queries);
+    // The `ORDER BY` each query ends in, read here and not later: the two strips below drop it,
+    // from both sides alike, whether or not the two order their rows alike. The trees they leave
+    // are lowered as they always were, and the lowering says of the clauses set aside here whether
+    // the two results come in one order ([`order`]).
+    let order = if returns_rows { order::aside(&queries) } else { order::Aside::default() };
     // Pair-level, so it needs both queries and runs after they are separated out. Before the
     // `ORDER BY` strip, which it can unblock: removing the pair's only `LIMIT` leaves an ordering
     // with nothing downstream to consume it. Not where a column declares a collation: one ordering
@@ -1798,5 +1930,5 @@ fn parse_input(
     if !mysql {
         catalog::add_system_columns(&mut catalog, &queries);
     }
-    Ok((fns, catalog, queries, seen, stores, unread))
+    Ok((fns, catalog, queries, seen, stores, unread, order))
 }

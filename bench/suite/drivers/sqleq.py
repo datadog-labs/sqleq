@@ -23,11 +23,19 @@ the options ../../verieql-comparison/run_sqleq.sh gives it:
 | qed          | `--prover $QED_PROVER`, `$QED_SOLVERS` first on PATH      | `status`: provable EQ; unprovable UNKNOWN; timeout; refused UNSUPPORTED |
 | cvc5         | `--cvc5-bin`, `-t` such that cvc5's own limit is T (1.25 T) | `c_bucket`: proved, proved-literal EQ; model NEQ; no-proof, unknown UNKNOWN; timeout; unsupported |
 | cvc5-bounded | the same, and `--cvc5-bound $CVC5_BOUND`                  | `b_bucket`: model NEQ; no-model BOUNDED; timeout or unknown with every database up to k >= 1 rows a table ruled out BOUNDED, else TIMEOUT or UNKNOWN; proved-literal EQ; unsupported |
-| fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; no-counterexample UNKNOWN; timeout; error ERROR; any other word UNSUPPORTED |
+| fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; no-counterexample, no-counterexample-unordered UNKNOWN; timeout; error ERROR; any other word UNSUPPORTED |
 
 A pair the frontend does not lower is UNSUPPORTED for the four provers (TIMEOUT or ERROR when the
 frontend ran out of time or failed), with the frontend's reason in `note`. Anything else is ERROR.
 sqleq-check's own word is `raw`.
+
+**A proof of the rows alone.** Where a query ends in an `ORDER BY` and sqleq does not show the two
+results come in one order, its proof's word ends in `-unordered` (`proved-unordered`,
+`proved-literal-unordered`, `provable-unordered`) and its row's `order` says why. The answer is
+by the suite's rule, which compares two results in order only where both queries end in an
+`ORDER BY`: the reason `one-side` (one query ends in one, the other in none) is EQ, any other
+reason UNKNOWN. `note` has the word and the reason. The fuzzer's `no-counterexample-unordered` is
+UNKNOWN, as `no-counterexample` is.
 
 `seconds` is sqleq-check's count, as ../../verieql-comparison/compare.py reads it: the lowering
 (`lower_wall`) and the axis's own time (`s_ms`, `prove_wall`, `c_ms`, `b_ms`); for the fuzzer its
@@ -87,8 +95,29 @@ def unlowered(r):
     return verdict, r.get("lower_wall"), {"raw": f"frontend {status}", "note": why or f"not lowered: {status}"}
 
 
+UNORDERED = "-unordered"   # of a word of sqleq-check's: the same rows, their order not shown the same
+
+
+def rows_alone(word, r):
+    """(verdict, note) of a proof whose word ends in `-unordered`, or None for any other word.
+
+    The suite compares two results in order only where both queries end in an `ORDER BY`. The
+    reason `one-side` is that one query does and the other does not, so the proof of the rows is
+    all the suite asks; under any other reason both do, and the order is not shown."""
+    if not isinstance(word, str) or not word.endswith(UNORDERED):
+        return None
+    order = r.get("order")
+    reason = order.get("reason") if isinstance(order, dict) else None
+    if reason == "one-side":
+        return "EQ", f"{word} (one-side): one query alone ends in an ORDER BY, and the suite compares no order there"
+    return "UNKNOWN", f"{word} ({reason or 'no reason given'}): the same rows, their order not shown the same"
+
+
 def ans_sqleq_solver(r):
     b = r.get("s_bucket")
+    alone = rows_alone(b, r)
+    if alone:
+        return alone[0], _seconds(r, "s_ms", 1000), {"raw": b, "note": "; ".join(x for x in (alone[1], r.get("s_note") or "") if x)}
     verdict = {"proved": "EQ", "proved-literal": "EQ", "no-proof": "UNKNOWN", "timeout": "TIMEOUT",
                "unsupported": "UNSUPPORTED"}.get(b, "ERROR")
     return verdict, _seconds(r, "s_ms", 1000), {"raw": b, "note": r.get("s_note") or ""}
@@ -96,6 +125,9 @@ def ans_sqleq_solver(r):
 
 def ans_qed(r):
     s = r.get("status")
+    alone = rows_alone(s, r)
+    if alone:
+        return alone[0], _seconds(r, "prove_wall", 1), {"raw": s, "note": alone[1]}
     verdict = {"provable": "EQ", "unprovable": "UNKNOWN", "timeout": "TIMEOUT", "refused": "UNSUPPORTED"}.get(s, "ERROR")
     note = "" if verdict in ("EQ", "UNKNOWN") else rows.first(r.get("message") or r.get("q_tail") or "")
     return verdict, _seconds(r, "prove_wall", 1), {"raw": s, "note": note}
@@ -103,6 +135,9 @@ def ans_qed(r):
 
 def ans_cvc5(r):
     b, note = r.get("c_bucket"), r.get("c_note") or ""
+    alone = rows_alone(b, r)
+    if alone:
+        return alone[0], _seconds(r, "c_ms", 1000), {"raw": b, "note": alone[1]}
     if b in ("proved", "proved-literal"):
         verdict = "EQ"
     elif b == "model":
@@ -121,6 +156,9 @@ def ans_cvc5(r):
 def ans_bounded(r):
     b, raw = r.get("b_bucket"), r.get("b_raw")
     k = raw.get("bound") if isinstance(raw, dict) else None
+    alone = rows_alone(b, r)
+    if alone:
+        return alone[0], _seconds(r, "b_ms", 1000), {"raw": b, "k": None, "bound": k, "note": alone[1]}
     if b == "model":
         verdict = "NEQ"
     elif b == "proved-literal":
@@ -142,7 +180,7 @@ def ans_fuzz(r):
     w = r.get("f_verdict")
     if w == "counterexample":
         verdict = "NEQ"
-    elif w == "no-counterexample":
+    elif w in ("no-counterexample", "no-counterexample" + UNORDERED):
         verdict = "UNKNOWN"
     elif w == "timeout":
         verdict = "TIMEOUT"
@@ -152,7 +190,12 @@ def ans_fuzz(r):
         verdict = "UNSUPPORTED"
     note = "" if verdict == "NEQ" else r.get("f_note") or ""
     if verdict == "UNKNOWN":
-        note = "; ".join(x for x in ("no counterexample in the fuzzer's trials", note) if x)
+        said = "no counterexample in the fuzzer's trials"
+        if w.endswith(UNORDERED):   # it compared the rows alone: the fuzzer's own finding is in its `order`
+            order = (r.get("f_raw") or {}).get("order") if isinstance(r.get("f_raw"), dict) else None
+            reason = order.get("reason") if isinstance(order, dict) else None
+            said += f", which compared the rows and not their order ({reason or 'no reason given'})"
+        note = "; ".join(x for x in (said, note) if x)
     return verdict, float(r.get("f_ms") or 0) / 1000, {"raw": w, "note": note}
 
 

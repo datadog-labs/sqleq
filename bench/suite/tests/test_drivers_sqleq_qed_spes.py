@@ -105,6 +105,44 @@ class Sqleq(unittest.TestCase):
         verdict, _, more = sqleq.answer_of("fuzz", lowered(f_verdict="error", f_note="relation t does not exist", f_raw={"label": "ERROR: relation t does not exist"}))
         self.assertEqual((verdict, more["raw"], more["note"]), ("ERROR", "error", "relation t does not exist"))
 
+    def test_a_proof_of_the_rows_alone_is_an_answer_where_the_suite_compares_no_order(self):
+        def said(axis, reason, **row):
+            order = {"finding": "unordered", **({"reason": reason} if reason else {})}
+            verdict, _, more = sqleq.answer_of(axis, lowered(order=order, **row))
+            return verdict, more["raw"], more["note"]
+        proofs = [("sqleq-solver", {"s_bucket": "proved-unordered"}), ("sqleq-solver", {"s_bucket": "proved-literal-unordered"}),
+                  ("qed", {"status": "provable-unordered"}), ("cvc5", {"c_bucket": "proved-unordered"}),
+                  ("cvc5", {"c_bucket": "proved-literal-unordered"}), ("cvc5-bounded", {"b_bucket": "proved-literal-unordered"})]
+        for axis, row in proofs:
+            word = next(iter(row.values()))
+            # one query alone ends in an ORDER BY: the suite compares no order
+            verdict, raw, note = said(axis, "one-side", **row)
+            self.assertEqual((verdict, raw), ("EQ", word), axis)
+            self.assertTrue(note.startswith(f"{word} (one-side)"), note)
+            # both end in one, and the order is not shown: no answer
+            for reason in ("differs", "not-compared"):
+                verdict, raw, note = said(axis, reason, **row)
+                self.assertEqual((verdict, raw), ("UNKNOWN", word), axis)
+                self.assertTrue(note.startswith(f"{word} ({reason})"), note)
+            # a row that does not say why is no answer either
+            self.assertEqual(said(axis, None, **row)[0], "UNKNOWN", axis)
+            self.assertEqual(sqleq.answer_of(axis, lowered(**row))[0], "UNKNOWN", axis)
+        # a word of the rows alone bounds nothing
+        self.assertIsNone(sqleq.answer_of("cvc5-bounded", lowered(b_bucket="proved-literal-unordered", b_raw={"bound": 3},
+                                                                 order={"finding": "unordered", "reason": "one-side"}))[2]["k"])
+        # the solver's own note stays
+        self.assertIn("by the literal rule", said("sqleq-solver", "differs", s_bucket="proved-literal-unordered", s_note="by the literal rule")[2])
+        # every other word is as it was, whatever the row's order
+        self.assertEqual(said("sqleq-solver", "differs", s_bucket="no-proof")[:2], ("UNKNOWN", "no-proof"))
+        self.assertEqual(said("cvc5", "one-side", c_bucket="model")[:2], ("NEQ", "model"))
+        self.assertEqual(sqleq.answer_of("sqleq-solver", lowered(s_bucket="proved", order={"finding": "same"}))[0], "EQ")
+        # the fuzzer found no rows that differ, and says it did not compare their order
+        verdict, _, more = sqleq.answer_of("fuzz", lowered(f_verdict="no-counterexample-unordered", f_ms=10,
+                                                           f_raw={"order": {"finding": "unordered", "reason": "differs"}}))
+        self.assertEqual((verdict, more["raw"]), ("UNKNOWN", "no-counterexample-unordered"))
+        self.assertIn("not their order (differs)", more["note"])
+        self.assertEqual(sqleq.answer_of("fuzz", lowered(f_verdict="no-counterexample-unordered"))[0], "UNKNOWN")
+
     def test_sqleq_check_is_asked_as_run_sqleq_sh_asks_it(self):
         env = {"SQLEQ_BIN": "/b", "QED_PROVER": "/q/prover", "QED_SOLVERS": "/q/solvers", "CVC5_BOUND": "40"}
         head = ["/b/sqleq-check", "--expect", "report-only", "--no-retry", "-q", "-t"]

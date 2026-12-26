@@ -178,18 +178,21 @@ These are the words `sqleq-check` reports: an answer per axis for each pair, and
 
 | you get | from | it means | it does not mean |
 |---|---|---|---|
-| `proved`, `provable` | any prover (`provable` is the QED prover's word) | equivalent on **every** instance the schema admits | — (but see [Parameters](#parameters-n) and [what a proof assumes](docs/SOUNDNESS.md)) |
+| `proved`, `provable` | any prover (`provable` is the QED prover's word) | equivalent on **every** instance the schema admits: the same rows, in the same order where a query ends in an `ORDER BY` | — (but see [Parameters](#parameters-n) and [what a proof assumes](docs/SOUNDNESS.md)) |
 | `proved-literal`, `emit-reflexive`, `reflexive` | a prover, the frontend | the two sides are one query once normalized, so equivalent without a proof search | — |
+| any of those five with `-unordered` (`proved-unordered`, `provable-unordered`, `reflexive-unordered`, …) | a prover, the frontend | the same **rows** on every instance, for a pair in which a query ends in an `ORDER BY` and sqleq does not show the two results come in the same order: the orderings differ, only one side has one, or they were not compared ([the rule](docs/SOUNDNESS.md#and-the-order-they-come-in)) | **not** equivalent as ordered results, and **not** a finding that the orders differ |
 | `proved-gather` | Lean | equivalent under the gather rule for parameters, a different binding from the others' ([`docs/LEAN.md`](docs/LEAN.md)) | equivalent under index binding |
 | `counterexample` | `sqleq-fuzz` | not equivalent, and here is the instance that shows it | — |
 | `counterexample-gather` | `sqleq-fuzz` | not equivalent under the gather rule, the binding Lean proves under, and here is the instance | not equivalent under index binding |
 | `no-counterexample`, `no-counterexample-gather` | `sqleq-fuzz` | no divergence on the instances it tried | **not** a proof |
+| `no-counterexample-unordered` | `sqleq-fuzz` | no divergence in the rows on the instances it tried, for a pair whose results are not shown to come in the same order; it compared the rows and not their order | **not** a proof |
 | `no-proof`, `unprovable` | any prover (`unprovable` is the QED prover's word) | this prover did not get there | **not** "not equivalent" |
 | `timeout` | any axis | it ran out of time | **not** a claim about the pair |
 | `refused`, `no-plan`, `unsupported` | the frontend, a prover | it declined to lower the pair rather than guess | **not** a claim about the pair |
 
 Under `--portfolio` each pair gets one verdict: `alarm` (a proof *and* a counterexample under the
 same parameter binding — one backend is wrong), `not-equivalent`, `equivalent`,
+`equivalent-unordered` (proved the same rows, their order not shown the same),
 `not-equivalent-gather`, `equivalent-gather`, `equivalent-gather-generated` or
 `equivalent-gather-computed` (the claims under the gather rule), `timeout` (nothing decisive, and a backend was cut off) or `undecided`.
 
@@ -202,7 +205,9 @@ Two consequences worth internalizing before you read any output:
   reach, not about your queries.
 
 Exit codes: `0` the `--expect` policy is satisfied, `1` it is not (and any `alarm`, whatever the
-policy), `2` a usage or setup error such as a missing backend, `130`/`143` interrupted.
+policy), `2` a usage or setup error such as a missing backend, `130`/`143` interrupted. An
+`-unordered` answer does not satisfy the default `--expect equivalent`; `--order ignore` compares
+the rows alone, as every release before this rule did.
 
 ## What it supports
 

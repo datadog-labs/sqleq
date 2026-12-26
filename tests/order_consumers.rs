@@ -197,10 +197,13 @@ fn the_reflexivity_check_still_strips_an_ordering_nothing_reads() {
     }
 }
 
-/// The outermost query's own `ORDER BY` has nothing above it to observe it: on both paths it is
-/// dead, with a consumer of a subquery's order in the query or without one.
+/// The outermost query's own `ORDER BY` has nothing above it to observe it: no row of the result
+/// depends on it, so on both paths the two sides are one, with a consumer of a subquery's order in
+/// the query or without one. They are one as rows, and two as lists: that the two orderings differ
+/// is said beside the plan and beside the reflexive answer (issue #474; `tests/final_order.rs`).
 #[test]
-fn the_outermost_order_by_stays_dead() {
+fn the_outermost_order_by_changes_no_row_and_is_said_to_differ() {
+    let differs = Some(sqleq::Order::Unordered(sqleq::Unordered::Differs));
     for q in [
         r#"SELECT "x" FROM "t" ORDER BY "x" {dir}"#,
         r#"SELECT DISTINCT "x" FROM "t" ORDER BY "x" {dir}"#,
@@ -209,6 +212,9 @@ fn the_outermost_order_by_stays_dead() {
         let (q0, q1) = sorted_both_ways(q);
         still_one_plan(T, &q0, &q1);
         assert!(reflexive(&pair(T, &q0, &q1)), "expected one query\n{q0}\n{q1}");
+        let plan = lower_sql(&pair(T, &q0, &q1)).unwrap();
+        assert_eq!(sqleq::Order::of_plan(&plan), differs, "the plan's finding\n{q0}\n{q1}");
+        assert_eq!(sqleq::reflexive_order(&pair(T, &q0, &q1)), differs, "the reflexive answer's\n{q0}\n{q1}");
     }
     // A read that tells two members apart is still let through on one plan where no subquery's
     // `ORDER BY` was dropped.

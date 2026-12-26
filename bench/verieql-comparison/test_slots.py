@@ -173,6 +173,29 @@ class SliceAndMerge(unittest.TestCase):
                            ("calcite", "all/00012"), ("spider", "x/00003.sql")):
             self.assertEqual(merge_slots.key(set_, name), compare.key(set_, name))
 
+    def test_compare_reads_a_proof_of_the_rows_alone_by_the_engines_rule(self):
+        os.environ.update(RUNS=f"{self.run}/merged/runs", DATA=f"{self.run}/merged/data")
+        argv, sys.argv = sys.argv, [sys.argv[0]]
+        try:
+            import compare
+        finally:
+            sys.argv = argv
+
+        def row(reason, **more):
+            return {"lowered": True, "order": {"finding": "unordered", "reason": reason}, **more}
+        for f, field, word in ((compare.ans_sqleq_solver, "s_bucket", "proved-unordered"),
+                               (compare.ans_sqleq_solver, "s_bucket", "proved-literal-unordered"),
+                               (compare.ans_qed, "status", "provable-unordered"),
+                               (compare.ans_cvc5, "c_bucket", "proved-unordered"),
+                               (compare.ans_bounded, "b_bucket", "proved-literal-unordered")):
+            # one query alone ends in an ORDER BY: the engines compare no order there
+            self.assertEqual(f(row("one-side", **{field: word}))[0], "proved", word)
+            self.assertEqual(f(row("differs", **{field: word}))[0], "unknown", word)
+            self.assertEqual(f(row("not-compared", **{field: word}))[0], "unknown", word)
+            self.assertEqual(f({"lowered": True, field: word})[0], "unknown", word)
+        self.assertEqual(compare.ans_sqleq_solver(row("differs", s_bucket="proved"))[0], "proved")
+        self.assertEqual(compare.ans_cvc5(row("one-side", c_bucket="model"))[0], "refuted")
+
     def test_a_leetcode_slice_in_one_directory_is_refused(self):
         write(f"{self.root}/leetcode/manifest.jsonl",
               "".join(json.dumps({"index": i, "case": f"175/{i:05d}.sql"}) + "\n" for i in range(6)))

@@ -34,6 +34,11 @@ pub const SQL: &str =
 
 pub const NEQ_OK: [&str; 3] = ["-- truth: not-equivalent", "-- origin: a test", "-- witness: t = {(0)}"];
 pub const EQ_OK: [&str; 3] = ["-- truth: equivalent", "-- origin: a test", "-- argument: because"];
+/// The same rows, and two lists: what a `-unordered` proof is evidence for.
+pub const EQU_OK: [&str; 4] =
+    ["-- truth: equivalent-unordered", "-- origin: a test", "-- argument: because", "-- witness: t = {(0), (1)}"];
+/// What the frontend writes in the plan of a pair whose two final orderings differ.
+pub const DIFFERS: &str = r#"{"finding": "unordered", "reason": "differs"}"#;
 
 pub fn pair(base: &[&str], more: &[&str]) -> String {
     let mut s = format!("{LICENCE}\n");
@@ -57,8 +62,11 @@ pub fn exe(path: &Path, body: &str) -> PathBuf {
 }
 
 /// Lowers every pair to two different plans and records its arguments in `$FAKE_ARGV`; packages a
-/// second-opinion job on `--sqlsolver`. Asked for `--dialect mysql`, the plan says so.
+/// second-opinion job on `--sqlsolver`. Asked for `--dialect mysql`, the plan says so. The plan
+/// carries `$FAKE_FE_ORDER`, a JSON value, as its `order` when that is set, as the real binary's
+/// does for a pair in which a query ends in an `ORDER BY`.
 pub const FAKE_FRONTEND: &str = r#"printf '%s\n' "$*" >> "$FAKE_ARGV"
+order=""; [ -n "$FAKE_FE_ORDER" ] && order=", \"order\": $FAKE_FE_ORDER"
 case " $* " in *" --sqlsolver "*)
     name=""; out=""
     while [ $# -gt 0 ]; do
@@ -77,7 +85,7 @@ case " $* " in *" --csv "*)
     mkdir -p "$out"
     case "${FAKE_FE_STATUS:-emit}" in
     emit)
-        printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]}' > "$out/$r0.json"
+        printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]%s}' "$order" > "$out/$r0.json"
         printf '{"detail": [{"row": 0, "name": "%s", "status": "emit"}]}' "$r0" > "$rep" ;;
     *)
         printf '{"detail": [{"row": 0, "name": "%s", "status": "%s", "kind": "unsupported", "reason": "unsupported: LIMIT"}]}' "$r0" "$FAKE_FE_STATUS" > "$rep" ;;
@@ -102,7 +110,7 @@ esac
 # is set: a frontend that took the flag and lowered the pair as PostgreSQL all the same.
 dialect=""
 case "$all" in *" --dialect mysql "*) [ -z "$FAKE_FE_NO_DIALECT" ] && dialect=', "dialect": "mysql"' ;; esac
-printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]%s}' "$dialect" > "$2"
+printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]%s%s}' "$dialect" "$order" > "$2"
 "#;
 
 /// Answers `$FAKE_SS` for every job, after `$FAKE_SS_SLEEP` seconds when that is set; kills itself
@@ -120,8 +128,9 @@ done < "$1"
 /// Prints `$FAKE_FUZZ`, after `$FAKE_FUZZ_SLEEP` seconds when that is set, then `partial:
 /// $FAKE_FUZZ_PARTIAL` when that is set; appends its arguments to `$FAKE_FUZZ_ARGV`. Like the real
 /// one it then says which engine ran the pair: the one `--engine` asked for, or `$FAKE_FUZZ_ENGINE`
-/// when that is set, and nothing when that is `none`; and last `caveat: $FAKE_FUZZ_CAVEAT` when
-/// that is set.
+/// when that is set, and nothing when that is `none`; then `caveat: $FAKE_FUZZ_CAVEAT` when
+/// that is set; and last `order: unordered ($FAKE_FUZZ_ORDER)` when that is, as the real one says
+/// why it calls a pair `NO-COUNTEREXAMPLE-UNORDERED`.
 pub const FAKE_FUZZ: &str = r#"[ -n "$FAKE_FUZZ_ARGV" ] && printf '%s\n' "$*" >> "$FAKE_FUZZ_ARGV"
 [ -n "$FAKE_FUZZ_SLEEP" ] && sleep "$FAKE_FUZZ_SLEEP"
 echo "$FAKE_FUZZ"
@@ -134,6 +143,7 @@ done
 [ -n "$FAKE_FUZZ_ENGINE" ] && engine=$FAKE_FUZZ_ENGINE
 [ -n "$engine" ] && [ "$engine" != none ] && echo "engine: $engine"
 [ -n "$FAKE_FUZZ_CAVEAT" ] && echo "caveat: $FAKE_FUZZ_CAVEAT"
+[ -n "$FAKE_FUZZ_ORDER" ] && echo "order: unordered ($FAKE_FUZZ_ORDER)"
 exit 0
 "#;
 

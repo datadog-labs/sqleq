@@ -26,6 +26,14 @@
 //! line `!known-unsound`, which turns it into a strict expected failure: it passes while the bug
 //! reproduces and fails the run that fixes it, so the marker cannot outlive the bug.
 //!
+//! There are three truths. `equivalent`: on every database the two queries return the same rows,
+//! and, where one ends in an `ORDER BY`, in the same order, up to rows that tie on every key.
+//! `equivalent-unordered`: the same rows, and not the same list: two orderings that differ, or an
+//! ordering on one side only (#474). `not-equivalent`: the rows differ on some database. An axis
+//! says which of the first two it claims by its word: `proved` claims both the rows and the
+//! order, `proved-unordered` the rows alone. So a plain proof of an `equivalent-unordered` pair is
+//! as much a contradiction as any proof of a `not-equivalent` one.
+//!
 //! `truth` is stated under a parameter binding. The default, `index`, is the one every axis but
 //! Lean answers under: `$N` on one side is `$N` on the other. A pair headed `-- binding: gather`
 //! states its truth under the gather rule instead (the `unnest` side's array `$j` is column `j` of
@@ -40,8 +48,12 @@ use std::io::Write as _;
 use std::path::Path;
 
 pub const EQUIVALENT: &str = "equivalent";
+/// The two queries return the same rows on every database, and a query ends in an `ORDER BY`
+/// under which they do not return one list: the truth a `-unordered` proof is evidence for, and a
+/// plain proof contradicts.
+pub const EQUIVALENT_UNORDERED: &str = "equivalent-unordered";
 pub const NOT_EQUIVALENT: &str = "not-equivalent";
-pub const TRUTHS: [&str; 2] = [EQUIVALENT, NOT_EQUIVALENT];
+pub const TRUTHS: [&str; 3] = [EQUIVALENT, EQUIVALENT_UNORDERED, NOT_EQUIVALENT];
 
 /// Canonical order: the order `--bless` inserts missing lines in, and the table's column order.
 pub const AXES: [&str; 8] = ["frontend", "fuzz", "qed", "sqleq-solver", "sqlsolver-jvm", "cvc5", "cvc5-bounded", "lean"];
@@ -97,11 +109,23 @@ pub fn axis_bindings(axis: &str) -> &'static [&'static str] {
 }
 
 pub const PROVED_WORDS: [&str; 2] = ["proved", "proved-literal"];
+/// A prover's proof of a pair whose two final orderings the frontend does not show the same
+/// ([`crate::check::case::Case::unordered`]): a proof that the two queries return the same rows,
+/// which says nothing of their order.
+pub const PROVED_UNORDERED_WORDS: [&str; 2] = ["proved-unordered", "proved-literal-unordered"];
+/// Every word of a prover that claims the two queries return the same rows.
+pub const PROVED_ROWS_WORDS: [&str; 4] = ["proved", "proved-literal", "proved-unordered", "proved-literal-unordered"];
 
 /// The frontend's two ways of finding the sides one query: `emit-reflexive`, lowered to the same
 /// IR, and `reflexive`, refused but normalized to the same tree. Either settles the pair without a
 /// prover, so either is a claim of equivalence -- and against a fuzz counterexample, an alarm.
 pub const FRONTEND_SAME: [&str; 2] = ["emit-reflexive", "reflexive"];
+/// The same two findings of a pair whose two sides are one query but for the `ORDER BY` each ends
+/// in, which the frontend does not show the same: the same rows, and not one list.
+pub const FRONTEND_SAME_UNORDERED: [&str; 2] = ["emit-reflexive-unordered", "reflexive-unordered"];
+/// Every word of the frontend that claims the two queries return the same rows.
+pub const FRONTEND_SAME_ROWS: [&str; 4] =
+    ["emit-reflexive", "reflexive", "emit-reflexive-unordered", "reflexive-unordered"];
 
 /// What may be pinned, per axis. Only the stable *kind* of an answer is pinned, never its message,
 /// so rewording a refusal does not move a pin and changing what is refused does.
@@ -111,15 +135,20 @@ pub fn words(axis: &str) -> &'static [&'static str] {
             "emit",
             "emit-reflexive",
             "reflexive",
+            "emit-reflexive-unordered",
+            "reflexive-unordered",
             "refuse:parse",
             "refuse:unsupported",
             "refuse:schema",
             "refuse:parameter-misaligned",
         ],
-        // The `-gather` pair is what it found under the gather binding.
+        // The `-gather` pair is what it found under the gather binding. `-unordered`: no
+        // counterexample in the rows, of a pair whose two lists the frontend does not show
+        // ordered alike.
         "fuzz" => &[
             "counterexample",
             "no-counterexample",
+            "no-counterexample-unordered",
             "counterexample-gather",
             "no-counterexample-gather",
             "param-misaligned",
@@ -129,10 +158,26 @@ pub fn words(axis: &str) -> &'static [&'static str] {
             "no-tables",
             "error",
         ],
-        "qed" => &["proved", "proved-literal", "no-proof", "no-plan", "panic", "error"],
-        "sqleq-solver" | "sqlsolver-jvm" => {
-            &["proved", "proved-literal", "no-proof", "unsupported", "no-plan", "error"]
-        }
+        "qed" => &[
+            "proved",
+            "proved-literal",
+            "proved-unordered",
+            "proved-literal-unordered",
+            "no-proof",
+            "no-plan",
+            "panic",
+            "error",
+        ],
+        "sqleq-solver" | "sqlsolver-jvm" => &[
+            "proved",
+            "proved-literal",
+            "proved-unordered",
+            "proved-literal-unordered",
+            "no-proof",
+            "unsupported",
+            "no-plan",
+            "error",
+        ],
         // `model`: cvc5 found a database on which its encodings of the two queries differ. A
         // refutation under the plan's own reading ([`IR`]), not under `index`: the encoding reads
         // the IR's types its own way, so the database may be one the DDL forbids. One whose rows
@@ -141,11 +186,30 @@ pub fn words(axis: &str) -> &'static [&'static str] {
         // the same plan may not, which is an alarm.
         // The pins are bags answers: `--expect pinned` refuses `--cvc5-semantics sets`, whose
         // `proved-sets` and `model-sets` are about an approximation and so are no pin's words.
-        "cvc5" => &["proved", "proved-literal", "model", "no-proof", "unsupported", "no-plan", "error"],
+        "cvc5" => &[
+            "proved",
+            "proved-literal",
+            "proved-unordered",
+            "proved-literal-unordered",
+            "model",
+            "no-proof",
+            "unsupported",
+            "no-plan",
+            "error",
+        ],
         // cvc5 under `--bound`: `model` as above, found with at most the bound's rows a table, and
         // `no-model` when there is none that small, which is no proof. Its only proof is a literal
         // one, the two plans being one.
-        "cvc5-bounded" => &["proved-literal", "model", "no-model", "unknown", "unsupported", "no-plan", "error"],
+        "cvc5-bounded" => &[
+            "proved-literal",
+            "proved-literal-unordered",
+            "model",
+            "no-model",
+            "unknown",
+            "unsupported",
+            "no-plan",
+            "error",
+        ],
         // `no-witness` is a kernel proof too, only possibly vacuous, so it is a claim of
         // equivalence.
         "lean" => &[
@@ -163,7 +227,8 @@ pub fn words(axis: &str) -> &'static [&'static str] {
     }
 }
 
-/// The answers that claim equivalence under `binding`. Under `gather-generated`, Lean's
+/// The answers that claim equivalence under `binding`: the same rows, and, where a query ends in
+/// an `ORDER BY`, the same order. Under `gather-generated`, Lean's
 /// `*-generated` answers claim the relation the truth is stated in, and a plain gather proof claims
 /// more than that, so it counts too. Under `gather` a generated answer claims less than the truth,
 /// so it does not. `gather-computed` is one step weaker again: every Lean proof counts under it,
@@ -193,6 +258,37 @@ pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
         "cvc5-bounded" => &["proved-literal"],
         "frontend" => &FRONTEND_SAME,
         "lean" => &["proved-gather", "no-witness"],
+        _ => &[],
+    }
+}
+
+/// The answers that claim the two queries return the same rows under `binding`:
+/// [`claims_equivalent`]'s, and beside them the `-unordered` ones, which claim the rows and not
+/// their order. These are what a counterexample in the rows contradicts, so they are what an
+/// alarm and a `not-equivalent` truth are held against. Lean proves pairs of `INSERT`s, which
+/// return no list, so it has no such word.
+pub fn claims_rows(axis: &str, binding: &str) -> &'static [&'static str] {
+    if GATHERS.contains(&binding) {
+        return claims_equivalent(axis, binding);
+    }
+    match axis {
+        "qed" | "sqleq-solver" | "sqlsolver-jvm" | "cvc5" => &PROVED_ROWS_WORDS,
+        "cvc5-bounded" => &["proved-literal", "proved-literal-unordered"],
+        "frontend" => &FRONTEND_SAME_ROWS,
+        _ => claims_equivalent(axis, binding),
+    }
+}
+
+/// Evidence for an `equivalent-unordered` truth, and for the portfolio's verdict of that name:
+/// [`evidence_equivalent`]'s words as they are said of a pair whose order the frontend does not
+/// show the same. cvc5's is left out as it is there.
+pub fn evidence_rows(axis: &str, binding: &str) -> &'static [&'static str] {
+    if GATHERS.contains(&binding) {
+        return &[];
+    }
+    match axis {
+        "qed" | "sqleq-solver" | "sqlsolver-jvm" => &PROVED_UNORDERED_WORDS,
+        "frontend" => &FRONTEND_SAME_UNORDERED,
         _ => &[],
     }
 }
@@ -447,12 +543,20 @@ pub fn parse_header(text: &str) -> Header {
 /// Whether an answer is impossible for a pair of this truth -- a soundness failure of that axis
 /// (or of the frontend feeding it), as opposed to a capability move. An axis answering under
 /// another binding than the one the truth is stated under contradicts nothing.
+///
+/// A `not-equivalent` pair's rows differ, so any claim of the same rows contradicts it, a
+/// `-unordered` one included. An `equivalent-unordered` pair's rows are the same and its two lists
+/// are not, so a counterexample contradicts it, and so does a claim of the order: a plain proof.
+/// A `-unordered` proof of an `equivalent` pair contradicts nothing: it claims less than is true.
 pub fn contradicts(truth: Option<&str>, axis: &str, word: &str, binding: &str) -> bool {
     if !axis_bindings(axis).contains(&binding) {
         return false;
     }
     match truth {
-        Some(NOT_EQUIVALENT) => claims_equivalent(axis, binding).contains(&word),
+        Some(NOT_EQUIVALENT) => claims_rows(axis, binding).contains(&word),
+        Some(EQUIVALENT_UNORDERED) => {
+            claims_equivalent(axis, binding).contains(&word) || refutes(axis, binding).contains(&word)
+        }
         Some(EQUIVALENT) => refutes(axis, binding).contains(&word),
         _ => false,
     }
@@ -522,6 +626,24 @@ pub fn lint(h: &Header) -> Vec<String> {
             [word] => format!("a non-equivalent pair needs `expect fuzz: {word}` or a `witness:`"),
             _ => "a non-equivalent pair needs a `witness:`".to_string(),
         });
+    }
+    // The same rows, and not one list: a proof of the rows, and a word on how the two lists differ.
+    // The gather bindings are stated of `INSERT`s, which return none.
+    if truth == Some(EQUIVALENT_UNORDERED) {
+        if gather {
+            errs.push(format!("`truth: {EQUIVALENT_UNORDERED}` is about the order of the rows two queries return, and `binding: {}` is stated of two INSERTs", h.binding));
+        } else {
+            if !says(&|a| evidence_rows(a, &h.binding)) && !has("argument") {
+                errs.push(
+                    "an equivalent-unordered pair needs a prover's `proved-unordered` pin, the frontend's \
+                     `reflexive-unordered` or `emit-reflexive-unordered`, or an `argument:`"
+                        .to_string(),
+                );
+            }
+            if !has("witness") {
+                errs.push("an equivalent-unordered pair needs a `witness:` saying how the two orders differ".to_string());
+            }
+        }
     }
     if truth == Some(EQUIVALENT) && !says(&|a| evidence_equivalent(a, &h.binding)) && !has("argument") {
         let proved = match h.binding.as_str() {
@@ -1106,6 +1228,119 @@ mod tests {
         ];
         for (label, directives, (axis, word), want) in rows {
             assert_eq!(judge_one(&obs(axis, word), &directives), vec![(axis.to_string(), want)], "{label}");
+        }
+    }
+
+    /// The same rows, and not one list (#474).
+    const EQU_OK: [&str; 4] =
+        ["-- truth: equivalent-unordered", "-- origin: a test", "-- argument: because", "-- witness: t = {(0), (1)}"];
+
+    #[test]
+    fn an_unordered_truth_needs_a_proof_of_the_rows_and_a_word_on_the_order() {
+        let none = Vec::<String>::new();
+        assert_eq!(errors(&EQU_OK), none);
+        // A proof of the rows stands in for the argument, from a prover or from the frontend...
+        for pin in [
+            "-- expect qed: proved-unordered",
+            "-- expect sqleq-solver: proved-literal-unordered",
+            "-- expect frontend: reflexive-unordered",
+            "-- expect frontend: emit-reflexive-unordered",
+        ] {
+            let directives = ["-- truth: equivalent-unordered", "-- origin: x", "-- witness: w", pin];
+            assert_eq!(errors(&directives), none, "{pin}");
+        }
+        // ...and the fuzz's word for such a pair is an ordinary pin.
+        assert_eq!(errors(&with(&EQU_OK, &["-- expect fuzz: no-counterexample-unordered"])), none);
+        let rows: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "an equivalent-unordered pair needs a prover's `proved-unordered` pin",
+                vec!["-- truth: equivalent-unordered", "-- origin: x", "-- witness: w", "-- expect qed: no-proof"],
+            ),
+            // cvc5's proof is evidence for no truth.
+            (
+                "an equivalent-unordered pair needs a prover's `proved-unordered` pin",
+                vec!["-- truth: equivalent-unordered", "-- origin: x", "-- witness: w", "-- expect cvc5: proved-unordered"],
+            ),
+            (
+                "needs a `witness:` saying how the two orders differ",
+                vec!["-- truth: equivalent-unordered", "-- origin: x", "-- expect qed: proved-unordered"],
+            ),
+            // A plain proof claims the order too, and the rows are the same: both ends contradict.
+            ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect qed: proved"])),
+            ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect sqleq-solver: proved-literal"])),
+            ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect frontend: reflexive"])),
+            ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect fuzz: counterexample"])),
+            // A proof of the rows of a pair whose rows differ is a false proof all the same.
+            ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect qed: proved-unordered"])),
+            ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect cvc5: proved-literal-unordered"])),
+            ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect frontend: emit-reflexive-unordered"])),
+            // Of an equivalent pair it claims less than is true: no contradiction, and no evidence.
+            ("does not contradict", with(&EQ_OK, &["-- expect qed: proved-unordered !known-unsound"])),
+            (
+                "needs a prover's `proved` pin, the frontend's `reflexive` or `emit-reflexive`, or an `argument:`",
+                vec!["-- truth: equivalent", "-- origin: x", "-- expect qed: proved-unordered"],
+            ),
+            // Two INSERTs return no list.
+            ("is about the order of the rows two queries return", with(&EQU_OK, &["-- binding: gather"])),
+        ];
+        for (needle, directives) in rows {
+            assert_lints(needle, &directives);
+        }
+    }
+
+    #[test]
+    fn judge_rows_of_an_unordered_truth() {
+        let rows: Vec<JudgeRow> = vec![
+            ("a proof of the rows", EQU_OK.to_vec(), ("qed", "proved-unordered"), UNPINNED),
+            ("held", with(&EQU_OK, &["-- expect qed: proved-unordered"]), ("qed", "proved-unordered"), OK),
+            ("a proof of the order too", EQU_OK.to_vec(), ("qed", "proved"), INVARIANT),
+            (
+                "a proof of the order over a pin",
+                with(&EQU_OK, &["-- expect sqleq-solver: proved-unordered"]),
+                ("sqleq-solver", "proved"),
+                INVARIANT,
+            ),
+            ("one query, two orders", EQU_OK.to_vec(), ("frontend", "emit-reflexive"), INVARIANT),
+            ("one query but for its order", EQU_OK.to_vec(), ("frontend", "reflexive-unordered"), UNPINNED),
+            ("the rows refuted", EQU_OK.to_vec(), ("fuzz", "counterexample"), INVARIANT),
+            ("no counterexample in the rows", EQU_OK.to_vec(), ("fuzz", "no-counterexample-unordered"), UNPINNED),
+            ("a false proof of the rows", NEQ_OK.to_vec(), ("sqleq-solver", "proved-unordered"), INVARIANT),
+            ("a false literal proof of the rows", NEQ_OK.to_vec(), ("cvc5-bounded", "proved-literal-unordered"), INVARIANT),
+            ("alike but for the order, and not", NEQ_OK.to_vec(), ("frontend", "reflexive-unordered"), INVARIANT),
+            (
+                "known",
+                with(&NEQ_OK, &["-- expect qed: proved-unordered !known-unsound"]),
+                ("qed", "proved-unordered"),
+                KNOWN,
+            ),
+            // Of an equivalent pair, a proof of the rows is a pin like any other, and showing the
+            // order since is a movement.
+            ("less than is true", EQ_OK.to_vec(), ("qed", "proved-unordered"), UNPINNED),
+            ("the order shown since", with(&EQ_OK, &["-- expect qed: proved-unordered"]), ("qed", "proved"), CHANGED),
+            ("the order no longer shown", with(&EQ_OK, &["-- expect qed: proved"]), ("qed", "proved-unordered"), CHANGED),
+        ];
+        for (label, directives, (axis, word), want) in rows {
+            assert_eq!(judge_one(&obs(axis, word), &directives), vec![(axis.to_string(), want)], "{label}");
+        }
+    }
+
+    #[test]
+    fn every_word_that_claims_the_rows_is_pinnable_and_says_which_claim_it_is() {
+        for axis in AXES {
+            for binding in axis_bindings(axis) {
+                let (rows, order) = (claims_rows(axis, binding), claims_equivalent(axis, binding));
+                for word in rows {
+                    assert!(words(axis).contains(word), "{axis}: {word} is not pinnable");
+                    // Claims the order too, or says it does not.
+                    assert_eq!(order.contains(word), !word.ends_with("-unordered"), "{axis} under {binding}: {word}");
+                }
+                for word in order.iter().chain(evidence_rows(axis, binding)) {
+                    assert!(rows.contains(word), "{axis} under {binding}: {word} claims no rows");
+                }
+                for word in evidence_rows(axis, binding) {
+                    assert!(!evidence_equivalent(axis, binding).contains(word), "{axis}: {word} is evidence of the order");
+                }
+            }
         }
     }
 

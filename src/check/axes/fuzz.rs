@@ -50,23 +50,35 @@ fn engine(dialect: crate::Dialect) -> &'static str {
     }
 }
 
-/// What sqleq-fuzz is given for a pair written in `dialect`: the budget, and the engine.
+/// What sqleq-fuzz is given for a pair written in `dialect`: the budget, the engine, and, when
+/// `ordered` is off (`--order ignore`), that it is not to look at the order of the two lists.
 ///
 /// The engine is always named, and by the pair's dialect alone: an engine's verdict is a claim
 /// about the database it ran the pair on. The DuckDB engine answers as DuckDB evaluates the pair,
 /// so a counterexample from it is no evidence for a portfolio or an alarm, and a MySQL
 /// counterexample says nothing about a pair a prover read as PostgreSQL. `SQLEQ_FUZZ_ENGINE` must
 /// not be able to swap either in.
-pub fn fuzz_args(seed: u64, dialect: crate::Dialect) -> Vec<String> {
+pub fn fuzz_args(seed: u64, dialect: crate::Dialect, ordered: bool) -> Vec<String> {
     let mut args = budget_args(seed);
     args.extend(["--engine".to_string(), engine(dialect).to_string()]);
+    args.extend(order_args(ordered));
     args
+}
+
+/// `--order ignore` when `ordered` is off, and nothing when it is on: sqleq-fuzz's default, so a
+/// run that reads the order asks it exactly what a run before #474 did.
+fn order_args(ordered: bool) -> Vec<String> {
+    if ordered {
+        Vec::new()
+    } else {
+        vec!["--order".to_string(), "ignore".to_string()]
+    }
 }
 
 /// The arguments a whole run's report records: [`fuzz_args`] when every pair of the run is of one
 /// dialect, and the budget alone when they are not -- each case's record names its own dialect
 /// then, and with it the engine.
-pub fn run_args(seed: u64, dialects: impl Iterator<Item = crate::Dialect>) -> Vec<String> {
+pub fn run_args(seed: u64, dialects: impl Iterator<Item = crate::Dialect>, ordered: bool) -> Vec<String> {
     let mut seen: Vec<crate::Dialect> = Vec::new();
     for d in dialects {
         if !seen.contains(&d) {
@@ -74,9 +86,13 @@ pub fn run_args(seed: u64, dialects: impl Iterator<Item = crate::Dialect>) -> Ve
         }
     }
     match seen.as_slice() {
-        [] => fuzz_args(seed, crate::Dialect::Postgres),
-        [one] => fuzz_args(seed, *one),
-        _ => budget_args(seed),
+        [] => fuzz_args(seed, crate::Dialect::Postgres, ordered),
+        [one] => fuzz_args(seed, *one, ordered),
+        _ => {
+            let mut args = budget_args(seed);
+            args.extend(order_args(ordered));
+            args
+        }
     }
 }
 
@@ -108,6 +124,9 @@ fn word_of(kind: &str) -> &'static str {
     match kind {
         "NOT-EQUIVALENT" => "counterexample",
         "NO-COUNTEREXAMPLE" => "no-counterexample",
+        // The same, of a pair whose two lists the frontend does not show ordered alike: sqleq-fuzz
+        // compares two bags, and says so itself (`crate::fuzz::Verdict::label_ordered`).
+        "NO-COUNTEREXAMPLE-UNORDERED" => "no-counterexample-unordered",
         // The same two answers about a pair it ran under the gather rule (docs/LEAN.md).
         "NOT-EQUIVALENT-GATHER" => "counterexample-gather",
         "NO-COUNTEREXAMPLE-GATHER" => "no-counterexample-gather",
@@ -158,8 +177,9 @@ impl Answer {
 /// A seed other than the default is written into the answer's record, so a result file says which
 /// seed each of its answers is from.
 ///
-/// `dialect` is the pair's, and picks the engine ([`fuzz_args`]).
-pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: crate::Dialect) -> Answer {
+/// `dialect` is the pair's, and picks the engine ([`fuzz_args`]); `ordered` is off under
+/// `--order ignore`.
+pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: crate::Dialect, ordered: bool) -> Answer {
     let tmp;
     let (argv_tail, dir): (Vec<String>, std::path::PathBuf) = match pair {
         Pair::File(path) => {
@@ -180,7 +200,7 @@ pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: 
     };
     let mut argv = vec![fuzz_bin.to_string()];
     argv.extend(argv_tail);
-    argv.extend(fuzz_args(seed, dialect));
+    argv.extend(fuzz_args(seed, dialect, ordered));
     let r = crate::check::proc::run_cmd(&argv, &dir, timeout_s, &[]);
     let ms = (r.wall * 1000.0) as u64;
     if r.timed_out {
@@ -227,6 +247,11 @@ pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: 
             note = format!("caveat: {caveat}");
         }
     }
+    // Why a label ends in `-UNORDERED`: the frontend's finding about the two lists' order, as a
+    // plan spells it.
+    if let Some(order) = lines[1..].iter().find_map(|l| crate::Order::of_note(l)) {
+        raw["order"] = order.to_json();
+    }
     Answer { word: word.into(), note, ms, raw: Some(raw) }
 }
 
@@ -254,6 +279,7 @@ pub fn run_fuzz(
     jobs: usize,
     timeout_s: f64,
     seed: u64,
+    ordered: bool,
     done: &(dyn Fn(&Case) + Sync),
 ) -> Stats {
     let t0 = Instant::now();
@@ -266,7 +292,7 @@ pub fn run_fuzz(
                 let Some(slot) = shared.get(k) else { break };
                 let mut c = slot.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pair) = Pair::of(&c) {
-                    let a = fuzz_one(fuzz_bin, pair, timeout_s, seed, c.dialect);
+                    let a = fuzz_one(fuzz_bin, pair, timeout_s, seed, c.dialect, ordered);
                     a.attach(&mut c);
                     done(&c);
                 }
@@ -274,4 +300,37 @@ pub fn run_fuzz(
         }
     });
     Stats { rows: shared.len(), wall_s: Some(crate::check::util::round(t0.elapsed().as_secs_f64(), 3)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fuzz_says_itself_when_it_compared_two_lists_as_bags() {
+        assert_eq!(word_of("NO-COUNTEREXAMPLE"), "no-counterexample");
+        assert_eq!(word_of("NO-COUNTEREXAMPLE-UNORDERED"), "no-counterexample-unordered");
+        assert_eq!(word_of("NOT-EQUIVALENT"), "counterexample");
+        for word in ["no-counterexample", "no-counterexample-unordered"] {
+            assert!(crate::check::suite::words("fuzz").contains(&word), "{word}");
+        }
+    }
+
+    /// `--order ignore` is handed on, and a run that reads the order asks sqleq-fuzz exactly what a
+    /// run from before the option did.
+    #[test]
+    fn the_order_is_asked_about_unless_ignored() {
+        let pg = crate::Dialect::Postgres;
+        let read = fuzz_args(DEFAULT_SEED, pg, true);
+        assert!(!read.iter().any(|a| a == "--order"), "{read:?}");
+        assert_eq!(read[read.len() - 2..], ["--engine", "postgres"]);
+        let ignored = fuzz_args(DEFAULT_SEED, pg, false);
+        assert_eq!(ignored[..read.len()], read[..]);
+        assert_eq!(ignored[read.len()..], ["--order", "ignore"]);
+        // A run's record says so too, also where its pairs are of two dialects.
+        let both = || [pg, crate::Dialect::MySql].into_iter();
+        assert!(!run_args(DEFAULT_SEED, both(), true).iter().any(|a| a == "--order"));
+        assert!(run_args(DEFAULT_SEED, both(), false).ends_with(&["--order".to_string(), "ignore".to_string()]));
+        assert!(run_args(DEFAULT_SEED, [pg].into_iter(), false).ends_with(&["--order".to_string(), "ignore".to_string()]));
+    }
 }
