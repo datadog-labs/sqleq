@@ -102,6 +102,7 @@ libc,https://github.com/rust-lang/libc,MIT OR Apache-2.0,The libc Authors
 libduckdb-sys,https://github.com/duckdb/duckdb-rs,MIT,"DuckDB Labs and contributors, wangfenjin <wangfenj@gmail.com>"
 libm,https://github.com/rust-lang/compiler-builtins,MIT,"Alex Crichton <alex@alexcrichton.com>, Amanieu d'Antras <amanieu@gmail.com>, Jorge Aparicio <japaricious@gmail.com>, Trevor Gross <tg@trevorgross.com>"
 libredox,https://gitlab.redox-os.org/redox-os/libredox,MIT,4lDO2 <4lDO2@protonmail.com>
+libsqlite3-sys,https://github.com/rusqlite/rusqlite,MIT,The rusqlite developers
 litemap,https://github.com/unicode-org/icu4x,Unicode-3.0,The ICU4X Project Developers
 lock_api,https://github.com/Amanieu/parking_lot,MIT OR Apache-2.0,Amanieu d'Antras <amanieu@gmail.com>
 log,https://github.com/rust-lang/log,MIT OR Apache-2.0,The Rust Project Developers
@@ -147,6 +148,7 @@ redox_syscall,https://gitlab.redox-os.org/redox-os/syscall,MIT,Jeremy Soller <ja
 regex,https://github.com/rust-lang/regex,MIT OR Apache-2.0,"The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>"
 regex-automata,https://github.com/rust-lang/regex,MIT OR Apache-2.0,"The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>"
 regex-syntax,https://github.com/rust-lang/regex,MIT OR Apache-2.0,"The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>"
+rusqlite,https://github.com/rusqlite/rusqlite,MIT,The rusqlite developers
 rustversion,https://github.com/dtolnay/rustversion,MIT OR Apache-2.0,David Tolnay <dtolnay@gmail.com>
 ryu,https://github.com/dtolnay/ryu,Apache-2.0 OR BSL-1.0,David Tolnay <dtolnay@gmail.com>
 saturating,https://github.com/breeswish/saturating-rs,MIT,Breezewish <me@breeswish.org>
@@ -240,3 +242,4 @@ SymFPU,https://github.com/martin-cs/symfpu,GPL-3.0 OR BSD-3-Clause,Copyright (C)
 LibPoly,https://github.com/SRI-CSL/libpoly,LGPL-3.0-or-later,"Copyright 2015, SRI International"
 MPFR,https://www.mpfr.org,LGPL-3.0-or-later,"Copyright 2000-2025 Free Software Foundation, Inc."
 GMP,https://gmplib.org,LGPL-3.0-or-later OR GPL-2.0-or-later,"Copyright 1991-2023 Free Software Foundation, Inc."
+sqlite,https://www.sqlite.org,blessing,"The authors of SQLite disclaim copyright to its source code, which is in the public domain"

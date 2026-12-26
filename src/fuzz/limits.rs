@@ -118,6 +118,18 @@ pub enum Equality {
     /// which is so under the binary collation the MySQL engine requires of every column it loads
     /// ([`crate::fuzz`]'s `my` module).
     Coercing,
+    /// SQLite, over rows that hold in each column a value of the kind the column declares (the
+    /// `lite` module's typed rows): `=` compares two values of one kind as they are, and converts
+    /// a string to a number only where the other operand is a column of numbers and the string
+    /// reads as one. So an integer or a float column equal to anything is one number, and so is
+    /// a column declared a date, whose strings do not read as numbers: such a column is pinned by
+    /// whatever it is held equal to, a column of an outer query among them. A string column is
+    /// one value where it is held equal to a literal, which is compared as a string; equal to a
+    /// column of numbers it is any string that reads as that number (`'1'`, `'01'`, `'1.0'`), and
+    /// a column of an outer query may be one. Between two columns an equality is used as
+    /// [`Equality::Coercing`] uses it, within one family. Strings compare by identity, which is
+    /// so under `BINARY`, the one collation the engine runs.
+    Affinity,
 }
 
 /// The families [`Equality::Coercing`] compares within.
@@ -146,7 +158,7 @@ impl Equality {
     fn joins(self, x: &Column, y: &Column) -> bool {
         match self {
             Equality::Typed => true,
-            Equality::Coercing => {
+            Equality::Coercing | Equality::Affinity => {
                 !x.array && !y.array && family(x.vt).is_some() && family(x.vt) == family(y.vt)
             }
         }
@@ -166,6 +178,36 @@ impl Equality {
                 // An outer column, whose type is not read here.
                 _ => false,
             },
+            Equality::Affinity => match (family(x.vt), strip(constant)) {
+                (Some(_), _) if x.array => false,
+                (Some(Family::Text), Expr::Value(v)) => matches!(
+                    v.value,
+                    Value::Number(..) | Value::SingleQuotedString(_) | Value::DoubleQuotedString(_)
+                ),
+                // An outer column, which may be one of numbers.
+                (Some(Family::Text), _) => false,
+                (Some(Family::Number | Family::Date | Family::Timestamp), _) => true,
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether a select item with no alias has a name an `ORDER BY` can sort by ([`named`]):
+    /// Postgres derives one. MySQL and SQLite call such an item by its text, which is no bare
+    /// name unless the item is a column, and then it is the column either way.
+    fn names_items(self) -> bool {
+        match self {
+            Equality::Typed => true,
+            Equality::Coercing | Equality::Affinity => false,
+        }
+    }
+
+    /// Whether an `ORDER BY` name is an alias that differs from it by case alone: MySQL and
+    /// SQLite compare the two without case.
+    fn aliases_without_case(self) -> bool {
+        match self {
+            Equality::Typed => false,
+            Equality::Coercing | Equality::Affinity => true,
         }
     }
 }
@@ -689,7 +731,7 @@ pub fn is_determined(q: &Query, schema: &Schema, ctes: &HashSet<String>) -> bool
 }
 
 /// [`is_determined`], with what an equality says about its operands ([`Equality`]).
-fn is_determined_under(q: &Query, schema: &Schema, ctes: &HashSet<String>, eq: Equality) -> bool {
+pub(super) fn is_determined_under(q: &Query, schema: &Schema, ctes: &HashSet<String>, eq: Equality) -> bool {
     let order_by: Vec<Expr> = match q.order_by.as_ref().map(|o| &o.kind) {
         Some(OrderByKind::Expressions(items)) => items.iter().map(|i| i.expr.clone()).collect(),
         Some(OrderByKind::All(_)) => return false,
@@ -732,6 +774,52 @@ impl Closure<'_> {
             GroupByExpr::All(_) => false,
         }
     }
+}
+
+/// What two rows of one `SELECT` level agree on once they agree on some columns of it: the
+/// closure of [`is_total`], for an engine's own rule about a choice among rows (SQLite's column
+/// outside a `GROUP BY`, in the `lite` module). Only the SQLite engine has such a rule, so this
+/// and what follows it are compiled with that engine, and for the tests here.
+#[cfg(any(test, feature = "sqlite"))]
+pub(super) struct Agreed<'a>(Closure<'a>);
+
+#[cfg(any(test, feature = "sqlite"))]
+impl Agreed<'_> {
+    /// Whether two such rows agree on the column `e` names; `None` where `e` names no one column
+    /// of the level's tables.
+    pub(super) fn on(&self, e: &Expr) -> Option<bool> {
+        column(e, &self.0.insts).map(|c| self.0.known.contains(&c))
+    }
+
+    /// Whether two such rows are the same row of every table of the level, and so agree on every
+    /// column it has.
+    pub(super) fn whole(&self) -> bool {
+        self.0.whole.len() == self.0.insts.len()
+    }
+}
+
+/// [`Agreed`] for the rows of `sel` that agree on the columns `seeds` name, those of them that
+/// are columns of its tables; `None` outside the shape [`is_total`] reads.
+#[cfg(any(test, feature = "sqlite"))]
+pub(super) fn agreed<'a>(
+    sel: &'a Select,
+    schema: &'a Schema,
+    ctes: &HashSet<String>,
+    eq: Equality,
+    seeds: &[&Expr],
+) -> Option<Agreed<'a>> {
+    closure(sel, schema, ctes, eq, |insts| seeds.iter().filter_map(|e| column(e, insts)).collect()).map(Agreed)
+}
+
+/// Every CTE name the statements declare, lower-cased: what [`agreed`] and
+/// [`is_determined_under`] take a `FROM` entry spelled like one for.
+#[cfg(any(test, feature = "sqlite"))]
+pub(super) fn cte_names(stmts: &[Statement]) -> HashSet<String> {
+    let mut ctes = CteNames::default();
+    for st in stmts {
+        let _ = Statement::visit(st, &mut ctes);
+    }
+    ctes.0
 }
 
 /// [`is_total`]'s closure over `sel`, from the columns `seeds` picks out of its `FROM` tables; `None`
@@ -1436,8 +1524,8 @@ enum Named<'a> {
 ///   one folded to lower case and a quoted one as written, so `ORDER BY A` is not the alias
 ///   `"A"`. An item with no alias has the name Postgres derives for it ([`output_name`]): `SELECT
 ///   x::text FROM t ORDER BY x` sorts by the text, not by the column.
-/// * MySQL ([`Equality::Coercing`]): an alias, compared without case. An item with no alias is
-///   named by its text there, which is no bare name.
+/// * MySQL ([`Equality::Coercing`]) and SQLite ([`Equality::Affinity`]): an alias, compared
+///   without case. An item with no alias is named by its text there, which is no bare name.
 ///
 /// A name that differs from an output name only by case is settled by neither rule for every
 /// engine this runs under (DuckDB compares names without case), and is left unsettled.
@@ -1450,7 +1538,7 @@ fn named<'a>(id: &Ident, sel: &'a Select, eq: Equality) -> Named<'a> {
     for item in &sel.projection {
         let (expr, name) = match item {
             SelectItem::ExprWithAlias { expr, alias } => (expr, OutputName::Is(alias.clone())),
-            SelectItem::UnnamedExpr(expr) if eq == Equality::Typed => (expr, output_name(expr)),
+            SelectItem::UnnamedExpr(expr) if eq.names_items() => (expr, output_name(expr)),
             // A `*` returns input columns under their own names.
             _ => continue,
         };
@@ -1460,7 +1548,7 @@ fn named<'a>(id: &Ident, sel: &'a Select, eq: Equality) -> Named<'a> {
             OutputName::Unread => return Named::Unsettled,
         };
         let loosely = name.value.to_lowercase() == id.value.to_lowercase();
-        if folded(&name) == folded(id) || (loosely && eq == Equality::Coercing) {
+        if folded(&name) == folded(id) || (loosely && eq.aliases_without_case()) {
             if hit.is_some() {
                 return Named::Unsettled;
             }
@@ -2083,6 +2171,93 @@ mod tests {
         let ranked = "SELECT id, row_number() OVER (ORDER BY n) FROM t WHERE s = 1";
         assert_eq!(choice(ranked, Equality::Typed), Choice::Determined);
         assert_eq!(choice(ranked, Equality::Coercing), Choice::Unbounded);
+    }
+
+    /// SQLite's `=` converts by the affinity of the columns it compares, over rows that hold in
+    /// each column a value of its declared kind: a number against a string column is compared as
+    /// its text, and a string against a number column as the number it reads as, so either holds
+    /// the column to one value. Two columns of two kinds are another matter: the string column
+    /// may hold `'1'`, `'01'` or `'1.0'` against the number 1.
+    #[test]
+    fn an_equality_by_affinity_fixes_a_column_and_not_a_string_beside_a_number() {
+        let schema = parse_schema(
+            "create table t (id int primary key, s text not null unique, k int not null unique, \
+             n int, d date not null unique, f float8 not null unique); \
+             create table u (id int primary key, s text not null unique, k int not null unique)",
+        );
+        let total = |sql: &str, eq: Equality| -> Vec<bool> {
+            let stmts = crate::parse::sql(&PostgreSqlDialect {}, sql).unwrap();
+            cuts_parsed(&stmts, &schema, eq).iter().map(|c| c.total).collect()
+        };
+        // Each reads a column its sort key does not hold, so only a key makes the cut determined.
+        for (sql, affinity, coercing) in [
+            // A string key held to a number is the number's text; a number key held to a string
+            // is the number the string reads as.
+            ("SELECT id FROM t WHERE s = 1 ORDER BY n LIMIT 1", true, false),
+            ("SELECT id FROM t WHERE 1 = s ORDER BY n LIMIT 1", true, false),
+            ("SELECT id FROM t WHERE k = '1' ORDER BY n LIMIT 1", true, false),
+            ("SELECT id FROM t WHERE f = '1' ORDER BY n LIMIT 1", true, false),
+            ("SELECT id FROM t WHERE s = 'a' ORDER BY n LIMIT 1", true, true),
+            ("SELECT id FROM t WHERE k = 1 ORDER BY n LIMIT 1", true, true),
+            ("SELECT id FROM t WHERE f = 1 ORDER BY n LIMIT 1", true, true),
+            ("SELECT id FROM t WHERE d = '2020-01-01' ORDER BY n LIMIT 1", true, true),
+            // A join of a number to a string: t's row does not say which row of u.
+            ("SELECT u.id FROM t JOIN u ON t.k = u.s ORDER BY t.id LIMIT 1", false, false),
+            ("SELECT u.id FROM t, u WHERE u.s = t.k ORDER BY t.id LIMIT 1", false, false),
+            ("SELECT u.id FROM t JOIN u ON t.d = u.s ORDER BY t.id LIMIT 1", false, false),
+            // Of two strings, or of two numbers, an integer and a float among them, it does.
+            ("SELECT u.id FROM t JOIN u ON t.s = u.s ORDER BY t.id LIMIT 1", true, true),
+            ("SELECT u.id FROM t JOIN u ON t.f = u.k ORDER BY t.id LIMIT 1", true, true),
+            ("SELECT u.id FROM t JOIN u USING (k) ORDER BY t.id LIMIT 1", true, true),
+            // A column of an outer query: a number column is one number against it, whatever
+            // it holds, and a string column is any string that reads as its number.
+            ("SELECT id FROM t WHERE EXISTS (SELECT u.id FROM u WHERE u.k = t.n LIMIT 1)", true, false),
+            ("SELECT id FROM t WHERE EXISTS (SELECT u.id FROM u WHERE u.k = t.s LIMIT 1)", true, false),
+            ("SELECT id FROM t WHERE EXISTS (SELECT u.id FROM u WHERE u.s = t.n LIMIT 1)", false, false),
+            ("SELECT id FROM t WHERE EXISTS (SELECT u.id FROM u WHERE u.s = t.s LIMIT 1)", false, false),
+        ] {
+            assert_eq!(total(sql, Equality::Typed), [true], "{sql}");
+            assert_eq!(total(sql, Equality::Affinity), [affinity], "{sql}");
+            assert_eq!(total(sql, Equality::Coercing), [coercing], "{sql}");
+        }
+        // Names are compared without case, and an item with no alias has no name to sort by.
+        let sqlite = |sql: &str| -> Vec<bool> { total(sql, Equality::Affinity) };
+        assert_eq!(sqlite("SELECT n, id AS \"K\" FROM t ORDER BY K LIMIT 1"), [true]);
+        assert_eq!(sqlite("SELECT n, CAST(id AS text) FROM t ORDER BY id LIMIT 1"), [true]);
+        // What two rows of a level agree on, once they agree on some columns of it.
+        let stmts = crate::parse::sql(&PostgreSqlDialect {}, "SELECT * FROM t JOIN u ON u.k = t.k WHERE t.n = 3").unwrap();
+        let Statement::Query(q) = &stmts[0] else { panic!() };
+        let SetExpr::Select(sel) = &*q.body else { panic!() };
+        let column = |name: &str| crate::parse::sql(&PostgreSqlDialect {}, &format!("SELECT {name}")).ok().and_then(|st| match &st[0] {
+            Statement::Query(q) => match &*q.body {
+                SetExpr::Select(sel) => match &sel.projection[0] {
+                    SelectItem::UnnamedExpr(e) => Some(e.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }).unwrap();
+        let ctes = HashSet::new();
+        let none = agreed(sel, &schema, &ctes, Equality::Affinity, &[]).unwrap();
+        assert_eq!(none.on(&column("t.n")), Some(true));
+        assert_eq!(none.on(&column("t.id")), Some(false));
+        assert_eq!(none.on(&column("id")), None);
+        assert_eq!(none.on(&column("x.id")), None);
+        assert!(!none.whole());
+        let seed = column("u.id");
+        let keyed = agreed(sel, &schema, &ctes, Equality::Affinity, &[&seed]).unwrap();
+        assert_eq!(keyed.on(&column("u.s")), Some(true));
+        assert_eq!(keyed.on(&column("t.s")), Some(true));
+        assert!(keyed.whole());
+        let stmts = crate::parse::sql(&PostgreSqlDialect {}, "SELECT * FROM t LEFT JOIN u ON u.k = t.k").unwrap();
+        let Statement::Query(q) = &stmts[0] else { panic!() };
+        let SetExpr::Select(sel) = &*q.body else { panic!() };
+        assert!(agreed(sel, &schema, &ctes, Equality::Affinity, &[]).is_none());
+        assert_eq!(
+            cte_names(&crate::parse::sql(&PostgreSqlDialect {}, "WITH a AS (SELECT 1), B AS (SELECT 2) SELECT * FROM a").unwrap()),
+            HashSet::from(["a".to_string(), "b".to_string()])
+        );
     }
 
     #[test]

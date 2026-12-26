@@ -9,6 +9,25 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`sqleq-fuzz --engine sqlite`: a pair as SQLite reads it** (#484). A fourth engine runs a pair
+  of `SELECT` statements on SQLite 3.55.0, compiled into the binary behind the new `sqlite`
+  feature (off by default; no server, nothing downloaded; needs Rust 1.89). Its verdict is a
+  claim about that SQLite, with foreign keys enforced and every other setting as SQLite ships
+  it: `7 / 0` is NULL, `LIKE` ignores the case of ASCII letters, a NULL sorts first, a column of
+  strings is compared with a number as text, `"x"` is a string where no column is called `x`.
+  Rows are typed: each column holds values of the kind its declared type names (an integer, a
+  float, a string, a date as text), or NULL, and a table with a column of another type is
+  `NOT-COMPARABLE`. Only a `SELECT` over the pair's own tables is run, which SQLite's authorizer
+  holds it to, and a side that reads the clock is `NOT-COMPARABLE`. Results are compared as bags
+  under SQLite's `=`. The choices SQLite makes among rows (a column outside the `GROUP BY`, a
+  subquery used as a value that returns several rows, `GROUP_CONCAT`) are no difference, and each
+  side is run three times per instance, with its rows read in other orders, so a result that
+  order chose is not compared. A side that ends in `ORDER BY … LIMIT n` is asked, on each
+  instance, whether rows tie across the cut: where none do its rows are compared, and where
+  some do, the number of rows. The two lists of a pair that ends in an `ORDER BY` are not
+  compared yet, so such a pair is `NO-COUNTEREXAMPLE-UNORDERED` at best. `sqleq-check` does not
+  run this engine yet. See `docs/fuzz.md`.
+
 - **`sqleq-check` takes a benchmark suite whose pairs are written in several dialects.** A case
   whose `-- dialect:` header names `sqlite`, `spark`, `calcite`, `cockroach`, `tsql` or `standard`
   is passed over, with one `note:` line that counts such cases by dialect, where it was a setup

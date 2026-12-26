@@ -78,7 +78,9 @@ it needs:
 `DUCKDB_LIB_DIR` the build downloads a libduckdb into its own build directory, which
 `cargo install` deletes, and the installed `sqleq-fuzz` does not start. `--features mysql` adds
 its MySQL engine, which runs pairs as MySQL 8.4 reads them, on a server `SQLEQ_MYSQL_URL` names
-([docs/fuzz.md](docs/fuzz.md#the-mysql-engine)). The Lean and
+([docs/fuzz.md](docs/fuzz.md#the-mysql-engine)). `--features sqlite` adds its SQLite engine, which
+runs pairs as SQLite 3.55.0 reads them, on the SQLite it compiles in
+([docs/fuzz.md](docs/fuzz.md#the-sqlite-engine)); that feature needs Rust 1.89. The Lean and
 cvc5 axes build from a checkout only (see [Building](#building)), and the QED prover is a separate
 project.
 
@@ -320,7 +322,10 @@ needs no feature: it runs each backend as a subprocess.
   build downloads DuckDB's release library (~30 MB), or links the libduckdb `DUCKDB_LIB_DIR` names,
   which the build script checks before it considers downloading anything. A third, MySQL
   (`--engine mysql`), is the `mysql` feature, off by default too: it compiles a MySQL client,
-  downloads nothing, and runs on a MySQL 8.4 server that is already up. To run
+  downloads nothing, and runs on a MySQL 8.4 server that is already up. A fourth, SQLite
+  (`--engine sqlite`), is the `sqlite` feature, off by default as well: it compiles SQLite 3.55.0
+  into the binary, downloads nothing, needs no server, and needs Rust 1.89, which is above the
+  MSRV. To run
   pairs on a PostgreSQL 17 of your own, set `SQLEQ_PG_BIN` to its `bin` directory, and
   `SQLEQ_PG_DOWNLOAD=0` to skip the download. On Linux the fetched PostgreSQL uses the system's
   OpenSSL 3, libxml2, Kerberos, zstd and lz4 libraries; where one is missing it cannot start, and

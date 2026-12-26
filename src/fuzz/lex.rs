@@ -11,7 +11,7 @@
 //! where a clock is read — are answered here or on the parse, and the remaining text-level patterns
 //! run over [`mask`]ed text, in which literals and comments no longer hold anything to match.
 
-use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer, Whitespace};
 
 /// One token and the byte range `start..end` it spans in the statement.
@@ -329,6 +329,73 @@ pub fn split_statements_mysql(src: &str) -> Result<Vec<&str>, String> {
     Ok(out)
 }
 
+/// The tokens of `sql` as SQLite reads it: a quote is doubled inside a string and nothing else
+/// escapes it, `"…"`, `` `…` `` and `[…]` are names, `--` starts a comment whatever follows it and
+/// a `/* … */` one does not nest. `Err` where sqlparser's tokenizer and SQLite's may read
+/// different text as SQL, so that a statement could be cut, or read, otherwise than SQLite does:
+/// - a string with a letter before its quote that sqlparser reads as part of the literal (`N'…'`,
+///   and any other such form): to SQLite the letter is a name and the string follows it;
+/// - a dollar-quoted string, which SQLite has none of: `$` there starts a parameter's name;
+/// - a byte order mark outside a string, a name in quotes and a comment: SQLite reads it as a
+///   space wherever it stands, and sqlparser as a letter of a name.
+pub fn lex_as_sqlite(sql: &str) -> Result<Vec<Tok>, String> {
+    let toks = lex_with(&SQLiteDialect {}, sql)?;
+    for t in &toks {
+        match &t.token {
+            Token::DollarQuotedString(_) => {
+                return Err("a `$…$` string, which SQLite does not have".to_string());
+            }
+            Token::SingleQuotedString(_) | Token::HexStringLiteral(_) => {}
+            other if is_literal_token(other) => {
+                return Err(format!(
+                    "`{}`: a string with a letter before its quote, which SQLite reads as a name and a string",
+                    sql[t.start..t.end].chars().take(24).collect::<String>()
+                ));
+            }
+            Token::Word(w) if w.quote_style.is_none() && w.value.contains('\u{feff}') => {
+                return Err("a byte order mark inside the statement, which SQLite reads as a space".to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(toks)
+}
+
+/// The statements of `src`, in order, cut where SQLite cuts them ([`lex_as_sqlite`]): at each `;`
+/// outside a string, a quoted name and a comment. Each statement is the text from its first token
+/// to its last, as [`split_statements`] gives it. SQLite ends a statement at a `;` inside
+/// parentheses too, and calls what it is left with a syntax error; the cut here is made there as
+/// well, so that each piece is one SQLite is handed whole.
+///
+/// The body of a `CREATE TRIGGER` holds a `;` after each of its statements, and where it ends is
+/// not read here: `Err` for a `CREATE` with a `BEGIN` after it, never a guess at the cut.
+pub fn split_statements_sqlite(src: &str) -> Result<Vec<&str>, String> {
+    let toks = lex_as_sqlite(src)?;
+    let mut out = Vec::new();
+    let mut span: Option<(usize, usize)> = None;
+    let mut creates = false;
+    for t in toks.iter().filter(|t| !t.is_blank()) {
+        match &t.token {
+            Token::SemiColon => {
+                out.extend(span.take().map(|(s, e)| &src[s..e]));
+                creates = false;
+                continue;
+            }
+            Token::Word(w) if w.quote_style.is_none() => {
+                if span.is_none() {
+                    creates = w.value.eq_ignore_ascii_case("create");
+                } else if creates && w.value.eq_ignore_ascii_case("begin") {
+                    return Err("a `CREATE` with a `BEGIN … END` body, which is not cut here".to_string());
+                }
+            }
+            _ => {}
+        }
+        span = Some(span.map_or((t.start, t.end), |(s, _)| (s, t.end)));
+    }
+    out.extend(span.map(|(s, e)| &src[s..e]));
+    Ok(out)
+}
+
 /// What psql (`psqlscan.l`) tracks about the statement it is reading, to tell whether a `;` ends it.
 #[derive(Default)]
 struct Statement {
@@ -480,6 +547,49 @@ mod tests {
         for src in ["SELECT 1 -- x ; y", "SELECT 1 --\tx ; y", "SELECT 1 # x ; y", "SELECT 1 /* ; */"] {
             assert_eq!(split_statements_mysql(src).unwrap().len(), 1, "{src}");
         }
+    }
+
+    /// SQLite's lexical rules, where they differ from the other two: nothing escapes in a
+    /// string, a name is in double quotes, backticks or brackets, and a statement ends at a `;`
+    /// whatever parentheses are open.
+    #[test]
+    fn sqlite_statements_are_cut_as_sqlite_cuts_them() {
+        let cut = |src: &'static str| split_statements_sqlite(src).unwrap();
+        // A backslash is a character, and a quote is doubled.
+        assert_eq!(cut(r"SELECT 'a\'; SELECT 2"), [r"SELECT 'a\'", "SELECT 2"]);
+        assert_eq!(cut("SELECT 'it''s; one'; SELECT 2"), ["SELECT 'it''s; one'", "SELECT 2"]);
+        assert_eq!(cut(r#"SELECT "a;b", `c;d`, [e;f] FROM t; SELECT 2"#), [r#"SELECT "a;b", `c;d`, [e;f] FROM t"#, "SELECT 2"]);
+        // `--` starts a comment whatever follows it, `#` does not, and `/* … */` does not nest.
+        assert_eq!(cut("SELECT 1 --x; still one\n; SELECT 2"), ["SELECT 1", "SELECT 2"]);
+        assert_eq!(cut("SELECT 1--1; SELECT 2\n; SELECT 3"), ["SELECT 1", "SELECT 3"]);
+        assert_eq!(cut("SELECT 1 /* a /* b */; SELECT 2"), ["SELECT 1", "SELECT 2"]);
+        // And one that is not closed runs to the end of the text, which SQLite takes.
+        assert_eq!(cut("SELECT 1; SELECT 2 /* to the end; of it"), ["SELECT 1", "SELECT 2"]);
+        assert_eq!(cut("  ;; SELECT 1 ;\n;"), ["SELECT 1"]);
+        assert_eq!(cut("CREATE TABLE t (\"begin\" INT, [end] INT); SELECT 1"), ["CREATE TABLE t (\"begin\" INT, [end] INT)", "SELECT 1"]);
+        // A `;` inside parentheses ends the statement all the same, as it does to SQLite.
+        assert_eq!(cut("SELECT (1; 2)"), ["SELECT (1", "2)"]);
+        // A word with a letter of another script is one word.
+        assert_eq!(cut("SELECT é FROM t; SELECT 2"), ["SELECT é FROM t", "SELECT 2"]);
+    }
+
+    #[test]
+    fn sqlite_text_that_may_be_read_two_ways_is_refused() {
+        for src in [
+            "SELECT 'unterminated",
+            "SELECT \"unterminated",
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t; END",
+            "create trigger g after insert on t begin select 1; end",
+            // A byte order mark inside a statement is a space to SQLite and a letter here.
+            "SELECT a\u{feff}b FROM t",
+        ] {
+            assert!(split_statements_sqlite(src).is_err(), "{src}");
+        }
+        // `BEGIN` is a word like any other outside a `CREATE`.
+        assert_eq!(split_statements_sqlite("SELECT begin FROM t; SELECT 2").unwrap().len(), 2);
+        let toks = lex_as_sqlite("SELECT x'41', 'a' -- c").unwrap();
+        assert_eq!(toks.iter().filter(|t| t.is_literal()).count(), 2);
+        assert_eq!(toks.iter().filter(|t| t.is_comment()).count(), 1);
     }
 
     #[test]

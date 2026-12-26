@@ -23,6 +23,11 @@
 //! MySQL's semantics, under the settings that module pins. It binds no parameter and runs no
 //! mutation, so what is said below of `$N` and of `INSERT` is said of the other two.
 //!
+//! A fourth, `--engine sqlite`, runs a pair of `SELECT` statements on the SQLite 3.55.0 compiled
+//! into the binary, as SQLite reads them (the `lite` module, behind the `sqlite` feature), on rows
+//! of the kinds their columns declare: its verdicts are claims about that SQLite and those rows.
+//! It binds no parameter and runs no mutation either.
+//!
 //! Binding `$N` to one value for the pair is an assumption, not a given — the row does not record which
 //! of A's placeholders the application fills from the same value as which of B's. Where the two queries
 //! mention different sets of `$N`, that assumption is visibly wrong and no verdict is available in
@@ -49,6 +54,9 @@ pub mod gen;
 pub mod lex;
 pub mod limits;
 pub mod links;
+// SQLite 3.55.0, the fourth engine, compiled in behind the off-by-default `sqlite` feature.
+#[cfg(feature = "sqlite")]
+pub mod lite;
 pub mod literals;
 // MySQL 8.4, the third engine, behind the off-by-default `mysql` feature.
 #[cfg(feature = "mysql")]
