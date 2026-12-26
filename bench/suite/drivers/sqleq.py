@@ -32,10 +32,11 @@ sqleq-check's own word is `raw`.
 **A proof of the rows alone.** Where a query ends in an `ORDER BY` and sqleq does not show the two
 results come in one order, its proof's word ends in `-unordered` (`proved-unordered`,
 `proved-literal-unordered`, `provable-unordered`) and its row's `order` says why. The answer is
-by the suite's rule, which compares two results in order only where both queries end in an
-`ORDER BY`: the reason `one-side` (one query ends in one, the other in none) is EQ, any other
-reason UNKNOWN. `note` has the word and the reason. The fuzzer's `no-counterexample-unordered` is
-UNKNOWN, as `no-counterexample` is.
+EQ-UNORDERED, a verdict of its own, whatever the reason: the same rows the same number of times,
+and nothing about their order. `note` has the word and the reason, and `order` the reason alone
+(`one-side`: one query ends in an `ORDER BY` and the other in none, where the suite compares no
+order; `differs`, `not-compared`: both do). The fuzzer's `no-counterexample-unordered` is UNKNOWN,
+as `no-counterexample` is.
 
 **The same rows in another order.** The fuzzer's `counterexample-order` is an instance on which
 the two queries returned the same rows, and one of them in an order the other's `ORDER BY` never
@@ -109,19 +110,24 @@ def unlowered(r):
 UNORDERED = "-unordered"   # of a word of sqleq-check's: the same rows, their order not shown the same
 
 
-def rows_alone(word, r):
-    """(verdict, note) of a proof whose word ends in `-unordered`, or None for any other word.
+ROWS_ALONE = "EQ-UNORDERED"   # the verdict of such a proof: the same rows, and nothing about their order
 
-    The suite compares two results in order only where both queries end in an `ORDER BY`. The
-    reason `one-side` is that one query does and the other does not, so the proof of the rows is
-    all the suite asks; under any other reason both do, and the order is not shown."""
+
+def rows_alone(word, r):
+    """(verdict, note, reason) of a proof whose word ends in `-unordered`, or None for any other word.
+
+    The verdict is one of its own whatever the reason, and the reason goes with it (the row's
+    `order`): the tables read it. The suite compares two results in order only where both queries
+    end in an `ORDER BY`. Under the reason `one-side` one query does and the other does not, so
+    the proof of the rows is all the suite asks of the pair; under any other reason both do, and
+    the order is not shown."""
     if not isinstance(word, str) or not word.endswith(UNORDERED):
         return None
     order = r.get("order")
     reason = order.get("reason") if isinstance(order, dict) else None
     if reason == "one-side":
-        return "EQ", f"{word} (one-side): one query alone ends in an ORDER BY, and the suite compares no order there"
-    return "UNKNOWN", f"{word} ({reason or 'no reason given'}): the same rows, their order not shown the same"
+        return ROWS_ALONE, f"{word} (one-side): the same rows; one query alone ends in an ORDER BY, and the suite compares no order there", reason
+    return ROWS_ALONE, f"{word} ({reason or 'no reason given'}): the same rows, their order not shown the same", reason
 
 
 KEYED_MODEL = ("model of the plan with the pair's sort keys as columns (order: keys): "
@@ -140,7 +146,8 @@ def ans_sqleq_solver(r):
     b = r.get("s_bucket")
     alone = rows_alone(b, r)
     if alone:
-        return alone[0], _seconds(r, "s_ms", 1000), {"raw": b, "note": "; ".join(x for x in (alone[1], r.get("s_note") or "") if x)}
+        return alone[0], _seconds(r, "s_ms", 1000), {"raw": b, "order": alone[2],
+                                                     "note": "; ".join(x for x in (alone[1], r.get("s_note") or "") if x)}
     verdict = {"proved": "EQ", "proved-literal": "EQ", "no-proof": "UNKNOWN", "timeout": "TIMEOUT",
                "unsupported": "UNSUPPORTED"}.get(b, "ERROR")
     return verdict, _seconds(r, "s_ms", 1000), {"raw": b, "note": r.get("s_note") or ""}
@@ -150,7 +157,7 @@ def ans_qed(r):
     s = r.get("status")
     alone = rows_alone(s, r)
     if alone:
-        return alone[0], _seconds(r, "prove_wall", 1), {"raw": s, "note": alone[1]}
+        return alone[0], _seconds(r, "prove_wall", 1), {"raw": s, "order": alone[2], "note": alone[1]}
     verdict = {"provable": "EQ", "unprovable": "UNKNOWN", "timeout": "TIMEOUT", "refused": "UNSUPPORTED"}.get(s, "ERROR")
     note = "" if verdict in ("EQ", "UNKNOWN") else rows.first(r.get("message") or r.get("q_tail") or "")
     return verdict, _seconds(r, "prove_wall", 1), {"raw": s, "note": note}
@@ -160,7 +167,7 @@ def ans_cvc5(r):
     b, note = r.get("c_bucket"), r.get("c_note") or ""
     alone = rows_alone(b, r)
     if alone:
-        return alone[0], _seconds(r, "c_ms", 1000), {"raw": b, "note": alone[1]}
+        return alone[0], _seconds(r, "c_ms", 1000), {"raw": b, "order": alone[2], "note": alone[1]}
     if b in ("proved", "proved-literal"):
         verdict = "EQ"
     elif b == "model" and keyed(r):
@@ -183,7 +190,7 @@ def ans_bounded(r):
     k = raw.get("bound") if isinstance(raw, dict) else None
     alone = rows_alone(b, r)
     if alone:
-        return alone[0], _seconds(r, "b_ms", 1000), {"raw": b, "k": None, "bound": k, "note": alone[1]}
+        return alone[0], _seconds(r, "b_ms", 1000), {"raw": b, "k": None, "bound": k, "order": alone[2], "note": alone[1]}
     note = r.get("b_note") or ""
     if b == "model" and keyed(r):
         verdict, note = "UNKNOWN", f"{KEYED_MODEL}; {note}"

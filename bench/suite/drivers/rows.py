@@ -15,8 +15,9 @@ one row a pair to OUT, in that order, the moment the pair is answered:
 
     {"case": "norm/55.sql", "verdict": "EQ", "seconds": 0.41, "k": null, "cex": null, "note": ""}
 
-`verdict` is the tool's word: EQ, NEQ, BOUNDED (no counterexample up to `k`), UNKNOWN (it gave
-up), UNSUPPORTED (it does not take the pair), TIMEOUT, or ERROR (it failed). `seconds` is the
+`verdict` is the tool's word: EQ, EQ-UNORDERED (the same rows, and nothing about their order),
+NEQ, BOUNDED (no counterexample up to `k`), UNKNOWN (it gave up), UNSUPPORTED (it does not take
+the pair), TIMEOUT, or ERROR (it failed). `seconds` is the
 pair's time as the driver counts it, which is what the limit is about; `cex` is a counterexample
 as INSERT statements, or what the tool gave where it gave no statements.
 
@@ -38,7 +39,7 @@ import os
 import sys
 import time
 
-VERDICTS = ("EQ", "NEQ", "BOUNDED", "UNKNOWN", "UNSUPPORTED", "TIMEOUT", "ERROR")
+VERDICTS = ("EQ", "EQ-UNORDERED", "NEQ", "BOUNDED", "UNKNOWN", "UNSUPPORTED", "TIMEOUT", "ERROR")
 T = float(os.environ.get("T", "10"))                 # seconds a pair
 GRACE = float(os.environ.get("SUITE_GRACE", "5"))    # seconds past T before a pair is killed
 
