@@ -140,10 +140,14 @@ def clear(how, slot):
 
 
 def counters(how, slot):
-    """(peak memory in bytes, out-of-memory kills, CPU microseconds) of the slot so far, or None each."""
+    """(out-of-memory kills, CPU microseconds) of the slot since its cgroup was made, or None each."""
     if how != "cgroup":
-        return None, None, None
+        return None, None
     d = cgroup_of(slot)
     field = lambda name, key: next((int(l.split()[1]) for l in _read(f"{d}/{name}").splitlines() if l.split()[:1] == [key]), None)   # noqa: E731
-    peak = _read(f"{d}/memory.peak")
-    return (int(peak) if peak.isdigit() else None), field("memory.events", "oom_kill"), field("cpu.stat", "usage_usec")
+    return field("memory.events", "oom_kill"), field("cpu.stat", "usage_usec")
+
+
+def counted_since(how, slot, before):
+    """What `counters` has gone up by since it gave `before`: (out-of-memory kills, CPU microseconds), or None each."""
+    return tuple(None if then is None or now is None else now - then for then, now in zip(before, counters(how, slot)))
