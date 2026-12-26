@@ -19,11 +19,19 @@
 //!
 //! Outside a lowering the dialect is [`Dialect::Postgres`], which is what every other entry point of
 //! the crate has always read.
+//!
+//! ## How a place asks which dialect it is in
+//!
+//! With [`Dialect::pick`], which takes an answer for every dialect ([`ByDialect`]), or with a
+//! `match` that names every dialect. Not with `==`, `matches!` or a `match` that ends in `_`: such a
+//! place has an answer for a dialect nobody asked it about, and reads it as one of the others. A
+//! dialect added to [`Dialect`] is then a field or an arm each of these places lacks, so the
+//! compiler lists them, and each one says what the new dialect does there.
 
 use std::cell::Cell;
 
 /// The SQL a pair is written in.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub enum Dialect {
     /// PostgreSQL 17.
     #[default]
@@ -54,9 +62,36 @@ impl Dialect {
         }
     }
 
-    pub fn is_mysql(self) -> bool {
-        self == Dialect::MySql
+    /// The answer `by` gives for this dialect.
+    ///
+    /// This is how a place that reads, lowers or reports differently by dialect asks which one it
+    /// is in: it writes an answer down for every dialect, by name, and takes this one's.
+    ///
+    /// ```
+    /// use sqleq::{ByDialect, Dialect};
+    /// let nulls_sort_first = Dialect::MySql.pick(ByDialect { postgres: false, mysql: true });
+    /// assert!(nulls_sort_first);
+    /// ```
+    ///
+    /// A question with one dialect in it (`is this MySQL?`) has an answer for a dialect nobody
+    /// asked it about: no, so the place reads that dialect as it reads the others, and nothing
+    /// says it was never looked at. A [`ByDialect`] has a field for each dialect, so a dialect
+    /// added to this enum is a field every such place lacks, and does not compile until it says.
+    pub fn pick<T>(self, by: ByDialect<T>) -> T {
+        match self {
+            Dialect::Postgres => by.postgres,
+            Dialect::MySql => by.mysql,
+        }
     }
+}
+
+/// One value for each [`Dialect`], by name: what [`Dialect::pick`] takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ByDialect<T> {
+    /// For [`Dialect::Postgres`].
+    pub postgres: T,
+    /// For [`Dialect::MySql`].
+    pub mysql: T,
 }
 
 thread_local! {
@@ -110,6 +145,14 @@ mod tests {
         });
         assert!(caught.is_err());
         assert_eq!(current(), Dialect::Postgres);
+    }
+
+    #[test]
+    fn a_dialect_takes_its_own_answer() {
+        let by = ByDialect { postgres: "postgres", mysql: "mysql" };
+        for name in Dialect::NAMES {
+            assert_eq!(Dialect::parse(name).map(|d| d.pick(by)), Some(name));
+        }
     }
 
     #[test]

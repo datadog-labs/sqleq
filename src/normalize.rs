@@ -93,6 +93,7 @@ use sqlparser::ast::{
     Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 
+use crate::ByDialect;
 use crate::error::{unsupported, FrontendError, Result};
 use crate::catalog::FnDecl;
 use crate::lower::{drops_subquery_order, reads_a_query_level, sees_row_order};
@@ -2965,7 +2966,8 @@ pub(crate) fn order_key_positions(q: &Query) -> Option<Vec<Option<usize>>> {
             // its own (`lower::holds_query`): it rejects `SELECT DISTINCT (SELECT …) AS m … ORDER BY
             // (SELECT …) LIMIT 2` where the subquery reads a column the select list does not hold
             // (ERROR 3065). Left in place, the clause is read by the lowering, which says so.
-            if crate::dialect::current().is_mysql() && crate::lower::holds_query(&key.expr) {
+            let mysql = crate::dialect::current().pick(ByDialect { postgres: false, mysql: true });
+            if mysql && crate::lower::holds_query(&key.expr) {
                 return None;
             }
             let text = key.expr.to_string();
@@ -2974,7 +2976,7 @@ pub(crate) fn order_key_positions(q: &Query) -> Option<Vec<Option<usize>>> {
             // another than the one written as the key, of another value: `CASE WHEN b THEN c ELSE a
             // END` before `CASE a WHEN b THEN c END` (`lower::mysql_key_items_agree`). Where another
             // item is spelled as the key, the clause is left to the lowering.
-            if found.is_some() && crate::dialect::current().is_mysql() {
+            if found.is_some() && crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
                 let spelled = crate::lower::mysql_spelling(&key.expr);
                 let another = select.projection.iter().any(|item| match item {
                     SelectItem::UnnamedExpr(x) | SelectItem::ExprWithAlias { expr: x, .. } => {
@@ -2995,7 +2997,7 @@ pub(crate) fn order_key_positions(q: &Query) -> Option<Vec<Option<usize>>> {
     // column to the strip: left in place, the clause reaches the plan, where `mysql::check_plan`
     // refuses a sort by one.
     let quotient = |i: usize| {
-        crate::dialect::current().is_mysql()
+        crate::dialect::current().pick(ByDialect { postgres: false, mysql: true })
             && match select.projection.get(i) {
                 Some(SelectItem::UnnamedExpr(x) | SelectItem::ExprWithAlias { expr: x, .. }) => {
                     crate::mysql::holds_quotient(x)

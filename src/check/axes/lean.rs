@@ -19,6 +19,7 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::ByDialect;
 use crate::check::case::Case;
 use crate::check::util::tail;
 
@@ -74,7 +75,8 @@ pub fn run_lean(
     replay_plan: Option<&Path>,
 ) -> Stats {
     let pairs: Vec<usize> = (0..cases.len()).filter(|&i| cases[i].row.is_none() && cases[i].is_sql()).collect();
-    let (files, other): (Vec<usize>, Vec<usize>) = pairs.into_iter().partition(|&i| !cases[i].dialect.is_mysql());
+    let lean_reads = |i: &usize| cases[*i].dialect.pick(ByDialect { postgres: true, mysql: false });
+    let (files, other): (Vec<usize>, Vec<usize>) = pairs.into_iter().partition(lean_reads);
     for i in other {
         unsupported_dialect(&mut cases[i]);
     }

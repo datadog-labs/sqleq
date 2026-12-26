@@ -16,6 +16,7 @@
 //! name and `"A"` is another. Every name a [`Binding`] holds, and every name a caller passes to
 //! [`Scope::try_resolve`], is already in that form.
 
+use crate::ByDialect;
 use crate::error::{unsupported, Result};
 
 /// The name of an output column whose Postgres name this frontend does not know: an unaliased
@@ -211,7 +212,7 @@ impl Scope {
     /// refuses, even at the match's own level, where Postgres would have read the match or raised an
     /// ambiguity. That is the conservative side.
     pub fn try_resolve(&self, qual: Option<&str>, col: &str) -> Result<Option<(usize, String)>> {
-        if crate::dialect::current().is_mysql() {
+        if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
             self.one_reading(qual, col)?;
         }
         let find = |b: &Binding| b.cols.iter().position(|(n, _)| !is_unnamed(n) && n == col);

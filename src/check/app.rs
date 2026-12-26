@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
+use crate::ByDialect;
 use crate::check::axes::{cvc5, fuzz, lean, solver};
 use crate::check::case::{run_case, status_rank, Case, Stage, ERROR, LOWERED, PANIC, PROVABLE, TIMEOUT};
 use crate::check::cli::{primary_prover, resolve_axes, Args, Expect};
@@ -108,7 +109,7 @@ pub fn setup(args: &Args) -> Result<Env, String> {
     }
     let dialect = args.dialect.map(|d| d.get());
     let other = args.other_dialects_as.map(|d| d.get());
-    if args.corpus.is_some() && dialect.is_some_and(|d| d.is_mysql()) {
+    if args.corpus.is_some() && dialect.is_some_and(|d| d.pick(ByDialect { postgres: false, mysql: true })) {
         return Err("error: --dialect mysql reads pair files; a corpus row is read by each backend's corpus \
                     mode, as PostgreSQL"
             .into());

@@ -23,6 +23,7 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::ByDialect;
 use crate::check::axes::{cvc5, fuzz, lean, solver};
 use crate::check::case::{self, Case, Workdir, ERROR, LOWERED, PANIC, TIMEOUT as CASE_TIMEOUT};
 use crate::check::discover::{Cvc5Driver, SsDriver};
@@ -332,7 +333,7 @@ pub fn run_case(item: &Item, ctx: &Ctx) -> Case {
     let is_sql = case.has_pair();
     let dialect = case.dialect;
     // sqleq-lean reads the pair file itself, and reads it as PostgreSQL.
-    let lean_reads = !dialect.is_mysql();
+    let lean_reads = dialect.pick(ByDialect { postgres: true, mysql: false });
     if ctx.lean.is_some() && is_sql && !lean_reads {
         lean::unsupported_dialect(&mut case);
     }
