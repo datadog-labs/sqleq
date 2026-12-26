@@ -455,8 +455,13 @@ pub(crate) fn aside(queries: &[Query]) -> Aside {
 /// Whether a key, as written, calls a function whose value differs from one call to the next
 /// (`VOLATILE_FUNCTIONS`), anywhere in it: such a key is no one value of a row, so two queries
 /// that sort by it are not shown to sort alike, though they spell it alike. The lowering refuses
-/// every such call, so no plan carries one; this is for a key nothing lowers. In the MySQL
-/// dialect every key is read, and of its functions that list has none.
+/// every such call, so no plan carries one; this is for a key nothing lowers.
+///
+/// The names are PostgreSQL's. In the MySQL dialect every key is lowered, and the dialect reads
+/// its functions from a list with no such function on it (`RAND`, `UUID`, `SYSDATE` and their
+/// kin are refused, and the pair with them), so there no pair reaches this with one. A function
+/// of that kind added to the dialect's list has to be known here first; `tests/final_order.rs`
+/// and the pinned pair `tests/pairs-mysql/refusals/order_by_a_volatile_call.sql` fail on the day.
 fn volatile(key: &Expr) -> bool {
     crate::calls(key, &crate::lower::is_volatile)
 }
