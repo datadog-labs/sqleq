@@ -24,6 +24,10 @@
 `verdict` is the tool's word, and null unless `status` is `ok`:
 
     EQ           equivalent
+    EQ-UNORDERED the same rows the same number of times, and nothing about their order: a query
+                 ends in an `ORDER BY` and the tool does not show the two results come in one
+                 order. `more.order` has why: `one-side` (one query ends in an `ORDER BY`, the
+                 other in none, where the suite compares no order), `differs` or `not-compared`
     NEQ          not equivalent; `cex` has its counterexample when it gave one
     BOUNDED      no counterexample up to `k` (what `k` counts differs by tool: README.md)
     UNKNOWN      it gave up
@@ -35,10 +39,10 @@
 """
 
 STATUSES = ("ok", "timeout", "out-of-memory", "crash", "harness-error", "not-applicable")
-VERDICTS = ("EQ", "NEQ", "BOUNDED", "UNKNOWN", "UNSUPPORTED")
+VERDICTS = ("EQ", "EQ-UNORDERED", "NEQ", "BOUNDED", "UNKNOWN", "UNSUPPORTED")
 # The verdicts the limit cuts off. Not BOUNDED: a tool that searches bound after bound until its
 # time is up answers when it is up, and its answer is of the bounds it finished.
-LIMITED = ("EQ", "NEQ", "UNKNOWN", "UNSUPPORTED")
+LIMITED = ("EQ", "EQ-UNORDERED", "NEQ", "UNKNOWN", "UNSUPPORTED")
 
 
 def not_applicable(set_name, tool, case, reason):

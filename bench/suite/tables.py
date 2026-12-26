@@ -23,11 +23,24 @@
 A confirmed counterexample outranks everything: it is two results of the engine. A proof never
 makes a pair equivalent against one.
 
+A proof of the rows alone (the verdict EQ-UNORDERED: a query ends in an `ORDER BY`, and the tool
+does not show the two results come in one order) proves the pair as the suite compares it only
+where one query alone ends in an `ORDER BY` (the record's `more.order` is `one-side`), since the
+suite compares no order there. There it grades the pair as a proof does. Where both queries end
+in one it grades nothing.
+
 **What a tool did with a pair** (`outcome`), by cause:
 
     proof                          it says equivalent, and nothing says otherwise
-    proof-against-witness          it says equivalent, and a counterexample is confirmed
-    proof-against-label            it says equivalent, and the source says not (nothing confirmed)
+    proof-unordered                it says the same rows and nothing about their order (EQ-UNORDERED),
+                                   and nothing says otherwise: an outcome of its own, whatever the
+                                   reason, so a reader may count it with the proofs or apart
+    proof-against-witness          it says equivalent, or the same rows, and a counterexample is
+                                   confirmed (two results that differ as bags)
+    proof-against-label            it says equivalent, and the source says not (nothing confirmed);
+                                   of a proof of the rows alone only where one query alone ends in
+                                   an `ORDER BY`: where both do, the source's label may be about
+                                   the order, which such a proof does not speak of
     counterexample-confirmed       it says not equivalent, and the engine gives two results on its rows
     counterexample-not-confirmed   it says not equivalent, and the engine does not (disagreements.jsonl has its reason)
     counterexample-not-replayed    it says not equivalent with rows, and the engine was not asked: the set was
@@ -45,8 +58,8 @@ sets have is counted in both):
     cross.tsv               set, tool, outcome, grade, pairs: every other count is a sum of these
     resources.tsv           set, tool: time and memory of the pairs the tool answered
     problems.tsv            for a set whose pairs lie in directories (LeetCode's problems): set,
-                            directory, tool, pairs, decided (a proof nothing contradicts, or a
-                            confirmed counterexample)
+                            directory, tool, pairs, decided (a proof nothing contradicts, of
+                            the pair or of its rows alone, or a confirmed counterexample)
     problem_stats.tsv       set, tool: directories, those with a decided pair, those decided
                             throughout, the share of pairs decided, and the mean share a directory
     identical.tsv           set, tool: the pairs whose two queries are one text, by outcome
@@ -69,13 +82,27 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import items   # noqa: E402
 
 GRADES = ("neq-witness", "neq-confirmed", "neq-label", "eq-proved-2", "eq-proved-1", "eq-label", "disputed", "open")
-OUTCOMES = ("proof", "proof-against-witness", "proof-against-label", "counterexample-confirmed", "counterexample-not-confirmed",
-            "counterexample-not-replayed", "no-counterexample-given", "bounded", "unknown", "unsupported",
-            "timeout", "out-of-memory", "crash", "harness-error", "not-applicable")
-DECIDED = ("proof", "counterexample-confirmed")
+OUTCOMES = ("proof", "proof-unordered", "proof-against-witness", "proof-against-label", "counterexample-confirmed",
+            "counterexample-not-confirmed", "counterexample-not-replayed", "no-counterexample-given", "bounded", "unknown",
+            "unsupported", "timeout", "out-of-memory", "crash", "harness-error", "not-applicable")
+DECIDED = ("proof", "proof-unordered", "counterexample-confirmed")
+ROWS_ALONE = "EQ-UNORDERED"   # the verdict of a proof of the rows alone (record.py)
 # What the replay says of rows the engine was never asked about: it has no line for them, the pair is
 # not two queries (validate.py reads no other), or the replay itself failed.
 NOT_ASKED = ("not-replayed", "no-case", "harness-error")
+
+
+def one_side(rec):
+    """Whether a proof of the rows alone is of a pair where one query alone ends in an `ORDER BY`:
+    the suite compares no order there, so the rows are all it asks of the pair."""
+    return (rec.get("more") or {}).get("order") == "one-side"
+
+
+def proves(rec):
+    """Whether the record proves its pair as the suite compares it."""
+    return rec["status"] == "ok" and (rec["verdict"] == "EQ" or (rec["verdict"] == ROWS_ALONE and one_side(rec)))
+
+
 FILES = ("truth.tsv", "outcomes.tsv", "cross.tsv", "resources.tsv", "problems.tsv", "problem_stats.tsv", "identical.tsv",
          "disagreements.jsonl")
 
@@ -131,7 +158,7 @@ class Set:
         self.proved = collections.defaultdict(dict)       # case -> {tool: family}
         for tool, recs in self.records.items():
             for case, r in recs.items():
-                if r["status"] == "ok" and r["verdict"] == "EQ":
+                if proves(r):
                     self.proved[case][tool] = tools[tool]["family"]
 
     def grade(self, case):
@@ -155,6 +182,15 @@ class Set:
             grade = self.grade(case)
             return {"neq-witness": "proof-against-witness", "neq-confirmed": "proof-against-witness",
                     "disputed": "proof-against-label"}.get(grade, "proof")
+        if r["verdict"] == ROWS_ALONE:
+            # A confirmed counterexample is two results that differ in their rows (the engine's
+            # `differ`; one bag in two orders is its `differ-in-order`), which the same rows cannot
+            # be. A source's "not equivalent" contradicts the rows alone only where the suite
+            # compares no order (`one_side`); elsewhere it may be about the order.
+            grade = self.grade(case)
+            if grade in ("neq-witness", "neq-confirmed"):
+                return "proof-against-witness"
+            return "proof-against-label" if grade == "disputed" and one_side(r) else "proof-unordered"
         if r["verdict"] == "NEQ":
             if not statements(r.get("cex")):
                 return "no-counterexample-given"
@@ -176,13 +212,14 @@ class Set:
             for tool in self.records:
                 out, r = self.outcome(tool, case), self.records[tool][case]
                 row = {"set": self.name, "case": case, "kind": out, "tool": tool, "grade": grade}
+                says = "it says the same rows (their order not shown)" if r.get("verdict") == ROWS_ALONE else "it says equivalent"
                 if out == "proof-against-witness":
                     by = self.confirmed.get(case)
                     against = (["the suite's witness"] if source == "engine-witness" else []) + \
                         ([f"a counterexample of {', '.join(by)} confirmed on the engine"] if by else [])
-                    yield {**row, "what": "it says equivalent", "against": " and ".join(against)}
+                    yield {**row, "what": says, "against": " and ".join(against)}
                 elif out == "proof-against-label":
-                    yield {**row, "what": "it says equivalent", "against": "the source says not equivalent"}
+                    yield {**row, "what": says, "against": "the source says not equivalent"}
                 elif out == "counterexample-not-confirmed":
                     outcome, detail = self.replay[case, tool]
                     yield {**row, "what": "it says not equivalent", "against": f"the engine: {outcome}", "detail": detail}

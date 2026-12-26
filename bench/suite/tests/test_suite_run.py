@@ -305,8 +305,11 @@ class Record(unittest.TestCase):
             self.assertEqual(record.problems(rec), [])
         # a tool that searches bound after bound answers when its time is up: that one answer stands after the limit
         self.assertEqual(self.of(verdict="BOUNDED", k=2, seconds=10.4)["status"], "ok")
-        for late in ("UNKNOWN", "UNSUPPORTED"):
+        for late in ("UNKNOWN", "UNSUPPORTED", "EQ-UNORDERED"):
             self.assertEqual((self.of(verdict=late, seconds=10.4)["status"], self.of(verdict=late, seconds=9.9)["status"]), ("timeout", "ok"))
+        # a proof of the rows alone is a verdict, and why the order is not shown goes with it
+        rec = self.of(verdict="EQ-UNORDERED", order="one-side")
+        self.assertEqual((rec["status"], rec["verdict"], rec["more"], record.problems(rec)), ("ok", "EQ-UNORDERED", {"order": "one-side"}, []))
         self.assertEqual(self.of(verdict="ERROR", seconds=10.4)["status"], "crash")
 
     def test_what_a_driver_adds_of_its_tools_own_is_kept(self):
