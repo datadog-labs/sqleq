@@ -23,7 +23,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mysql::prelude::Queryable;
-use sqleq::fuzz::my::{self, test_pair_mysql};
+use sqleq::fuzz::my::{self, test_pair_mysql, test_pair_mysql_sorted};
 use sqleq::fuzz::pg::{self, test_pair_pg, Outcome};
 use sqleq::fuzz::{Config, Verdict};
 
@@ -71,6 +71,23 @@ impl My {
     #[track_caller]
     fn expect(&mut self, a: &str, b: &str, ddl: &str, want: &str) {
         let got = self.label(a, b, ddl);
+        assert_eq!(kind(&got), want, "{got}\n  A: {a}\n  B: {b}\n  DDL: {ddl}");
+    }
+
+    /// The pair as `sqleq-fuzz` runs it: the two lists read by the columns the frontend finds
+    /// each query to sort by. With the finding.
+    fn sorted_as_found(&mut self, a: &str, b: &str, ddl: &str) -> (Verdict, Option<sqleq::Orderings>) {
+        let found = sqleq::pair_orderings(&format!("{ddl};\n{a};\n{b};"), sqleq::Dialect::MySql);
+        let unsorted = [None, None];
+        let sort = found.as_ref().map_or(&unsorted, |found| &found.sorted);
+        (test_pair_mysql_sorted(&mut self.0, a, b, ddl, CFG, sort).verdict, found)
+    }
+
+    /// The pair's label with the two lists read by the columns given, `a`'s then `b`'s, from 0.
+    #[track_caller]
+    fn expect_sorted(&mut self, a: &str, b: &str, ddl: &str, columns: [Option<&[usize]>; 2], width: usize, want: &str) {
+        let keys = |c: Option<&[usize]>| c.map(|c| sqleq::SortKeys { columns: c.to_vec(), width });
+        let got = test_pair_mysql_sorted(&mut self.0, a, b, ddl, CFG, &[keys(columns[0]), keys(columns[1])]).verdict.label();
         assert_eq!(kind(&got), want, "{got}\n  A: {a}\n  B: {b}\n  DDL: {ddl}");
     }
 }
@@ -268,6 +285,72 @@ fn a_float_is_compared_as_a_number() {
     // Beside a float, what is no float is still MySQL's to compare: `1` and `1.0`.
     my.expect("SELECT id, f FROM t", "SELECT id + 0.0, f FROM t", floats, same);
     my.expect("SELECT id, f FROM t", "SELECT id + 1, f FROM t", floats, "NOT-EQUIVALENT");
+}
+
+/// Two queries that return the same rows as two lists are told apart, with the instance (#474):
+/// two orderings, and an ordering on one side only. Rows that tie on every key are no
+/// difference, nor is an ordering spelled another way.
+#[test]
+fn the_same_rows_in_another_order_are_a_counterexample_of_their_own() {
+    let Some(mut my) = My::open() else { return };
+    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, s VARCHAR(5) NOT NULL)";
+    for (a, b, order) in [
+        ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY a DESC", sqleq::Unordered::Differs),
+        ("SELECT a, b FROM t ORDER BY a, b", "SELECT a, b FROM t ORDER BY b, a", sqleq::Unordered::Differs),
+        ("SELECT s, a FROM t ORDER BY s", "SELECT s, a FROM t ORDER BY s DESC", sqleq::Unordered::Differs),
+        ("SELECT id, a FROM t ORDER BY a", "SELECT id, a FROM t", sqleq::Unordered::OneSide),
+        ("SELECT id, a FROM t", "SELECT id, a FROM t ORDER BY 2 DESC", sqleq::Unordered::OneSide),
+    ] {
+        let (v, found) = my.sorted_as_found(a, b, ddl);
+        assert_eq!(found.as_ref().map(|f| f.order), Some(sqleq::Order::Unordered(order)), "\n  A: {a}\n  B: {b}");
+        let Verdict::NotEquivalentOrder(witness) = &v else { panic!("{}\n  A: {a}\n  B: {b}", v.label()) };
+        assert!(witness.starts_with("order: the same rows, and ") && witness.contains("  |  t=["), "{witness}");
+        assert_eq!(v.label(), "NOT-EQUIVALENT-ORDER");
+        // Without the columns the engine compares the rows alone, as before.
+        my.expect(a, b, ddl, "NO-COUNTEREXAMPLE");
+    }
+    // One ordering spelled two ways is one.
+    let (a, b) = ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY 1 ASC");
+    let (v, found) = my.sorted_as_found(a, b, ddl);
+    assert_eq!(found.as_ref().map(|f| f.order), Some(sqleq::Order::Same));
+    assert!(found.is_some_and(|f| f.sorted.iter().all(Option::is_some)), "the two lists are read");
+    assert_eq!(v.label(), "NO-COUNTEREXAMPLE");
+    // The rows that tie on `a` come in the order of `id` in one list alone, and both lists are
+    // sorted by `a`: the frontend does not show the two orders the same, and no list read by the
+    // columns it returns breaks the other's.
+    let (a, b) = ("SELECT a, b FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY a, id DESC");
+    let (v, found) = my.sorted_as_found(a, b, ddl);
+    assert_eq!(v.label_ordered(found.map(|f| f.order)), "NO-COUNTEREXAMPLE-UNORDERED");
+}
+
+/// Where nothing is said of the order, and how a key is read: a difference in the rows is the
+/// stronger finding; a trial that compares the number of rows alone reads no order; a float is a
+/// number, to the tolerance two bags of them are compared to; a type MySQL sends more than one
+/// text for a value of is not read; nor are two results MySQL calls the same rows where their
+/// texts differ.
+#[test]
+fn the_order_is_read_only_of_the_same_texts_as_two_lists() {
+    let Some(mut my) = My::open() else { return };
+    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, f DOUBLE NOT NULL, j JSON NOT NULL)";
+    let one = Some(&[0usize][..]);
+    for (a, b, columns, width, want) in [
+        ("SELECT a FROM t ORDER BY a", "SELECT a FROM t WHERE a > 0 ORDER BY a DESC", [one, one], 1, "NOT-EQUIVALENT"),
+        ("SELECT id FROM t ORDER BY a LIMIT 2", "SELECT id FROM t ORDER BY a DESC LIMIT 2", [one, one], 1, "NO-COUNTEREXAMPLE"),
+        // A float is read as a number: two orders of two numbers are two lists.
+        ("SELECT f FROM t ORDER BY f", "SELECT f FROM t ORDER BY f DESC", [one, one], 1, "NOT-EQUIVALENT-ORDER"),
+        // `-0` and `0` are one number, wherever each list has which.
+        ("SELECT f * 0 FROM t ORDER BY 1", "SELECT f * 0 FROM t ORDER BY 1, id DESC", [one, one], 1, "NO-COUNTEREXAMPLE"),
+        // What sorts after a float is not read: its last digits are no part of the value here.
+        ("SELECT f, id FROM t ORDER BY f, id", "SELECT f, id FROM t ORDER BY f, id DESC", [Some(&[0, 1][..]), Some(&[0, 1][..])], 2, "NO-COUNTEREXAMPLE"),
+        // A JSON value is not read by its text.
+        ("SELECT j FROM t ORDER BY id", "SELECT j FROM t ORDER BY id DESC", [one, one], 1, "NO-COUNTEREXAMPLE"),
+        // `1` and `1.0` are the same rows to MySQL and two texts: the order is not read there.
+        ("SELECT a FROM t ORDER BY a", "SELECT a + 0.0 FROM t ORDER BY a DESC", [one, one], 1, "NO-COUNTEREXAMPLE"),
+        // Columns read against a result of three columns say nothing of one of one.
+        ("SELECT a FROM t ORDER BY a", "SELECT a FROM t ORDER BY a DESC", [one, one], 3, "NO-COUNTEREXAMPLE"),
+    ] {
+        my.expect_sorted(a, b, ddl, columns, width, want);
+    }
 }
 
 const FAMILY: &str = "\

@@ -143,6 +143,28 @@ class Sqleq(unittest.TestCase):
         self.assertIn("not their order (differs)", more["note"])
         self.assertEqual(sqleq.answer_of("fuzz", lowered(f_verdict="no-counterexample-unordered"))[0], "UNKNOWN")
 
+    def test_the_same_rows_in_another_order_refute_where_the_suite_compares_the_order(self):
+        cex = "order: the same rows, and B's are not in the order of A's ORDER BY (column 1 of the result)  |  t=[('1'); ('2')]"
+
+        def said(order):
+            raw = {"order": order} if order else {}
+            verdict, _, more = sqleq.answer_of("fuzz", lowered(f_verdict="counterexample-order", f_ms=10, f_note=cex, f_raw=raw))
+            return verdict, more["raw"], more["note"]
+
+        # both queries end in an ORDER BY: the suite compares the two lists, and they differ
+        for order in ({"finding": "unordered", "reason": "differs"}, {"finding": "unordered", "reason": "not-compared"},
+                      {"finding": "same"}, None):
+            self.assertEqual(said(order), ("NEQ", "counterexample-order", ""), order)
+        # one query alone does: the suite compares no order, and the rows were the same
+        verdict, raw, note = said({"finding": "unordered", "reason": "one-side"})
+        self.assertEqual((verdict, raw), ("UNKNOWN", "counterexample-order"))
+        self.assertTrue(note.startswith("counterexample-order (one-side)") and note.endswith(cex), note)
+        # the instance is the counterexample, without the sentence that says what it shows
+        self.assertEqual(sqleq.order_instance(cex), "t=[('1'); ('2')]")
+        self.assertEqual(sqleq.fuzz_cex(sqleq.order_instance(cex), {"t": ("t", ["INT"])}, False),
+                         ["INSERT INTO t VALUES ('1')", "INSERT INTO t VALUES ('2')"])
+        self.assertEqual(sqleq.order_instance("t=[('1')]"), "t=[('1')]")
+
     def test_sqleq_check_is_asked_as_run_sqleq_sh_asks_it(self):
         env = {"SQLEQ_BIN": "/b", "QED_PROVER": "/q/prover", "QED_SOLVERS": "/q/solvers", "CVC5_BOUND": "40"}
         head = ["/b/sqleq-check", "--expect", "report-only", "--no-retry", "-q", "-t"]

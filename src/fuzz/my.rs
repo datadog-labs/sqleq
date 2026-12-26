@@ -114,7 +114,7 @@ use crate::fuzz::gen::{randval, Val};
 use crate::fuzz::lex::{is_literal_token, lex_as_mysql, split_statements_mysql, Tok};
 use crate::fuzz::limits::{self, Choice, Equality, Family};
 use crate::fuzz::literals;
-use crate::fuzz::pair::{small_size, Config, Verdict, SMALL_STREAM};
+use crate::fuzz::pair::{order_broken, order_witness, small_size, Config, Verdict, SMALL_STREAM};
 use crate::fuzz::pg::{Outcome, Timing};
 use crate::fuzz::schema::{Column, Schema, Table, VType};
 
@@ -392,10 +392,43 @@ pub struct Session {
     line: Line,
 }
 
-/// The rows of a result, and which of its columns are `FLOAT` or `DOUBLE`.
+/// The rows of a result, in the order the server sent them, which of its columns are `FLOAT` or
+/// `DOUBLE`, and how the values of each are told apart ([`Kind`]).
 struct Answer {
     rows: Vec<Row>,
     floats: Vec<bool>,
+    kinds: Vec<Kind>,
+}
+
+/// How two values of one result column are told apart by what the server sends for them, where
+/// the two lists a pair returns are read place by place ([`out_of_order`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// A `FLOAT` or a `DOUBLE`: as numbers, to the tolerance two bags of them are compared to
+    /// ([`FLOAT_TOLERANCE`]).
+    Float,
+    /// A type the server sends one text for each value of, within one column: an integer, a
+    /// decimal, a date or a time, and a string, which this engine holds to a binary collation
+    /// (see the module). Two texts are two values, and sort apart.
+    Exact,
+    /// Any other (`JSON`, whose `1` and `1.0` are one value; `BIT`; a geometry): not read.
+    Other,
+}
+
+impl Kind {
+    fn of(ty: ColumnType) -> Kind {
+        use ColumnType::*;
+        match ty {
+            MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE => Kind::Float,
+            MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_INT24 | MYSQL_TYPE_LONG | MYSQL_TYPE_LONGLONG
+            | MYSQL_TYPE_YEAR | MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL | MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE
+            | MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 | MYSQL_TYPE_DATETIME | MYSQL_TYPE_DATETIME2
+            | MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_TIMESTAMP2 | MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING
+            | MYSQL_TYPE_STRING | MYSQL_TYPE_ENUM | MYSQL_TYPE_SET | MYSQL_TYPE_TINY_BLOB
+            | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB => Kind::Exact,
+            _ => Kind::Other,
+        }
+    }
 }
 
 impl Session {
@@ -520,17 +553,13 @@ impl Session {
 }
 
 /// The first result set of `sql` on `conn`: each value as the bytes the server sends for it, and
-/// which columns the server types `FLOAT` or `DOUBLE`.
+/// what the server types each column.
 fn read_answer(conn: &mut Conn, sql: &str) -> Result<Answer, mysql::Error> {
     let mut result = conn.query_iter(sql)?;
-    let mut answer = Answer { rows: Vec::new(), floats: Vec::new() };
+    let mut answer = Answer { rows: Vec::new(), floats: Vec::new(), kinds: Vec::new() };
     if let Some(set) = result.iter() {
-        answer.floats = set
-            .columns()
-            .as_ref()
-            .iter()
-            .map(|c| matches!(c.column_type(), ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE))
-            .collect();
+        answer.kinds = set.columns().as_ref().iter().map(|c| Kind::of(c.column_type())).collect();
+        answer.floats = answer.kinds.iter().map(|k| *k == Kind::Float).collect();
         for row in set {
             answer.rows.push(
                 row?.unwrap()
@@ -2601,6 +2630,82 @@ fn float_bags(a: &[Row], b: &[Row], floats: &[bool]) -> Floats {
     }
 }
 
+/// Whether `theirs`, one side's rows as the server sent them, holds at some place another value
+/// than `own`, the other side's, in the columns `own`'s query sorts by (`keys`): see
+/// [`order_broken`]. The two lists hold the same rows, text for text but for a float's last
+/// digits, which the caller has checked; `kinds` are each side's columns, `own`'s first.
+///
+/// Nothing is asked of the server. With the same texts in both lists, two cells of a column that
+/// are two texts are two values of the column `own` sorts by, where its type prints each value
+/// one way ([`Kind::Exact`]); a float is read as a number, and two that are within the tolerance
+/// of each other are taken for tied. The columns are read up to the first of a type that is not
+/// read that way, on either side, and no further than the first float: what sorts after a float
+/// is in the order of its last digits, which are no part of the value here. A list sorted by `a,
+/// b` is sorted by `a`, so reading fewer columns claims less.
+///
+/// Two things are taken for a tie that the server may sort apart, which claims less as well. A
+/// zero with a sign: `TIME('-00:00:00')` prints `-00:00:00` and `-t` of that time `-0`, and each
+/// is the value of its unsigned spelling ([`unsigned_zero`]). And a list with a cell longer than
+/// [`SORTED_IN_FULL`] is not read at all.
+fn out_of_order(own: &[Row], theirs: &[Row], keys: &crate::SortKeys, kinds: [&[Kind]; 2]) -> bool {
+    let kind = |k: usize| match (kinds[0].get(k), kinds[1].get(k)) {
+        (Some(x), Some(y)) if x == y => *x,
+        _ => Kind::Other,
+    };
+    let mut columns = Vec::new();
+    for &k in &keys.columns {
+        match kind(k) {
+            Kind::Other => break,
+            Kind::Exact => columns.push(k),
+            Kind::Float => {
+                columns.push(k);
+                break;
+            }
+        }
+    }
+    if columns.is_empty() {
+        return false;
+    }
+    let read = crate::SortKeys { columns, width: keys.width };
+    let long = |rows: &[Row]| {
+        rows.iter().any(|r| read.columns.iter().any(|&k| r.get(k).and_then(|c| c.as_ref()).is_some_and(|c| c.len() > SORTED_IN_FULL)))
+    };
+    if long(own) || long(theirs) {
+        return false;
+    }
+    let number = |cell: &Option<Vec<u8>>| -> Option<f64> { std::str::from_utf8(cell.as_deref()?).ok()?.parse::<f64>().ok() };
+    let differ = |k: usize, x: &Option<Vec<u8>>, y: &Option<Vec<u8>>| match kind(k) {
+        _ if x == y => false,
+        Kind::Float => match (number(x), number(y)) {
+            (Some(x), Some(y)) => (x - y).abs() > FLOAT_TOLERANCE * x.abs().max(y.abs()).max(1.0),
+            // A number where the other list has a NULL; two texts that are no numbers say nothing.
+            (Some(_), None) | (None, Some(_)) => x.is_none() || y.is_none(),
+            (None, None) => false,
+        },
+        _ => match (x, y) {
+            (Some(x), Some(y)) => unsigned_zero(x) != unsigned_zero(y),
+            _ => true,
+        },
+    };
+    order_broken(own, theirs, &read, differ).is_some()
+}
+
+/// The longest cell, in bytes, of a column whose order is read ([`out_of_order`]): the server's
+/// default `max_sort_length`. A sort that reads no more of a string than that many bytes ties
+/// two that differ further on; the server documents it of the padding collations alone, which
+/// this engine does not run, and a list that long is left unread all the same.
+const SORTED_IN_FULL: usize = 1024;
+
+/// A cell less the sign of a zero: `-0`, `-0.00` and `-00:00:00` are the values `0`, `0.00` and
+/// `00:00:00`, and sort with them. Any other cell is itself. Of a string column the two are two
+/// values, and reading them as one only takes two rows for tied.
+fn unsigned_zero(cell: &[u8]) -> &[u8] {
+    match cell.split_first() {
+        Some((b'-', rest)) if !rest.is_empty() && rest.iter().all(|c| matches!(c, b'0' | b'.' | b':')) => rest,
+        _ => cell,
+    }
+}
+
 /// The names the pair's statements are prepared under: its two sides, and each side less the
 /// other.
 const SIDE_A: &str = "sqleq_a";
@@ -2684,6 +2789,25 @@ fn describe(s: &mut Session, tables: &[Loaded], clock: Option<&str>) -> String {
 /// (`STATEMENT_WAIT`) is not: that is the pair's own doing, and its verdict. Either way the
 /// session is left with a connection for the next pair, or [`Session::lost`].
 pub fn test_pair_mysql(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config) -> Outcome {
+    test_pair_mysql_sorted(s, a, b, ddl, cfg, &[None, None])
+}
+
+/// [`test_pair_mysql`], for a pair whose final orderings the caller has read: `sort` is the
+/// returned columns each query sorts by, `a`'s then `b`'s ([`crate::Orderings::sorted`]).
+///
+/// On a trial where the two queries return the same rows, each list is then held against the
+/// other's ordering (`out_of_order`), and a list that breaks it makes the pair's verdict
+/// [`Verdict::NotEquivalentOrder`], unless a later trial tells the rows apart. Nothing is read of
+/// the order on a trial that compares the number of rows alone, nor on one whose two results MySQL
+/// calls the same rows where their texts differ (`2.0` and `2.00`).
+pub fn test_pair_mysql_sorted(
+    s: &mut Session,
+    a: &str,
+    b: &str,
+    ddl: &str,
+    cfg: Config,
+    sort: &[Option<crate::SortKeys>; 2],
+) -> Outcome {
     let no_connection = |why: String| Outcome {
         verdict: Verdict::Error(format!("no connection to the MySQL server: {why}")),
         timing: Timing::default(),
@@ -2693,10 +2817,10 @@ pub fn test_pair_mysql(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config
             return no_connection(why);
         }
     }
-    let mut outcome = attempt(s, a, b, ddl, cfg);
+    let mut outcome = attempt(s, a, b, ddl, cfg, sort);
     if s.line == Line::Down {
         match s.reconnect() {
-            Ok(()) => outcome = attempt(s, a, b, ddl, cfg),
+            Ok(()) => outcome = attempt(s, a, b, ddl, cfg, sort),
             Err(why) => return no_connection(why),
         }
     }
@@ -2708,10 +2832,10 @@ pub fn test_pair_mysql(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config
     outcome
 }
 
-fn attempt(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config) -> Outcome {
+fn attempt(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, sort: &[Option<crate::SortKeys>; 2]) -> Outcome {
     s.trips = 0;
     let mut timing = Timing::default();
-    let verdict = run_pair(s, a, b, ddl, cfg, &mut timing);
+    let verdict = run_pair(s, a, b, ddl, cfg, sort, &mut timing);
     if !s.lost() {
         s.close_database();
     }
@@ -2719,7 +2843,15 @@ fn attempt(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config) -> Outcome
     Outcome { verdict, timing }
 }
 
-fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &mut Timing) -> Verdict {
+fn run_pair(
+    s: &mut Session,
+    a: &str,
+    b: &str,
+    ddl: &str,
+    cfg: Config,
+    sort: &[Option<crate::SortKeys>; 2],
+    timing: &mut Timing,
+) -> Verdict {
     // --- what is read, before anything is sent ---
     let (side_a, side_b) = match (read_query(a), read_query(b)) {
         (Ok(x), Ok(y)) => (x, y),
@@ -2848,6 +2980,9 @@ fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &
     let mut special_over = false;
     let mut last_err: Option<String> = None;
     let mut ok_trials = 0usize;
+    // The first instance on which the two sides returned the same rows as two lists, where the
+    // caller says how each is sorted (`sort`).
+    let mut unordered: Option<String> = None;
 
     // Whether the sides are as prepared above, and not yet run.
     let mut sides_fresh = true;
@@ -2977,9 +3112,16 @@ fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &
         } else {
             Vec::new()
         };
+        let (kinds_a, kinds_b) = (ra.kinds, rb.kinds);
         let (ra, rb) = (ra.rows, rb.rows);
         let mut verdict = None;
-        if sorted(&ra) != sorted(&rb) && !(nondet && ra.len() == rb.len()) {
+        let same_text = sorted(&ra) == sorted(&rb);
+        // Whether the trial shows the two sides to return the same rows, text for text but for a
+        // float's last digits. Not where it compares their number alone.
+        let mut same_rows = same_text && !nondet;
+        // A trial that may not compare the values still compares how many rows there are.
+        let sizes_alone = nondet && ra.len() == rb.len();
+        if !same_text && !sizes_alone {
             // The text differs. Two sizes are a difference whatever the values; one size may
             // still hold the same values. That is MySQL's to say, but for a float, which is
             // compared here ([`float_bags`]).
@@ -2988,6 +3130,7 @@ fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &
             } else {
                 Floats::Unsettled { exact: true }
             };
+            same_rows = !nondet && ra.len() == rb.len() && by_floats == Floats::Same;
             let real = match by_floats {
                 _ if ra.len() != rb.len() => true,
                 Floats::Same => false,
@@ -3018,6 +3161,23 @@ fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &
                 verdict = Some(Verdict::NotEquivalent(describe(s, &tables, clocked.then_some(clock))));
             }
         }
+        // The same rows: are they the same list? Read once per pair, on the first trial that
+        // tells the two lists apart; the trials go on, since one that tells the rows apart is the
+        // stronger finding.
+        if same_rows && unordered.is_none() {
+            let sides = [
+                ("A", "B", &sort[0], &ra, &rb, [&kinds_a[..], &kinds_b[..]]),
+                ("B", "A", &sort[1], &rb, &ra, [&kinds_b[..], &kinds_a[..]]),
+            ];
+            for (sorted_side, other, keys, own, theirs, kinds) in sides {
+                let Some(keys) = keys else { continue };
+                if out_of_order(own, theirs, keys, kinds) {
+                    let instance = describe(s, &tables, clocked.then_some(clock));
+                    unordered = Some(order_witness(sorted_side, other, keys, &instance));
+                    break;
+                }
+            }
+        }
         if let Err(e) = s.exec("ROLLBACK") {
             return Verdict::Error(e.msg);
         }
@@ -3025,6 +3185,10 @@ fn run_pair(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, timing: &
         if let Some(v) = verdict {
             return v;
         }
+    }
+    // No trial told the rows apart, and one told the two lists apart.
+    if let Some(witness) = unordered {
+        return Verdict::NotEquivalentOrder(witness);
     }
     match (ok_trials, last_err) {
         (0, Some(e)) => Verdict::Error(e),
@@ -3252,6 +3416,58 @@ mod tests {
         assert_eq!(float_bags(&plain, &moved, &floats), Floats::Unsettled { exact: true });
         let digits = [row(&[Some("1"), Some("0.5000000000000001")]), row(&[Some("3"), Some("1")])];
         assert_eq!(float_bags(&plain, &digits, &floats), Floats::Unsettled { exact: false });
+    }
+
+    /// Two lists of the same rows are two orders where a column one of them is sorted by holds
+    /// two values at one place, read as the column's type prints its values.
+    #[test]
+    fn two_lists_are_two_orders_where_a_sort_column_holds_two_values_at_one_place() {
+        let keys = |columns: &[usize], width: usize| crate::SortKeys { columns: columns.to_vec(), width };
+        let exact: &[Kind] = &[Kind::Exact, Kind::Exact];
+        let up = [row(&[Some("1"), Some("x")]), row(&[Some("2"), Some("y")])];
+        let down = [row(&[Some("2"), Some("y")]), row(&[Some("1"), Some("x")])];
+        assert!(out_of_order(&up, &down, &keys(&[0], 2), [exact, exact]));
+        assert!(out_of_order(&down, &up, &keys(&[1], 2), [exact, exact]));
+        assert!(!out_of_order(&up, &up, &keys(&[0, 1], 2), [exact, exact]));
+        // Rows that tie on the columns read may come in either order.
+        let tied = [row(&[Some("1"), Some("x")]), row(&[Some("1"), Some("y")])];
+        let swapped = [row(&[Some("1"), Some("y")]), row(&[Some("1"), Some("x")])];
+        assert!(!out_of_order(&tied, &swapped, &keys(&[0], 2), [exact, exact]));
+        assert!(out_of_order(&tied, &swapped, &keys(&[0, 1], 2), [exact, exact]));
+        // A NULL is no value of the column, and two NULLs tie.
+        let nulls = [row(&[None, Some("x")]), row(&[Some("1"), Some("y")])];
+        let nulls_last = [row(&[Some("1"), Some("y")]), row(&[None, Some("x")])];
+        assert!(out_of_order(&nulls, &nulls_last, &keys(&[0], 2), [exact, exact]));
+        assert!(!out_of_order(&nulls, &nulls, &keys(&[0], 2), [exact, exact]));
+        // A zero with a sign is the zero without one.
+        let signed = [row(&[Some("-00:00:00"), Some("-0.00")]), row(&[Some("00:00:00"), Some("0.00")])];
+        let unsigned = [row(&[Some("00:00:00"), Some("0.00")]), row(&[Some("-00:00:00"), Some("-0.00")])];
+        assert!(!out_of_order(&signed, &unsigned, &keys(&[0, 1], 2), [exact, exact]));
+        assert_eq!(unsigned_zero(b"-0"), b"0");
+        assert_eq!(unsigned_zero(b"-0.10"), b"-0.10");
+        assert_eq!(unsigned_zero(b"-"), b"-");
+        // A float is a number: its last digits tie, and no column after it is read.
+        let floats: &[Kind] = &[Kind::Float, Kind::Exact];
+        let digits = [row(&[Some("0.2222222222222222"), Some("x")]), row(&[Some("-0"), Some("y")])];
+        let others = [row(&[Some("0.22222222222222224"), Some("y")]), row(&[Some("0"), Some("x")])];
+        assert!(!out_of_order(&digits, &others, &keys(&[0, 1], 2), [floats, floats]));
+        let apart = [row(&[Some("-0"), Some("y")]), row(&[Some("0.2222222222222222"), Some("x")])];
+        assert!(out_of_order(&digits, &apart, &keys(&[0, 1], 2), [floats, floats]));
+        // A column the two sides type differently, or of a type whose values print in more than
+        // one way, ends the reading; with none read there is nothing to tell apart.
+        let other: &[Kind] = &[Kind::Other, Kind::Exact];
+        assert!(!out_of_order(&up, &down, &keys(&[0, 1], 2), [other, other]));
+        assert!(!out_of_order(&up, &down, &keys(&[0], 2), [exact, floats]));
+        assert!(out_of_order(&up, &down, &keys(&[1, 0], 2), [other, other]));
+        // Nor is a list read whose cell may be longer than the server sorts by, or whose rows
+        // are not of the width the columns were counted against.
+        let long = "x".repeat(SORTED_IN_FULL + 1);
+        let long_up = [row(&[Some("1"), Some(long.as_str())]), row(&[Some("2"), Some("y")])];
+        let long_down = [row(&[Some("2"), Some("y")]), row(&[Some("1"), Some(long.as_str())])];
+        assert!(out_of_order(&long_up, &long_down, &keys(&[0], 2), [exact, exact]));
+        assert!(!out_of_order(&long_up, &long_down, &keys(&[0, 1], 2), [exact, exact]));
+        assert!(!out_of_order(&up, &down, &keys(&[0], 3), [exact, exact]));
+        assert!(!out_of_order(&up, &down[..1], &keys(&[0], 2), [exact, exact]));
     }
 
     /// `t (id, s, k, d)`, `u (id, name, n)` and `w (k, n)`: `k` is a number in `t` and a string

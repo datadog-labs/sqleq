@@ -83,7 +83,7 @@ reads looks exactly like one that holds.
 | `dialect:` | a person | `postgres` (the default) or `mysql`: the SQL the pair is written in, and so the database its truth is a claim about. The pairs written in MySQL are in [`tests/pairs-mysql`](../pairs-mysql/README.md). |
 | `id:`, `note:` | a benchmark suite | a pair taken from a benchmark suite keeps the suite's name for it and its remark; neither is read |
 | `origin:` | a person; required | why the pair is here — the defect, and the commit or PR that fixed it |
-| `witness:` | a person | for a non-equivalent pair, an instance on which the two sides differ. Required unless the pair pins `expect fuzz: counterexample` under `binding: index`, or `expect fuzz: counterexample-gather` under `binding: gather`. For an `equivalent-unordered` pair, an instance on which the two sides return their rows in two orders: always required. |
+| `witness:` | a person | for a non-equivalent pair, an instance on which the two sides differ. Required unless the pair pins `expect fuzz: counterexample` under `binding: index`, or `expect fuzz: counterexample-gather` under `binding: gather`. For an `equivalent-unordered` pair, an instance on which the two sides return their rows in two orders: required unless the pair pins `expect fuzz: counterexample-order`, the fuzzer's own such instance. |
 | `argument:` | a person | for an equivalent pair, why it is one. Required unless a prover's pin is `proved` or `proved-literal` (cvc5's `proved` excepted, while the axis is experimental), the frontend's is `emit-reflexive` or `reflexive`, or Lean's is `proved-gather` under `binding: gather`, `proved-gather-generated` (or `proved-gather`) under `binding: gather-generated`, or any of Lean's three proofs under `binding: gather-computed`. For an `equivalent-unordered` pair, why the rows are the same: required unless a prover's pin is `proved-unordered` or `proved-literal-unordered` (cvc5's excepted), or the frontend's is `emit-reflexive-unordered` or `reflexive-unordered`. |
 
 ## The three truths
@@ -102,9 +102,11 @@ order; `proved-unordered` the rows alone, for a pair the frontend does not show 
 
 - an `equivalent-unordered` pair is contradicted by a plain proof (`proved`, `proved-literal`,
   `emit-reflexive`, `reflexive`), which claims an order the pair has not, and by a
-  counterexample, which denies the rows it has;
+  `counterexample`, which denies the rows it has. The fuzzer's `counterexample-order`, the same
+  rows in two orders, is what its truth says there is;
 - a `not-equivalent` pair is contradicted by every proof, an `-unordered` one included;
-- an `equivalent` pair is contradicted by a counterexample alone. An `-unordered` proof of one
+- an `equivalent` pair is contradicted by a counterexample alone, in the rows (`counterexample`)
+  or in their order (`counterexample-order`). An `-unordered` proof of one
   claims less than is true, where the frontend did not compare two orderings that are the same:
   it contradicts nothing, and is no evidence for the truth either, so the pair needs an
   `argument:`.
@@ -120,7 +122,7 @@ nothing and changing what is refused moves a pin.
 | axis | words |
 |---|---|
 | `frontend` | `emit`, `emit-reflexive` (the two sides lowered to the same IR), `reflexive` (refused, but the two sides normalize to the same tree: settled without a plan), `emit-reflexive-unordered`, `reflexive-unordered` (the same two, of a pair whose results are not shown to come in one order), `refuse:parse`, `refuse:unsupported`, `refuse:schema`, `refuse:parameter-misaligned` |
-| `fuzz` | `counterexample`, `no-counterexample`, `no-counterexample-unordered` (no rows that differ, and it did not compare their order, which the frontend does not show the same), `counterexample-gather`, `no-counterexample-gather` (the first two, for a pair it ran under the gather rule), `param-misaligned`, `not-comparable`, `nondet-skip`, `no-schema`, `no-tables`, `error` |
+| `fuzz` | `counterexample`, `counterexample-order` (an instance on which the two sides return the same rows, and one of them in an order the other's `ORDER BY` rules out), `no-counterexample`, `no-counterexample-unordered` (no rows that differ and no two lists told apart, for a pair the frontend does not show ordered alike), `counterexample-gather`, `no-counterexample-gather` (the first two, for a pair it ran under the gather rule), `param-misaligned`, `not-comparable`, `nondet-skip`, `no-schema`, `no-tables`, `error` |
 | `qed` | `proved`, `proved-literal` (proved, from the same IR on both sides), `proved-unordered`, `proved-literal-unordered` (the same two, of the rows alone), `no-proof`, `no-plan` (the frontend produced no plan: it refused, timed out or failed; or the plan has a node QED's IR cannot read, `INTERSECT ALL` or `EXCEPT ALL`, and was not handed to it), `panic`, `error` |
 | `sqleq-solver`, `sqlsolver-jvm` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `no-proof`, `unsupported` (the bridge could not express the plan), `no-plan`, `error` |
 | `cvc5` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `model` (a database on which cvc5's encodings of the two plans differ: a refutation of the plan under its own reading, which lacks the constraints the frontend does not carry, so an equivalent pair may carry one), `no-proof`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md). The pins are answers under bag semantics; `--expect pinned` refuses `--cvc5-semantics sets`, whose `proved-sets` and `model-sets` claim and refute nothing. The axis is experimental: its `proved` is reported, and is an alarm against a refutation, but it decides no portfolio verdict and is no evidence for a pair's truth. |
@@ -144,9 +146,9 @@ carries a `witness:` instead.
 
 | what the run sees | result |
 |---|---|
-| an answer that contradicts `truth`: a prover (Lean included) proves a non-equivalent pair, the frontend finds its two sides one query (`emit-reflexive` or `reflexive`), either with or without `-unordered`; `sqleq-fuzz` refutes an equivalent one (`counterexample` under `binding: index`, `counterexample-gather` under `binding: gather`); or, of an `equivalent-unordered` pair, a proof or that finding without `-unordered`, or a counterexample | **fails; `--bless` will not pin it** |
+| an answer that contradicts `truth`: a prover (Lean included) proves a non-equivalent pair, the frontend finds its two sides one query (`emit-reflexive` or `reflexive`), either with or without `-unordered`; `sqleq-fuzz` refutes an equivalent one (`counterexample` or `counterexample-order` under `binding: index`, `counterexample-gather` under `binding: gather`); or, of an `equivalent-unordered` pair, a proof or that finding without `-unordered`, or a `counterexample` | **fails; `--bless` will not pin it** |
 | the same, on a line marked `!known-unsound` | passes while the bug reproduces |
-| a proof (or the frontend's `emit-reflexive` or `reflexive`) and a `sqleq-fuzz` counterexample under the same binding on one pair, an [alarm](../../docs/check.md#alarms) — whether or not either contradicts `truth`, as an index-binding proof and counterexample on a gather pair do not | fails, unless one of the two is a `!known-unsound` line that still reproduces |
+| a proof (or the frontend's `emit-reflexive` or `reflexive`) and a `sqleq-fuzz` counterexample under the same binding on one pair (a `counterexample-order` beside a proof without `-unordered` only), an [alarm](../../docs/check.md#alarms) — whether or not either contradicts `truth`, as an index-binding proof and counterexample on a gather pair do not | fails, unless one of the two is a `!known-unsound` line that still reproduces |
 | a `!known-unsound` line whose answer no longer contradicts `truth` | fails; `--bless` drops the marker |
 | a pinned answer that moved, either way | fails; `--bless` takes the new answer |
 | an axis that ran with no `expect` line | fails; `--bless` adds one |

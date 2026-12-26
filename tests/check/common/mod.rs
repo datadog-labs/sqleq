@@ -130,7 +130,8 @@ done < "$1"
 /// one it then says which engine ran the pair: the one `--engine` asked for, or `$FAKE_FUZZ_ENGINE`
 /// when that is set, and nothing when that is `none`; then `caveat: $FAKE_FUZZ_CAVEAT` when
 /// that is set; and last `order: unordered ($FAKE_FUZZ_ORDER)` when that is, as the real one says
-/// why it calls a pair `NO-COUNTEREXAMPLE-UNORDERED`.
+/// why it calls a pair `NO-COUNTEREXAMPLE-UNORDERED`, or `order: same` when that is `same`, as
+/// the real one says with a `NOT-EQUIVALENT-ORDER` of a pair the frontend shows ordered alike.
 pub const FAKE_FUZZ: &str = r#"[ -n "$FAKE_FUZZ_ARGV" ] && printf '%s\n' "$*" >> "$FAKE_FUZZ_ARGV"
 [ -n "$FAKE_FUZZ_SLEEP" ] && sleep "$FAKE_FUZZ_SLEEP"
 echo "$FAKE_FUZZ"
@@ -143,7 +144,11 @@ done
 [ -n "$FAKE_FUZZ_ENGINE" ] && engine=$FAKE_FUZZ_ENGINE
 [ -n "$engine" ] && [ "$engine" != none ] && echo "engine: $engine"
 [ -n "$FAKE_FUZZ_CAVEAT" ] && echo "caveat: $FAKE_FUZZ_CAVEAT"
-[ -n "$FAKE_FUZZ_ORDER" ] && echo "order: unordered ($FAKE_FUZZ_ORDER)"
+case "$FAKE_FUZZ_ORDER" in
+    "") ;;
+    same) echo "order: same" ;;
+    *) echo "order: unordered ($FAKE_FUZZ_ORDER)" ;;
+esac
 exit 0
 "#;
 

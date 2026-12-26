@@ -5,7 +5,7 @@
 
 -- truth: equivalent-unordered
 -- expect frontend: emit-reflexive-unordered
--- expect fuzz: no-counterexample-unordered
+-- expect fuzz: counterexample-order
 -- expect qed: proved-literal-unordered
 -- expect sqleq-solver: proved-literal-unordered
 -- expect cvc5: proved-literal-unordered

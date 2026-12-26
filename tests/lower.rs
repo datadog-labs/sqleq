@@ -210,16 +210,17 @@ fn limit_lowers_to_a_sort() {
 
 /// `ORDER BY` with nothing to slice changes no row, so the plan has no sort for it. What it does
 /// to the order of the rows is said beside the plan (`order`, issue #474): here both sides are one
-/// query, ordered as itself.
+/// query, ordered as itself, by its one column.
 #[test]
 fn order_by_without_a_slice_is_no_sort_in_the_plan() {
     let v = ok(&same(r#"SELECT "a" FROM "t" ORDER BY "a""#));
     assert!(find_with_field(&v["queries"][0], "collation").is_none());
-    assert_eq!(v["order"], serde_json::json!({"finding": "same"}));
+    let sorts = serde_json::json!({"columns": [0], "of": 1});
+    assert_eq!(v["order"], serde_json::json!({"finding": "same", "sorted": [sorts, sorts]}));
     // Against the query without it the plans are one, and the finding is not.
     let v = ok(&pair(r#"SELECT "a" FROM "t" ORDER BY "a""#, r#"SELECT "a" FROM "t""#));
     assert_eq!(v["queries"][0], v["queries"][1]);
-    assert_eq!(v["order"], serde_json::json!({"finding": "unordered", "reason": "one-side"}));
+    assert_eq!(v["order"], serde_json::json!({"finding": "unordered", "reason": "one-side", "sorted": [sorts, null]}));
 }
 
 /// `OFFSET` alone drops rows, which makes the order observable, so it counts as a slice.

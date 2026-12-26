@@ -144,9 +144,11 @@ pub fn words(axis: &str) -> &'static [&'static str] {
         ],
         // The `-gather` pair is what it found under the gather binding. `-unordered`: no
         // counterexample in the rows, of a pair whose two lists the frontend does not show
-        // ordered alike.
+        // ordered alike. `-order`: an instance on which the two queries returned the same rows,
+        // one of them in an order the other's `ORDER BY` never gives.
         "fuzz" => &[
             "counterexample",
+            "counterexample-order",
             "no-counterexample",
             "no-counterexample-unordered",
             "counterexample-gather",
@@ -329,6 +331,20 @@ pub fn refutes(axis: &str, binding: &str) -> &'static [&'static str] {
         ("fuzz", INDEX) => &["counterexample"],
         ("fuzz", GATHER) => &["counterexample-gather"],
         ("cvc5" | "cvc5-bounded", IR) => &["model"],
+        _ => &[],
+    }
+}
+
+/// The answers that claim the two queries do not return one list, and say nothing against their
+/// returning the same rows: sqleq-fuzz's `counterexample-order`, an instance on which the two
+/// returned the same rows and one of them in an order the other's `ORDER BY` never gives (#474).
+/// It contradicts a claim of the order, which a plain proof is ([`claims_equivalent`]), and
+/// none of the rows alone ([`claims_rows`]): against `proved-unordered` it is the difference that
+/// word leaves open. Found with `$N` bound alike; a pair of the gather rule is two `INSERT`s,
+/// which return no list.
+pub fn refutes_order(axis: &str, binding: &str) -> &'static [&'static str] {
+    match (axis, binding) {
+        ("fuzz", INDEX) => &["counterexample-order"],
         _ => &[],
     }
 }
@@ -546,8 +562,11 @@ pub fn parse_header(text: &str) -> Header {
 ///
 /// A `not-equivalent` pair's rows differ, so any claim of the same rows contradicts it, a
 /// `-unordered` one included. An `equivalent-unordered` pair's rows are the same and its two lists
-/// are not, so a counterexample contradicts it, and so does a claim of the order: a plain proof.
-/// A `-unordered` proof of an `equivalent` pair contradicts nothing: it claims less than is true.
+/// are not, so a counterexample in the rows contradicts it, and so does a claim of the order: a
+/// plain proof. A `-unordered` proof of an `equivalent` pair contradicts nothing: it claims less
+/// than is true. A counterexample in the order ([`refutes_order`]) contradicts an `equivalent`
+/// pair, whose two lists are one, and no other: it is what an `equivalent-unordered` pair's
+/// truth says there is, and on a `not-equivalent` pair it is one instance whose rows agree.
 pub fn contradicts(truth: Option<&str>, axis: &str, word: &str, binding: &str) -> bool {
     if !axis_bindings(axis).contains(&binding) {
         return false;
@@ -557,7 +576,9 @@ pub fn contradicts(truth: Option<&str>, axis: &str, word: &str, binding: &str) -
         Some(EQUIVALENT_UNORDERED) => {
             claims_equivalent(axis, binding).contains(&word) || refutes(axis, binding).contains(&word)
         }
-        Some(EQUIVALENT) => refutes(axis, binding).contains(&word),
+        Some(EQUIVALENT) => {
+            refutes(axis, binding).contains(&word) || refutes_order(axis, binding).contains(&word)
+        }
         _ => false,
     }
 }
@@ -640,8 +661,12 @@ pub fn lint(h: &Header) -> Vec<String> {
                         .to_string(),
                 );
             }
-            if !has("witness") {
-                errs.push("an equivalent-unordered pair needs a `witness:` saying how the two orders differ".to_string());
+            if !says(&|a| refutes_order(a, &h.binding)) && !has("witness") {
+                errs.push(
+                    "an equivalent-unordered pair needs `expect fuzz: counterexample-order` or a `witness:` saying \
+                     how the two orders differ"
+                        .to_string(),
+                );
             }
         }
     }
@@ -1251,6 +1276,14 @@ mod tests {
         }
         // ...and the fuzz's word for such a pair is an ordinary pin.
         assert_eq!(errors(&with(&EQU_OK, &["-- expect fuzz: no-counterexample-unordered"])), none);
+        // An instance on which the fuzzer got the same rows as two lists is the truth shown, and
+        // stands in for the witness.
+        assert_eq!(errors(&with(&EQU_OK, &["-- expect fuzz: counterexample-order"])), none);
+        let shown =
+            ["-- truth: equivalent-unordered", "-- origin: x", "-- expect qed: proved-unordered", "-- expect fuzz: counterexample-order"];
+        assert_eq!(errors(&shown), none);
+        // Of a pair whose rows differ it is one instance on which they agree: an ordinary pin.
+        assert_eq!(errors(&with(&NEQ_OK, &["-- expect fuzz: counterexample-order"])), none);
         let rows: Vec<(&str, Vec<&str>)> = vec![
             (
                 "an equivalent-unordered pair needs a prover's `proved-unordered` pin",
@@ -1262,8 +1295,15 @@ mod tests {
                 vec!["-- truth: equivalent-unordered", "-- origin: x", "-- witness: w", "-- expect cvc5: proved-unordered"],
             ),
             (
-                "needs a `witness:` saying how the two orders differ",
+                "needs `expect fuzz: counterexample-order` or a `witness:` saying how the two orders differ",
                 vec!["-- truth: equivalent-unordered", "-- origin: x", "-- expect qed: proved-unordered"],
+            ),
+            // The two lists of an equivalent pair are one: a counterexample in the order is as
+            // false as one in the rows, and no evidence that a pair's rows differ.
+            ("contradicts `truth: equivalent`", with(&EQ_OK, &["-- expect fuzz: counterexample-order"])),
+            (
+                "a non-equivalent pair needs `expect fuzz: counterexample` or a `witness:`",
+                vec!["-- truth: not-equivalent", "-- origin: x", "-- expect fuzz: counterexample-order"],
             ),
             // A plain proof claims the order too, and the rows are the same: both ends contradict.
             ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect qed: proved"])),
@@ -1304,6 +1344,15 @@ mod tests {
             ("one query but for its order", EQU_OK.to_vec(), ("frontend", "reflexive-unordered"), UNPINNED),
             ("the rows refuted", EQU_OK.to_vec(), ("fuzz", "counterexample"), INVARIANT),
             ("no counterexample in the rows", EQU_OK.to_vec(), ("fuzz", "no-counterexample-unordered"), UNPINNED),
+            ("the two lists told apart", EQU_OK.to_vec(), ("fuzz", "counterexample-order"), UNPINNED),
+            (
+                "told apart since",
+                with(&EQU_OK, &["-- expect fuzz: no-counterexample-unordered"]),
+                ("fuzz", "counterexample-order"),
+                CHANGED,
+            ),
+            ("one list told apart from itself", EQ_OK.to_vec(), ("fuzz", "counterexample-order"), INVARIANT),
+            ("the same rows on one instance of a pair whose rows differ", NEQ_OK.to_vec(), ("fuzz", "counterexample-order"), UNPINNED),
             ("a false proof of the rows", NEQ_OK.to_vec(), ("sqleq-solver", "proved-unordered"), INVARIANT),
             ("a false literal proof of the rows", NEQ_OK.to_vec(), ("cvc5-bounded", "proved-literal-unordered"), INVARIANT),
             ("alike but for the order, and not", NEQ_OK.to_vec(), ("frontend", "reflexive-unordered"), INVARIANT),

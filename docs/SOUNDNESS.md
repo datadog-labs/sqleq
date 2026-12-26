@@ -29,7 +29,10 @@ order, up to the order of rows that tie on every sort key, which no `ORDER BY` f
 shows the rows the same and does not show the two results ordered alike, every part of it says so
 in its word, which ends in `-unordered`: `proved-unordered`, `provable-unordered`,
 `reflexive-unordered`, `no-counterexample-unordered`, and `equivalent-unordered` for the pair.
-That is a proof of the rows, and neither a proof nor a refutation of their order.
+That is a proof of the rows, and neither a proof nor a refutation of their order. A refutation
+of the order has a word of its own, the fuzzer's `counterexample-order`: an instance on which the
+two queries return the same rows, and one of them in an order the other's `ORDER BY` rules out.
+The pair is then `not-equivalent`.
 
 The provers never see the ordering. A plan carries an `ORDER BY` only where a slice or a
 `DISTINCT ON` reads it; the one a query ends in changes no row, so `SELECT a FROM t ORDER BY a` and
@@ -45,6 +48,11 @@ the lowering resolves it, and compares the two (`src/order.rs`). What it finds i
 | one does, the other does not | `unordered`, reason `one-side` | the rows |
 | both do, and the keys differ in a column, a direction, a placement of NULLs or their number | `unordered`, reason `differs` | the rows |
 | both do, and the frontend does not compare them | `unordered`, reason `not-compared` | the rows |
+
+Beside the finding, the field lists the columns of its result each query sorts by (`sorted`, one
+entry a query): its leading sort keys, up to the first one that no returned column holds, counted
+from 0, with the number of columns the result has (`{"columns": [1, 0], "of": 2}`), and `null`
+for a query with none. No prover reads them. The fuzzer compares the two lists by them (below).
 
 What counts as the same keys:
 
@@ -77,8 +85,14 @@ returns no list, and has no finding.
 
 `sqleq-check` puts the finding on every axis's word, and its default policy passes only a pair
 shown equivalent as lists ([check.md](check.md#the-order-of-the-rows)). `sqleq-fuzz` compares the
-two results as bags of rows and says `NO-COUNTEREXAMPLE-UNORDERED` where the same finding is
-`unordered` ([fuzz.md](fuzz.md)); it does not yet look for two lists that differ.
+two results as bags of rows and then, where the bags agree, as lists, by the columns each query
+sorts by ([fuzz.md](fuzz.md#the-order-of-the-rows)). A list sorted by some columns holds the same
+values in them at each place, however the rows that tie are ordered, so a place where the two
+lists differ in those columns is a list one query returns and the other never does:
+`NOT-EQUIVALENT-ORDER`. That holds whatever the finding, so it also checks a `same`: against a
+proof of such a pair it is an alarm. Where the fuzzer tells no two lists apart it says
+`NO-COUNTEREXAMPLE-UNORDERED` if the finding is `unordered`. A sort key that no returned column
+holds is not compared by it.
 
 ## The frontend refuses rather than guess
 

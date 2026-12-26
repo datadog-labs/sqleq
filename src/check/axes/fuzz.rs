@@ -7,7 +7,8 @@
 //!
 //! sqleq-fuzz is the only axis that can refute: it runs both statements on random instances in
 //! the pair's own database -- PostgreSQL, or MySQL for a pair written in MySQL -- and compares the
-//! results. It reads the pair file itself and binds `$N` on its own, so it needs no frontend and
+//! results: the rows, and, where a query ends in an `ORDER BY`, the order they come in. It reads
+//! the pair file itself and binds `$N` on its own, so it needs no frontend and
 //! ignores the catalog header. The trial budget is always passed explicitly
 //! -- the tool's defaults are free to change, and a pinned `no-counterexample` is only a claim about
 //! one budget. The seed is the caller's to choose (`--fuzz-seed`): another seed draws other
@@ -123,9 +124,12 @@ fn other_engine(ran: Option<&str>, dialect: crate::Dialect) -> Option<String> {
 fn word_of(kind: &str) -> &'static str {
     match kind {
         "NOT-EQUIVALENT" => "counterexample",
+        // An instance on which the two queries returned the same rows, and one of them in an order
+        // the other's `ORDER BY` never gives (`crate::fuzz::Verdict::NotEquivalentOrder`).
+        "NOT-EQUIVALENT-ORDER" => "counterexample-order",
         "NO-COUNTEREXAMPLE" => "no-counterexample",
-        // The same, of a pair whose two lists the frontend does not show ordered alike: sqleq-fuzz
-        // compares two bags, and says so itself (`crate::fuzz::Verdict::label_ordered`).
+        // The same, of a pair whose two lists the frontend does not show ordered alike, and that
+        // no trial told apart: sqleq-fuzz says so itself (`crate::fuzz::Verdict::label_ordered`).
         "NO-COUNTEREXAMPLE-UNORDERED" => "no-counterexample-unordered",
         // The same two answers about a pair it ran under the gather rule (docs/LEAN.md).
         "NOT-EQUIVALENT-GATHER" => "counterexample-gather",
@@ -247,8 +251,8 @@ pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: 
             note = format!("caveat: {caveat}");
         }
     }
-    // Why a label ends in `-UNORDERED`: the frontend's finding about the two lists' order, as a
-    // plan spells it.
+    // The frontend's finding about the two lists' order, as a plan spells it: why a label ends in
+    // `-UNORDERED`, and what a `NOT-EQUIVALENT-ORDER` stands beside (`same`, or `unordered`).
     if let Some(order) = lines[1..].iter().find_map(|l| crate::Order::of_note(l)) {
         raw["order"] = order.to_json();
     }
@@ -311,7 +315,8 @@ mod tests {
         assert_eq!(word_of("NO-COUNTEREXAMPLE"), "no-counterexample");
         assert_eq!(word_of("NO-COUNTEREXAMPLE-UNORDERED"), "no-counterexample-unordered");
         assert_eq!(word_of("NOT-EQUIVALENT"), "counterexample");
-        for word in ["no-counterexample", "no-counterexample-unordered"] {
+        assert_eq!(word_of("NOT-EQUIVALENT-ORDER"), "counterexample-order");
+        for word in ["no-counterexample", "no-counterexample-unordered", "counterexample-order"] {
             assert!(crate::check::suite::words("fuzz").contains(&word), "{word}");
         }
     }

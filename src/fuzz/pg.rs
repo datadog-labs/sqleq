@@ -52,7 +52,7 @@ use crate::fuzz::gen::{
 use crate::fuzz::limits::{self, Count};
 use crate::fuzz::links;
 use crate::fuzz::literals;
-use crate::fuzz::pair::{is_query, small_size, Config, Verdict, SMALL_STREAM};
+use crate::fuzz::pair::{is_query, order_broken, order_witness, small_size, Config, Verdict, SMALL_STREAM};
 
 /// Seeds the literal trials' stream, apart from the full and the small trials' ones.
 const LITERAL_STREAM: u64 = 0x11e7_e4a1_5eed_0b0d;
@@ -1884,6 +1884,52 @@ fn compare_under_eq(
     Err("no comparison result".to_string())
 }
 
+/// Whether `theirs`, one query's rows as it returned them, holds at some place another value than
+/// `own`, the other's, in the columns `own`'s query sorts by, under Postgres's `=`: `Ok(false)`
+/// where the two lists agree there, and where the two key columns are of two types, under which
+/// one value need not sort as the other does. Each side comes with its statement, for the types
+/// of its columns. See [`order_broken`].
+///
+/// The text is compared first. Where it differs at some place, the two lists of keys are compared
+/// as two bags of rows numbered by their place, so a `2.0` at a place where the other list has
+/// `2.00` is the same value there, as it is to the sort.
+fn order_differs(
+    db: &mut Db,
+    keys: &crate::SortKeys,
+    (own, own_sql): (&Bag, &str),
+    (theirs, their_sql): (&Bag, &str),
+) -> Result<bool, String> {
+    if order_broken(&own.rows, &theirs.rows, keys, |_, x, y| x != y).is_none() {
+        return Ok(false);
+    }
+    let t_own = own.types.clone().or_else(|| result_types(db, own_sql));
+    let t_theirs = theirs.types.clone().or_else(|| result_types(db, their_sql));
+    let (Some(t_own), Some(t_theirs)) = (t_own, t_theirs) else {
+        return Err("a side's column types are not known".to_string());
+    };
+    let of = |types: &[String]| -> Option<Vec<String>> {
+        keys.columns.iter().map(|&k| types.get(k).cloned()).collect()
+    };
+    let (Some(k_own), Some(k_theirs)) = (of(&t_own), of(&t_theirs)) else {
+        return Err("a side returns fewer columns than its rows have".to_string());
+    };
+    if k_own != k_theirs {
+        return Ok(false);
+    }
+    let numbered = |bag: &Bag| Bag {
+        label: String::new(),
+        types: None,
+        rows: bag
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| std::iter::once(Some(i.to_string())).chain(keys.columns.iter().map(|&k| r[k].clone())).collect())
+            .collect(),
+    };
+    let types: Vec<String> = std::iter::once("bigint".to_string()).chain(k_own).collect();
+    same_under_eq(db, &numbered(own), &types, &numbered(theirs), &types).map(|same| !same)
+}
+
 /// Render a counterexample: the clock, where the pair reads it, the bound params and the rows Postgres
 /// accepted.
 fn describe(binds: &HashMap<u32, Val>, kept: &RowData, clock: Option<&str>) -> String {
@@ -2071,13 +2117,37 @@ fn analyze(
     }
 }
 
-/// Test one pair on Postgres. The connection must not be inside a transaction.
+/// Test one pair on Postgres, comparing the rows the two sides return and not their order. The
+/// connection must not be inside a transaction.
 pub fn test_pair_pg(client: &mut Client, a: &str, b: &str, ddl: &str, cfg: Config) -> Outcome {
+    test_pair_pg_sorted(client, a, b, ddl, cfg, &[None, None])
+}
+
+/// [`test_pair_pg`], for a pair of queries whose final orderings the caller has read: `sort` is
+/// the returned columns each query sorts by, `a`'s then `b`'s ([`crate::Orderings::sorted`]).
+///
+/// On a trial where the two queries return the same rows, each list is then held against the
+/// other's ordering: a query's own list is sorted by its columns, and where the other's holds
+/// another value in one of them at some place, under Postgres's `=`, the other returned a list
+/// this query never does (`order_broken` in `fuzz::pair`). The pair's verdict is then
+/// [`Verdict::NotEquivalentOrder`], unless a later trial tells the rows apart, which is the
+/// stronger finding. Nothing is read of the order on a trial whose rows are not compared (a cut
+/// among tied rows, [`crate::fuzz::limits`]), under the gather rule, where the two key columns
+/// are of two types, or where a level groups by grouping sets that PostgreSQL 17 sorts wrongly
+/// ([`limits::grouping_sets_missorted`]).
+pub fn test_pair_pg_sorted(
+    client: &mut Client,
+    a: &str,
+    b: &str,
+    ddl: &str,
+    cfg: Config,
+    sort: &[Option<crate::SortKeys>; 2],
+) -> Outcome {
     let mut db = Db { c: client, trips: 0 };
     let mut timing = Timing::default();
     let mut probe = None;
     let verdict = match db.exec("BEGIN") {
-        Ok(()) => match run_pair(&mut db, a, b, ddl, cfg, &mut timing, &mut probe) {
+        Ok(()) => match run_pair(&mut db, a, b, ddl, cfg, sort, &mut timing, &mut probe) {
             // The rejection probe refutes the pair or ends in the refusal it started from. A DDL
             // Postgres will not apply, or a value it cannot draw, stops it before its question and
             // says nothing about the pair.
@@ -2092,12 +2162,14 @@ pub fn test_pair_pg(client: &mut Client, a: &str, b: &str, ddl: &str, cfg: Confi
 }
 
 /// `probe_out` is set to the refusal the rejection probe started from, if the probe reads the pair.
+#[allow(clippy::too_many_arguments)]
 fn run_pair(
     db: &mut Db,
     a: &str,
     b: &str,
     ddl: &str,
     cfg: Config,
+    sort: &[Option<crate::SortKeys>; 2],
     timing: &mut Timing,
     probe_out: &mut Option<String>,
 ) -> Verdict {
@@ -2139,6 +2211,14 @@ fn run_pair(
                 .to_string(),
         );
     }
+    // The same defect, where all it changes is the order of the rows: 17 drops the pinned column
+    // from the sort, so the list it returns is not the statement's, and is not read.
+    let unread: [Option<crate::SortKeys>; 2] = [None, None];
+    let sort = if limits::grouping_sets_missorted(a, &schema) || limits::grouping_sets_missorted(b, &schema) {
+        &unread
+    } else {
+        sort
+    };
     let forms = table_forms(a, b, &schema);
     if forms.is_empty() {
         return Verdict::NoTables;
@@ -2958,6 +3038,9 @@ fn run_pair(
     let small_trials = cfg.trials / 4;
     let mut last_err: Option<String> = None;
     let mut ok_trials = 0usize;
+    // The first instance on which the two sides returned the same rows as two lists, where the
+    // caller says how each is sorted (`sort`).
+    let mut out_of_order: Option<String> = None;
     // Under the gather rule: the trials whose drawn values failed their parameters' types, and the
     // last such trial's casts, one per parameter.
     let mut cast_failures = 0usize;
@@ -3592,6 +3675,9 @@ fn run_pair(
         let differs = ra.len() != rb.len()
             || ra.iter().zip(&rb).any(|(x, y)| x.label != y.label || x.keys() != y.keys());
         let mut verdict = None;
+        // Whether the trial shows the two sides to return the same rows: as text, or under `=`
+        // below. Not where it compares their number alone, or nothing.
+        let mut same_rows = !differs && !trial_blind && !trial_nondet;
         if differs && !trial_blind && !(trial_nondet && size(&ra) == size(&rb)) {
             // Text differs. A bag whose sizes differ is a difference whatever the values; one of
             // equal size may still hold the same values under `=`.
@@ -3641,6 +3727,23 @@ fn run_pair(
             } else {
                 timing.eq_agreed += 1;
             }
+            same_rows = !real && !unknown && !trial_nondet;
+        }
+        // The same rows: are they the same list? Read once per pair, on the first trial that
+        // tells the two lists apart; the trials go on, since one that tells the rows apart is the
+        // stronger finding.
+        if same_rows && out_of_order.is_none() && gathered.is_none() && is_query_a && is_query_b {
+            if let ([x], [y]) = (ra.as_slice(), rb.as_slice()) {
+                let sides = [("A", "B", &sort[0], x, y, &sub_a, &sub_b), ("B", "A", &sort[1], y, x, &sub_b, &sub_a)];
+                for (sorted, other, keys, own, theirs, own_sql, their_sql) in sides {
+                    let Some(keys) = keys else { continue };
+                    // An order that cannot be compared on this trial is one nothing is said of.
+                    if order_differs(db, keys, (own, own_sql), (theirs, their_sql)) == Ok(true) {
+                        out_of_order = Some(order_witness(sorted, other, keys, &describe(&binds, &kept, clock)));
+                        break;
+                    }
+                }
+            }
         }
         if let Err(e) = finish(db) {
             return Verdict::Error(e);
@@ -3685,6 +3788,10 @@ fn run_pair(
             (0, Some(e)) => failed(e),
             _ => Verdict::ParamMisaligned(detail),
         };
+    }
+    // No trial told the rows apart, and one told the two lists apart.
+    if let Some(witness) = out_of_order {
+        return Verdict::NotEquivalentOrder(witness);
     }
     match (ok_trials, last_err) {
         (0, Some(e)) => failed(e),

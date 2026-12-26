@@ -229,7 +229,9 @@ the command line, the IR or the library's API.
     A plan of a pair in which neither query ends in one has no such field and is byte for byte
     what it was. One ordering spelled two ways (`ORDER BY a`, `ORDER BY 1`, `ORDER BY t.a`) is
     `same`, and a key that orders nothing is no key. A refused pair that is one query says it on
-    stderr, `order: unordered (<reason>)`, after the reflexive note.
+    stderr, `order: unordered (<reason>)`, after the reflexive note. Beside the finding the
+    field lists the columns of its result each query sorts by (`sorted`), which no prover reads
+    and the fuzzer compares the two lists by.
   - **`sqleq-check`** puts the finding on every word that claims equivalence of an `unordered`
     pair: `proved-unordered` and `proved-literal-unordered` (sqleq-solver, sqlsolver-jvm, cvc5,
     cvc5-bounded), the status `provable-unordered` (QED), `emit-reflexive-unordered` and
@@ -238,17 +240,35 @@ the command line, the IR or the library's API.
     counterexample is an alarm as before. None satisfies `--expect equivalent`: **such a pair now
     exits 1**. `--order ignore` compares the rows alone and gives the words and exit codes of
     before; `--expect pinned` refuses it. Each case's JSON row carries the finding as `order`.
-  - **`sqleq-fuzz`** still compares the two results as bags. Where it finds no difference and the
-    finding is `unordered` it prints `NO-COUNTEREXAMPLE-UNORDERED` and an `order:` line, on its
-    own or under `sqleq-check`; `--order ignore` prints `NO-COUNTEREXAMPLE`. It does not yet
-    search for two lists that differ.
+  - **`sqleq-fuzz`** compares the two results as bags, and then, on the PostgreSQL and the MySQL
+    engine, as lists. On an instance where the two queries return the same rows, each list is
+    held against the columns the other query sorts by: a list sorted by some columns holds the
+    same values in them at each place, however its ties fall, so a place where the two differ is
+    an order one query returns and the other never does. That is a new verdict,
+    `NOT-EQUIVALENT-ORDER` (`counterexample-order` in `sqleq-check`), with the instance. It is
+    looked for whatever the frontend found, so it also checks a `same`. `ORDER BY a` against
+    `ORDER BY a DESC` is refuted by two rows; rows that tie refute nothing; a sort key that no
+    returned column holds is not compared. Where no instance tells the rows or the lists apart
+    and the finding is `unordered`, it prints `NO-COUNTEREXAMPLE-UNORDERED` and an `order:` line,
+    on its own or under `sqleq-check`; `--order ignore` compares no list and prints
+    `NO-COUNTEREXAMPLE`. A query that sorts a level over grouping sets with a pinned column is
+    not read for its order: PostgreSQL 17 sorts it without that column.
+  - **Under `--portfolio`** a `counterexample-order` makes the pair `not-equivalent`. It says the
+    rows are the same, so it is an alarm only against a proof that claims the order too, one
+    without `-unordered`.
   - **Pinned pairs** have a third truth, `equivalent-unordered`: the same rows, and two lists.
-    A plain proof contradicts it, as a counterexample does.
-  - **The library** has `sqleq::Order`, `sqleq::Unordered`, `sqleq::pair_order` and
-    `sqleq::reflexive_order`.
+    A plain proof contradicts it, as a counterexample in the rows does, and
+    `expect fuzz: counterexample-order` stands for its `witness:`. A `counterexample-order`
+    contradicts `truth: equivalent`.
+  - **The library** has `sqleq::Order`, `sqleq::Unordered`, `sqleq::Orderings`,
+    `sqleq::SortKeys`, `sqleq::pair_order`, `sqleq::pair_orderings` and
+    `sqleq::reflexive_order`; the fuzz engines have `test_pair_pg_sorted` and
+    `test_pair_mysql_sorted`, which take the columns to compare the lists by, and
+    `Verdict::NotEquivalentOrder`.
   - **The benchmark drivers** (`bench/suite`, `bench/verieql-comparison`) count an `-unordered`
     proof as a proof only for the reason `one-side`, where the engines compare no order either,
-    and as no answer otherwise.
+    and as no answer otherwise. `bench/suite` reads a `counterexample-order` as a refutation,
+    with its instance, and for the reason `one-side` as no answer.
 
   See `docs/SOUNDNESS.md`, "And the order they come in".
 

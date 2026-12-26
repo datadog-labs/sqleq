@@ -61,6 +61,13 @@
 //! `ORDER BY`. A reader that compares two results in order only where both queries end in one
 //! (the benchmark suite's rule, `bench/suite`) compares no order there, and does wherever the
 //! reason is another.
+//!
+//! # The columns a query sorts by
+//!
+//! Beside the finding, the plan's `order` field names the returned columns each query's final
+//! ordering leads with ([`SortKeys`], under `sorted`), for a tool that runs the two queries and can
+//! then look at the two lists it gets: `sqleq-fuzz` checks that the other query's rows hold the
+//! same values in those columns, place by place ([`Orderings`]). No prover reads them.
 
 use serde_json::{json, Value};
 use sqlparser::ast::{Expr, OrderBy, OrderByKind, Query, SetExpr};
@@ -113,6 +120,10 @@ impl Unordered {
 /// reason follows in parentheses. See [`Order::note`].
 const UNORDERED_NOTE: &str = "order: unordered";
 
+/// The line that says the frontend shows the two orders the same ([`Order::line`]). The frontend
+/// itself never writes it: a pair it refuses with nothing to say of its order gets no line.
+const SAME_NOTE: &str = "order: same";
+
 impl Order {
     /// The finding as a plan's `order.finding` spells it.
     pub fn finding(self) -> &'static str {
@@ -156,10 +167,116 @@ impl Order {
         self.reason().map(|why| format!("{UNORDERED_NOTE} ({})", why.name()))
     }
 
-    /// The finding a line of [`Order::note`] states, if `line` is one.
+    /// The finding as one line, whichever it is: [`Order::note`], or `order: same`. For a tool
+    /// that reports a difference in the order of a pair's rows (`sqleq-fuzz`), where that the
+    /// frontend had shown the two orders the same is as much to the point as that it had not.
+    pub fn line(self) -> String {
+        self.note().unwrap_or_else(|| SAME_NOTE.to_string())
+    }
+
+    /// The finding a line of [`Order::note`] or of [`Order::line`] states, if `line` is one.
     pub fn of_note(line: &str) -> Option<Order> {
+        if line.trim() == SAME_NOTE {
+            return Some(Order::Same);
+        }
         let reason = line.trim().strip_prefix(UNORDERED_NOTE)?.trim().strip_prefix('(')?.strip_suffix(')')?;
         Some(Order::Unordered(Unordered::parse(reason).unwrap_or(Unordered::NotCompared)))
+    }
+}
+
+/// The returned columns one query's final ordering sorts by first: what a tool that runs the pair
+/// reads the query's list by ([`Orderings`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SortKeys {
+    /// The keys the ordering leads with that are columns the query returns, as positions from 0,
+    /// in clause order: every key up to the first that no returned column was found to hold. A
+    /// list sorted by `a, b, c` is sorted by `a, b`, so what is left out weakens nothing said of
+    /// these.
+    pub columns: Vec<usize>,
+    /// How many columns the query returns, as the frontend lowered it. A result of another width
+    /// is not the result the positions were read against.
+    pub width: usize,
+}
+
+impl SortKeys {
+    /// The leading keys of `side` that are returned columns of a query of `width` columns: `None`
+    /// of a query with no final ordering, of one that was not read, and of one whose first key no
+    /// returned column holds.
+    pub(crate) fn of(side: &Side, width: usize) -> Option<SortKeys> {
+        let Side::Keys(keys) = side else { return None };
+        let columns: Vec<usize> = keys.iter().map_while(|k| k.at).collect();
+        (!columns.is_empty() && columns.iter().all(|&i| i < width)).then_some(SortKeys { columns, width })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({ "columns": self.columns, "of": self.width })
+    }
+
+    fn of_json(v: &Value) -> Option<SortKeys> {
+        let columns: Vec<usize> =
+            v.get("columns")?.as_array()?.iter().map(|i| i.as_u64().map(|i| i as usize)).collect::<Option<_>>()?;
+        let width = v.get("of")?.as_u64()? as usize;
+        (!columns.is_empty() && columns.iter().all(|&i| i < width)).then_some(SortKeys { columns, width })
+    }
+}
+
+/// The finding about a pair's order, and the columns each of its two queries sorts by: all a tool
+/// that runs the pair needs to compare the two lists it gets, and not only the two bags
+/// (`sqleq-fuzz`, the `fuzz` module).
+///
+/// A query that ends in `ORDER BY a, b` returns a list sorted by those two columns, whatever the
+/// database, and every list it can return holds the same values of `a` and `b` at each place: two
+/// rows change places only where they tie on both. So where the other query returned the same
+/// rows with another value of `a` or `b` at some place, it returned a list this one never does.
+/// That needs each key's column and nothing else of it: the direction, the NULLs and the
+/// collation are the database's to apply, and it has.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Orderings {
+    /// What the frontend finds about the two orders.
+    pub order: Order,
+    /// Each query's sort columns, in the pair's order.
+    pub sorted: [Option<SortKeys>; 2],
+}
+
+impl Orderings {
+    /// A finding with no sort columns read: for a pair that has no plan.
+    pub(crate) fn unread(order: Order) -> Orderings {
+        Orderings { order, sorted: [None, None] }
+    }
+
+    /// The plan's top-level `order` field: [`Order::to_json`], and under `sorted` each query's
+    /// [`SortKeys`] (`null` of a query with none), where either has any.
+    pub fn to_json(&self) -> Value {
+        let mut field = self.order.to_json();
+        if self.sorted.iter().any(Option::is_some) {
+            field["sorted"] = Value::Array(self.sorted.iter().map(|k| k.as_ref().map_or(Value::Null, SortKeys::to_json)).collect());
+        }
+        field
+    }
+
+    /// What a plan's `order` field says: `None` of a plan with none. Sort columns this cannot read
+    /// are none.
+    pub fn of_plan(plan: &Value) -> Option<Orderings> {
+        let order = Order::of_plan(plan)?;
+        let side = |i: usize| plan["order"].get("sorted").and_then(|k| k.get(i)).and_then(SortKeys::of_json);
+        Some(Orderings { order, sorted: [side(0), side(1)] })
+    }
+
+    /// [`Orderings::of_plan`] for a tool that runs the pair on a database: of a plan lowered
+    /// against `source`, with the sort columns only where that catalog holds the tables as they
+    /// are declared.
+    ///
+    /// A catalog inferred from the pair's own text ([`crate::CatalogSource::Inferred`]) gives a
+    /// table the columns the pair names and no others, in an order of its own. A `SELECT *` there
+    /// is not the `*` the database returns: it may be as wide, with the sort column at another
+    /// place. So the finding stands, which is about the two queries, and the positions are not
+    /// handed on.
+    pub(crate) fn of_lowered(plan: &Value, source: crate::CatalogSource) -> Option<Orderings> {
+        let found = Orderings::of_plan(plan)?;
+        Some(match source {
+            crate::CatalogSource::Inferred => Orderings::unread(found.order),
+            crate::CatalogSource::Declared | crate::CatalogSource::InferredSeeded => found,
+        })
     }
 }
 

@@ -1559,6 +1559,24 @@ fn output_name(e: &Expr) -> OutputName {
 /// A statement the parser does not read is taken for misread as soon as it spells one of the
 /// three words.
 pub fn grouping_sets_misread(sql: &str, schema: &Schema) -> bool {
+    grouping_sets_read(sql, schema, false)
+}
+
+/// Whether `sql` has a query level whose rows PostgreSQL 16 and 17 return in an order that is not
+/// the statement's, for the reason of [`grouping_sets_misread`]: a level with grouping sets,
+/// something that can hold a column to one value, and an `ORDER BY`, with or without a count
+/// beside it. Those versions drop the pinned column from the sort, so `ORDER BY a NULLS FIRST, b`
+/// over `WHERE a = 7 GROUP BY CUBE (a, b)` comes back sorted by `b` alone, the NULLs of `a` among
+/// the rest. The rows are the statement's, and are compared; their order is not read.
+///
+/// Every level [`grouping_sets_misread`] names is one of these.
+pub fn grouping_sets_missorted(sql: &str, schema: &Schema) -> bool {
+    grouping_sets_read(sql, schema, true)
+}
+
+/// [`grouping_sets_misread`], and with `sorted` [`grouping_sets_missorted`]: an `ORDER BY` alone
+/// then reads the grouped rows by value too.
+fn grouping_sets_read(sql: &str, schema: &Schema, sorted: bool) -> bool {
     let Ok(stmts) = crate::parse::sql(&PostgreSqlDialect {}, sql) else {
         return significant(sql).map_or_else(
             || {
@@ -1581,6 +1599,7 @@ pub fn grouping_sets_misread(sql: &str, schema: &Schema) -> bool {
     let mut finder = Misread {
         schema,
         ctes: ctes.0,
+        sorted,
     };
     stmts.iter().any(|st| Statement::visit(st, &mut finder).is_break())
 }
@@ -1588,6 +1607,9 @@ pub fn grouping_sets_misread(sql: &str, schema: &Schema) -> bool {
 struct Misread<'a> {
     schema: &'a Schema,
     ctes: HashSet<String>,
+    /// Whether an `ORDER BY` with no count beside it is a reader too: where the order of the
+    /// rows is what is read ([`grouping_sets_missorted`]).
+    sorted: bool,
 }
 
 impl Misread<'_> {
@@ -1655,7 +1677,7 @@ impl Visitor for Misread<'_> {
             }
         };
         let read_by_value = sel.distinct.as_ref().is_some_and(|d| !matches!(d, Distinct::All))
-            || (ordered && cut)
+            || (ordered && (cut || self.sorted))
             || !level_windows(sel, &keys).is_empty();
         if has_grouping_sets(sel) && read_by_value && self.can_pin(sel) {
             return ControlFlow::Break(());
@@ -1754,6 +1776,39 @@ mod tests {
         assert!(misread("SELECT DISTINCT a FROM t GROUP BY CUBE (a) ???"));
         assert!(!misread("SELECT DISTINCT a FROM t GROUP BY a ???"));
         assert!(!misread(r#"SELECT DISTINCT "cube" FROM t ???"#));
+    }
+
+    /// The same defect, where all it changes is the order the rows come in: an `ORDER BY` with no
+    /// count beside it. Replayed on PostgreSQL 17.11.
+    #[test]
+    fn a_level_postgres_17_sorts_wrongly_is_one_with_grouping_sets_an_order_by_and_a_pin() {
+        let schema = parse_schema("create table t (a int, b int); create table w (a int);");
+        let missorted = |sql: &str| grouping_sets_missorted(sql, &schema);
+        let misread = |sql: &str| grouping_sets_misread(sql, &schema);
+        for sql in [
+            "SELECT a, b, count(*) FROM t WHERE a = 7 GROUP BY CUBE (a, b) ORDER BY a NULLS FIRST, b NULLS FIRST",
+            "SELECT a, count(DISTINCT b) FROM t WHERE a = 7 GROUP BY ROLLUP (a) ORDER BY 1 NULLS FIRST",
+            "(SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)) ORDER BY a",
+        ] {
+            assert!(missorted(sql), "{sql}");
+            assert!(!misread(sql), "{sql}");
+        }
+        // Whatever returns other rows returns them in no order to read.
+        for sql in [
+            "SELECT DISTINCT a FROM t WHERE a = 7 GROUP BY CUBE (a)",
+            "SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a) ORDER BY a NULLS FIRST LIMIT 1",
+        ] {
+            assert!(missorted(sql) && misread(sql), "{sql}");
+        }
+        // Nothing pins a column, nothing sorts the level, or it has no grouping sets.
+        for sql in [
+            "SELECT a, b FROM t GROUP BY ROLLUP (a, b) ORDER BY 1, 2",
+            "SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)",
+            "SELECT a FROM (SELECT a FROM t WHERE a = 7 GROUP BY CUBE (a)) s ORDER BY a",
+            "SELECT a, count(*) FROM t WHERE a = 7 GROUP BY a ORDER BY a",
+        ] {
+            assert!(!missorted(sql), "{sql}");
+        }
     }
 
     #[test]
