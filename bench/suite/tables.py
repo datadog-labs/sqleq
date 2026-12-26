@@ -35,7 +35,7 @@ makes a pair equivalent against one.
                                    the replay ran other rows (the step was run again since: replay.py again)
     no-counterexample-given        it says not equivalent, and gives no rows to check
     bounded, unknown, unsupported  its verdict
-    timeout, out-of-memory, crash, harness-error, not-applicable   the record's status
+    timeout, out-of-memory, engine-refused, crash, harness-error, not-applicable   the record's status
 
 **Files** (tab-separated; a set of `*` is every set of the pass together, where a pair that two
 sets have is counted in both):
@@ -71,7 +71,7 @@ import items   # noqa: E402
 GRADES = ("neq-witness", "neq-confirmed", "neq-label", "eq-proved-2", "eq-proved-1", "eq-label", "disputed", "open")
 OUTCOMES = ("proof", "proof-against-witness", "proof-against-label", "counterexample-confirmed", "counterexample-not-confirmed",
             "counterexample-not-replayed", "no-counterexample-given", "bounded", "unknown", "unsupported",
-            "timeout", "out-of-memory", "crash", "harness-error", "not-applicable")
+            "timeout", "out-of-memory", "engine-refused", "crash", "harness-error", "not-applicable")
 DECIDED = ("proof", "counterexample-confirmed")
 # What the replay says of rows the engine was never asked about: it has no line for them, the pair is
 # not two queries (validate.py reads no other), or the replay itself failed.

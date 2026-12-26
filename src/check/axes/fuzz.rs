@@ -251,6 +251,14 @@ pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: 
             note = format!("caveat: {caveat}");
         }
     }
+    // The error is the engine's refusal of one of the two statements as written, and not a failure of
+    // sqleq-fuzz (#472). The word is `error` either way. The refusal is the last line and repeats the
+    // first, so that no name or value in the lines between is taken for one.
+    let error = label.strip_prefix("ERROR:").map(str::trim);
+    let refusal = lines[1..].last().and_then(|l| l.strip_prefix("engine refused:")).map(str::trim);
+    if refusal.is_some() && refusal == error {
+        raw["engine_refused"] = json!(refusal);
+    }
     // The frontend's finding about the two lists' order, as a plan spells it: why a label ends in
     // `-UNORDERED`, and what a `NOT-EQUIVALENT-ORDER` stands beside (`same`, or `unordered`).
     if let Some(order) = lines[1..].iter().find_map(|l| crate::Order::of_note(l)) {

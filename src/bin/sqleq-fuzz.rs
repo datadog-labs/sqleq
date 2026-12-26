@@ -317,8 +317,9 @@ impl Worker {
         false
     }
 
-    /// The pair's verdict, what it rests on beyond the DDL as written ([`pg::Timing::caveat`]), and
-    /// how many trials it was given ([`pg::Timing::trials`]). `sort` is the returned columns each
+    /// The pair's verdict, what it rests on beyond the DDL as written ([`pg::Timing::caveat`]), how
+    /// many trials it was given ([`pg::Timing::trials`]), and whether its error is the engine's
+    /// refusal of a statement ([`pg::Timing::engine_refused`]). `sort` is the returned columns each
     /// query sorts by, for the two lists to be compared by ([`orderings_of`]); the DuckDB engine
     /// compares the rows alone.
     fn test(
@@ -328,40 +329,44 @@ impl Worker {
         ddl: &str,
         cfg: Config,
         sort: &[Option<sqleq::SortKeys>; 2],
-    ) -> (Verdict, Option<String>, usize) {
+    ) -> (Verdict, Option<String>, usize, bool) {
         match self {
             #[cfg(feature = "duckdb")]
-            Worker::Duck => (guarded_test(a, b, ddl, cfg), None, cfg.total_trials()),
+            Worker::Duck => (guarded_test(a, b, ddl, cfg), None, cfg.total_trials(), false),
             Worker::Pg(client) => {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
+                let mut engine_refused = false;
                 let v = guarded(|| {
                     let o = pg::test_pair_pg_sorted(client, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
+                    engine_refused = o.timing.engine_refused;
                     o.verdict
                 });
                 if v.label().starts_with("ERROR:panic") {
                     // A panic can leave the pair's transaction open.
                     let _ = client.batch_execute("ROLLBACK");
                 }
-                (v, caveat, trials)
+                (v, caveat, trials, engine_refused)
             }
             #[cfg(feature = "mysql")]
             Worker::My(session) => {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
+                let mut engine_refused = false;
                 let v = guarded(|| {
                     let o = my::test_pair_mysql_sorted(session, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
+                    engine_refused = o.timing.engine_refused;
                     o.verdict
                 });
                 if v.label().starts_with("ERROR:panic") {
                     // A panic can leave the pair's transaction open and its database in place.
                     session.recover();
                 }
-                (v, caveat, trials)
+                (v, caveat, trials, engine_refused)
             }
         }
     }
@@ -431,7 +436,7 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
                 Some((r, (a, b, ddl))) => {
                     let found = orderings_of(&Text::Row(r, a, b, ddl), &engine, ordered);
                     let sort = found.as_ref().map_or(&UNSORTED, |found| &found.sorted);
-                    let (v, caveat, trials) = worker.test(a, b, ddl, cfg, sort);
+                    let (v, caveat, trials, _) = worker.test(a, b, ddl, cfg, sort);
                     if worker.lost() {
                         // Not a verdict on the pair, and none of the rows this worker would
                         // have drawn next would get one: they are left out, and the run fails.
@@ -537,10 +542,7 @@ fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result
     // CREATE it alters.
     let cleaned: String = src
         .lines()
-        .filter(|l| {
-            let t = l.trim_start().to_lowercase();
-            !(t.starts_with("declare ") && t.contains("function"))
-        })
+        .filter(|l| !declares_a_function(l))
         .collect::<Vec<_>>()
         .join("\n");
     let mut ddl_parts: Vec<String> = Vec::new();
@@ -568,18 +570,27 @@ fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result
     test_one(&queries[0], &queries[1], &ddl, cfg, engine, &Text::File(&src), ordered)
 }
 
+/// Whether a line of a pair file is one of the frontend's `declare ... function` lines.
+fn declares_a_function(line: &str) -> bool {
+    let line = line.trim_start().to_lowercase();
+    line.starts_with("declare ") && line.contains("function")
+}
+
 /// Test one pair on `engine` and print its report. `text` is the pair as the frontend reads it,
 /// for what it finds about the order of the two lists ([`orderings_of`]).
 fn test_one(a: &str, b: &str, ddl: &str, cfg: Config, engine: &str, text: &Text, ordered: bool) -> Result<(), String> {
     let runner = Runner::start(engine, 1)?;
     let found = orderings_of(text, engine, ordered);
     let sort = found.as_ref().map_or(&UNSORTED, |found| &found.sorted);
-    let (v, caveat, _) = runner.worker(0)?.test(a, b, ddl, cfg, sort);
-    report(&v, &runner.engine(), caveat.as_deref(), order_of(&v, &found));
+    let (v, caveat, _, engine_refused) = runner.worker(0)?.test(a, b, ddl, cfg, sort);
+    // A function the file declares is not made here, which is no fault of the query that calls it.
+    let declares = matches!(text, Text::File(src) if src.lines().any(declares_a_function));
+    let engine_refused = engine_refused && !declares;
+    report(&v, &runner.engine(), caveat.as_deref(), engine_refused, order_of(&v, &found));
     Ok(())
 }
 
-fn report(v: &Verdict, engine: &str, caveat: Option<&str>, order: Option<sqleq::Order>) {
+fn report(v: &Verdict, engine: &str, caveat: Option<&str>, engine_refused: bool, order: Option<sqleq::Order>) {
     println!("{}", v.label_ordered(order));
     if let Verdict::NotEquivalent(ce) | Verdict::NotEquivalentGather(ce) | Verdict::NotEquivalentOrder(ce) = v {
         println!("counterexample: {ce}");
@@ -592,7 +603,11 @@ fn report(v: &Verdict, engine: &str, caveat: Option<&str>, order: Option<sqleq::
     }
     println!("engine: {engine}");
     if let Some(c) = caveat {
-        println!("caveat: {c}");
+        // On one line, whatever the name of a table has in it.
+        println!("caveat: {}", c.replace(['\r', '\n'], " "));
+    }
+    if let (Verdict::Error(e), true) = (v, engine_refused) {
+        println!("engine refused: {e}");
     }
     // Why the label ends in `-UNORDERED`, as the frontend's own note spells it; with a
     // counterexample in the order, what the frontend had found of the two orders, the same or

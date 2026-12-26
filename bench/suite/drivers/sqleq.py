@@ -23,7 +23,7 @@ the options ../../verieql-comparison/run_sqleq.sh gives it:
 | qed          | `--prover $QED_PROVER`, `$QED_SOLVERS` first on PATH      | `status`: provable EQ; unprovable UNKNOWN; timeout; refused UNSUPPORTED |
 | cvc5         | `--cvc5-bin`, `-t` such that cvc5's own limit is T (1.25 T) | `c_bucket`: proved, proved-literal EQ; model NEQ; no-proof, unknown UNKNOWN; timeout; unsupported |
 | cvc5-bounded | the same, and `--cvc5-bound $CVC5_BOUND`                  | `b_bucket`: model NEQ; no-model BOUNDED; timeout or unknown with every database up to k >= 1 rows a table ruled out BOUNDED, else TIMEOUT or UNKNOWN; proved-literal EQ; unsupported |
-| fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; counterexample-order NEQ or UNKNOWN (below); no-counterexample, no-counterexample-unordered UNKNOWN; timeout; error ERROR; any other word UNSUPPORTED |
+| fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; counterexample-order NEQ or UNKNOWN (below); no-counterexample, no-counterexample-unordered UNKNOWN; timeout; error ENGINE-REFUSED, UNSUPPORTED or ERROR (below); any other word UNSUPPORTED |
 
 A pair the frontend does not lower is UNSUPPORTED for the four provers (TIMEOUT or ERROR when the
 frontend ran out of time or failed), with the frontend's reason in `note`. Anything else is ERROR.
@@ -46,6 +46,11 @@ gives. By the same rule it is NEQ where both queries end in an `ORDER BY`, with 
 the pair with those values as columns (the row's `order` is `{"finding": "keys"}`). A proof of
 that plan is a proof of the two lists, EQ. A cvc5 model of it is UNKNOWN: the two queries may
 differ on it in a sort key alone, which is no difference in what they return.
+
+**The fuzzer's `error`** is ENGINE-REFUSED where the engine refuses one of the two queries as
+written (the row's `f_raw.engine_refused`), with the engine's message in `note`; UNSUPPORTED where
+the fuzzer does not read the pair (`DECLINED`), with its reason; and ERROR for any other, such as
+one the queries raise on the rows.
 
 `seconds` is sqleq-check's count, as ../../verieql-comparison/compare.py reads it: the lowering
 (`lower_wall`) and the axis's own time (`s_ms`, `prove_wall`, `c_ms`, `b_ms`); for the fuzzer its
@@ -218,6 +223,20 @@ def order_instance(text):
     return text.partition("  |  ")[2] if text.startswith("order: ") else text
 
 
+# How the fuzzer's reason begins where it does not read the pair: it cannot cut the text into
+# statements, or finds other than two queries.
+DECLINED = ("error: cannot cut ", "error: expected exactly 2 statements besides the DDL")
+
+
+def fuzz_error(r):
+    """The driver's word for the fuzzer's `error`, by who did not take the pair: the engine, the fuzzer or neither."""
+    if isinstance(r.get("f_raw"), dict) and "engine_refused" in r["f_raw"]:
+        return "ENGINE-REFUSED"
+    # a pair the fuzzer does not read has no verdict line, and so no `f_raw`; a query can raise the same words
+    declined = r.get("f_raw") is None and (r.get("f_note") or "").startswith(DECLINED)
+    return "UNSUPPORTED" if declined else "ERROR"
+
+
 def ans_fuzz(r):
     w = r.get("f_verdict")
     one_side = w == ORDER_CEX and fuzz_order(r) == "one-side"
@@ -228,7 +247,7 @@ def ans_fuzz(r):
     elif w == "timeout":
         verdict = "TIMEOUT"
     elif w in (None, "error"):
-        verdict = "ERROR"
+        verdict = fuzz_error(r)
     else:   # no-tables, no-schema, nondet-skip, not-comparable, param-misaligned, the gather rule's two: no answer about the pair
         verdict = "UNSUPPORTED"
     note = "" if verdict == "NEQ" else r.get("f_note") or ""

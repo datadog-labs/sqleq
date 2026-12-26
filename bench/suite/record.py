@@ -16,6 +16,8 @@
     timeout          it had not answered at `t` seconds, or answered later (`said` has what it
                      said); a BOUNDED is the one answer that stands when it comes after `t`
     out-of-memory    the kernel killed a process in the slot for want of memory during the pair
+    engine-refused   the engine the tool ran the pair on refuses one of the two queries as written (a
+                     column or a table that does not exist); `note` has the engine's message
     crash            the tool failed: it ended without an answer, or with one that is no answer
     harness-error    the fault is this harness's: a driver that raised, or that ended twice on the pair
     not-applicable   the tool was not run on the pair: its exporter refused it, or the tool does
@@ -34,11 +36,11 @@
 `changed` is what the tool was told otherwise than the case file has it, in the exporter's words.
 """
 
-STATUSES = ("ok", "timeout", "out-of-memory", "crash", "harness-error", "not-applicable")
+STATUSES = ("ok", "timeout", "out-of-memory", "engine-refused", "crash", "harness-error", "not-applicable")
 VERDICTS = ("EQ", "NEQ", "BOUNDED", "UNKNOWN", "UNSUPPORTED")
-# The verdicts the limit cuts off. Not BOUNDED: a tool that searches bound after bound until its
-# time is up answers when it is up, and its answer is of the bounds it finished.
-LIMITED = ("EQ", "NEQ", "UNKNOWN", "UNSUPPORTED")
+# The driver's words the limit cuts off. Not BOUNDED: a tool that searches bound after bound until
+# its time is up answers when it is up, and its answer is of the bounds it finished.
+LIMITED = ("EQ", "NEQ", "UNKNOWN", "UNSUPPORTED", "ENGINE-REFUSED")
 
 
 def not_applicable(set_name, tool, case, reason):
@@ -58,6 +60,8 @@ def of(set_name, tool, item, row, slot, t):
         status = "timeout"   # what it said after the limit, it had not said at the limit
     elif said in VERDICTS:
         status = "ok"
+    elif said == "ENGINE-REFUSED":
+        status = "engine-refused"
     else:
         status = "crash"
     rec = {"set": set_name, "case": item["case"], "tool": tool, "status": status,
