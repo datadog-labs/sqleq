@@ -282,10 +282,14 @@ the command line, the IR or the library's API.
     `sqleq::reflexive_order` and `sqleq::rows_alone`; the fuzz engines have `test_pair_pg_sorted` and
     `test_pair_mysql_sorted`, which take the columns to compare the lists by, and
     `Verdict::NotEquivalentOrder`.
-  - **The benchmark drivers** (`bench/suite`, `bench/verieql-comparison`) count an `-unordered`
-    proof as a proof only for the reason `one-side`, where the engines compare no order either,
-    and as no answer otherwise. `bench/suite` reads a `counterexample-order` as a refutation,
-    with its instance, and for the reason `one-side` as no answer.
+  - **The benchmark drivers.** `bench/suite` gives an `-unordered` proof a verdict of its own,
+    `EQ-UNORDERED`, whatever the reason, and its tables an outcome of its own, `proof-unordered`,
+    counted as decided. Such a proof grades a pair as proved only for the reason `one-side`,
+    where the engines compare no order either; a confirmed counterexample contradicts it, and a
+    source's "not equivalent" does only for that reason. `bench/verieql-comparison` counts an
+    `-unordered` proof as a proof for the reason `one-side` and as no answer otherwise.
+    `bench/suite` reads a `counterexample-order` as a refutation, with its instance, and for the
+    reason `one-side` as no answer.
 
   See `docs/SOUNDNESS.md`, "And the order they come in".
 

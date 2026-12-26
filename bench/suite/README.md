@@ -81,8 +81,8 @@ spoiled and must be named with `--redo SET.TOOL`.
 ## A record
 
 `record.py` has the fields. `status` is the harness's word (`ok`, `timeout`, `out-of-memory`,
-`crash`, `harness-error`, `not-applicable`) and `verdict` the tool's (`EQ`, `NEQ`, `BOUNDED`,
-`UNKNOWN`, `UNSUPPORTED`), null unless the status is `ok`.
+`crash`, `harness-error`, `not-applicable`) and `verdict` the tool's (`EQ`, `EQ-UNORDERED`, `NEQ`,
+`BOUNDED`, `UNKNOWN`, `UNSUPPORTED`), null unless the status is `ok`.
 
 ## After a pass: replay, then tables
 
@@ -102,11 +102,22 @@ counterexample of the pass is confirmed. Otherwise it is graded by the evidence 
 equivalent: proved by provers of different construction (`family` in `tools.toml`), proved by one,
 the source's label only, or open. A confirmed counterexample outranks every proof and every label.
 
-**Outcomes by cause.** What a tool did with a pair is one of: a proof; a proof against a witness; a
-proof against the source's label; a counterexample the engine confirms; one it does not confirm
-(with the engine's reason); a claim of a difference without rows; no counterexample up to a
-bound; gave up; unsupported; and the record's status where the tool gave no verdict (timeout,
-out of memory, crash, harness error, not applicable). `tables.py`'s header has every table.
+**A proof of the rows alone.** Where a query ends in an `ORDER BY` and a tool proves the two
+results have the same rows without showing they come in one order, its verdict is `EQ-UNORDERED`
+(today only sqleq's drivers give it, for its words ending in `-unordered`). It is an outcome of its
+own, `proof-unordered`, counted as decided, so a reader may add it to the proofs or keep it apart.
+It grades a pair as proved only where one query alone ends in an `ORDER BY` (the record's
+`more.order` is `one-side`): the suite compares two results in order only where both queries end
+in one, so there the rows are all it asks. A confirmed counterexample contradicts it, as it does a
+proof. The source's "not equivalent" contradicts it only where one query alone ends in an
+`ORDER BY`; where both do, the label may be about the order.
+
+**Outcomes by cause.** What a tool did with a pair is one of: a proof; a proof of the rows alone; a
+proof against a witness; a proof against the source's label; a counterexample the engine confirms;
+one it does not confirm (with the engine's reason); a claim of a difference without rows; no
+counterexample up to a bound; gave up; unsupported; and the record's status where the tool gave no
+verdict (timeout, out of memory, crash, harness error, not applicable). `tables.py`'s header has
+every table.
 
 **Disagreements.** `PASS/tables/disagreements.jsonl` lists every answer something contradicts,
 one line each with both sides, for a person to close: the tables count them and decide nothing.
@@ -138,7 +149,9 @@ Every driver here keeps to this:
 - **`seconds` is the pair's time as the limit counts it**: from the moment the tool is given the
   pair until it answers. Whether the start of a process is in it is the row's `startup_in_limit`
   in `tools.toml`; `wall_seconds`, the kernel's clock from one row to the next, has it always.
-- **The verdict is the tool's word, mapped once:** `EQ` a proof; `NEQ` a counterexample (`cex`:
+- **The verdict is the tool's word, mapped once:** `EQ` a proof; `EQ-UNORDERED` a proof that the
+  two results have the same rows, which does not show they come in one order (with the reason
+  under `order`); `NEQ` a counterexample (`cex`:
   INSERT statements with the case file's table and column names, in the pair's dialect, or null
   with the tool's own rendering under another key); `BOUNDED` no counterexample up to `k`;
   `UNKNOWN` it gave up; `UNSUPPORTED` it does not take the pair (its parser, or a construct it

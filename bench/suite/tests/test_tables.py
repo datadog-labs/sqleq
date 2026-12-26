@@ -25,7 +25,8 @@ TOOLS = {"prover_a": "a", "prover_a2": "a", "prover_b": "b", "refuter": "r"}   #
 E, U, N, B = "EQ", "UNKNOWN", "NEQ", "BOUNDED"
 ROWS = ["INSERT INTO t VALUES (1)"]
 # case: (the suite's label, what each tool did, the engine's word on the refuter's rows).
-# A status stands where a tool gave no verdict; (N, ROWS) is a counterexample, N a claim without rows.
+# A status stands where a tool gave no verdict; (N, ROWS) is a counterexample, N a claim without rows;
+# (verdict, {...}) is a verdict with what the tool's driver adds to it (the record's `more`).
 ALPHA = {
     "p1/1.sql": (None, (E, E, E, U), None),                                        # two constructions
     "p1/2.sql": (None, (E, E, U, U), None),                                        # one construction, twice
@@ -45,6 +46,22 @@ BETA = {
     "b1.sql": (None, (E, U, U, (N, ROWS)), None),                                  # never replayed
     "b2.sql": (("equivalent", "source"), (U, U, U, U), None),
 }
+# A proof of the rows alone, by the reason sqleq gives for it: one query alone ends in an ORDER BY
+# (the suite compares no order there), both do, or the row has no reason.
+O1, OD, ON = ("EQ-UNORDERED", {"order": "one-side"}), ("EQ-UNORDERED", {"order": "differs"}), ("EQ-UNORDERED", {"order": None})
+GAMMA = {
+    "g1/01.sql": (None, (O1, U, U, U), None),                                        # all the suite asks of the pair
+    "g1/02.sql": (None, (O1, U, E, U), None),                                        # and a proof of another construction
+    "g1/03.sql": (None, (OD, U, U, U), None),                                        # the order is not shown: the pair stays open
+    "g1/04.sql": (None, (OD, U, E, U), None),
+    "g1/05.sql": (None, (O1, U, U, (N, ROWS)), "differ"),                            # two bags that differ are not the same rows
+    "g1/06.sql": (None, (OD, U, U, (N, ROWS)), "differ"),
+    "g2/07.sql": (("not-equivalent", "source"), (O1, U, U, U), None),                # the label is of the rows: no order is compared
+    "g2/08.sql": (("not-equivalent", "source"), (OD, U, U, U), None),                # the label may be of the order
+    "g2/09.sql": (None, (OD, U, U, (N, ROWS)), "differ-in-order"),                   # one bag in two orders contradicts nothing
+    "g2/10.sql": (("not-equivalent", "engine-witness"), (ON, U, U, U), None),
+    "g2/11.sql": (None, (ON, U, U, U), None),                                        # no reason: as where both end in an ORDER BY
+}
 
 
 def table(path):
@@ -53,50 +70,59 @@ def table(path):
     return [dict(zip(head, row)) for row in rows]
 
 
+def build(tmp, sets, replayed):
+    """A suite and a pass of made-up records under `tmp`: (the pass's directory, {set: the witnesses its replay was asked})."""
+    suite, pass_dir = os.path.join(tmp, "suite"), os.path.join(tmp, "pass")
+    os.makedirs(pass_dir)
+    with open(os.path.join(pass_dir, "run.toml"), "w") as f:
+        f.write(f'suite = "{suite}"\ntools = {json.dumps(list(TOOLS))}\n[settings]\n')
+    with open(os.path.join(pass_dir, "tools.toml"), "w") as f:
+        f.writelines(f'[{tool}]\nfamily = "{family}"\n' for tool, family in TOOLS.items())
+    for name, pairs in sets.items():
+        root = os.path.join(suite, "sets", name)
+        for case in pairs:
+            os.makedirs(os.path.dirname(os.path.join(root, "cases", case)), exist_ok=True)
+            with open(os.path.join(root, "cases", case), "w") as f:
+                second = "SELECT a\n  FROM t ;" if case == "p2/8.sql" else "SELECT a + 0 FROM t;"
+                f.write(f"-- dialect: postgres\nCREATE TABLE t (a INT);\nSELECT a FROM t;\n{second}\n")
+        with open(os.path.join(root, "manifest.jsonl"), "w") as f:
+            for case, (label, _, _) in pairs.items():
+                f.write(json.dumps({"path": case, **({"truth": label[0], "truth_from": label[1]} if label else {})}) + "\n")
+        os.makedirs(os.path.join(pass_dir, "runs", name))
+        for n, tool in enumerate(TOOLS):
+            with open(os.path.join(pass_dir, "runs", name, tool + ".jsonl"), "w") as f:
+                for case, (_, did, _) in pairs.items():
+                    said, with_it = did[n] if isinstance(did[n], tuple) else (did[n], None)
+                    cex, more = (with_it, None) if isinstance(with_it, list) else (None, with_it)
+                    if said == "not-applicable":
+                        rec = record.not_applicable(name, tool, case, "made up")
+                    else:
+                        status = said if said in record.STATUSES else "ok"
+                        rec = {"set": name, "case": case, "tool": tool, "status": status, "verdict": said if status == "ok" else None,
+                               "k": 3 if said == B else None, "said": said, "seconds": 1.0, "wall_seconds": 2.0, "cpu_seconds": 1.5,
+                               "peak_kb": 1000, "cex": cex, "changed": [], "note": "", "slot": "s00", **({"more": more} if more else {})}
+                    assert record.problems(rec) == [], rec
+                    f.write(json.dumps(rec) + "\n")
+    # the replay of a set, as the suite's validate.py would write it of replay.py's witnesses
+    os.makedirs(os.path.join(pass_dir, "replay"))
+    asked = {}
+    for name in replayed:
+        asked[name] = replay.witnesses(os.path.join(pass_dir, "runs", name))
+        with open(os.path.join(pass_dir, "replay", name + ".witnesses.jsonl"), "w") as f:
+            f.writelines(json.dumps(w) + "\n" for w in asked[name])
+        with open(os.path.join(pass_dir, "replay", name + ".jsonl"), "w") as f:
+            for key, w in enumerate(asked[name]):
+                f.write(json.dumps({"key": key, "case": w["case"], "tool": w["tool"], "outcome": sets[name][w["case"]][2], "detail": "made up"}) + "\n")
+    return pass_dir, asked
+
+
 class Tables(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="suite-tables-test-")
         cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)
-        suite, cls.pass_dir = os.path.join(cls.tmp, "suite"), os.path.join(cls.tmp, "pass")
-        os.makedirs(cls.pass_dir)
-        with open(os.path.join(cls.pass_dir, "run.toml"), "w") as f:
-            f.write(f'suite = "{suite}"\ntools = {json.dumps(list(TOOLS))}\n[settings]\n')
-        with open(os.path.join(cls.pass_dir, "tools.toml"), "w") as f:
-            f.writelines(f'[{tool}]\nfamily = "{family}"\n' for tool, family in TOOLS.items())
-        for name, pairs in (("alpha", ALPHA), ("beta", BETA)):
-            root = os.path.join(suite, "sets", name)
-            for case in pairs:
-                os.makedirs(os.path.dirname(os.path.join(root, "cases", case)), exist_ok=True)
-                with open(os.path.join(root, "cases", case), "w") as f:
-                    second = "SELECT a\n  FROM t ;" if case == "p2/8.sql" else "SELECT a + 0 FROM t;"
-                    f.write(f"-- dialect: postgres\nCREATE TABLE t (a INT);\nSELECT a FROM t;\n{second}\n")
-            with open(os.path.join(root, "manifest.jsonl"), "w") as f:
-                for case, (label, _, _) in pairs.items():
-                    f.write(json.dumps({"path": case, **({"truth": label[0], "truth_from": label[1]} if label else {})}) + "\n")
-            os.makedirs(os.path.join(cls.pass_dir, "runs", name))
-            for n, tool in enumerate(TOOLS):
-                with open(os.path.join(cls.pass_dir, "runs", name, tool + ".jsonl"), "w") as f:
-                    for case, (_, did, _) in pairs.items():
-                        said, cex = did[n] if isinstance(did[n], tuple) else (did[n], None)
-                        if said == "not-applicable":
-                            rec = record.not_applicable(name, tool, case, "made up")
-                        else:
-                            status = said if said in record.STATUSES else "ok"
-                            rec = {"set": name, "case": case, "tool": tool, "status": status, "verdict": said if status == "ok" else None,
-                                   "k": 3 if said == B else None, "said": said, "seconds": 1.0, "wall_seconds": 2.0, "cpu_seconds": 1.5,
-                                   "peak_kb": 1000, "cex": cex, "changed": [], "note": "", "slot": "s00"}
-                        assert record.problems(rec) == [], rec
-                        f.write(json.dumps(rec) + "\n")
-        # the replay of alpha, as the suite's validate.py would write it of replay.py's witnesses; beta has none
-        os.makedirs(os.path.join(cls.pass_dir, "replay"))
-        asked = replay.witnesses(os.path.join(cls.pass_dir, "runs", "alpha"))
-        cls.asked = asked
-        with open(os.path.join(cls.pass_dir, "replay", "alpha.witnesses.jsonl"), "w") as f:
-            f.writelines(json.dumps(w) + "\n" for w in asked)
-        with open(os.path.join(cls.pass_dir, "replay", "alpha.jsonl"), "w") as f:
-            for key, w in enumerate(asked):
-                f.write(json.dumps({"key": key, "case": w["case"], "tool": w["tool"], "outcome": ALPHA[w["case"]][2], "detail": "made up"}) + "\n")
+        cls.pass_dir, asked = build(cls.tmp, {"alpha": ALPHA, "beta": BETA}, ["alpha"])   # beta has no replay
+        cls.asked = asked["alpha"]
         assert tables.main([cls.pass_dir]) == 0
         cls.out = os.path.join(cls.pass_dir, "tables")
 
@@ -223,6 +249,71 @@ class Tables(unittest.TestCase):
             self.assertFalse(tables.Set(self.pass_dir, os.path.join(self.tmp, "suite"), "alpha", registry).replayed)
         finally:
             os.rename(os.path.join(fresh, "kept.jsonl"), os.path.join(self.pass_dir, "replay", "alpha.witnesses.jsonl"))
+
+
+class RowsAlone(unittest.TestCase):
+    """A proof of the rows alone (EQ-UNORDERED): an outcome of its own, and a proof of the pair only
+    where the suite compares no order."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="suite-tables-test-")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)
+        cls.pass_dir, _ = build(cls.tmp, {"gamma": GAMMA}, ["gamma"])
+        assert tables.main([cls.pass_dir]) == 0
+        cls.out = os.path.join(cls.pass_dir, "tables")
+
+    def test_it_grades_a_pair_only_where_one_query_alone_ends_in_an_order_by(self):
+        got = {r["set"]: {g: int(r[g]) for g in tables.GRADES} | {"pairs": int(r["pairs"])} for r in table(os.path.join(self.out, "truth.tsv"))}
+        self.assertEqual(got["gamma"], {"pairs": 11, "neq-witness": 1, "neq-confirmed": 2, "neq-label": 1, "eq-proved-2": 1,
+                                        "eq-proved-1": 2, "eq-label": 0, "disputed": 1, "open": 3})
+        gamma = tables.Set(self.pass_dir, os.path.join(self.tmp, "suite"), "gamma", {tool: {"family": family} for tool, family in TOOLS.items()})
+        self.assertEqual({case: gamma.grade(case) for case in GAMMA}, {
+            "g1/01.sql": "eq-proved-1", "g1/02.sql": "eq-proved-2", "g1/03.sql": "open", "g1/04.sql": "eq-proved-1",   # g04: prover_b alone
+            "g1/05.sql": "neq-confirmed", "g1/06.sql": "neq-confirmed", "g2/07.sql": "disputed", "g2/08.sql": "neq-label",
+            "g2/09.sql": "open", "g2/10.sql": "neq-witness", "g2/11.sql": "open"})
+        self.assertEqual(sorted(gamma.proved["g1/02.sql"]), ["prover_a", "prover_b"])
+        self.assertEqual(sorted(gamma.proved["g1/04.sql"]), ["prover_b"])
+
+    def test_it_is_an_outcome_of_its_own_whatever_the_reason(self):
+        got = {(r["set"], r["tool"]): {o: int(r[o]) for o in tables.OUTCOMES if int(r[o])} | {"pairs": int(r["pairs"])}
+               for r in table(os.path.join(self.out, "outcomes.tsv"))}
+        self.assertEqual(got[("gamma", "prover_a")], {"pairs": 11, "proof-unordered": 7, "proof-against-witness": 3, "proof-against-label": 1})
+        self.assertEqual(got[("gamma", "prover_b")], {"pairs": 11, "proof": 2, "unknown": 9})
+        self.assertEqual(got[("gamma", "refuter")], {"pairs": 11, "counterexample-confirmed": 2, "counterexample-not-confirmed": 1, "unknown": 8})
+        gamma = tables.Set(self.pass_dir, os.path.join(self.tmp, "suite"), "gamma", {tool: {"family": family} for tool, family in TOOLS.items()})
+        self.assertEqual({case: gamma.outcome("prover_a", case) for case in GAMMA}, {
+            "g1/01.sql": "proof-unordered", "g1/02.sql": "proof-unordered", "g1/03.sql": "proof-unordered", "g1/04.sql": "proof-unordered",
+            "g1/05.sql": "proof-against-witness", "g1/06.sql": "proof-against-witness",
+            "g2/07.sql": "proof-against-label",    # the source's "not equivalent" is of the rows
+            "g2/08.sql": "proof-unordered",        # it may be of the order
+            "g2/09.sql": "proof-unordered",        # the engine's one bag in two orders is no word against the same rows
+            "g2/10.sql": "proof-against-witness", "g2/11.sql": "proof-unordered"})
+        self.assertIn("proof-unordered", tables.DECIDED)
+
+    def test_it_counts_as_decided_and_the_sums_close(self):
+        cross = table(os.path.join(self.out, "cross.tsv"))
+        for r in table(os.path.join(self.out, "outcomes.tsv")):
+            for o in tables.OUTCOMES:
+                self.assertEqual(sum(int(c["pairs"]) for c in cross if (c["set"], c["tool"], c["outcome"]) == (r["set"], r["tool"], o)), int(r[o]))
+        self.assertIn({"set": "gamma", "tool": "prover_a", "outcome": "proof-unordered", "grade": "open", "pairs": "3"}, cross)
+        self.assertIn({"set": "gamma", "tool": "prover_a", "outcome": "proof-unordered", "grade": "neq-label", "pairs": "1"}, cross)
+        # decided: a proof nothing contradicts, of the pair or of its rows alone, or a confirmed counterexample
+        got = {(r["directory"], r["tool"]): (int(r["pairs"]), int(r["decided"])) for r in table(os.path.join(self.out, "problems.tsv"))}
+        self.assertEqual(got, {("g1", "prover_a"): (6, 4), ("g2", "prover_a"): (5, 3), ("g1", "prover_a2"): (6, 0), ("g2", "prover_a2"): (5, 0),
+                               ("g1", "prover_b"): (6, 2), ("g2", "prover_b"): (5, 0), ("g1", "refuter"): (6, 2), ("g2", "refuter"): (5, 0)})
+        self.assertEqual(tables.main([self.pass_dir, "--check"]), 0)
+
+    def test_what_contradicts_it_is_listed_in_its_own_words(self):
+        got = [(d["set"], d["case"], d["kind"], d["tool"], d["what"]) for d in tables.lines(os.path.join(self.out, "disagreements.jsonl"))]
+        rows_alone = "it says the same rows (their order not shown)"
+        self.assertEqual(got, [
+            ("gamma", "g1/05.sql", "proof-against-witness", "prover_a", rows_alone),
+            ("gamma", "g1/06.sql", "proof-against-witness", "prover_a", rows_alone),
+            ("gamma", "g2/07.sql", "proof-against-label", "prover_a", rows_alone),
+            ("gamma", "g2/09.sql", "counterexample-not-confirmed", "refuter", "it says not equivalent"),
+            ("gamma", "g2/10.sql", "proof-against-witness", "prover_a", rows_alone),
+        ])
 
 
 if __name__ == "__main__":
