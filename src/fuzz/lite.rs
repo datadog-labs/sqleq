@@ -43,10 +43,11 @@
 //! `rowid` no column declares, which is the order the rows were stored in.
 //!
 //! **The clock is not read.** SQLite gives no way to hold it, so a side that reads it
-//! (`CURRENT_DATE`, `date('now')`, a date function with no time) is `NOT-COMPARABLE`, and so is
-//! one that reads the machine's time zone (`'localtime'`, `'utc'`). The date and time functions
-//! are replaced, on the pair's connection, by ones that refuse those arguments however they are
-//! spelled and hand every other call to SQLite's own (`hold_the_clock`).
+//! (`CURRENT_DATE`, `date('now')`, `date('subsec')`, a date function with no time) is
+//! `NOT-COMPARABLE`, and so is one that reads the machine's time zone (`'localtime'`, `'utc'`).
+//! The date and time functions are replaced, on the pair's connection, by ones that refuse those
+//! arguments however they are spelled and hand every other call to SQLite's own
+//! (`hold_the_clock`).
 //!
 //! **The rows are SQLite's to accept.** The tables are read back from SQLite once the DDL has run
 //! (`catalog`): a `PRIMARY KEY` column holds NULL there unless it says `NOT NULL` or is the
@@ -223,16 +224,17 @@ pub const AGGREGATES: &[&str] = &["avg", "count", "group_concat", "max", "min", 
 /// The aggregates whose value is the order SQLite met the rows in.
 const ARBITRARY_AGGREGATES: &[&str] = &["group_concat", "string_agg"];
 
-/// The date and time functions, each with the place of its first time value among its arguments.
-/// A side calls them through `hold_the_clock`.
-pub const DATE_FUNCS: &[(&str, usize)] = &[
-    ("date", 0),
-    ("time", 0),
-    ("datetime", 0),
-    ("julianday", 0),
-    ("unixepoch", 0),
-    ("strftime", 1),
-    ("timediff", 0),
+/// The date and time functions, each with the place of its first time value among its arguments
+/// and how many time values it takes there: `timediff` takes two, and the others one, with
+/// modifiers after it. A side calls them through `hold_the_clock`.
+pub const DATE_FUNCS: &[(&str, usize, usize)] = &[
+    ("date", 0, 1),
+    ("time", 0, 1),
+    ("datetime", 0, 1),
+    ("julianday", 0, 1),
+    ("unixepoch", 0, 1),
+    ("strftime", 1, 1),
+    ("timediff", 0, 2),
 ];
 
 /// The functions that return another value each time they are called.
@@ -260,6 +262,23 @@ const ROWID_NAMES: &[&str] = &["rowid", "_rowid_", "oid"];
 /// What a time value or a modifier must not be, to a date or time function: the clock, and the
 /// two conversions that read the machine's time zone.
 const CLOCK_WORDS: &[&str] = &["now", "localtime", "utc"];
+
+/// What a time value must not be, though a modifier may: in the place of the time value it means
+/// now, to the fraction of a second.
+const SUBSEC_WORDS: &[&str] = &["subsec", "subsecond"];
+
+/// The word a date or time function reads `text` as. SQLite reads such an argument up to its
+/// first NUL (`'now' || char(0) || 'x'` is the clock), and this engine takes the word without the
+/// spaces around it and without the case of its letters, which refuses more than SQLite reads.
+fn clock_word(text: &str) -> String {
+    text.split('\0').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
+
+/// Whether `word`, the argument at `place` of a date or time function whose time values are the
+/// `count` arguments from `first`, reads the clock there.
+fn reads_the_clock(word: &str, place: usize, first: usize, count: usize) -> bool {
+    word == "now" || ((first..first + count).contains(&place) && SUBSEC_WORDS.contains(&word))
+}
 
 /// One value of a result, in the class SQLite holds it in.
 #[derive(Clone, Debug, PartialEq)]
@@ -478,7 +497,7 @@ impl Gate {
     fn function(&self, name: &str) -> Option<Denied> {
         let f = name.to_ascii_lowercase();
         let has = |list: &[&str]| list.contains(&f.as_str());
-        if has(KNOWN_FUNCS) || has(AGGREGATES) || DATE_FUNCS.iter().any(|(d, _)| *d == f) {
+        if has(KNOWN_FUNCS) || has(AGGREGATES) || DATE_FUNCS.iter().any(|(d, ..)| *d == f) {
             None
         } else if has(NONDET_FUNCS) {
             Some(Denied::Nondet(f))
@@ -596,15 +615,16 @@ fn refused(why: String) -> rusqlite::Error {
 /// Replace, on `conn`, each date and time function by one that refuses to read the clock or the
 /// time zone and is SQLite's own in everything else.
 ///
-/// SQLite reads the clock where a time value is the string `now`, and where a function is given
-/// no time value at all; it reads the machine's time zone for the modifiers `localtime` and `utc`.
-/// Those are values, which a statement can compute (`'n' || 'ow'`), so no reading of its text
-/// finds them all. A function registered on a connection is called in place of SQLite's own of
-/// that name, so the replacement sees the values: it raises an error for those three, and for a
-/// call with no time value, and otherwise asks SQLite's own function, on the session's other
-/// connection, with the same arguments, each in the class it came in.
+/// SQLite reads the clock where a time value is the string `now`, or `subsec` or `subsecond`
+/// (a modifier anywhere else), and where a function is given no time value at all; it reads the
+/// machine's time zone for the modifiers `localtime` and `utc`. Those are values, which a
+/// statement can compute (`'n' || 'ow'`), so no reading of its text finds them all. A function
+/// registered on a connection is called in place of SQLite's own of that name, so the replacement
+/// sees the values: it raises an error for those, and for a call with no time value, and otherwise
+/// asks SQLite's own function, on the session's other connection, with the same arguments, each
+/// in the class it came in.
 fn hold_the_clock(conn: &Connection, aside: &Arc<Mutex<Connection>>) -> rusqlite::Result<()> {
-    for (name, first) in DATE_FUNCS {
+    for (name, first, count) in DATE_FUNCS {
         let aside = Arc::clone(aside);
         let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
         conn.create_scalar_function(*name, -1, flags, move |ctx| {
@@ -612,14 +632,14 @@ fn hold_the_clock(conn: &Connection, aside: &Arc<Mutex<Connection>>) -> rusqlite
             if args.len() <= *first {
                 return Err(refused(format!("clock: `{name}` with no time value reads the clock")));
             }
-            for arg in &args {
+            for (place, arg) in args.iter().enumerate() {
                 let text = match arg {
                     Stored::Text(t) => t.clone(),
                     Stored::Blob(b) => String::from_utf8_lossy(b).into_owned(),
                     _ => continue,
                 };
-                let word = text.trim().to_ascii_lowercase();
-                if CLOCK_WORDS.contains(&word.as_str()) {
+                let word = clock_word(&text);
+                if CLOCK_WORDS.contains(&word.as_str()) || reads_the_clock(&word, place, *first, *count) {
                     return Err(refused(format!(
                         "clock: `{name}` given '{word}' reads the clock or the machine's time zone"
                     )));
@@ -1056,14 +1076,14 @@ fn read_query(sql: &str) -> Result<Side, Verdict> {
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
             let name = lower_name(&f.name);
-            let Some((_, first)) = DATE_FUNCS.iter().find(|(d, _)| *d == name) else {
+            let Some((_, first, count)) = DATE_FUNCS.iter().find(|(d, ..)| *d == name) else {
                 return ControlFlow::Continue(());
             };
             let args = arguments(f);
             if args.len() <= *first {
                 self.why = Some(Denied::Clock(format!("{name}()")).verdict());
             }
-            for arg in args {
+            for (place, arg) in args.into_iter().enumerate() {
                 // In double quotes too: `"now"` is the string where no column is called so.
                 let text = match arg {
                     Expr::Value(v) => match &v.value {
@@ -1073,9 +1093,9 @@ fn read_query(sql: &str) -> Result<Side, Verdict> {
                     Expr::Identifier(id) if id.quote_style == Some('"') => Some(&id.value),
                     _ => None,
                 };
-                let word = text.map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
-                if word == "now" {
-                    self.why = Some(Denied::Clock(format!("{name}('now')")).verdict());
+                let word = text.map(|t| clock_word(t)).unwrap_or_default();
+                if reads_the_clock(&word, place, *first, *count) {
+                    self.why = Some(Denied::Clock(format!("{name}('{word}')")).verdict());
                 } else if CLOCK_WORDS.contains(&word.as_str()) {
                     self.why = Some(Verdict::NotComparable(format!(
                         "session: `{name}` with '{word}' reads the machine's time zone"
@@ -2949,7 +2969,7 @@ mod tests {
                 || ["->", "->>", "bm25", "highlight", "match", "matchinfo", "offsets", "optimize", "snippet", "subtype"]
                     .contains(&name)
         };
-        let dates: Vec<&str> = DATE_FUNCS.iter().map(|(name, _)| *name).collect();
+        let dates: Vec<&str> = DATE_FUNCS.iter().map(|(name, ..)| *name).collect();
         let allowed = |name: &str| KNOWN_FUNCS.contains(&name) || AGGREGATES.contains(&name) || dates.contains(&name);
         let refused = |name: &str| NONDET_FUNCS.contains(&name) || SESSION_FUNCS.contains(&name) || CLOCK_FUNCS.contains(&name);
         // As SQLite opens a connection: before this engine puts its own date functions on one.
@@ -3376,6 +3396,7 @@ mod tests {
             "SELECT a FROM t UNION ALL SELECT b FROM u ORDER BY 1 LIMIT 3",
             "SELECT IIF(a > 1, 'x', 'y'), IFNULL(a, 0), a || 'x', CAST(a AS REAL) / 2, a GLOB 'x*' FROM t",
             "SELECT strftime('%Y', d), date(d, '+1 day'), julianday(d) - julianday('2020-01-01') FROM t",
+            "SELECT time(d, 'subsec'), strftime('subsec', d, 'subsecond') FROM t",
             "VALUES (1, 2)",
             "SELECT a FROM t;",
         ] {
@@ -3396,6 +3417,9 @@ mod tests {
             ("SELECT date('now')", "clock"),
             ("SELECT datetime()", "clock"),
             ("SELECT strftime('%s')", "clock"),
+            ("SELECT unixepoch('subsec')", "clock"),
+            ("SELECT strftime('%f', ' SubSecond ')", "clock"),
+            ("SELECT timediff(d, 'subsec') FROM t", "clock"),
             ("SELECT CURRENT_TIMESTAMP", "clock"),
             ("SELECT time(d, 'LocalTime') FROM t", "session"),
             ("SELECT $$x$$", "parameters"),
@@ -3508,6 +3532,9 @@ mod tests {
             "SELECT date('2020-02-28', '+2 days')",
             "SELECT datetime('2020-02-28 23:59:59', '+1 second', 'start of month')",
             "SELECT time('12:34:56.789', 'subsec')",
+            "SELECT strftime('%f', '12:34:56.789', 'subsecond')",
+            // To `strftime` the first argument is the format, whatever it says.
+            "SELECT strftime('subsec', '2020-01-01')",
             "SELECT julianday('2020-01-01')",
             "SELECT julianday(2458849.5)",
             "SELECT unixepoch('2020-01-01')",
@@ -3531,6 +3558,16 @@ mod tests {
             "SELECT unixepoch()",
             "SELECT timediff('now', '2020-01-01')",
             "SELECT julianday(lower('NOW'))",
+            // As the time value, `subsec` is now: it is a modifier in every other place.
+            "SELECT unixepoch('subsec')",
+            "SELECT julianday('SubSecond')",
+            "SELECT strftime('%f', 'sub' || 'sec')",
+            "SELECT timediff('2020-01-01', 'subsec')",
+            "SELECT timediff('subsecond', '2020-01-01')",
+            // SQLite reads the argument up to its first NUL.
+            "SELECT date('now' || char(0) || 'x')",
+            "SELECT datetime('2020-01-01', 'localtime' || char(0))",
+            "SELECT unixepoch(CAST('subsec' || char(0) || 'x' AS BLOB))",
         ] {
             let got = db.rows(sql, &[]).map_err(|e| e.msg);
             assert!(got.as_ref().is_err_and(|e| e.starts_with(CLOCK)), "{sql}: {got:?}");

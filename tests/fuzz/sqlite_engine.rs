@@ -414,8 +414,14 @@ fn the_clock_is_not_read() {
         "SELECT id, CURRENT_DATE FROM t",
         "SELECT id FROM t WHERE ts < CURRENT_TIMESTAMP",
         "SELECT id, current_time FROM t",
+        // In the place of the time value, `subsec` is now.
+        "SELECT id, unixepoch('subsec') FROM t",
+        "SELECT id, strftime('%Y', 'SUBSECOND') FROM t",
+        "SELECT id, timediff(d, 'subsec') FROM t",
         // Spelled so that no reading of the text finds it: the function itself refuses.
         "SELECT id, date('n' || 'ow') FROM t",
+        "SELECT id, date('sub' || 'sec') FROM t",
+        "SELECT id, date('now' || char(0) || 'x') FROM t",
         "SELECT id, strftime('%Y', lower('NOW')) FROM t",
         "SELECT id, unixepoch(d, 'start of day', replace('xnow', 'x', '')) FROM t WHERE 1 = 0 OR d IS NULL OR 1",
     ] {
@@ -433,6 +439,8 @@ fn the_clock_is_not_read() {
     lite.expect("SELECT id, strftime('%Y', d) FROM t", "SELECT id, substr(d, 1, 3) FROM t", DATES, DIFFER);
     lite.expect("SELECT id, date(d, '+1 day', '-1 day') FROM t", "SELECT id, date(d) FROM t", DATES, SAME);
     lite.expect("SELECT id, date(d, '+1 day') FROM t", "SELECT id, date(d) FROM t", DATES, DIFFER);
+    // After the time value `subsec` is a modifier, which reads nothing.
+    lite.expect("SELECT id, time(ts, 'subsec') FROM t", "SELECT id, strftime('%H:%M:%f', ts) FROM t", DATES, SAME);
     lite.expect(
         "SELECT id, julianday(ts) - julianday(d) FROM t",
         "SELECT id, julianday(ts) - julianday(d, '+0 days') FROM t",
