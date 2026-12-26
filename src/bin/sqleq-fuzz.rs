@@ -45,6 +45,18 @@ use sqleq::fuzz::{pg, Config, Verdict};
 /// The engines `--engine` names, whether or not this build has them.
 const ENGINES: [&str; 3] = ["postgres", "duckdb", "mysql"];
 
+/// The dialect the pairs an engine is given are written in: the engine's own SQL for PostgreSQL
+/// and MySQL, and PostgreSQL's for DuckDB, which runs PostgreSQL pairs as far as it reads them.
+/// `None` for a name that is none of [`ENGINES`]: an engine's name is not read as PostgreSQL's
+/// because no line here names it.
+fn dialect_of(engine: &str) -> Option<sqleq::Dialect> {
+    match engine {
+        "postgres" | "duckdb" => Some(sqleq::Dialect::Postgres),
+        "mysql" => Some(sqleq::Dialect::MySql),
+        _ => None,
+    }
+}
+
 /// The stack of a `csv` worker's thread: 64 MiB, of which only what is touched is ever memory.
 const WORKER_STACK: usize = 64 << 20;
 
@@ -206,20 +218,22 @@ fn orderings_of(text: &Text, engine: &str, ordered: bool) -> Option<sqleq::Order
     if !ordered {
         return None;
     }
-    let found = || match (text, engine) {
-        (Text::File(src), "mysql") => sqleq::pair_orderings(src, sqleq::Dialect::MySql),
-        (Text::File(src), _) => sqleq::pair_orderings(src, sqleq::Dialect::Postgres),
+    let dialect = dialect_of(engine)?;
+    let found = || match (text, dialect) {
+        (Text::File(src), _) => sqleq::pair_orderings(src, dialect),
         // MySQL's reader takes the DDL where the pair is.
-        (Text::Row(_, a, b, ddl), "mysql") => {
+        (Text::Row(_, a, b, ddl), sqleq::Dialect::MySql) => {
             let end = |s: &str| s.trim().trim_end_matches(';').to_string();
-            sqleq::pair_orderings(&format!("{};\n{};\n{};", end(ddl), end(a), end(b)), sqleq::Dialect::MySql)
+            sqleq::pair_orderings(&format!("{};\n{};\n{};", end(ddl), end(a), end(b)), dialect)
         }
-        (Text::Row(index, a, b, ddl), _) => sqleq::corpus::pair_orderings(&sqleq::corpus::Row {
-            index: *index,
-            a: a.to_string(),
-            b: b.to_string(),
-            ddl: Some(ddl.to_string()).filter(|d| !d.trim().is_empty()),
-        }),
+        (Text::Row(index, a, b, ddl), sqleq::Dialect::Postgres) => {
+            sqleq::corpus::pair_orderings(&sqleq::corpus::Row {
+                index: *index,
+                a: a.to_string(),
+                b: b.to_string(),
+                ddl: Some(ddl.to_string()).filter(|d| !d.trim().is_empty()),
+            })
+        }
     };
     catch_unwind(AssertUnwindSafe(found)).unwrap_or(None)
 }
@@ -547,7 +561,11 @@ fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result
     let mut queries: Vec<String> = Vec::new();
     // A file for MySQL is cut where MySQL's lexer ends a statement: a backslash escapes in its
     // strings, `"…"` is a string and `#` starts a comment.
-    let cut = if engine == "mysql" { split_statements_mysql(&cleaned) } else { split_statements(&cleaned) };
+    let cut = match dialect_of(engine) {
+        Some(sqleq::Dialect::MySql) => split_statements_mysql(&cleaned),
+        Some(sqleq::Dialect::Postgres) => split_statements(&cleaned),
+        None => Err(format!("{engine} is not an engine: one of {}", ENGINES.join(", "))),
+    };
     let stmts = cut.map_err(|e| format!("cannot cut {path} into statements: {e}"))?;
     for s in stmts {
         let upper = s.to_uppercase();
@@ -613,7 +631,7 @@ fn report(v: &Verdict, engine: &str, caveat: Option<&str>, order: Option<sqleq::
 
 #[cfg(test)]
 mod tests {
-    use super::{default_out, guarded};
+    use super::{default_out, dialect_of, guarded, ENGINES};
     use sqleq::fuzz::Verdict;
 
     /// A panic inside one pair's test is that pair's `ERROR` verdict. It used to unwind through the
@@ -629,6 +647,16 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(guarded(|| Verdict::NoSchema), Verdict::NoSchema));
+    }
+
+    #[test]
+    fn every_engine_has_the_dialect_its_pairs_are_written_in() {
+        for engine in ENGINES {
+            assert!(dialect_of(engine).is_some(), "{engine}");
+        }
+        assert_eq!(dialect_of("mysql"), Some(sqleq::Dialect::MySql));
+        assert_eq!(dialect_of("duckdb"), Some(sqleq::Dialect::Postgres));
+        assert_eq!(dialect_of("oracle"), None);
     }
 
     #[test]

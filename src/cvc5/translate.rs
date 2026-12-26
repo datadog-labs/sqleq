@@ -60,6 +60,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use cvc5::{Kind, Solver, Sort, Term, TermManager};
+use crate::ByDialect;
 use crate::ir::{AggCall, Expr, Input, JoinKind, Limit, Reference, Relation, Schema, SortKey, TranslateError, Type};
 
 /// Bag semantics, SQL's own, where a row's multiplicity is how often it occurs; or set semantics,
@@ -1825,7 +1826,7 @@ impl Encoder {
     /// the byte in a literal). MySQL's `utf8mb4` holds U+0000.
     ///   `(re.* (re.union (re.range "\u{1}" "\u{d7ff}") (re.range "\u{e000}" "\u{2ffff}")))`
     fn alphabet(&mut self) -> R<Term> {
-        let first = if self.dialect.is_mysql() { "\\u{0}" } else { "\\u{1}" };
+        let first = self.dialect.pick(ByDialect { postgres: "\\u{1}", mysql: "\\u{0}" });
         let mut ranges = Vec::with_capacity(2);
         for (lo, hi) in [(first, "\\u{d7ff}"), ("\\u{e000}", "\\u{2ffff}")] {
             let (lo, hi) = (self.tm.mk_string(lo, true), self.tm.mk_string(hi, true));
@@ -1847,7 +1848,7 @@ impl Encoder {
         let all = self.tm.mk_regexp_all();
         let around = self.tm.mk_term(Kind::RegexpConcat, &[all.clone(), surrogate, all])?;
         let mut any = vec![self.tm.mk_term(Kind::StringInRegexp, &[s.clone(), around])?];
-        if !self.dialect.is_mysql() {
+        if self.dialect.pick(ByDialect { postgres: true, mysql: false }) {
             let nul = self.tm.mk_string("\\u{0}", true);
             any.push(self.tm.mk_term(Kind::StringContains, &[s, nul])?);
         }
@@ -1973,7 +1974,7 @@ impl Encoder {
     /// `NaN`, above every number, so its precision is asserted only where [`Held::numbers`] says
     /// to, and `unsat` under that is no proof ([`solve`]).
     fn assert_limits(&mut self, schemas: &[Schema]) -> R<()> {
-        let precise = self.held.numbers || self.dialect.is_mysql();
+        let precise = self.held.numbers || self.dialect.pick(ByDialect { postgres: false, mysql: true });
         for (i, s) in schemas.iter().enumerate() {
             let Some((name, t)) = self.tables[i].clone() else { continue };
             let limited: Vec<(usize, Limit)> =
@@ -3528,7 +3529,8 @@ impl Encoder {
                 // Held to its scale already: the number is past its precision, which a PostgreSQL
                 // column is not held to with the rest.
                 let numeric = matches!(limit, Limit::Numeric { .. });
-                let hold = if self.held.limits && numeric && !self.dialect.is_mysql() { Hold::Numbers } else { Hold::Limits };
+                let precision_apart = self.dialect.pick(ByDialect { postgres: true, mysql: false });
+                let hold = if self.held.limits && numeric && precision_apart { Hold::Numbers } else { Hold::Limits };
                 self.unheld.get_or_insert((hold, what));
             }
             if rows.is_empty() && !self.queried.contains(&i) {
@@ -4212,13 +4214,13 @@ fn typed_symbol(op: &str, operand: &[Expr], ty: Type) -> String {
 
 /// The engine a dialect's pairs run on, as a message names it.
 fn engine_name(dialect: crate::Dialect) -> &'static str {
-    if dialect.is_mysql() { "MySQL" } else { "PostgreSQL" }
+    dialect.pick(ByDialect { postgres: "PostgreSQL", mysql: "MySQL" })
 }
 
 /// Whether the engine's text holds the character `c`: no surrogate, which is no character, and in
 /// PostgreSQL no U+0000. See [`Encoder::alphabet`].
 fn held(c: u32, dialect: crate::Dialect) -> bool {
-    char::from_u32(c).is_some() && (c != 0 || dialect.is_mysql())
+    char::from_u32(c).is_some() && (c != 0 || dialect.pick(ByDialect { postgres: false, mysql: true }))
 }
 
 /// The characters of a string constant as cvc5 prints it: between two quotes, a quote written

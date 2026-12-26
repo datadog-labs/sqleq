@@ -279,6 +279,7 @@ use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace, Word};
 
+use crate::ByDialect;
 use crate::error::{unsupported, FrontendError, Result};
 use crate::ir::{self, AggCall, JoinKind, Relation, Type};
 
@@ -1725,7 +1726,7 @@ fn is_division(e: &Expr) -> bool {
 ///
 /// Each is a function of its own name, which every prover reads as a function and nothing more.
 pub(crate) fn round_call(name: &str, args: &[&Expr], operand: &[Value]) -> Option<Result<Value>> {
-    if name != "ROUND" || !crate::dialect::current().is_mysql() {
+    if name != "ROUND" || crate::dialect::current().pick(ByDialect { postgres: true, mysql: false }) {
         return None;
     }
     let call = |op: String, operand: Vec<Value>, ty: &str| json!({ "operator": op, "operand": operand, "type": ty });
@@ -1779,7 +1780,7 @@ pub(crate) fn holds_quotient(e: &Expr) -> bool {
 /// Whether MySQL computes each as the plan says over the operands at hand is [`check_plan`]'s to
 /// decide (see "Division").
 pub(crate) fn arith(op: &str, l: &Value, r: &Value) -> Option<Value> {
-    if !crate::dialect::current().is_mysql() {
+    if crate::dialect::current().pick(ByDialect { postgres: true, mysql: false }) {
         return None;
     }
     let integers = crate::types::ty_of(l) == "INTEGER" && crate::types::ty_of(r) == "INTEGER";
@@ -1813,7 +1814,7 @@ pub(crate) fn arith(op: &str, l: &Value, r: &Value) -> Option<Value> {
 /// The day of a date written out in a string, `'2019-01-05'`, is the date, as MySQL reads it
 /// there; other text MySQL reads by rules of its own.
 pub(crate) fn date_call(name: &str, operand: &[Value]) -> Option<Result<Value>> {
-    if !crate::dialect::current().is_mysql() {
+    if crate::dialect::current().pick(ByDialect { postgres: true, mysql: false }) {
         return None;
     }
     let call = |op: &str, operand: Vec<Value>, ty: &str| json!({ "operator": op, "operand": operand, "type": ty });
@@ -1874,7 +1875,7 @@ fn written(v: &Value) -> Option<&str> {
 /// A comparison only ([`crate::types::coerce_cmp`]): `COALESCE`, `IF` and `CASE` over a date and a
 /// string are strings to MySQL.
 pub(crate) fn compared_date(v: &Value, other: &str) -> Option<Value> {
-    if !crate::dialect::current().is_mysql() {
+    if crate::dialect::current().pick(ByDialect { postgres: true, mysql: false }) {
         return None;
     }
     let text = written(v)?;
@@ -1901,7 +1902,7 @@ pub(crate) fn compared_date(v: &Value, other: &str) -> Option<Value> {
 /// `=` does.
 pub(crate) fn compared_together(key: &Value, others: &[&Value], case: bool) -> Result<()> {
     use crate::types::{is_null_lit, ty_of};
-    if !crate::dialect::current().is_mysql() || ty_of(key) != "VARCHAR" {
+    if crate::dialect::current().pick(ByDialect { postgres: true, mysql: false }) || ty_of(key) != "VARCHAR" {
         return Ok(());
     }
     let dated = |v: &Value| matches!(ty_of(v).as_str(), "DATE" | "TIMESTAMP");

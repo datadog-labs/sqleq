@@ -22,6 +22,7 @@ use sqlparser::ast::{
     Subscript, TableFactor, TableWithJoins, UnaryOperator, Value as SqlValue, Values,
 };
 
+use crate::ByDialect;
 use crate::catalog::{obj_name, Catalog, FnDecl};
 use crate::error::{schema, unsupported, Result};
 use crate::scope::{is_unnamed, nameless, unnamed, Binding, Scope};
@@ -719,7 +720,7 @@ pub(crate) fn long_identifier(sql: &str) -> Option<String> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     // MySQL cuts no name: it compares a name whole, as the reader does, and rejects one past 64
     // characters, which `crate::mysql` refuses (its names are ASCII, a byte a character).
-    if crate::dialect::current().is_mysql() {
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
         return None;
     }
     let tokens = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, sql).tokenize().ok()?;
@@ -1147,7 +1148,7 @@ fn final_order<'o>(
     use sqlparser::ast::OrderByKind;
 
     let OrderByKind::Expressions(keys) = &order.clause.kind else { return Side::Unread };
-    let mysql = crate::dialect::current().is_mysql();
+    let mysql = crate::dialect::current().pick(ByDialect { postgres: false, mysql: true });
     // What each output column holds over the `FROM` scope, where the select has one and says.
     let (scope, held, mut dead): (Option<&Scope>, Vec<Option<Value>>, Option<DeadKeys>) = match sortable {
         Some(SortScope { scope, outputs: SortOutputs::Widened }) => {
@@ -1322,12 +1323,12 @@ fn apply_pagination(
 ) -> Result<Value> {
     refuse_distinct_on_over_dropped_order(q)?;
     let Some((limit, offset)) = row_slice(cat, fns, q)? else {
-        if crate::dialect::current().is_mysql() {
+        if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
             mysql_unsliced_order(cat, fns, q, out_cols, sortable)?;
         }
         return Ok(rel);
     };
-    if crate::dialect::current().is_mysql() {
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
         mysql_sliced_order_items(cat, fns, q, out_cols, sortable)?;
     }
     let collation = match collation(cat, fns, q, out_cols, sortable)? {
@@ -1358,8 +1359,9 @@ fn apply_pagination(
     };
     // Asked of every key the clause has: one that orders nothing still says the column is keyed.
     refuse_slice_over_dropped_order(q, &collation, out_cols.len())?;
+    let drops_dead_keys = crate::dialect::current().pick(ByDialect { postgres: true, mysql: false });
     let collation = match sortable {
-        Some(SortScope { scope, outputs: SortOutputs::Widened }) if !crate::dialect::current().is_mysql() => {
+        Some(SortScope { scope, outputs: SortOutputs::Widened }) if drops_dead_keys => {
             let (targets, source) = split_projection(&rel, out_cols, scope.base);
             let mut dead = DeadKeys::of(cat, scope.base, &source);
             let value = |entry: &Value| entry.get(0).and_then(Value::as_u64).and_then(|i| targets.get(i as usize));
@@ -1722,7 +1724,7 @@ fn sort_sandwich(
     };
     let mut collation = Vec::with_capacity(keys.len());
     // Only a plain select's source is the relation of its FROM and WHERE.
-    let mut dead = (outputs.is_none() && !crate::dialect::current().is_mysql())
+    let mut dead = (outputs.is_none() && crate::dialect::current().pick(ByDialect { postgres: true, mysql: false }))
         .then(|| DeadKeys::of(cat, base, &source));
     let mut unwritten = Vec::new();
     for key in keys {
@@ -1730,7 +1732,7 @@ fn sort_sandwich(
             return Err(unsupported("ORDER BY ... WITH FILL"));
         }
         let v = order_key_value(cat, scope, fns, &key.expr, &targets, out_cols, "ORDER BY")?;
-        if outputs.is_some() && crate::dialect::current().is_mysql() {
+        if outputs.is_some() && crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
             mysql_distinct_order_key(q, &key.expr, out_cols, &targets, &v)?;
         }
         if outputs.is_some() && !targets.contains(&v) {
@@ -2136,7 +2138,7 @@ fn grouped_position(
     // In the MySQL dialect only an item written as the key is the key ([`mysql_spelling`]), and
     // none that holds a query ([`holds_query`]).
     let spelled = |i: usize| {
-        !crate::dialect::current().is_mysql()
+        crate::dialect::current().pick(ByDialect { postgres: true, mysql: false })
             || (!holds_query(e)
                 && matches!(q.body.as_ref(), SetExpr::Select(s)
                     if s.projection.get(i).and_then(item_expr).is_some_and(|x| mysql_spelling(x) == mysql_spelling(e))))
@@ -2576,7 +2578,7 @@ fn lower_fromless_select(cat: &Catalog, fns: &Fns, s: &Select, outer: &[Binding]
 /// own projection, which is all an aggregate's arguments are ([`AggCtx`]), so that moving them is
 /// renumbering them. PostgreSQL only, as [`first_row_as_extremum`] is.
 fn row_of_aggregates(targets: &[Value]) -> Option<Value> {
-    if crate::dialect::current().is_mysql() {
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
         return None;
     }
     let mut source: Option<&Value> = None;
@@ -2664,7 +2666,7 @@ fn first_row_as_extremum(
     rel: &Value,
     ty: &str,
 ) -> Option<Value> {
-    if crate::dialect::current().is_mysql() {
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
         return None;
     }
     // The plan: a `Sort` over the one output column, or one whose later keys were appended to
@@ -4862,7 +4864,7 @@ impl AggCtx<'_> {
             return Ok(None);
         }
         let v = lower_expr(self.cat, self.scope, self.fns, e)?;
-        if !crate::dialect::current().is_mysql() {
+        if crate::dialect::current().pick(ByDialect { postgres: true, mysql: false }) {
             return Ok(self.key_vals.iter().position(|k| *k == v));
         }
         // MySQL matches an expression with a key as each is written. What the keys determine (a
@@ -5383,7 +5385,7 @@ fn extend_with_determined(
 ) -> Vec<usize> {
     let mut grouped: Vec<usize> =
         key_vals.iter().zip(columns).filter(|(_, c)| **c).filter_map(|(v, _)| plain_col(v)).collect();
-    if crate::dialect::current().is_mysql() && !key_vals.is_empty() {
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) && !key_vals.is_empty() {
         grouped = mysql_determined(cat, scope, s, &grouped);
     }
     if grouped.is_empty() {
@@ -5574,7 +5576,8 @@ fn lower_group_key<'a>(
     }
     // The lookup below reads a bare name as a column of a query around before it reads it as a
     // select alias. MySQL, as Postgres, reads the alias there.
-    if let (true, Expr::Identifier(id)) = (crate::dialect::current().is_mysql(), e) {
+    let mysql = crate::dialect::current().pick(ByDialect { postgres: false, mysql: true });
+    if let (true, Expr::Identifier(id)) = (mysql, e) {
         let name = fold_name(id);
         // MySQL looks the name up among the select items first, and rejects the query where two
         // answer to it that are not one column (ERROR 1052), which Postgres, reading a column of
@@ -5716,7 +5719,7 @@ pub(crate) fn key_position(e: &Expr, clause: &str) -> Result<Option<i128>> {
         }
     }
 
-    if crate::dialect::current().is_mysql() {
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
         let n = match unwrap_nested(e) {
             Expr::Value(v) => match &v.value {
                 SqlValue::Number(n, _) if n.bytes().all(|c| c.is_ascii_digit()) => n.parse::<u64>().ok(),
@@ -5996,7 +5999,7 @@ fn lower_aggregate(
     s: &Select,
     order: Option<&OrderBy>,
 ) -> Result<(Value, OutCols)> {
-    let aliases = match (crate::dialect::current().is_mysql(), &s.having) {
+    let aliases = match (crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }), &s.having) {
         (true, Some(h)) => {
             let aliases = mysql_having_aliases(scope, fns, s)?;
             mysql_having_names(cat, scope, fns, s, h, &aliases)?;
@@ -6012,7 +6015,7 @@ fn lower_aggregate(
     let mut key_vals: Vec<Value> = lowered.iter().map(|(v, _)| v.clone()).collect();
     // In the MySQL dialect a key is matched as written, and a column is grouped by where the key
     // is the column as written: MySQL reads a dependence off nothing else.
-    let mysql = crate::dialect::current().is_mysql();
+    let mysql = crate::dialect::current().pick(ByDialect { postgres: false, mysql: true });
     // A key written out, and not a position or an alias, MySQL may read as a select item.
     if mysql {
         for (e, (_, written)) in keys.iter().zip(&lowered) {
