@@ -234,6 +234,48 @@ fn two_orderings_the_frontend_does_not_compare_are_unordered() {
     assert_eq!(pg("SELECT r FROM t ORDER BY r", "SELECT r FROM t ORDER BY 1"), SAME);
 }
 
+/// In MySQL no pair that sorts by a call whose value differs from call to call has a finding to
+/// get wrong: the dialect reads its functions from a short list with no such function on it,
+/// and refuses the pair, plan and finding with it. So the names PostgreSQL's rule knows
+/// (`VOLATILE_FUNCTIONS`) are enough for now. The day the dialect reads one of these, this fails,
+/// and the comparison of two orderings has to know the function before the pair is lowered:
+/// `ORDER BY RAND()` against `ORDER BY RAND() ASC` over one body would be `same` otherwise.
+#[test]
+fn in_mysql_a_key_that_differs_from_call_to_call_is_refused_with_its_pair() {
+    for call in [
+        "RAND()",
+        "RAND(1)",
+        "UUID()",
+        "UUID_SHORT()",
+        "SYSDATE()",
+        "RANDOM_BYTES(4)",
+        "SLEEP(0)",
+        "BENCHMARK(1, 1)",
+        "LAST_INSERT_ID()",
+        "ROW_COUNT()",
+        "FOUND_ROWS()",
+        "CONNECTION_ID()",
+    ] {
+        for (a, b) in [
+            // One body, the two orderings spelled alike but for the direction's default.
+            (format!("SELECT a FROM t ORDER BY {call}"), format!("SELECT a FROM t ORDER BY {call} ASC")),
+            // Two bodies, and the call inside a longer key.
+            (format!("SELECT a FROM t ORDER BY {call}"), format!("SELECT a FROM t WHERE true ORDER BY {call}")),
+            (format!("SELECT a FROM t ORDER BY b + {call}"), format!("SELECT a FROM t ORDER BY b + {call} ASC")),
+        ] {
+            let src = pair(T, &a, &b);
+            let lowered = lower_with_dialect(&src, CatalogSource::Declared, Dialect::MySql);
+            assert!(
+                matches!(&lowered, Err(sqleq::FrontendError::Unsupported(_))),
+                "{a}\n{b}\n  lowered to a plan with the finding {:?}",
+                lowered.as_ref().ok().and_then(Order::of_plan)
+            );
+            // What a tool with no plan is told is read off the text, which follows no key.
+            assert_eq!(pair_order(&src, Dialect::MySql), NOT_COMPARED, "{a}\n{b}");
+        }
+    }
+}
+
 /// Two orderings that pair off key for key, by values a query does not return: the plan is the
 /// pair with each such value as a column after the query's own, so a proof of it is a proof of
 /// the two lists. The plan is the one the pair with the key in its select list lowers to.

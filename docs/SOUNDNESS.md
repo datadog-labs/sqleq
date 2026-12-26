@@ -74,8 +74,9 @@ What counts as the same keys:
 A key that no returned column holds (`SELECT a FROM t ORDER BY b`) is one value in both queries
 where the two are one text but for their orderings and the key is one expression in both, unless
 it calls a volatile function: two queries that sort by `random()` return one list only where they
-are one query. Over two different queries the frontend cannot say, and hands the question to the
-provers (`keys`):
+are one query. (In the MySQL dialect no such pair gets this far: the dialect reads no function of
+that kind, `RAND()` and `UUID()` among them, and refuses the pair.) Over two different queries the
+frontend cannot say, and hands the question to the provers (`keys`):
 
 - The pair is lowered with the two values of each such pair of keys as one more column of each
   query, after its own. `SELECT a FROM t ORDER BY b` against `SELECT a FROM t WHERE true ORDER
