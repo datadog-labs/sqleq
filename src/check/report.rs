@@ -623,11 +623,11 @@ pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64) {
         *counts.entry(x.f_verdict.as_deref().unwrap_or("")).or_default() += 1;
     }
     // Each pair is run on the database of its own dialect ([`fuzz::fuzz_args`]).
-    let mysql = scored.iter().filter(|x| x.dialect == crate::Dialect::MySql).count();
-    let databases = match (mysql, scored.len() - mysql) {
-        (0, _) => "PostgreSQL",
-        (_, 0) => "MySQL",
-        _ => "PostgreSQL or MySQL, each pair in its own dialect's",
+    let ran_on: BTreeSet<crate::Dialect> = scored.iter().map(|x| x.dialect).collect();
+    let database = |d: &crate::Dialect| d.pick(crate::ByDialect { postgres: "PostgreSQL", mysql: "MySQL" });
+    let databases = match ran_on.iter().map(database).collect::<Vec<_>>().as_slice() {
+        [one] => one.to_string(),
+        several => format!("{}, each pair in its own dialect's", several.join(" or ")),
     };
     println!();
     println!("{}{}", c.bold("  Fuzz axis"), c.dim(&format!("  — sqleq-fuzz, random instances in {databases}")));

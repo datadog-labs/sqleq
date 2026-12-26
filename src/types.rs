@@ -83,6 +83,7 @@
 use serde_json::{json, Value};
 use sqlparser::ast::DataType;
 
+use crate::ByDialect;
 use crate::error::{unsupported, Result};
 
 /// The temporal types this module keeps apart, as the type strings the rest of the frontend uses.
@@ -1164,7 +1165,7 @@ fn common_type_of_names(a: &str, b: &str) -> String {
 /// VARCHAR like any other string, and a conversion MySQL would make shows in the plan
 /// ([`crate::mysql`]).
 pub(crate) fn is_string_literal(v: &Value) -> bool {
-    !crate::dialect::current().is_mysql()
+    crate::dialect::current().pick(ByDialect { postgres: true, mysql: false })
         && ty_of(v) == "VARCHAR"
         && !is_null_lit(v)
         && v.get("operand").and_then(|o| o.as_array()).is_some_and(|a| a.is_empty())
@@ -1315,7 +1316,7 @@ pub fn conv_name(from: &str, to: &str, qualifier: Option<&str>) -> String {
 /// and the `DATE` as a string in a `COALESCE`), so it is not the function a typed literal's
 /// `q_conv_varchar_date` is, and [`crate::mysql::check_plan`] refuses it.
 pub fn convert(v: Value, to: &str) -> Value {
-    if crate::dialect::current().is_mysql() && !is_null_lit(&v) {
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true }) && !is_null_lit(&v) {
         let name = format!(
             "{}{}_{}",
             crate::mysql::IMPLICIT,

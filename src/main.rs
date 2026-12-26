@@ -49,7 +49,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sqleq::{corpus, CatalogSource, Dialect};
+use sqleq::{corpus, ByDialect, CatalogSource, Dialect};
 
 const USAGE: &str = "usage: sqleq-frontend [--infer|--infer-seeded] [--ddl <schema.sql>] [--order compare|ignore] <input.sql> [out.json]
        sqleq-frontend --dialect mysql [--order compare|ignore] <input.sql> [out.json]
@@ -125,7 +125,8 @@ fn main() -> ExitCode {
     }
     // The MySQL dialect reads one pair file, with its own CREATE TABLEs: `--ddl` is Postgres DDL,
     // the corpus is Postgres's, and a plan already lowered has its dialect in it.
-    if dialect.is_mysql() && (ddl_path.is_some() || csv_path.is_some() || sqlsolver) {
+    let declared_only = dialect.pick(ByDialect { postgres: false, mysql: true });
+    if declared_only && (ddl_path.is_some() || csv_path.is_some() || sqlsolver) {
         eprintln!("--dialect mysql reads a pair file: it does not go with --ddl, --csv or --sqlsolver");
         return ExitCode::from(2);
     }
@@ -188,7 +189,7 @@ fn main() -> ExitCode {
             // The corpus mode gives such a row a status of its own; a single pair says it here,
             // ahead of the refusal, so the refusal is still the line a caller classifies. Only of a
             // pair in Postgres: the question is asked of the text as Postgres reads it.
-            if !dialect.is_mysql() && sqleq::reflexive(&src) {
+            if dialect.pick(ByDialect { postgres: true, mysql: false }) && sqleq::reflexive(&src) {
                 eprintln!("{}", sqleq::REFLEXIVE_NOTE);
                 // And where the two sides are one query but for an `ORDER BY` each ends in, which
                 // the comparison leaves out, whether the two order their rows alike.

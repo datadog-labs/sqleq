@@ -136,7 +136,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use catalog::{parse_declare, FnDecl};
-pub use dialect::Dialect;
+pub use dialect::{ByDialect, Dialect};
 pub use error::{FrontendError, Result};
 pub use order::{rows_alone, Order, Orderings, RowsAlone, SortKeys, Unordered};
 pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
@@ -241,7 +241,7 @@ pub fn lower_with(src: &str, source: CatalogSource) -> Result<Value> {
 /// for it, so any `source` but [`CatalogSource::Declared`] is refused. The plan it returns says
 /// `"dialect": "mysql"`.
 pub fn lower_with_dialect(src: &str, source: CatalogSource, dialect: Dialect) -> Result<Value> {
-    if dialect.is_mysql() && source != CatalogSource::Declared {
+    if dialect.pick(ByDialect { postgres: false, mysql: true }) && source != CatalogSource::Declared {
         return Err(error::unsupported(
             "type inference in the MySQL dialect: it reads the schema from the pair's CREATE TABLE statements",
         ));
@@ -369,7 +369,10 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
         return;
     }
     // What the MySQL reader left out of the text the catalog was read from, by table.
-    let unwritten = if dialect::current().is_mysql() { mysql::left_out() } else { Vec::new() };
+    let unwritten = match dialect::current() {
+        Dialect::Postgres => Vec::new(),
+        Dialect::MySql => mysql::left_out(),
+    };
     // A schema the declared table's columns line up with, one for one.
     let schemas = input["schemas"].clone();
     let aligned = |si: usize, t: &catalog::Table| {
@@ -499,7 +502,7 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
     // are all `INT` in the text the catalog read, so their widths are the reader's own, and the
     // catalog's 32 bits are not said of any of them: a limit narrower than the engine's is one a
     // proof could wrongly rest on.
-    let mysql = dialect::current().is_mysql();
+    let mysql = dialect::current().pick(ByDialect { postgres: false, mysql: true });
     let widths = if mysql { mysql::widths() } else { Vec::new() };
     for t in &declared.tables {
         let Some(si) = at(&t.name).filter(|&si| held.contains(&si) && aligned(si, t)) else { continue };
@@ -560,7 +563,7 @@ fn check_violation(
     let table = t.path.iter().map(|p| format!("\"{}\"", p.replace('"', "\"\""))).collect::<Vec<_>>().join(".");
     let sql = format!("SELECT 1 FROM {table} WHERE NOT ({check});\nSELECT 2 FROM {table} WHERE NOT ({check});\n");
     // In MySQL the `CHECK` was admitted with its table, and written in PostgreSQL's spelling.
-    let _own = dialect::current().is_mysql().then(mysql::own_text);
+    let _own = dialect::current().pick(ByDialect { postgres: false, mysql: true }).then(mysql::own_text);
     // The refusal's first line: the rest of it is advice about a query, which this is not.
     let refused = |e: FrontendError| {
         let said = e.to_string();
@@ -850,7 +853,7 @@ fn pipeline(
     // not with the other strips, since it asks the lowering what each locked subquery is: the trees
     // are the ones `emit` lowers, parameters typed, and the catalog and declarations are the ones it
     // lowers them with. Postgres's row locks; MySQL's clause stays refused out of place.
-    if !dialect::current().is_mysql() {
+    if dialect::current().pick(ByDialect { postgres: true, mysql: false }) {
         let narrowed = collation::narrow(catalog, &queries);
         normalize::strip_locks_on_equal_subqueries(&mut queries, narrowed.as_ref().unwrap_or(catalog), &decls);
     }
@@ -961,7 +964,7 @@ fn emit(
         types::rename_emitted_types(&mut input);
         // Last, on the plan as the provers will read it: whether every operation in it is one MySQL
         // computes as the plan says. See [`mysql`].
-        if dialect::current().is_mysql() {
+        if dialect::current().pick(ByDialect { postgres: false, mysql: true }) {
             mysql::check_plan(&mut input)?;
         }
         Ok(input)
@@ -1560,14 +1563,17 @@ pub fn pair_order(src: &str, dialect: Dialect) -> Option<Order> {
 /// is read off the text, where a key's place among the columns the database returns is not
 /// settled (a `SELECT *` has as many as the table). A tool told none compares the rows alone.
 pub fn pair_orderings(src: &str, dialect: Dialect) -> Option<Orderings> {
-    let sources: &[CatalogSource] = if dialect.is_mysql() { &CATALOG_SOURCES[..1] } else { &CATALOG_SOURCES };
+    // Only PostgreSQL's reading has a type inference: the other reads the tables the pair states.
+    let sources: &[CatalogSource] =
+        dialect.pick(ByDialect { postgres: &CATALOG_SOURCES[..], mysql: &CATALOG_SOURCES[..1] });
     for source in sources {
         if let Ok(plan) = lower_with_dialect(src, *source, dialect) {
             return Orderings::of_lowered(&plan, *source);
         }
     }
     let _entered = dialect::enter(dialect);
-    text_order(src).unwrap_or_else(|| order::of_source(src, dialect.is_mysql())).map(Orderings::unread)
+    let mysql = dialect.pick(ByDialect { postgres: false, mysql: true });
+    text_order(src).unwrap_or_else(|| order::of_source(src, mysql)).map(Orderings::unread)
 }
 
 /// The catalogs [`pair_order`] tries, in order.
@@ -1587,7 +1593,7 @@ const CATALOG_SOURCES: [CatalogSource; 3] =
 /// and the caller reads the tokens.
 fn text_order(src: &str) -> Option<Option<Order>> {
     use sqlparser::ast::Statement;
-    let mysql = dialect::current().is_mysql();
+    let mysql = dialect::current().pick(ByDialect { postgres: false, mysql: true });
     if !mysql {
         if let Some((_, _, kept)) = normalized(src, Rewrites::ALL) {
             return Some(kept.and_then(|[x, y]| order::of_trees(&x, &y)));
@@ -1877,7 +1883,7 @@ fn parse_input(
     // A pair in MySQL is read by its own reader, which admits and rewrites it ([`mysql::read`]); the
     // passes below then see a tree Postgres reads the same way. It has no `declare` lines. A text
     // that reader wrote, a `CHECK`'s violation, is parsed as it is spelled ([`mysql::own_text`]).
-    let mysql = dialect::current().is_mysql();
+    let mysql = dialect::current().pick(ByDialect { postgres: false, mysql: true });
     let (mut fns, mut statements) = if mysql && !mysql::is_own_text() {
         (HashMap::new(), mysql::read(src)?)
     } else {
