@@ -270,6 +270,7 @@ def try_step(run, pass_dir, set_name, name, command, env, cpus_of, attempt, live
     if not todo:
         return []
     t0 = time.time()
+    before = {slot: pin.counters(how, slot) for slot in todo}
     for slot, d in todo.items():
         step = {"command": command, "slot": slot, "pin": how, "cpus": cpus_of[slot], "t": run["t"], "grace": run["grace"],
                 "env": {"T": f"{run['t']:g}", "SUITE_GRACE": f"{run['grace']:g}", "SUITE_SET": set_name, "SUITE_TOOL": name,
@@ -302,10 +303,10 @@ def try_step(run, pass_dir, set_name, name, command, env, cpus_of, attempt, live
                     seen = json.load(g)
             except (OSError, ValueError):
                 seen = {}
-            peak, oom, cpu = pin.counters(how, slot)
+            oom, cpu = pin.counted_since(how, slot, before[slot])
             f.write("\t".join(str("-" if v is None else v) for v in (
                 set_name, name, slot, attempt, rc, seen.get("seconds"), seen.get("rows"), want, seen.get("starts"),
-                seen.get("died"), peak, oom, cpu)) + "\n")
+                seen.get("died"), seen.get("peak_bytes"), oom, cpu)) + "\n")
             if rc != 0 or not finished(d, want):
                 failed.append(slot)
                 say(pass_dir, f"{set_name} {name} {slot}: exit {rc}, {seen.get('rows', '?')} rows for {want} pairs, see {d}/log")
