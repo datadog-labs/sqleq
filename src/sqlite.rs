@@ -42,7 +42,9 @@
 //! over all its rows; comparisons between two values of one kind, `AND`, `OR`, `NOT`,
 //! `IS [NOT] NULL`, `BETWEEN`, `IN` over a list, `CASE` and `COALESCE` over one kind; `COUNT`,
 //! `MIN`, `MAX`, and `SUM` of integers; `ORDER BY`, with a NULL first in an ascending order as
-//! SQLite has it.
+//! SQLite has it; and `LIMIT n`, `LIMIT n OFFSET m` and `LIMIT m, n` with their counts written
+//! out (`slice`), which keep the rows that order puts first, where the order says which rows
+//! those are (`settled`).
 //!
 //! And SQLite's own spellings of these: `==`; `IIF`, a `CASE`; `IFNULL`, a `COALESCE` of two; a
 //! name in double quotes that names nothing, a string (`quoted_strings`); and `VIRTUAL` and
@@ -64,9 +66,21 @@
 //! * **A condition read as a value, and a value as a condition.** To SQLite a condition is the
 //!   integer 1 or 0.
 //! * **A subquery used as a value that may return several rows.** SQLite takes the first, where
-//!   PostgreSQL raises an error, so no proof says which.
-//! * **`LIMIT` and `OFFSET`**, `USING` and `NATURAL`, `RIGHT` and `FULL` joins, `VALUES`,
-//!   windows.
+//!   PostgreSQL raises an error, so no proof says which. One cut to a row by `LIMIT 1` is read.
+//! * **A `LIMIT` or an `OFFSET` that is no whole number written out.** SQLite takes a negative
+//!   count for no bound, a whole float or a string that reads as a number for that number, and
+//!   fails on the rest once the query runs. `LIMIT ALL` and an `OFFSET` with no `LIMIT` it does
+//!   not have.
+//! * **A `LIMIT` that a tie can change.** Of the rows that tie where a `LIMIT` cuts, SQLite keeps
+//!   the ones it reads first, and it reads the rows of a join in the order the join is written
+//!   in or in another: `a JOIN b … ORDER BY x LIMIT 1` and `b JOIN a … ORDER BY x LIMIT 1` return
+//!   two rows over the same tables. The plan's slice is a function of its rows, which would
+//!   prove those two equal, so a slice is read only where the plan says no tie can change what
+//!   it keeps (`settled`), and that is asked of a slice the two queries end in alike as well,
+//!   which the frontend drops before lowering (`keeping_slices`). Two queries that are one
+//!   statement spelled twice are one program to SQLite, and are read whatever they leave to a
+//!   tie (`one_statement`).
+//! * **`USING` and `NATURAL`, `RIGHT` and `FULL` joins, `VALUES`, windows.**
 //! * **A name SQLite may read otherwise.** A select alias named in `WHERE`, `ON`, `HAVING` or
 //!   inside a key of `GROUP BY` or `ORDER BY` is the select item to SQLite where no table of the
 //!   query has a column of that name; a word of SQLite's own ([`KEYWORDS`]) outside quotes may be
@@ -78,7 +92,7 @@
 //!   (`left_out`).
 
 use core::ops::ControlFlow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
@@ -87,7 +101,8 @@ use sqlparser::ast::{
     visit_expressions, visit_expressions_mut, BinaryOperator, CaseWhen, ColumnDef, ColumnOption, ColumnOptionDef,
     CreateIndex, CreateTable, Cte, DataType, Distinct, DuplicateTreatment, Expr, ForeignKeyConstraint, Function,
     FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn,
-    Join, JoinConstraint, JoinOperator, NullsDistinctOption, ObjectName, ObjectNamePart, OrderBy, OrderByExpr,
+    Join, JoinConstraint, JoinOperator, LimitClause, NullsDistinctOption, ObjectName, ObjectNamePart, Offset,
+    OffsetRows, OrderBy, OrderByExpr,
     OrderByKind, OrderByOptions, OrderBySort, PrimaryKeyConstraint, Query, Select, SelectFlavor, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableConstraint,
     TableFactor, TableWithJoins, UnaryOperator, UniqueConstraint, Value as SqlValue, Visit, Visitor,
@@ -239,6 +254,33 @@ thread_local! {
     /// The constraints SQLite enforces that [`read`] left out of the text it wrote for the pair
     /// it last read on this thread, as (the table, what the constraint is): see [`left_out`].
     static LEFT_OUT: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    /// Whether the pair is being lowered with every slice it writes in place: see
+    /// [`keeping_slices`].
+    static SLICES_KEPT: Cell<bool> = const { Cell::new(false) };
+    /// Whether the two queries of the pair [`read`] last read on this thread are one statement
+    /// spelled twice ([`one_statement`]).
+    static ONE_STATEMENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` with [`slices_kept`] true: the lowering of a pair with each `LIMIT` where it is
+/// written, so that the audit of the plan ([`check_plan`]) reads every slice of the pair. A slice
+/// the two queries end in alike is otherwise dropped from both before they are lowered
+/// (`normalize::strip_identical_pagination`), and no plan holds it.
+pub(crate) fn keeping_slices<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the flag back as it was, also where `f` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SLICES_KEPT.with(|kept| kept.set(self.0));
+        }
+    }
+    let _restore = Restore(SLICES_KEPT.with(|kept| kept.replace(true)));
+    f()
+}
+
+/// Whether the pair is being lowered for the audit of its slices ([`keeping_slices`]).
+pub(crate) fn slices_kept() -> bool {
+    SLICES_KEPT.with(Cell::get)
 }
 
 /// The constraints of the pair [`read`] last read on this thread that SQLite holds the rows of a
@@ -311,7 +353,9 @@ fn name(id: &mut Ident) -> Result<()> {
 pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
     DECLARED.with(|d| d.borrow_mut().clear());
     LEFT_OUT.with(|l| l.borrow_mut().clear());
+    ONE_STATEMENT.with(|one| one.set(false));
     let mut cut = guard(src)?;
+    ONE_STATEMENT.with(|one| one.set(one_statement(&cut.tokens)));
     let mut parser = Parser::new(&SQLiteDialect {})
         .with_recursion_limit(crate::depth::MAX_DEPTH)
         .with_tokens_with_locations(std::mem::take(&mut cut.tokens));
@@ -623,6 +667,10 @@ fn guard(src: &str) -> Result<Cut> {
                 if word.quote_style == Some('"') {
                     *quoted.entry(word.value.clone()).or_default() += 1;
                 }
+                // The parser reads `LIMIT ALL` as no limit at all.
+                if unquoted(Some(token), &["ALL"]) && unquoted(before, &["LIMIT"]) {
+                    return Err(unsupported("LIMIT ALL, which SQLite does not have"));
+                }
                 let a_name = match word.quote_style {
                     None if word.value.eq_ignore_ascii_case("VIRTUAL") => !unquoted(before, &["CREATE"]),
                     None if word.value.eq_ignore_ascii_case("MATCH") => {
@@ -729,6 +777,166 @@ fn guard(src: &str) -> Result<Cut> {
         tokens[at].token = token;
     }
     Ok(Cut { tokens, quoted, strings, comments })
+}
+
+/// A token of a query, as far as SQLite tells two spellings of one apart ([`one_statement`]).
+#[derive(Clone, PartialEq, Eq)]
+enum Spelt {
+    /// A keyword, in upper case.
+    Keyword(String),
+    /// A name outside quotes, in backticks or in brackets, as SQLite matches it: its ASCII
+    /// letters in lower case.
+    Name(String),
+    /// A name in double quotes as it is written, which may be a string.
+    Quoted(String),
+    /// A number or a string as it is written, or a sign.
+    Sign(Token),
+    /// The name a table goes by in its query, an alias or its own, as the place of that table
+    /// among the ones the statement names after a `FROM` or a `JOIN`.
+    Table(usize),
+}
+
+impl Spelt {
+    fn is(&self, word: &str) -> bool {
+        matches!(self, Spelt::Keyword(k) if k == word)
+    }
+}
+
+/// Whether the two queries of the pair are one statement to SQLite, spelled twice: alike token
+/// for token but for the case of a keyword or a name, the quotes around a name (backticks,
+/// brackets or none; a name in double quotes is held to its like as written, since it may be a
+/// string), the words `AS` before a name, `INNER` before `JOIN`, `OUTER` in `LEFT OUTER JOIN` and
+/// `ASC`, which change nothing, and the names the tables go by ([`renamed`]). `==` has reached
+/// here as `=`, and `!=` is the token `<>` is.
+///
+/// SQLite compiles the two to one program, and one program over one database returns one
+/// result, whatever it leaves to the order rows are read in. `tests/fuzz/sqlite_engine.rs` holds
+/// SQLite to it by the program `EXPLAIN` lists.
+fn one_statement(tokens: &[TokenWithSpan]) -> bool {
+    let mut statements: Vec<Vec<Spelt>> = vec![Vec::new()];
+    for t in tokens {
+        let spelt = match &t.token {
+            Token::Whitespace(_) | Token::EOF => continue,
+            Token::SemiColon => {
+                statements.push(Vec::new());
+                continue;
+            }
+            Token::Word(word) => match word.quote_style {
+                None if keyword(&word.value) => Spelt::Keyword(word.value.to_ascii_uppercase()),
+                Some('"') => Spelt::Quoted(word.value.clone()),
+                _ => Spelt::Name(word.value.to_ascii_lowercase()),
+            },
+            other => Spelt::Sign(other.clone()),
+        };
+        if let Some(statement) = statements.last_mut() {
+            statement.push(spelt);
+        }
+    }
+    let mut queries =
+        statements.into_iter().filter(|s| s.first().is_some_and(|first| first.is("SELECT") || first.is("WITH")));
+    let (Some(a), Some(b), None) = (queries.next(), queries.next(), queries.next()) else { return false };
+    let (a, b) = (without_noise(&a), without_noise(&b));
+    a == b || matches!((renamed(&a), renamed(&b)), (Some(a), Some(b)) if a == b)
+}
+
+/// `tokens` without the words that change nothing: `AS` before a name, which is an alias with
+/// the word or without; `INNER` before `JOIN`; `OUTER` between `LEFT` and `JOIN`; and `ASC`.
+/// Where SQLite's grammar asks for one of them, both statements have it.
+fn without_noise(tokens: &[Spelt]) -> Vec<Spelt> {
+    let mut out = Vec::with_capacity(tokens.len());
+    for (at, token) in tokens.iter().enumerate() {
+        let next = tokens.get(at + 1);
+        let before = at.checked_sub(1).and_then(|b| tokens.get(b));
+        let noise = match token {
+            Spelt::Keyword(word) => match word.as_str() {
+                "AS" => matches!(next, Some(Spelt::Name(_))),
+                "INNER" => next.is_some_and(|n| n.is("JOIN")),
+                "OUTER" => next.is_some_and(|n| n.is("JOIN")) && before.is_some_and(|b| b.is("LEFT")),
+                "ASC" => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !noise {
+            out.push(token.clone());
+        }
+    }
+    out
+}
+
+/// `tokens`, of a query [`without_noise`], with the name each table goes by written as the
+/// place of the table among those the statement names: `FROM staff AS s … s.pay` and `FROM staff
+/// … staff.pay` are then one text. `None` where the text does not say, token by token, which
+/// table such a name stands for.
+///
+/// A table is a name after `FROM` or `JOIN`, and it goes by the name after it, or by its own
+/// where a keyword or a sign follows. Such a name is rewritten where it is given and where a
+/// `.` follows it, and those are the places it may stand in, with the end of a name after a
+/// `.`, where it is a column: one given twice, or written anywhere else (as a table, a column
+/// with no table before it, an alias of a derived table or of a select item, a `WITH` query),
+/// may be another thing of that name at one of its places, and the text is left as it is. So is one with a name of three parts, a table with a name of two, a table function
+/// and a name in double quotes in either place. Then the one thing a statement calls by such a
+/// name is the table at that place, in both statements.
+fn renamed(tokens: &[Spelt]) -> Option<Vec<Spelt>> {
+    let period = |at: usize| matches!(tokens.get(at), Some(Spelt::Sign(Token::Period)));
+    // The names the tables go by, each with the place of its table, and where each is given: at
+    // the token of its table, where the table goes by its own.
+    let mut names: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut given: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut aliases: BTreeSet<usize> = BTreeSet::new();
+    for (at, token) in tokens.iter().enumerate() {
+        if !(token.is("FROM") || token.is("JOIN")) {
+            continue;
+        }
+        let table = match tokens.get(at + 1) {
+            Some(Spelt::Name(table)) => table,
+            Some(Spelt::Quoted(_)) => return None,
+            _ => continue,
+        };
+        let (name, here) = match tokens.get(at + 2) {
+            Some(Spelt::Sign(Token::Period | Token::LParen) | Spelt::Quoted(_)) => return None,
+            Some(Spelt::Name(alias)) => (alias, at + 2),
+            _ => (table, at + 1),
+        };
+        let place = given.len();
+        if names.insert(name, place).is_some() {
+            return None;
+        }
+        given.insert(here, place);
+        if here == at + 2 {
+            aliases.insert(here);
+        }
+    }
+    let mut out = Vec::with_capacity(tokens.len() + given.len());
+    for (at, token) in tokens.iter().enumerate() {
+        let place = match token {
+            Spelt::Name(name) => names.get(name.as_str()).copied(),
+            _ => None,
+        };
+        match (place, given.get(&at)) {
+            // An alias, where it is given.
+            (Some(_), Some(place)) if aliases.contains(&at) => out.push(Spelt::Table(*place)),
+            // A table that goes by its own name: the table, and the name it goes by.
+            (Some(_), Some(place)) => {
+                out.push(token.clone());
+                out.push(Spelt::Table(*place));
+            }
+            // No name is given at a place and unknown: unreachable, and no reading if reached.
+            (None, Some(_)) => return None,
+            (Some(place), None) if period(at + 1) => {
+                // `a.b.c` is a column of a table of a schema.
+                if period(at + 3) || at.checked_sub(1).is_some_and(period) {
+                    return None;
+                }
+                out.push(Spelt::Table(place));
+            }
+            // After a `.` and at the end of a name it is a column, whatever table is called so.
+            (Some(_), None) if at.checked_sub(1).is_some_and(period) => out.push(token.clone()),
+            (Some(_), None) => return None,
+            (None, None) => out.push(token.clone()),
+        }
+    }
+    Some(out)
 }
 
 /// Why `token`, a name, is not one the dialect reads.
@@ -1327,6 +1535,47 @@ fn literal_key(e: &Expr, clause: &str) -> Result<()> {
     Ok(())
 }
 
+/// What the dialect reads of a `LIMIT`: counts written out in digits, which the token list
+/// holds to 18 of them. To SQLite a negative count is no bound at all, a float is one where it is
+/// whole, a string where it reads as a number, and anything else an error once the query runs.
+const NOT_A_COUNT: &str = "LIMIT or OFFSET of anything but a whole number written out in digits: SQLite takes a \
+                           negative one for no bound, and a string or a float for the number it reads as";
+
+/// Admit the `LIMIT` of a query: `LIMIT n`, `LIMIT n OFFSET m` and `LIMIT m, n`, which is
+/// `LIMIT n OFFSET m` and is written so for the lowering. An `OFFSET 0` is left out, so that
+/// `LIMIT 0, n` is the plan of `LIMIT n`.
+fn slice(limit_clause: &mut Option<LimitClause>) -> Result<()> {
+    if let Some(LimitClause::OffsetCommaLimit { offset, limit }) = limit_clause {
+        let null = || Expr::Value(SqlValue::Null.into());
+        let (value, limit) = (std::mem::replace(offset, null()), std::mem::replace(limit, null()));
+        *limit_clause = Some(LimitClause::LimitOffset {
+            limit: Some(limit),
+            offset: Some(Offset { value, rows: OffsetRows::None }),
+            limit_by: Vec::new(),
+        });
+    }
+    let count = |e: &Expr| number(e).is_some_and(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()));
+    match limit_clause {
+        None => Ok(()),
+        Some(LimitClause::LimitOffset { limit: Some(limit), offset, limit_by }) if limit_by.is_empty() => {
+            let plain = match offset {
+                None => true,
+                Some(Offset { value, rows: OffsetRows::None }) => count(value),
+                Some(_) => false,
+            };
+            if !(count(limit) && plain) {
+                return Err(unsupported(NOT_A_COUNT));
+            }
+            // An offset of no row is no offset, and the plan of the slice without one.
+            if offset.as_ref().is_some_and(|skip| number(&skip.value).is_some_and(|text| text.bytes().all(|b| b == b'0'))) {
+                *offset = None;
+            }
+            Ok(())
+        }
+        Some(_) => Err(unsupported("OFFSET without LIMIT, or LIMIT ... BY, which SQLite does not have")),
+    }
+}
+
 fn plain_wildcard(options: &WildcardAdditionalOptions) -> Result<()> {
     let WildcardAdditionalOptions {
         wildcard_token: _,
@@ -1424,12 +1673,7 @@ impl Admit<'_> {
         if !locks.is_empty() || !pipe_operators.is_empty() {
             return Err(unsupported("a locking clause or a pipe operator, which SQLite does not have"));
         }
-        if limit_clause.is_some() {
-            return Err(unsupported(
-                "LIMIT or OFFSET: not read yet in the SQLite dialect, where the rows a query keeps follow \
-                 SQLite's own order of NULLs and of ties",
-            ));
-        }
+        slice(limit_clause)?;
         if let Some(with) = with {
             self.with(with)?;
         }
@@ -2186,11 +2430,17 @@ const TWO_NUMBERS: &str = "a value converted to the type of the value it is held
 const EXACT_IN_A_FLOAT: u64 = 1 << 53;
 
 /// Whether `r` returns one row at most, whatever its tables hold: an aggregate over all the rows
-/// of its source, or the one row a query over no table reads.
+/// of its source, the one row a query over no table reads, or a slice of one row (`LIMIT 1`).
 fn one_row(r: &Relation) -> bool {
     match r {
         Relation::Group { keys, .. } => keys.is_empty(),
         Relation::Values { content, .. } => content.len() <= 1,
+        // A slice of one row at most, which is the first row SQLite takes anyway.
+        Relation::Sort { limit: Some(ir::Expr::Literal { value, ty: Type::Integer }), .. }
+            if matches!(value.as_str(), "0" | "1") =>
+        {
+            true
+        }
         Relation::Project { source, .. }
         | Relation::Filter { source, .. }
         | Relation::Distinct(source)
@@ -2203,6 +2453,109 @@ fn one_row(r: &Relation) -> bool {
         | Relation::IntersectAll(_)
         | Relation::ExceptAll(_) => false,
     }
+}
+
+/// A slice the dialect does not read: one a tie can change.
+const OPEN_SLICE: &str = "a LIMIT over rows its ORDER BY may leave tied, or that has none: SQLite keeps the rows it \
+                          reads first, which is a matter of how it runs the query, and two queries of the same rows \
+                          may read them in two orders";
+
+/// The number of columns `r` returns.
+fn width(r: &Relation, schemas: &[ir::Schema]) -> usize {
+    match r {
+        Relation::Scan(i) => schemas.get(*i).map_or(0, |schema| schema.types.len()),
+        Relation::Project { target, .. } => target.len(),
+        Relation::Join { left, right, .. } => width(left, schemas) + width(right, schemas),
+        Relation::Group { keys, function, .. } => keys.len() + function.len(),
+        Relation::Values { schema, .. } => schema.len(),
+        Relation::Distinct(source) | Relation::Filter { source, .. } | Relation::Sort { source, .. } => {
+            width(source, schemas)
+        }
+        Relation::Union(sides)
+        | Relation::Except(sides)
+        | Relation::Intersect(sides)
+        | Relation::IntersectAll(sides)
+        | Relation::ExceptAll(sides) => width(&sides[0], schemas),
+    }
+}
+
+/// Sets of columns of `r` that no two of its rows agree on, each a list of positions in the row
+/// `r` returns; the empty set where `r` returns one row at most. Agreeing is what a sort's tie
+/// is: two NULLs agree. `depth` is the number of columns of the queries around, which an
+/// expression of `r` numbers before `r`'s own.
+///
+/// Read off what the plan states and nothing else: a key of a table that holds no NULL (the
+/// plan's `key`, where a unique column that may be NULL is not one, and neither is a primary key
+/// SQLite lets hold NULL); the keys of a grouping, one row to a group; all the columns of a
+/// `DISTINCT`; a key of each side of a join, taken together; and a key of the rows a filter, a
+/// slice, an `EXCEPT` or an `INTERSECT` keeps some of. A projection keeps a key whose columns it
+/// returns as they are. Anything else has none.
+fn row_keys(r: &Relation, schemas: &[ir::Schema], depth: usize) -> Vec<Vec<usize>> {
+    match r {
+        Relation::Scan(i) => schemas.get(*i).map(|schema| schema.key.clone()).unwrap_or_default(),
+        Relation::Filter { source, .. } => row_keys(source, schemas, depth),
+        Relation::Sort { .. } if one_row(r) => vec![Vec::new()],
+        Relation::Sort { source, .. } => row_keys(source, schemas, depth),
+        Relation::Distinct(source) => {
+            let mut keys = row_keys(source, schemas, depth);
+            keys.push((0..width(source, schemas)).collect());
+            keys
+        }
+        Relation::Project { source, target } => {
+            // Where the projection returns the column `c` of its source as it is.
+            let returned = |c: usize| {
+                target.iter().position(|e| matches!(e, ir::Expr::Column { index, .. } if *index as usize == depth + c))
+            };
+            row_keys(source, schemas, depth)
+                .into_iter()
+                .filter_map(|key| key.into_iter().map(returned).collect::<Option<Vec<usize>>>())
+                .collect()
+        }
+        Relation::Join { left, right, .. } => {
+            let (shift, right) = (width(left, schemas), row_keys(right, schemas, depth));
+            let mut keys = Vec::new();
+            for a in row_keys(left, schemas, depth) {
+                for b in &right {
+                    keys.push(a.iter().copied().chain(b.iter().map(|c| shift + c)).collect());
+                }
+            }
+            keys
+        }
+        Relation::Group { keys, .. } => vec![(0..keys.len()).collect()],
+        Relation::Values { content, .. } if content.len() <= 1 => vec![Vec::new()],
+        Relation::Values { .. } | Relation::Union(_) => Vec::new(),
+        Relation::Except(sides)
+        | Relation::Intersect(sides)
+        | Relation::IntersectAll(sides)
+        | Relation::ExceptAll(sides) => row_keys(&sides[0], schemas, depth),
+    }
+}
+
+/// Whether the slice of `source` by `keys`, `limit` rows of it, keeps the same rows however ties
+/// are settled, so that it is a function of the rows of `source`:
+///
+/// * it keeps no row (`LIMIT 0`);
+/// * no two rows tie: the sort's columns hold a set of columns no two rows agree on
+///   ([`row_keys`]), which is every row where `source` returns one at most;
+/// * two rows that tie are one row twice: every column of `source` is a column sorted by, or one
+///   that holds one value in every row, a literal or a column of a query around.
+fn settled(source: &Relation, limit: Option<&ir::Expr>, keys: &[ir::SortKey], schemas: &[ir::Schema], depth: usize) -> bool {
+    if matches!(limit, Some(ir::Expr::Literal { value, ty: Type::Integer }) if value == "0") {
+        return true;
+    }
+    let sorted = |c: usize| keys.iter().any(|key| key.column as usize == c);
+    if row_keys(source, schemas, depth).iter().any(|key| key.iter().all(|&c| sorted(c))) {
+        return true;
+    }
+    let fixed = |c: usize| match source {
+        Relation::Project { target, .. } => match target.get(c) {
+            Some(ir::Expr::Literal { .. }) => true,
+            Some(ir::Expr::Column { index, .. }) => (*index as usize) < depth,
+            _ => false,
+        },
+        _ => false,
+    };
+    (0..width(source, schemas)).all(|c| sorted(c) || fixed(c))
 }
 
 /// The audit of a plan: what each column holds, and whether SQLite computes each operation over
@@ -2257,8 +2610,28 @@ impl Plan<'_> {
                 }
                 Ok(own)
             }
-            Relation::Sort { source, offset: None, limit: None, keys: _ } => self.relation(source, outer),
-            Relation::Sort { .. } => refuse("LIMIT or OFFSET"),
+            // A slice keeps the rows its keys put first. Each key is a column of one kind, which
+            // SQLite sorts as the plan's type does: numbers by their value, strings by their
+            // bytes, and NULLs where the key says, which the reader wrote out. Read only where
+            // the keys say which rows those are ([`settled`]).
+            Relation::Sort { source, offset, limit, keys } => {
+                let own = self.relation(source, outer)?;
+                for bound in [offset, limit].into_iter().flatten() {
+                    if !matches!(self.value(bound, outer)?, Of::Int) {
+                        return refuse("internal: a LIMIT or OFFSET that is no whole number");
+                    }
+                }
+                if keys.iter().any(|key| own.get(key.column as usize).is_none()) {
+                    return refuse("internal: a sort by a column its source does not return");
+                }
+                // Which rows tie is all the plan can say of a slice; which of them SQLite keeps
+                // is not, unless the two queries are one statement, which keeps the same ones
+                // twice.
+                if !settled(source, limit.as_ref(), keys, self.schemas, outer.len()) && !ONE_STATEMENT.with(Cell::get) {
+                    return refuse(OPEN_SLICE);
+                }
+                Ok(own)
+            }
             Relation::Values { schema, content } => {
                 let mut own = vec![Of::Null; schema.len()];
                 for row in content {
@@ -2519,5 +2892,90 @@ mod tests {
         for other in ["NUMERIC", "DECIMAL(10,2)", "BOOLEAN", "BLOB", "FLOAT(10)", "DATETIME(6)", "POINT"] {
             assert_eq!(kind(other), None, "{other}");
         }
+    }
+
+    /// Whether `a` and `b` are one statement spelled twice, after the tables of a pair.
+    fn one(a: &str, b: &str) -> bool {
+        let src = format!("CREATE TABLE t (a INTEGER, b INTEGER);\n{a};\n{b};\n");
+        one_statement(&guard(&src).expect("the tokens are read").tokens)
+    }
+
+    #[test]
+    fn two_spellings_of_a_statement_are_one_statement() {
+        let a = "SELECT T1.id FROM patient AS T1 INNER JOIN lab AS T2 ON T1.id = T2.patient ORDER BY T1.born DESC LIMIT 3";
+        for b in [
+            a,
+            // The case of a keyword and of a name, and the quotes around a name.
+            "select t1.ID from Patient as t1 inner join LAB as t2 on t1.id = t2.patient order by t1.born desc limit 3",
+            "SELECT `T1`.`id` FROM [patient] AS T1 INNER JOIN `lab` AS [T2] ON T1.id = T2.patient ORDER BY T1.born DESC LIMIT 3",
+            // The words that change nothing.
+            "SELECT T1.id FROM patient T1 JOIN lab T2 ON T1.id = T2.patient ORDER BY T1.born DESC LIMIT 3",
+            // The names the tables go by: others, and their own.
+            "SELECT p.id FROM patient AS p JOIN lab AS l ON p.id = l.patient ORDER BY p.born DESC LIMIT 3",
+            "SELECT T2.id FROM patient AS T2 JOIN lab AS T1 ON T2.id = T1.patient ORDER BY T2.born DESC LIMIT 3",
+            "SELECT `patient`.`id` FROM `patient` INNER JOIN `lab` ON `patient`.`id` = `lab`.`patient` ORDER BY `patient`.`born` DESC LIMIT 3",
+            // SQLite's other spelling of `=`.
+            "SELECT T1.id FROM patient AS T1 INNER JOIN lab AS T2 ON T1.id == T2.patient ORDER BY T1.born DESC LIMIT 3",
+        ] {
+            assert!(one(a, b), "{b}");
+            assert!(one(b, a), "{b}");
+        }
+        assert!(one("SELECT a FROM t WHERE a <> 1 ORDER BY b ASC LIMIT 1", "SELECT a FROM t WHERE a != 1 ORDER BY b LIMIT 1"));
+        assert!(one(
+            "SELECT x.a FROM t AS x LEFT OUTER JOIN t AS y ON x.a = y.b LIMIT 1",
+            "SELECT u.a FROM t u LEFT JOIN t v ON u.a = v.b LIMIT 1"
+        ));
+        // A table named twice by its own name is read as it is written, and no further.
+        let twice = "SELECT a FROM t WHERE a IN (SELECT b FROM t LIMIT 1)";
+        assert!(one(twice, &twice.to_lowercase()));
+        assert!(one("WITH w AS (SELECT a FROM t) SELECT w.a FROM w LIMIT 1", "with w as (select a from t) select w.a from w limit 1"));
+    }
+
+    #[test]
+    fn two_statements_are_not_one() {
+        let a = "SELECT x.a FROM t AS x JOIN u AS y ON x.a = y.a ORDER BY x.b DESC LIMIT 1";
+        for b in [
+            // The tables the other way round, which SQLite reads in another order.
+            "SELECT x.a FROM u AS y JOIN t AS x ON x.a = y.a ORDER BY x.b DESC LIMIT 1",
+            // A join SQLite does not reorder, and one written with a comma.
+            "SELECT x.a FROM t AS x CROSS JOIN u AS y ON x.a = y.a ORDER BY x.b DESC LIMIT 1",
+            "SELECT x.a FROM t AS x, u AS y WHERE x.a = y.a ORDER BY x.b DESC LIMIT 1",
+            // The two sides of a comparison, a direction, a count, a column.
+            "SELECT x.a FROM t AS x JOIN u AS y ON y.a = x.a ORDER BY x.b DESC LIMIT 1",
+            "SELECT x.a FROM t AS x JOIN u AS y ON x.a = y.a ORDER BY x.b LIMIT 1",
+            "SELECT x.a FROM t AS x JOIN u AS y ON x.a = y.a ORDER BY x.b DESC LIMIT 2",
+            "SELECT x.a FROM t AS x JOIN u AS y ON x.a = y.a ORDER BY y.b DESC LIMIT 1",
+            "SELECT y.a FROM t AS x JOIN u AS y ON x.a = y.a ORDER BY x.b DESC LIMIT 1",
+            // The names of the two tables given the other way round.
+            "SELECT x.a FROM t AS y JOIN u AS x ON x.a = y.a ORDER BY x.b DESC LIMIT 1",
+            // An alias of a select item, which is compared as it is written.
+            "SELECT x.a AS first FROM t AS x JOIN u AS y ON x.a = y.a ORDER BY x.b DESC LIMIT 1",
+            "SELECT ALL x.a FROM t AS x JOIN u AS y ON x.a = y.a ORDER BY x.b DESC LIMIT 1",
+        ] {
+            assert!(!one(a, b), "{b}");
+            assert!(!one(b, a), "{b}");
+        }
+        // A string, a number and a name in double quotes are compared as they are written.
+        assert!(!one("SELECT a FROM t WHERE a = 'x' LIMIT 1", "SELECT a FROM t WHERE a = 'X' LIMIT 1"));
+        assert!(!one("SELECT a FROM t WHERE a = 1 LIMIT 1", "SELECT a FROM t WHERE a = 1.0 LIMIT 1"));
+        assert!(!one("SELECT a FROM t WHERE a = \"x\" LIMIT 1", "SELECT a FROM t WHERE a = \"X\" LIMIT 1"));
+        assert!(!one("SELECT \"a\" FROM t LIMIT 1", "SELECT a FROM t LIMIT 1"));
+        // A name a table goes by that stands elsewhere too may be another thing there. Here it
+        // is: `t1.b` is the derived table's in the first and the table's in the second.
+        assert!(!one(
+            "SELECT (SELECT t1.b FROM (SELECT 1 AS b) t1 LIMIT 1) FROM t AS t1",
+            "SELECT (SELECT z.b FROM (SELECT 1 AS b) t1 LIMIT 1) FROM t AS z"
+        ));
+        assert!(!one("SELECT x.a FROM t AS x ORDER BY x LIMIT 1", "SELECT y.a FROM t AS y ORDER BY x LIMIT 1"));
+        assert!(!one("SELECT x.a FROM t AS x JOIN x ON 1 = 1 LIMIT 1", "SELECT y.a FROM t AS y JOIN x ON 1 = 1 LIMIT 1"));
+        assert!(!one("SELECT main.t.a FROM t LIMIT 1", "SELECT main.u.a FROM t AS u LIMIT 1"));
+        assert!(!one("SELECT x.a FROM main.t AS x LIMIT 1", "SELECT y.a FROM main.t AS y LIMIT 1"));
+        // A table of the same statement under two names in the two: each name is given once.
+        assert!(!one(
+            "SELECT x.a FROM t AS x WHERE x.a IN (SELECT x.b FROM u AS x LIMIT 1)",
+            "SELECT y.a FROM t AS y WHERE y.a IN (SELECT z.b FROM u AS z LIMIT 1)"
+        ));
+        // And the pair is two queries, each a statement.
+        assert!(!one("SELECT a FROM t LIMIT 1", "CREATE INDEX i ON t (a)"));
     }
 }

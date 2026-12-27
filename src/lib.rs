@@ -286,6 +286,26 @@ fn lower_pair(
     ddl_catalog: Option<catalog::Catalog>,
     source: CatalogSource,
 ) -> Result<(Value, catalog::Catalog)> {
+    // In the SQLite dialect a slice is read only where no tie can change the rows it keeps, which
+    // the audit of the plan asks of every slice the plan holds (`sqlite::check_plan`). A slice the
+    // two queries end in alike is dropped from both before they are lowered, and the plan holds
+    // none. So a pair that writes a `LIMIT` is lowered once with every slice where it is written,
+    // for that audit and nothing else: a refusal there is the pair's, and the plan is the one
+    // below, of the pair as every dialect reads it. Dropping the shared slice is then sound for
+    // what the audit let through: a slice no tie can change is a function of the rows it reads.
+    let sliced = || src.to_ascii_uppercase().contains("LIMIT");
+    if dialect::current().pick(ByDialect { postgres: false, mysql: false, sqlite: true }) && sliced() {
+        sqlite::keeping_slices(|| lower_pair_once(src, ddl_catalog.clone(), source))?;
+    }
+    lower_pair_once(src, ddl_catalog, source)
+}
+
+/// [`lower_pair`], of the pair as it is read once.
+fn lower_pair_once(
+    src: &str,
+    ddl_catalog: Option<catalog::Catalog>,
+    source: CatalogSource,
+) -> Result<(Value, catalog::Catalog)> {
     // 1-2. Split out the `declare ... function` DSL lines, parse, build the declared catalog, reduce
     //      the DML, collect the two queries.
     let (fns, declared, queries, seen, stores, unread, order) =
@@ -2024,7 +2044,9 @@ fn parse_input(
     // with nothing downstream to consume it. Not where a column declares a collation: one ordering
     // spelling can then sort the two sides' equal outputs under two collations, which pick two
     // different pages (see `collation`).
-    if !collation::varies(&catalog) {
+    // Nor where the pair is lowered for the audit of its slices, each where it is written
+    // ([`sqlite::keeping_slices`]).
+    if !collation::varies(&catalog) && !sqlite::slices_kept() {
         normalize::strip_identical_pagination(&mut queries);
     }
     // Not in MySQL, which rejects a query over an `ORDER BY` key it does not take whether or not

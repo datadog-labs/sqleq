@@ -768,6 +768,265 @@ fn an_index_is_read_and_a_unique_one_is_a_key() {
     }
 }
 
+/// The first of a pair's two plans.
+#[track_caller]
+fn plan_of(q: &str, other: &str) -> Value {
+    queries(&sqlite(q, other).unwrap_or_else(|e| panic!("{q}\n  refused: {e}")))[0].clone()
+}
+
+/// A `LIMIT` keeps the rows SQLite keeps: so many from the top of its order, NULLs first where
+/// the key ascends, after the rows an `OFFSET` skips. `LIMIT m, n` is `LIMIT n OFFSET m`. A count
+/// is read where it is a whole number written out, and refused where SQLite makes something else
+/// of it. Every slice here ends its order in the row id, so that no two rows tie
+/// ([`a_limit_is_read_where_no_tie_can_change_its_rows`]).
+#[test]
+fn a_limit_keeps_the_rows_sqlite_keeps() {
+    let q = |keys: &str, slice: &str| format!("SELECT id FROM staff ORDER BY {keys}, id {slice}");
+    one_plan(&q("pay", "LIMIT 2, 3"), &q("pay", "LIMIT 3 OFFSET 2"));
+    one_plan(&q("pay", "LIMIT 0, 3"), &q("pay", "LIMIT 3"));
+    one_plan(&q("pay", "LIMIT 3 OFFSET 0"), &q("pay", "LIMIT 3"));
+    one_plan(&q("pay", "LIMIT 03 OFFSET 00"), &q("pay", "LIMIT 3"));
+    let differ = |a: &str, b: &str| {
+        let plan = sqlite(a, b).unwrap_or_else(|e| panic!("{a}\n{b}\n  refused: {e}"));
+        assert_ne!(queries(&plan)[0], queries(&plan)[1], "{a}\n  is\n{b}");
+    };
+    differ(&q("pay", "LIMIT 2, 3"), &q("pay", "LIMIT 2 OFFSET 3"));
+    differ(&q("pay", "LIMIT 3"), &q("pay", "LIMIT 3 OFFSET 1"));
+    differ(&q("pay", "LIMIT 3"), &q("pay", ""));
+
+    // An ascending key puts its NULLs first and a descending one last, said or not: the plan is
+    // the one PostgreSQL makes of the same slice with the placement written out.
+    one_plan(&q("pay", "LIMIT 2"), &q("pay ASC NULLS FIRST", "LIMIT 2"));
+    one_plan(&q("pay DESC, name", "LIMIT 2"), &q("pay DESC NULLS LAST, name NULLS FIRST", "LIMIT 2"));
+    differ(&q("pay", "LIMIT 2"), &q("pay NULLS LAST", "LIMIT 2"));
+    differ(&q("pay DESC", "LIMIT 2"), &q("pay DESC NULLS FIRST", "LIMIT 2"));
+    let pg = |keys: &str, slice: &str| format!(r#"SELECT "id" FROM "staff" ORDER BY {keys}, "id" NULLS FIRST {slice}"#);
+    let lite = sqlite(&q("pay", "LIMIT 2"), &q("pay DESC", "LIMIT 1 OFFSET 4")).unwrap();
+    let same = postgres(&pg(r#""pay" NULLS FIRST"#, "LIMIT 2"), &pg(r#""pay" DESC NULLS LAST"#, "LIMIT 1 OFFSET 4")).unwrap();
+    assert_eq!(queries(&lite), queries(&same));
+
+    // A slice is read wherever a query is: in a subquery, a derived table, a WITH query, and
+    // after a set operation, which it then slices whole.
+    read("SELECT name FROM staff WHERE team IN (SELECT id FROM team ORDER BY budget DESC, id LIMIT 2)");
+    read("SELECT name FROM staff WHERE EXISTS (SELECT 1 FROM team LIMIT 1 OFFSET 1)");
+    read("SELECT d.id FROM (SELECT id, pay FROM staff ORDER BY pay, id LIMIT 3) AS d WHERE d.pay > 1");
+    read("WITH top AS (SELECT id FROM staff ORDER BY pay DESC, id LIMIT 3) SELECT id FROM top");
+    read("SELECT id FROM staff UNION SELECT id FROM team ORDER BY 1 LIMIT 2");
+
+    // What SQLite makes something else of. A negative count is no bound; a float is the count
+    // where it is whole and an error where it is not; a string is the number it reads as.
+    for count in ["-1", "2.0", "2.5", "\"2\"", "(2)", "NULL", "(SELECT 2)", "pay"] {
+        refused(&format!("SELECT id FROM staff LIMIT {count}"), "LIMIT or OFFSET of anything but a whole number");
+        refused(&format!("SELECT id FROM staff LIMIT 2 OFFSET {count}"), "LIMIT or OFFSET of anything but a whole number");
+        refused(&format!("SELECT id FROM staff LIMIT {count}, 2"), "LIMIT or OFFSET of anything but a whole number");
+    }
+    refused("SELECT id FROM staff LIMIT '2'", "a string after LIMIT");
+    refused("SELECT id FROM staff LIMIT 1 + 1", "arithmetic is not read yet");
+    // What SQLite does not have, and the parser reads all the same.
+    refused("SELECT id FROM staff LIMIT ALL", "LIMIT ALL, which SQLite does not have");
+    refused("SELECT id FROM staff LIMIT all OFFSET 1", "LIMIT ALL, which SQLite does not have");
+    refused("SELECT id FROM staff OFFSET 2", "OFFSET without LIMIT");
+    refused("SELECT id FROM staff LIMIT 2 OFFSET 1 ROWS", "LIMIT or OFFSET of anything but a whole number");
+    refused("SELECT id FROM staff FETCH FIRST 2 ROWS ONLY", "FETCH, FOR or a clause of another dialect");
+    // A column called `all` is one, after LIMIT's own count.
+    read("SELECT \"all\" FROM (SELECT id AS \"all\" FROM staff ORDER BY id LIMIT 2) AS d");
+}
+
+/// SQLite settles a tie by the order it reads the rows in, which is a matter of how it runs the
+/// query and none of what the query means: the same join written the other way round keeps
+/// another row (`tests/fuzz/sqlite_engine.rs`). So a slice is read only where no tie can change
+/// the rows it keeps: no two rows tie, or two that tie are one row twice, or there is one row at
+/// most. Anything else is refused, in a query's own slice and in one the two queries share.
+#[test]
+fn a_limit_is_read_where_no_tie_can_change_its_rows() {
+    const OPEN: &str = "a LIMIT over rows its ORDER BY may leave tied, or that has none";
+    // Each query stands beside another statement of the same rows. Beside itself it is one
+    // statement, which is read whatever it leaves to a tie (the end of this test).
+    let beside = |q: &str| format!("WITH unused AS (SELECT 1 AS one) {q}");
+    let read = |q: &str| {
+        sqlite(q, &beside(q)).unwrap_or_else(|e| panic!("{q}\n  refused: {e}"));
+    };
+    let refused = |q: &str, fragment: &str| {
+        let (kind, why) = refusal_of(sqlite(q, &beside(q)), q);
+        assert_eq!(kind, "unsupported", "{q}: {why}");
+        assert!(why.contains(fragment), "{q}\n  refused for: {why}\n  expected to say: {fragment}");
+    };
+    // No two rows tie: the columns sorted by hold a key of the rows. A key of a table that holds
+    // no NULL; of a join, one of each side; of a grouping, what it groups by.
+    read("SELECT name FROM staff ORDER BY pay DESC, id LIMIT 1");
+    read("SELECT name FROM staff WHERE pay > 1 ORDER BY id LIMIT 3");
+    read("SELECT s.name FROM staff AS s JOIN team AS t ON s.team = t.id ORDER BY t.budget, s.id, t.id LIMIT 2");
+    read("SELECT s.name FROM staff AS s LEFT JOIN team AS t ON s.team = t.id ORDER BY t.id DESC, s.id LIMIT 2");
+    read("SELECT team, COUNT(*) FROM staff GROUP BY team ORDER BY COUNT(*) DESC, team LIMIT 1");
+    read("SELECT team, pay FROM staff GROUP BY team, pay ORDER BY pay, team LIMIT 2");
+    read("SELECT d.id FROM (SELECT id, pay FROM staff WHERE pay > 1) AS d ORDER BY d.pay, d.id LIMIT 2");
+    // Two rows that tie are one row twice: every column is one sorted by, or holds one value.
+    read("SELECT pay FROM staff ORDER BY pay DESC LIMIT 3");
+    read("SELECT pay, name FROM staff ORDER BY 2, 1 LIMIT 3");
+    read("SELECT pay, 1, 'top' FROM staff ORDER BY pay LIMIT 3");
+    read("SELECT DISTINCT team FROM staff ORDER BY team LIMIT 2");
+    read("SELECT label FROM tag ORDER BY staff, label LIMIT 3");
+    read("SELECT name FROM staff WHERE EXISTS (SELECT 1 FROM team LIMIT 1)");
+    read("SELECT id FROM team WHERE EXISTS (SELECT team.id FROM staff WHERE staff.team = team.id LIMIT 1)");
+    // One row at most, and no row at all.
+    read("SELECT COUNT(*) FROM staff LIMIT 1");
+    read("SELECT id, (SELECT MAX(pay) FROM staff WHERE team = team.id LIMIT 1) FROM team");
+    read("SELECT name FROM staff LIMIT 0");
+    read("SELECT name FROM staff ORDER BY pay LIMIT 0");
+
+    // A tie can change the rest: no order, an order by what is no key, and a key that holds NULL
+    // to SQLite, which a UNIQUE column and a primary key that is no row id do.
+    for open in [
+        "SELECT name FROM staff LIMIT 1",
+        "SELECT name FROM staff ORDER BY pay DESC LIMIT 1",
+        "SELECT name, pay FROM staff ORDER BY pay LIMIT 3",
+        "SELECT name FROM staff ORDER BY code LIMIT 2",
+        "SELECT label, staff FROM tag ORDER BY staff LIMIT 1",
+        "SELECT team FROM staff GROUP BY team ORDER BY COUNT(*) DESC LIMIT 1",
+        "SELECT team, pay FROM staff GROUP BY team, pay ORDER BY team LIMIT 2",
+        "SELECT DISTINCT team, pay FROM staff ORDER BY team LIMIT 2",
+        "SELECT id FROM staff UNION ALL SELECT id FROM team LIMIT 2",
+        "SELECT id FROM team WHERE id IN (SELECT team FROM staff ORDER BY pay LIMIT 2)",
+        "SELECT id, (SELECT name FROM staff LIMIT 1) FROM team",
+        "SELECT id FROM team WHERE EXISTS (SELECT name FROM staff LIMIT 1)",
+        "SELECT d.name FROM (SELECT name, pay FROM staff ORDER BY pay DESC LIMIT 3) AS d",
+        "SELECT name FROM staff ORDER BY pay DESC LIMIT 1 OFFSET 2",
+    ] {
+        refused(open, OPEN);
+    }
+    // A key of one side of a join is not taken for one of the join, though this join keeps one
+    // row of the team for each of the staff: the plan's keys are read, and no more of it.
+    refused("SELECT s.name FROM staff AS s JOIN team AS t ON s.team = t.id ORDER BY s.id LIMIT 2", OPEN);
+
+    // The slice the two queries end in alike, which every dialect drops from both before they
+    // are lowered, is asked the same: here the two read the tied rows in two orders.
+    let a = "SELECT s.name FROM staff AS s JOIN team AS t ON s.name = t.title ORDER BY s.pay DESC LIMIT 1";
+    let b = "SELECT s.name FROM team AS t JOIN staff AS s ON s.name = t.title ORDER BY s.pay DESC LIMIT 1";
+    let (kind, why) = refusal_of(sqlite(a, b), a);
+    assert_eq!(kind, "unsupported", "{why}");
+    assert!(why.contains(OPEN), "{why}");
+    // And one no tie can change is dropped as in every dialect, the pair being its two bodies.
+    let shared = "ORDER BY pay DESC, id LIMIT 3";
+    let plan = sqlite(&format!("SELECT id, pay FROM staff WHERE pay > 1 {shared}"), &format!("SELECT id, pay FROM staff WHERE 1 < pay {shared}"))
+        .unwrap_or_else(|e| panic!("refused: {e}"));
+    assert!(!queries(&plan).to_string().contains("\"sort\""), "{plan}");
+
+    // One statement spelled twice is read whatever it leaves to a tie: SQLite compiles the two
+    // to one program, which keeps the same rows twice. The case and the quotes of a name, the
+    // names the tables go by and the words that change nothing are spelling.
+    let a = "SELECT s.name FROM staff AS s INNER JOIN team AS t ON s.name = t.title ORDER BY s.pay DESC LIMIT 1";
+    for b in [
+        a,
+        "select S.Name from Staff s join Team t on S.name == T.title order by S.pay desc limit 1",
+        "SELECT `staff`.`name` FROM `staff` JOIN [team] ON `staff`.`name` = `team`.`title` ORDER BY `staff`.`pay` DESC LIMIT 1",
+        "SELECT x.name FROM staff AS x JOIN team AS s ON x.name = s.title ORDER BY x.pay DESC LIMIT 1",
+    ] {
+        sqlite(a, b).unwrap_or_else(|e| panic!("{b}\n  refused: {e}"));
+        sqlite(b, a).unwrap_or_else(|e| panic!("{b}\n  refused: {e}"));
+    }
+    for nested in [
+        "SELECT id, (SELECT name FROM staff LIMIT 1) FROM team",
+        "SELECT id FROM team WHERE id IN (SELECT team FROM staff ORDER BY pay LIMIT 2)",
+        "SELECT d.name FROM (SELECT name, pay FROM staff ORDER BY pay DESC LIMIT 3) AS d",
+        "SELECT name FROM staff LIMIT 2 OFFSET 1",
+    ] {
+        sqlite(nested, &nested.to_lowercase()).unwrap_or_else(|e| panic!("{nested}\n  refused: {e}"));
+    }
+    // What SQLite may run otherwise is another statement: the tables the other way round
+    // (above), a join written with a comma, the two sides of a comparison, a name given in the
+    // select list, and `ALL`.
+    for b in [
+        "SELECT s.name FROM staff AS s, team AS t WHERE s.name = t.title ORDER BY s.pay DESC LIMIT 1",
+        "SELECT s.name FROM staff AS s INNER JOIN team AS t ON t.title = s.name ORDER BY s.pay DESC LIMIT 1",
+        "SELECT s.name AS who FROM staff AS s INNER JOIN team AS t ON s.name = t.title ORDER BY s.pay DESC LIMIT 1",
+        "SELECT ALL s.name FROM staff AS s INNER JOIN team AS t ON s.name = t.title ORDER BY s.pay DESC LIMIT 1",
+    ] {
+        let (kind, why) = refusal_of(sqlite(a, b), b);
+        assert_eq!(kind, "unsupported", "{b}: {why}");
+        assert!(why.contains(OPEN), "{b}\n  refused for: {why}");
+    }
+}
+
+/// A subquery used as a value may be a slice of one row: SQLite takes its first row anyway. The
+/// first row of a query sorted by the one column it returns is the least or the greatest value
+/// of that column, and is lowered as `MIN` or `MAX`, where no NULL can come first.
+#[test]
+fn the_top_row_of_a_sorted_column_is_its_extremum() {
+    let top = |slice: &str| format!("SELECT id, ({slice}) FROM team");
+    let one = |slice: &str, aggregate: &str| one_plan(&top(slice), &top(aggregate));
+    let two = |slice: &str, aggregate: &str| {
+        let plan = sqlite(&top(slice), &top(aggregate)).unwrap_or_else(|e| panic!("{slice}\n  refused: {e}"));
+        assert_ne!(queries(&plan)[0], queries(&plan)[1], "{slice}\n  is\n{aggregate}");
+    };
+    // Descending, a NULL is last: the first row is the greatest value, or NULL of no value.
+    one("SELECT pay FROM staff ORDER BY pay DESC LIMIT 1", "SELECT MAX(pay) FROM staff");
+    one("SELECT rate FROM staff ORDER BY 1 DESC LIMIT 1", "SELECT MAX(rate) FROM staff");
+    one("SELECT name AS n FROM staff ORDER BY n DESC LIMIT 1", "SELECT MAX(name) FROM staff");
+    one("SELECT joined FROM staff WHERE team = team.id ORDER BY joined DESC LIMIT 1", "SELECT MAX(joined) FROM staff WHERE team = team.id");
+    one("SELECT pay FROM staff ORDER BY pay DESC, id LIMIT 1", "SELECT MAX(pay) FROM staff");
+    // Ascending, a NULL is first, and is the first row where there is one.
+    two("SELECT pay FROM staff ORDER BY pay LIMIT 1", "SELECT MIN(pay) FROM staff");
+    one("SELECT pay FROM staff ORDER BY pay NULLS LAST LIMIT 1", "SELECT MIN(pay) FROM staff");
+    one("SELECT pay FROM staff WHERE pay IS NOT NULL ORDER BY pay LIMIT 1", "SELECT MIN(pay) FROM staff");
+    two("SELECT pay FROM staff ORDER BY pay DESC NULLS FIRST LIMIT 1", "SELECT MAX(pay) FROM staff");
+    // A column that holds no NULL has none to put first: one declared so, and a row id. A key
+    // that is no row id holds NULL to SQLite.
+    one("SELECT title FROM team ORDER BY title LIMIT 1", "SELECT MIN(title) FROM team");
+    one("SELECT id FROM staff ORDER BY id LIMIT 1", "SELECT MIN(id) FROM staff");
+    two("SELECT staff FROM tag ORDER BY staff LIMIT 1", "SELECT MIN(staff) FROM tag");
+    two("SELECT code FROM staff ORDER BY code LIMIT 1", "SELECT MIN(code) FROM staff");
+    // Any other row, or another key before the column, is no extremum.
+    two("SELECT pay FROM staff ORDER BY pay DESC LIMIT 1 OFFSET 1", "SELECT MAX(pay) FROM staff");
+    two("SELECT pay FROM staff ORDER BY id, pay DESC LIMIT 1", "SELECT MAX(pay) FROM staff");
+    two("SELECT name FROM staff ORDER BY pay DESC, id LIMIT 1", "SELECT MAX(name) FROM staff");
+
+    // One row at most is a value, where no tie says which; more than one is still refused.
+    read(&top("SELECT name FROM staff ORDER BY pay DESC, id LIMIT 1"));
+    read(&top("SELECT name FROM staff ORDER BY id LIMIT 1 OFFSET 3"));
+    read(&top("SELECT name FROM staff LIMIT 0"));
+    read(&top("SELECT team FROM staff GROUP BY team ORDER BY COUNT(*) DESC, team LIMIT 1"));
+    refused(&top("SELECT name FROM staff ORDER BY pay DESC, id LIMIT 2"), "may return several rows");
+    refused(&top("SELECT name FROM staff ORDER BY pay DESC"), "may return several rows");
+}
+
+/// A slice of groups sorted by an aggregate the select list does not hold: SQLite computes the
+/// aggregate beside the list and sorts by it. It is lowered as the query with the aggregate in
+/// its list, sliced, and the list cut back to what was written.
+#[test]
+fn a_slice_of_groups_is_sorted_by_an_aggregate_it_does_not_return() {
+    let hidden = plan_of(
+        "SELECT team FROM staff GROUP BY team ORDER BY COUNT(*) DESC, MAX(pay), team LIMIT 1",
+        "SELECT team FROM staff",
+    );
+    let shown = plan_of(
+        "SELECT team, COUNT(*), MAX(pay) FROM staff GROUP BY team ORDER BY COUNT(*) DESC, MAX(pay), team LIMIT 1",
+        "SELECT team, 1, 2 FROM staff",
+    );
+    assert_eq!(hidden["project"]["source"], shown, "the slice of the wider query");
+    assert_eq!(hidden["project"]["target"], json!([{ "column": 0, "type": "INTEGER" }]));
+    // A key written twice is one item, and a name the query has already is not taken again.
+    read("SELECT team FROM staff GROUP BY team ORDER BY COUNT(*) DESC, COUNT(*), team LIMIT 1");
+    read("SELECT team AS sqleq_slice_key_0_0 FROM staff GROUP BY team ORDER BY COUNT(*) DESC, sqleq_slice_key_0_0 LIMIT 1");
+    read("SELECT name FROM staff WHERE team IN (SELECT team FROM staff GROUP BY team ORDER BY SUM(pay) DESC, team LIMIT 2)");
+    // A key the list holds needs nothing added, and without a slice no order is part of a plan.
+    one_plan(
+        "SELECT team, COUNT(*) FROM staff GROUP BY team ORDER BY COUNT(*) DESC, team LIMIT 1",
+        "SELECT team, COUNT(*) FROM staff GROUP BY team ORDER BY 2 DESC, 1 LIMIT 1",
+    );
+    one_plan("SELECT team FROM staff GROUP BY team ORDER BY COUNT(*) DESC", "SELECT team FROM staff GROUP BY team");
+
+    // A position counts the items written: one past them is an error to SQLite, not the item added.
+    for past in ["COUNT(*) DESC, 2", "2, COUNT(*) DESC"] {
+        let q = format!("SELECT team FROM staff GROUP BY team ORDER BY {past} LIMIT 1");
+        let (_, why) = refusal_of(sqlite(&q, &q), &q);
+        assert!(why.contains("ORDER BY"), "{q}: {why}");
+    }
+    // Under DISTINCT another item is another row, and a column of no group is no value of one.
+    refused("SELECT DISTINCT team FROM staff GROUP BY team ORDER BY COUNT(*) LIMIT 1", "ORDER BY key is not an output column");
+    refused("SELECT team FROM staff GROUP BY team ORDER BY name LIMIT 1", "ORDER BY key is not an output column");
+    refused("SELECT team FROM staff GROUP BY team ORDER BY COUNT(*), name LIMIT 1", "ORDER BY key is not an output column");
+}
+
 /// What SQLite computes otherwise than the plan's operator of the same name, or by rules the plan
 /// does not state: each is refused by name, before or after the lowering.
 #[test]
@@ -789,10 +1048,6 @@ fn what_sqlite_means_otherwise_is_refused() {
     refused("SELECT (SELECT MAX(pay) FROM staff GROUP BY team) FROM team", "may return several rows");
     refused("SELECT (SELECT id FROM team UNION SELECT id FROM staff) FROM team", "may return several rows");
     read("SELECT (SELECT COUNT(*) FROM staff s WHERE s.team = t.id), (SELECT MAX(pay) FROM staff HAVING MAX(pay) > 1) FROM team t");
-    // The rows a LIMIT keeps follow SQLite's order of NULLs and of ties.
-    refused("SELECT id FROM staff ORDER BY pay LIMIT 1", "LIMIT or OFFSET");
-    refused("SELECT id FROM staff LIMIT 1 OFFSET 2", "LIMIT or OFFSET");
-    refused("SELECT id FROM staff WHERE EXISTS (SELECT 1 FROM team LIMIT 1)", "LIMIT or OFFSET");
     // Joins SQLite reads by rules of its own, or the parser otherwise.
     refused("SELECT s.id FROM staff s JOIN team t USING (id)", "NATURAL, USING, RIGHT and FULL are not read");
     refused("SELECT s.id FROM staff s NATURAL JOIN team t", "NATURAL, USING, RIGHT and FULL are not read");
