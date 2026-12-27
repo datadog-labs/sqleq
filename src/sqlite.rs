@@ -94,6 +94,32 @@
 //! `sqleq-solver` and `sqleq-cvc5` are told by name
 //! (`solver::translate::is_sqlite_string_function`).
 //!
+//! # Dates
+//!
+//! SQLite has no type of dates. A column declared `DATE` or `DATETIME` holds a string, and the
+//! date and time functions read strings (`date_call`):
+//!
+//! * `STRFTIME`, `DATE`, `TIME`, `DATETIME` and `JULIANDAY` are functions of their arguments: a
+//!   time value, the modifiers after it and, of `STRFTIME`, the format before it. Each returns a
+//!   string, `JULIANDAY` a float, and NULL of a NULL argument and of a string that is no time
+//!   value, no modifier or no format, so the provers are told nothing of where one is NULL.
+//! * `DATE(x)` of a time value alone is `STRFTIME` of it under `%Y-%m-%d`, and one plan with it.
+//!   `TIME(x)` and `DATETIME(x)` are functions of their own: of the time value `subsec` they
+//!   write the fraction of the second, which no format of theirs does.
+//! * Arithmetic over `STRFTIME` under a format written out that writes digits alone (`%Y`, `%m`,
+//!   `%d`, `%H`, `%M`, `%S`, `%j`, `%W`, `%w`) reads the integer the digits spell, which is the
+//!   cast of the string to an integer: `STRFTIME('%Y', a) - STRFTIME('%Y', b)` is one plan with
+//!   the difference of the two casts (`arithmetic_operand`). Not `%J` and not `%s`, which write a
+//!   fraction of some arguments.
+//!
+//! A function of its arguments is what each of them is at one moment on one machine. SQLite
+//! reads the clock where a time value is `now`, `subsec` or `subsecond` and where there is none,
+//! and the time zone of the machine for the modifiers `localtime` and `utc`. A query that calls a
+//! date function and writes one of those words out anywhere is refused (`clock_word`), with
+//! `CURRENT_DATE`, `CURRENT_TIME` and `CURRENT_TIMESTAMP`. A query may still compute the word and
+//! a column may hold it, and a proof says of the two queries only what holds at one moment on one
+//! machine.
+//!
 //! # What is not, and why
 //!
 //! * **A primary key may hold NULL.** SQLite enforces `NOT NULL` on a `PRIMARY KEY` column only
@@ -113,7 +139,12 @@
 //!   the provers read.
 //! * **A `CAST` to a string or to `NUMERIC`, every function not named above.**
 //! * **Arithmetic over a string.** SQLite reads the number the string begins with, an integer or
-//!   a float by what it spells, where a `CAST` says which.
+//!   a float by what it spells, where a `CAST` says which. A string of digits that `STRFTIME`
+//!   writes is the one string read, as its integer; `ABS` and `ROUND` make a float of any string.
+//! * **The clock, and a number as a time value.** `'now'`, `'localtime'`, `'utc'` and `'subsec'`
+//!   written in a query that calls a date function, a date function with no time value, and
+//!   `CURRENT_DATE` and its kin. To a date function a number is a day of the Julian calendar, or
+//!   seconds, which is not read. `UNIXEPOCH` and `TIMEDIFF` are not read either.
 //! * **A sum of floats**, which is the order SQLite met the rows in: `SUM` and `AVG` of a float
 //!   column, and of what integer arithmetic computes, a float past 64 bits.
 //! * **A condition as an operand of a comparison, outside parentheses.** SQLite ranks `=`, `<>`,
@@ -425,6 +456,8 @@ pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
             Statement::CreateIndex(index) => create_index(&index, &mut created)?,
             Statement::Query(mut q) => {
                 let admit = Admit { tables: &created, with: RefCell::new(BTreeSet::new()), ahead: RefCell::new(Vec::new()) };
+                // Before the walk, which gives the date functions the names the lowering reads.
+                clock_word(&q)?;
                 admit.query(&mut q, false)?;
                 Statement::Query(q)
             }
@@ -2438,9 +2471,11 @@ impl Admit<'_> {
 
     /// A call: one of the four aggregates over one argument, `COUNT(*)`, `COALESCE` of two
     /// values or more, `IFNULL`, which is `COALESCE` of two, `NULLIF`, `ABS`, `ROUND` to a
-    /// number of digits written out, or a function of strings: `LOWER`, `UPPER`, `LENGTH`,
-    /// `INSTR`, `REPLACE`, `LTRIM` and `RTRIM`. SQLite has a function of its own under most other
-    /// names, `MIN` and `MAX` of several arguments among them, and none of them is read yet.
+    /// number of digits written out, a function of strings (`LOWER`, `UPPER`, `LENGTH`, `INSTR`,
+    /// `REPLACE`, `LTRIM` and `RTRIM`), or a date function (`STRFTIME`, `DATE`, `TIME`,
+    /// `DATETIME`, `JULIANDAY`) that does not read the clock. SQLite has a function of its own
+    /// under most other names, `MIN` and `MAX` of several arguments among them, and none of them
+    /// is read yet.
     fn call(&self, f: &mut Function) -> Result<()> {
         let (function, duplicate_treatment, args) = plain_call(f)?;
         let distinct = matches!(duplicate_treatment, Some(DuplicateTreatment::Distinct));
@@ -2469,11 +2504,21 @@ impl Admit<'_> {
             "REPLACE" => plain && args.len() == 3,
             // With a second argument, of the characters to take off.
             "LTRIM" | "RTRIM" => plain && (args.len() == 1 || args.len() == 2),
+            // Of a time value and what modifies it. Given none, each reads the clock.
+            "STRFTIME" | "DATE" | "TIME" | "DATETIME" | "JULIANDAY" => {
+                let least = if function == "STRFTIME" { 2 } else { 1 };
+                if plain && args.len() < least {
+                    return Err(unsupported(format!(
+                        "{function} with no time value: SQLite reads the clock there, which no pair is compared under"
+                    )));
+                }
+                plain
+            }
             _ => {
                 return Err(unsupported(format!(
                     "the function {function}: the SQLite dialect reads COUNT, SUM, AVG, MIN and MAX of one argument, \
                      COALESCE, IFNULL, NULLIF, IIF, ABS, ROUND, LOWER, UPPER, LENGTH, INSTR, REPLACE, SUBSTR, TRIM, \
-                     LTRIM and RTRIM"
+                     LTRIM, RTRIM, STRFTIME, DATE, TIME, DATETIME and JULIANDAY"
                 )))
             }
         };
@@ -2493,6 +2538,11 @@ impl Admit<'_> {
         }
         let respelled = match function.as_str() {
             "IFNULL" => Some("COALESCE"),
+            "STRFTIME" => Some(STRFTIME_OF),
+            "DATE" => Some(DATE_OF),
+            "TIME" => Some(TIME_OF),
+            "DATETIME" => Some(DATETIME_OF),
+            "JULIANDAY" => Some(JULIANDAY_OF),
             "LOWER" => Some(LOWER_OF),
             "UPPER" => Some(UPPER_OF),
             "LENGTH" => Some(LENGTH_OF),
@@ -2520,6 +2570,9 @@ fn plain_call(f: &mut Function) -> Result<(String, &Option<DuplicateTreatment>, 
     };
     if over.is_some() {
         return Err(unsupported(format!("the window function {function} ... OVER")));
+    }
+    if matches!(function.as_str(), "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP") {
+        return Err(unsupported(format!("{function}: SQLite reads the clock there, which no pair is compared under")));
     }
     if *uses_odbc_syntax
         || !matches!(parameters, FunctionArguments::None)
@@ -2584,6 +2637,61 @@ const SUBSTR_OF: &str = "lite_substr";
 const TRIM_OF: &str = "lite_trim";
 const LTRIM_OF: &str = "lite_ltrim";
 const RTRIM_OF: &str = "lite_rtrim";
+
+/// And for SQLite's date and time functions.
+const STRFTIME_OF: &str = "lite_strftime";
+const DATE_OF: &str = "lite_date";
+const TIME_OF: &str = "lite_time";
+const DATETIME_OF: &str = "lite_datetime";
+const JULIANDAY_OF: &str = "lite_julianday";
+
+/// SQLite's date and time functions that the dialect reads.
+const DATE_FUNCTIONS: [&str; 5] = ["STRFTIME", "DATE", "TIME", "DATETIME", "JULIANDAY"];
+
+/// What a date or time function is given to read the clock or the machine's time zone: `now` is
+/// the moment the statement runs at, `subsec` and `subsecond` are that moment where they stand for
+/// a time value, and `localtime` and `utc` convert by the time zone of the machine.
+const CLOCK_WORDS: [&str; 5] = ["now", "localtime", "utc", "subsec", "subsecond"];
+
+/// Refuse the query `q` where it calls one of [`DATE_FUNCTIONS`] and writes one of
+/// [`CLOCK_WORDS`] out as a string, without the case of its letters and the blanks around it,
+/// anywhere in it: among the function's arguments, or where a `CASE`, a derived table or a `WITH`
+/// may hand it on. That refuses more than SQLite reads as the clock (the word may never reach the
+/// function), and not all of it: a query may compute the word (`'no' || 'w'`) and a column may
+/// hold it. A proof is of the two queries run at one moment on one machine
+/// (`docs/SOUNDNESS.md`).
+fn clock_word(q: &Query) -> Result<()> {
+    let (mut function, mut word) = (None, None);
+    let _ = visit_expressions(q, |e| {
+        match e {
+            Expr::Function(f) => {
+                if let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() {
+                    let name = id.value.to_ascii_uppercase();
+                    if function.is_none() && id.quote_style.is_none() && DATE_FUNCTIONS.contains(&name.as_str()) {
+                        function = Some(name);
+                    }
+                }
+            }
+            Expr::Value(v) => {
+                if let SqlValue::SingleQuotedString(text) = &v.value {
+                    let text = text.trim().to_ascii_lowercase();
+                    if word.is_none() && CLOCK_WORDS.contains(&text.as_str()) {
+                        word = Some(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    match (function, word) {
+        (Some(function), Some(word)) => Err(unsupported(format!(
+            "'{word}' in a query that calls {function}: SQLite reads the clock or the time zone of the machine \
+             where a date function is given that word, which no pair is compared under"
+        ))),
+        _ => Ok(()),
+    }
+}
 
 /// The call that stands for a `CAST` to the type `ty`: [`REAL_OF`] or [`INTEGER_OF`]. SQLite
 /// converts by the affinity of the type's name, as it gives a column one ([`kind_of`]), and the
@@ -2734,6 +2842,36 @@ const TEXT_REAL: &str = "q_lite_text_real";
 /// left. Over positions written out that are not negative it is PostgreSQL's `SUBSTRING`, the
 /// provers' own.
 const SUBSTR: &str = "q_lite_substr";
+/// SQLite's date and time functions, each a function of its arguments, which are strings: a time
+/// value and the modifiers after it, and before them the format of `STRFTIME`. `DATE` of a time
+/// value alone is `STRFTIME` of it under [`DATE_FORMAT`]. Each is NULL of a NULL, and of a string
+/// that is no time value, format or modifier as well, so the provers are told nothing of where
+/// it is NULL. `JULIANDAY` is a float, and the others strings.
+///
+/// A function of its arguments is what each is at one moment on one machine: SQLite reads the
+/// clock for a time value `now`, `subsec` or `subsecond`, and the machine's time zone for
+/// `localtime` and `utc`. The reader refuses a query that writes one of those out
+/// ([`clock_word`]).
+const STRFTIME: &str = "q_lite_strftime";
+const DATE: &str = "q_lite_date";
+const TIME: &str = "q_lite_time";
+const DATETIME: &str = "q_lite_datetime";
+const JULIANDAY: &str = "q_lite_julianday";
+/// The format under which `STRFTIME` writes what `DATE` writes of a time value alone, whatever
+/// string that is. `TIME` and `DATETIME` have no such format: of the time value `subsec`, which
+/// is the present moment with its fraction, they write the fraction of the second
+/// (`'10:11:12.345'`), and `STRFTIME` under `%H:%M:%S` does not. A column may hold that word.
+const DATE_FORMAT: &str = "%Y-%m-%d";
+/// The formats under which `STRFTIME` writes digits alone, with a sign before them at most,
+/// whatever its other arguments: a year, a month, a day of the month, an hour, a minute, a
+/// second, a day of the year, a week of the year and a day of the week. Arithmetic reads such a
+/// string as the integer it spells, which is what `CAST(… AS INTEGER)` reads of it
+/// ([`TEXT_INT`]). Two formats that look alike are not among them: `%J`, the day of the Julian
+/// calendar, writes `2456722` at noon and `2456721.5` at midnight, an integer and a float to
+/// arithmetic; and `%s`, the seconds since 1970, writes them with their fraction
+/// (`'1394014272.345'`) under `subsec`, which a time value or a modifier that is a column may
+/// hold.
+const WHOLE_FORMATS: [&str; 9] = ["%Y", "%m", "%d", "%H", "%M", "%S", "%j", "%W", "%w"];
 
 fn in_dialect() -> bool {
     matches!(crate::dialect::current(), crate::Dialect::Sqlite)
@@ -2765,6 +2903,27 @@ fn operand_of(v: &Value) -> Number {
         _ if crate::types::coarse_class(&ty) == Some("float") => Number::Float(v.clone()),
         // A string, which SQLite reads as the number it begins with.
         _ => Number::Whole(node(NUMBER, vec![v.clone()], "INTEGER")),
+    }
+}
+
+/// `v`, an operand of `+`, `-`, `*`, `/`, `%` or of the negative, as SQLite's arithmetic reads
+/// it. A string is the number it begins with, and where the string is `STRFTIME` under a format
+/// written out that writes digits alone ([`WHOLE_FORMATS`]) that number is the integer the string
+/// spells: so `STRFTIME('%Y', a) - STRFTIME('%Y', b)` is the plan of `CAST(STRFTIME('%Y', a) AS
+/// INTEGER) - CAST(STRFTIME('%Y', b) AS INTEGER)`. Of any other string the number is an integer
+/// or a float by what the string holds, and arithmetic over it stays refused ([`NUMBER`]).
+///
+/// Arithmetic alone reads so: `ABS` of a string is a float whatever the string spells.
+fn arithmetic_operand(v: &Value) -> Number {
+    let format = || {
+        let operand = v.get("operand").and_then(Value::as_array)?;
+        (v.get("operator").and_then(Value::as_str) == Some(STRFTIME)).then(|| written_string(operand.first()?)).flatten()
+    };
+    match format() {
+        Some(format) if WHOLE_FORMATS.contains(&format.as_str()) => {
+            Number::Whole(node(TEXT_INT, vec![v.clone()], "INTEGER"))
+        }
+        _ => operand_of(v),
     }
 }
 
@@ -2880,7 +3039,7 @@ pub(crate) fn arith(op: &str, l: &Value, r: &Value) -> Option<Value> {
     if !in_dialect() || !matches!(op, "+" | "-" | "*" | "/" | "%") {
         return None;
     }
-    Some(match (operand_of(l), operand_of(r)) {
+    Some(match (arithmetic_operand(l), arithmetic_operand(r)) {
         (Number::Whole(a), Number::Whole(b)) => {
             let name = match op {
                 "+" => ADD,
@@ -2931,7 +3090,7 @@ pub(crate) fn negation(v: &Value) -> Option<Value> {
         let inner = v.get("operand").and_then(Value::as_array).and_then(|operand| operand.first());
         return inner.filter(|_| n < 0).cloned();
     }
-    Some(match operand_of(v) {
+    Some(match arithmetic_operand(v) {
         Number::Whole(v) => node(NEG, vec![member(v)], "INTEGER"),
         Number::Float(v) => node(FLOAT_NEG, vec![v], &float_type()),
     })
@@ -2955,7 +3114,7 @@ pub(crate) fn call(name: &str, operand: &[Value]) -> Option<Value> {
         return None;
     }
     let (real_of, integer_of) = (REAL_OF.to_ascii_uppercase(), INTEGER_OF.to_ascii_uppercase());
-    if let Some(v) = string_call(name, operand) {
+    if let Some(v) = string_call(name, operand).or_else(|| date_call(name, operand)) {
         return Some(v);
     }
     let string = |x: &Value| crate::types::ty_of(x) == "VARCHAR";
@@ -3048,6 +3207,23 @@ fn string_call(name: &str, operand: &[Value]) -> Option<Value> {
             let as_postgres = places.iter().all(|place| !signed(place) && written(place).is_some_and(|n| n >= 0));
             self::node(if as_postgres { "SUBSTRING" } else { SUBSTR }, operand, "VARCHAR")
         }
+        _ => return None,
+    })
+}
+
+/// A call of one of SQLite's date and time functions, as the reader named it, in the plan's
+/// terms; `None` of any other call. `DATE(x)` is `STRFTIME` of `x` under [`DATE_FORMAT`]; with a
+/// modifier it keeps its name, and `TIME` and `DATETIME` keep theirs always.
+fn date_call(name: &str, operand: &[Value]) -> Option<Value> {
+    let named = |marker: &str| name.eq_ignore_ascii_case(marker);
+    let node = |operator: &str, ty: &str| node(operator, operand.to_vec(), ty);
+    Some(match operand {
+        [x] if named(DATE_OF) => self::node(STRFTIME, vec![crate::types::string_literal(DATE_FORMAT), x.clone()], "VARCHAR"),
+        [_, _, ..] if named(STRFTIME_OF) => node(STRFTIME, "VARCHAR"),
+        [_, ..] if named(DATE_OF) => node(DATE, "VARCHAR"),
+        [_, ..] if named(TIME_OF) => node(TIME, "VARCHAR"),
+        [_, ..] if named(DATETIME_OF) => node(DATETIME, "VARCHAR"),
+        [_, ..] if named(JULIANDAY_OF) => node(JULIANDAY, &float_type()),
         _ => return None,
     })
 }
@@ -3512,6 +3688,22 @@ impl Plan<'_> {
                     operand.iter().try_for_each(|x| self.string(x, env, &name))?;
                     Ok(if matches!(operator.as_str(), LENGTH | INSTR) { Of::Int } else { Of::Text })
                 }
+                // SQLite's date and time functions, over strings.
+                (STRFTIME, [_, _, ..]) | (DATE | TIME | DATETIME | JULIANDAY, [_, ..]) => {
+                    for x in operand {
+                        match self.value(x, env)? {
+                            Of::Text | Of::Date | Of::Null => {}
+                            kind => {
+                                return refuse(format!(
+                                    "a date or time function of {}: SQLite reads a number as a day of the Julian \
+                                     calendar, or as seconds, which is not read yet",
+                                    kind.name()
+                                ))
+                            }
+                        }
+                    }
+                    Ok(if operator == JULIANDAY { Of::Float } else { Of::Text })
+                }
                 // From a start and for a length written out, as PostgreSQL counts them too.
                 ("SUBSTRING", [x, places @ ..]) if matches!(places.len(), 1 | 2) => {
                     self.string(x, env, "SUBSTR")?;
@@ -3716,7 +3908,7 @@ const CONDITIONS: &[&str] =
 const VALUES: &[&str] = &[
     "CASE", "COALESCE", "NULLIF", "ABS", "-", "q_cast_float8", "q_cast_double_precision", ADD, SUB, MUL, DIV, MOD, NEG,
     FLOAT_ADD, FLOAT_SUB, FLOAT_MUL, FLOAT_DIV, FLOAT_NEG, REAL, INT, EXACT, NUMBER, "||", "SUBSTRING", LOWER, UPPER,
-    LENGTH, INSTR, REPLACE, TRIM, LTRIM, RTRIM, SUBSTR, TEXT_INT, TEXT_REAL,
+    LENGTH, INSTR, REPLACE, TRIM, LTRIM, RTRIM, SUBSTR, TEXT_INT, TEXT_REAL, STRFTIME, DATE, TIME, DATETIME, JULIANDAY,
 ];
 
 /// The string the expression `e` of a plan writes out ([`written_string`]).

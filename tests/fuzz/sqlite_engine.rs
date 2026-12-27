@@ -1443,6 +1443,164 @@ fn sqlite_reads_strings_as_the_frontends_dialect_does() {
     }
 }
 
+/// What the frontend's dialect reads of dates, asked of SQLite: each date and time function as a
+/// string, or a float of `JULIANDAY`, that is NULL of a NULL argument; `DATE`, `TIME` and
+/// `DATETIME` of a time value alone as `STRFTIME` under the format each writes; and `STRFTIME`
+/// under a format that writes digits alone as the integer the digits spell, to arithmetic.
+#[test]
+fn sqlite_reads_dates_as_the_frontends_dialect_does() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, ts DATETIME, s TEXT, u TEXT)";
+    let none = "SELECT COUNT(*) FROM t WHERE id <> id";
+    let never = |failing: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {failing}"), none, ddl, SAME);
+    let sometimes = |holding: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {holding}"), none, ddl, DIFFER);
+
+    // Of a time value alone, `DATE` is `STRFTIME` under a format, of any string. `TIME` and
+    // `DATETIME` are so of the strings the rows hold here, and not of the time value `subsec`
+    // (below, on one row: it is the clock, which no row here reads).
+    for x in ["d", "ts", "s"] {
+        never(&format!("DATE({x}) IS NOT STRFTIME('%Y-%m-%d', {x})"));
+    }
+    // Each is a string, and `JULIANDAY` a float, or NULL. The modifiers written out here are
+    // among the strings the rows hold.
+    never(
+        "typeof(STRFTIME('%Y', d)) NOT IN ('text', 'null') OR typeof(DATE(ts, s)) NOT IN ('text', 'null') \
+         OR typeof(TIME(ts, '+1 hour')) NOT IN ('text', 'null') OR typeof(DATETIME(d, u, 'start of month')) NOT IN ('text', 'null') \
+         OR typeof(STRFTIME(s, ts, u)) NOT IN ('text', 'null') OR typeof(DATE(s, '-1 year')) NOT IN ('text', 'null')",
+    );
+    never(
+        "typeof(JULIANDAY(d)) NOT IN ('real', 'null') OR typeof(JULIANDAY(ts, s)) NOT IN ('real', 'null') \
+         OR typeof(JULIANDAY(s)) NOT IN ('real', 'null') OR typeof(JULIANDAY(ts, '+1 day', 'weekday 0')) NOT IN ('real', 'null')",
+    );
+    // NULL of a NULL argument, in any place.
+    never("d IS NULL AND (STRFTIME('%Y', d) IS NOT NULL OR DATE(d) IS NOT NULL OR JULIANDAY(d, '+1 day') IS NOT NULL)");
+    never(
+        "s IS NULL AND (DATE(d, s) IS NOT NULL OR STRFTIME(s, d) IS NOT NULL OR JULIANDAY(ts, s) IS NOT NULL \
+         OR TIME(ts, '+1 hour', s) IS NOT NULL OR DATETIME(s) IS NOT NULL)",
+    );
+    // And of other strings as well: no date, no modifier.
+    sometimes("s IS NOT NULL AND DATE(s) IS NULL");
+    sometimes("d IS NOT NULL AND s IS NOT NULL AND DATE(d, s) IS NULL");
+    sometimes("STRFTIME('%Y', d) IS NOT NULL");
+    sometimes("DATE(d, '+1 day') <> DATE(d)");
+
+    // Under a format that writes digits alone, arithmetic reads the integer the string spells,
+    // which is the cast of the string to an integer.
+    for format in ["%Y", "%m", "%d", "%H", "%M", "%S", "%j", "%W", "%w"] {
+        for x in ["d", "ts", "s", "ts, '+1 month'"] {
+            let e = format!("STRFTIME('{format}', {x})");
+            let i = format!("CAST({e} AS INTEGER)");
+            never(&format!(
+                "typeof({e} + 0) NOT IN ('integer', 'null') OR {e} + 0 IS NOT {i} OR {e} - 7 IS NOT {i} - 7 \
+                 OR 7 - {e} IS NOT 7 - {i} OR {e} * 3 IS NOT {i} * 3 OR {e} / 3 IS NOT {i} / 3 OR 100 / {e} IS NOT 100 / {i} \
+                 OR {e} % 3 IS NOT {i} % 3 OR -{e} IS NOT -{i} OR {e} * 1.5 IS NOT {i} * 1.5 OR 1.5 - {e} IS NOT 1.5 - {i}"
+            ));
+        }
+        let (a, b) = (format!("STRFTIME('{format}', ts)"), format!("STRFTIME('{format}', d)"));
+        let (x, y) = (format!("CAST({a} AS INTEGER)"), format!("CAST({b} AS INTEGER)"));
+        never(&format!(
+            "{a} - {b} IS NOT {x} - {y} OR {a} + {b} IS NOT {x} + {y} OR {a} * {b} IS NOT {x} * {y} OR {a} / {b} IS NOT {x} / {y} \
+             OR {a} % {b} IS NOT {x} % {y} OR typeof({a} - {b}) NOT IN ('integer', 'null')"
+        ));
+    }
+    sometimes("STRFTIME('%Y', ts) - STRFTIME('%Y', d) <> 0");
+    // Under the modifier `subsec`, which a column may hold, `%s` writes the seconds with their
+    // fraction, a float to arithmetic; the nine formats write the digits they wrote.
+    for format in ["%Y", "%m", "%d", "%H", "%M", "%S", "%j", "%W", "%w"] {
+        let e = format!("STRFTIME('{format}', ts, s)");
+        never(&format!(
+            "s = 'subsec' AND (typeof({e} + 0) NOT IN ('integer', 'null') OR {e} + 0 IS NOT CAST({e} AS INTEGER) \
+             OR {e} IS NOT STRFTIME('{format}', ts))"
+        ));
+    }
+    sometimes("s = 'subsec' AND typeof(STRFTIME('%s', ts, s) + 0) = 'real'");
+    never("s = 'subsec' AND typeof(STRFTIME('%s', ts, s) + 0) = 'integer'");
+
+    // The values themselves, on one row.
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    let text = |sql: &str| -> String {
+        db.query_row(&format!("SELECT {sql}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                rusqlite::types::Value::Null => "NULL".to_string(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Real(r) => format!("{r:?}"),
+                rusqlite::types::Value::Text(t) => format!("'{t}'"),
+                rusqlite::types::Value::Blob(_) => "a blob".to_string(),
+            })
+        })
+        .unwrap_or_else(|e| format!("error: {e}"))
+    };
+    for (sql, want) in [
+        ("STRFTIME('%Y', '2014-03-05')", "'2014'"),
+        ("DATE('2014-03-05 10:11:12')", "'2014-03-05'"),
+        ("TIME('2014-03-05 10:11:12')", "'10:11:12'"),
+        ("TIME('2014-03-05')", "'00:00:00'"),
+        ("DATETIME('2014-03-05')", "'2014-03-05 00:00:00'"),
+        ("JULIANDAY('2014-03-05')", "2456721.5"),
+        ("JULIANDAY('2014-03-05 12:00:00')", "2456722.0"),
+        ("DATE('2014-03-05', '+1 month', '-1 day')", "'2014-04-04'"),
+        // NULL of a NULL, of a string that is no time value, of a modifier and of a format that
+        // are none, and past the last year.
+        ("STRFTIME('%Y', NULL)", "NULL"),
+        ("STRFTIME(NULL, '2014-03-05')", "NULL"),
+        ("STRFTIME('%Y', 'abc')", "NULL"),
+        ("DATE('2014-03-05', 'bogus')", "NULL"),
+        ("STRFTIME('%q', '2014-03-05')", "NULL"),
+        ("DATE('9999-12-31', '+1 day')", "NULL"),
+        // A string of digits is its integer to arithmetic, with its sign.
+        ("STRFTIME('%Y', '2014-03-05') - STRFTIME('%Y', '2010-01-01')", "4"),
+        ("typeof(STRFTIME('%Y', '2014-03-05') - STRFTIME('%Y', '2010-01-01'))", "'integer'"),
+        ("STRFTIME('%m', '2014-03-05') + 1", "4"),
+        ("STRFTIME('%d', '2014-03-05') * 1.5", "7.5"),
+        ("STRFTIME('%j', '2014-03-05') / 7", "9"),
+        ("STRFTIME('%s', '2014-03-05 10:11:12.345', 'subsec')", "'1394014272.345'"),
+        ("STRFTIME('%s', '2014-03-05 10:11:13', 'subsec') / 7", "199144896.14285713"),
+        ("STRFTIME('%S', '2014-03-05 10:11:12.345', 'subsec')", "'12'"),
+        // In the place of a time value, `subsec` is the present moment with its fraction: `TIME`
+        // and `DATETIME` write the fraction and `STRFTIME` under their formats does not, `%s`
+        // writes it, and `DATE` and the nine formats write what they write of any moment.
+        ("length(TIME('subsec'))", "12"),
+        ("length(STRFTIME('%H:%M:%S', 'subsec'))", "8"),
+        ("length(DATETIME('SubSecond'))", "23"),
+        ("length(STRFTIME('%Y-%m-%d %H:%M:%S', 'subsec'))", "19"),
+        ("typeof(STRFTIME('%s', 'subsec') + 0)", "'real'"),
+        ("DATE('subsec') IS STRFTIME('%Y-%m-%d', 'subsec')", "1"),
+        ("typeof(STRFTIME('%Y', 'subsec') + 0) || typeof(STRFTIME('%S', 'subsec') + 0) || typeof(STRFTIME('%j', 'subsec') + 0)", "'integerintegerinteger'"),
+        ("STRFTIME('%Y', '-4713-11-24 12:00:00')", "'-4713'"),
+        ("STRFTIME('%Y', '-4713-11-24 12:00:00') + 1", "-4712"),
+        // To `ABS` and `ROUND` it is a float, and to `||` the string.
+        ("typeof(ABS(STRFTIME('%Y', '2014-03-05')))", "'real'"),
+        ("typeof(ROUND(STRFTIME('%Y', '2014-03-05')))", "'real'"),
+        ("STRFTIME('%m', '2014-03-05') || 1", "'031'"),
+        // The day of the Julian calendar is written with a fraction, or without one at noon.
+        ("STRFTIME('%J', '2014-03-05')", "'2456721.5'"),
+        ("STRFTIME('%J', '2014-03-05 12:00:00')", "'2456722'"),
+        ("typeof(STRFTIME('%J', '2014-03-05') + 0)", "'real'"),
+        ("typeof(STRFTIME('%J', '2014-03-05 12:00:00') + 0)", "'integer'"),
+        // Under `subsec` two of the three write the fraction of a second, and the format does not.
+        ("DATETIME('2014-03-05 10:11:12.345', 'subsec')", "'2014-03-05 10:11:12.345'"),
+        ("TIME('2014-03-05 10:11:12.345', 'subsec')", "'10:11:12.345'"),
+        ("STRFTIME('%Y-%m-%d %H:%M:%S', '2014-03-05 10:11:12.345', 'subsec')", "'2014-03-05 10:11:12'"),
+        // Against a number a string is a string, after every number.
+        ("STRFTIME('%Y', '2014-03-05') > 2010", "1"),
+        ("STRFTIME('%Y', '2014-03-05') < 9999", "0"),
+        ("STRFTIME('%Y', '2014-03-05') = 2014", "0"),
+        ("STRFTIME('%Y', '2014-03-05') = '2014'", "1"),
+        // A number is a day of the Julian calendar, and so is a string that spells one.
+        ("STRFTIME('%Y', 2456722)", "'2014'"),
+        ("STRFTIME('%Y', '2456722')", "'2014'"),
+        ("DATE(2456722.5)", "'2014-03-06'"),
+        ("DATE(0)", "'-4713-11-24'"),
+        // The clock, in any case of the letters.
+        ("STRFTIME('%Y', 'NOW') = STRFTIME('%Y', 'now')", "1"),
+        ("DATE() = DATE('now')", "1"),
+    ] {
+        assert_eq!(text(sql), want, "{sql}");
+    }
+    // What SQLite does not have: a date written after the name of its type.
+    assert!(text("DATE '2014-03-05'").starts_with("error:"), "{}", text("DATE '2014-03-05'"));
+}
+
 /// Which of two rows that tie a slice keeps is no matter of the query's meaning. SQLite keeps the
 /// one it reads first, and it reads the same join written the other way round in the other order:
 /// the two queries below are one to every reading of SQL, and return two rows. So the frontend's

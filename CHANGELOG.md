@@ -9,6 +9,28 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The SQLite dialect reads the date and time functions** (#484). `STRFTIME`, `DATE`, `TIME`,
+  `DATETIME` and `JULIANDAY` are functions of their arguments, which are strings: a time value,
+  the modifiers after it and, of `STRFTIME`, the format before it. Each returns a string, and
+  `JULIANDAY` a float. `DATE(x)` of a time value alone is one plan with `STRFTIME` of it under
+  `%Y-%m-%d`; `TIME(x)` and `DATETIME(x)` are functions of their own, since of the time value
+  `subsec` they write a fraction that no format of theirs does. Arithmetic over a `STRFTIME`
+  under a format that writes digits alone (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%j`, `%W`, `%w`)
+  reads the integer the digits spell, so `STRFTIME('%Y', a) - STRFTIME('%Y', b)` is one plan
+  with the difference of the two casts to an integer; `%J` and `%s`, which write a fraction of
+  some arguments, are not read so, and neither is a string under `ABS` or `ROUND`, which make a
+  float of it. The provers are told nothing of where a date function is NULL: it is NULL of a
+  NULL and of a string that is no date. Refused by name: the clock and the time zone of the
+  machine (`'now'`, `'localtime'`, `'utc'` or `'subsec'` written anywhere in a query that calls
+  a date function, a date function with no time value, `CURRENT_DATE`, `CURRENT_TIME`,
+  `CURRENT_TIMESTAMP`), a number as a time value, which is a day of the Julian calendar to
+  SQLite, and `UNIXEPOCH` and `TIMEDIFF`. A query may still compute one of those words and a
+  column may hold it: a proof is of the two queries run at one moment on one machine. A
+  comparison of a year with a number (`STRFTIME('%Y', x) > 2010`, true of every year to SQLite,
+  where a string sorts after every number) stays refused with the other comparisons across two
+  kinds. `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each reading; see
+  `docs/SOUNDNESS.md`, "Dates in SQLite".
+
 - **The SQLite dialect reads `LIKE`, `||` and the functions of strings** (#484). `x LIKE
   'pattern'` ignores the case of the ASCII letters and has no escape: it is in the plan as the
   `LIKE` that tells case apart, of SQLite's `LOWER` of the value and of the pattern in lower

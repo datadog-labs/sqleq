@@ -2406,7 +2406,8 @@ are whole numbers. A result of integer arithmetic there (`INSTR(x, ':') - 1`) is
 value, [which arithmetic may not do](#arithmetic-in-sqlite): `SUBSTR` takes the integer of the
 number, and the float of the least integer is the least integer. Arithmetic over a string stays
 refused: there the string is an integer or a float by what it spells (`'7' + 0` is an integer and
-`'7.0' + 0` a float), where a `CAST` says which.
+`'7.0' + 0` a float), where a `CAST` says which. The one string read there is a `STRFTIME` that
+writes digits alone ([below](#dates-in-sqlite)).
 
 **`||` beside arithmetic.** SQLite ranks `||` above `*`, and the parser beside it: `2 * 3 || 4`
 is `2 * (3 || 4)` to SQLite, 68, and `(2 * 3) || 4` to the parser. Beside arithmetic, one of the
@@ -2423,6 +2424,67 @@ PostgreSQL of what its `SUBSTRING` and `LIKE` return of the same strings.
 `tests/pairs-sqlite/strings/` holds a pair for each reading, beside pairs that PostgreSQL's
 reading of the text would prove and SQLite tells apart.
 
+### Dates in SQLite
+
+SQLite has no type of dates. A column declared `DATE` or `DATETIME` holds a string in a typed row,
+and the date and time functions read strings: a time value (`'2014-03-05'`, `'2014-03-05
+10:11:12'`), the modifiers after it (`'+1 month'`, `'start of year'`) and, of `STRFTIME`, a format
+before it. Each is in the plan as a function of its arguments:
+
+| in the pair | to SQLite | in the plan |
+|---|---|---|
+| `STRFTIME(format, x, …)` | the time value, after its modifiers, written under the format: a string | `q_lite_strftime` |
+| `DATE(x)` | `STRFTIME` of `x` under `%Y-%m-%d`, whatever string `x` is | `q_lite_strftime` under that format |
+| `DATE(x, …)` with modifiers, `TIME(x, …)`, `DATETIME(x, …)` | the date, the time, or both, of the time value after its modifiers: a string | `q_lite_date`, `q_lite_time`, `q_lite_datetime` |
+| `JULIANDAY(x, …)` | the day of the Julian calendar, a float | `q_lite_julianday` |
+| `+`, `-`, `*`, `/`, `%` and the negative of `STRFTIME` under `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%j`, `%W` or `%w` | the string is digits, with a sign before them at most, and arithmetic reads the integer they spell | the arithmetic of `q_lite_text_int` of it, which is the cast of the string to an integer |
+
+**`subsec`.** `TIME(x)` and `DATETIME(x)` write what `STRFTIME` writes under `%H:%M:%S` and
+`%Y-%m-%d %H:%M:%S` of every time value but one: the string `subsec` (or `subsecond`) in the place
+of a time value is the present moment with the fraction of its second, and of it `TIME` writes
+`'13:05:36.574'` where `STRFTIME` under `%H:%M:%S` writes `'13:05:36'`. The same word as a
+modifier does the same to them. A column may hold that word, so the two are functions of their
+own in the plan, and only `DATE`, which has no second to write, is one plan with its format.
+
+**NULL.** Each of these is NULL of a NULL argument. It is NULL of other arguments as well: of a
+string that is no time value, no modifier or no format (`STRFTIME('%Y', 'abc')`, `DATE(x,
+'bogus')`), and past the year 9999. So the provers are told nothing of where one is NULL, and a
+pair that turns on a date function's being NULL of a NULL stays unproved.
+
+**A string, and a number to arithmetic alone.** `STRFTIME('%Y', x)` is the string `'2014'`, equal
+to `'2014'` and to no number: against a number SQLite compares a string as a string, which sorts
+after every number, so `STRFTIME('%Y', x) > 2010` holds of every year there is. Such a comparison
+is of two kinds, and [refused](#what-is-refused-by-name). Arithmetic converts a string to the
+number it begins with, an integer or a float by what the string spells. Under the nine formats of
+the table every result spells an integer, the one `CAST(… AS INTEGER)` reads of the string, so
+`STRFTIME('%Y', a) - STRFTIME('%Y', b)` is one plan with the difference of the two casts. Two
+formats that look alike are not among the nine. `%J` writes `2456721.5` at midnight and `2456722`
+at noon, a float and an integer. `%s`, the seconds since 1970, writes them with their fraction
+(`'1394014272.345'`) under `subsec`, as a modifier or in the place of the time value, which a
+column may hold; the nine write the same digits under it. And only arithmetic reads so: `ABS` and
+`ROUND` of a string are floats whatever it spells, and of a string they stay refused.
+
+**The clock.** A function of its arguments is what each of these is at one moment and on one
+machine. SQLite reads the clock where a time value is `'now'`, in any case of its letters, or
+`'subsec'`, where a date function is given no time value, and for `CURRENT_DATE`, `CURRENT_TIME`
+and `CURRENT_TIMESTAMP`; it reads the time zone of the machine for the modifiers `'localtime'` and
+`'utc'`. No pair is compared under either. So the frontend refuses a query that calls a date
+function and writes one of these words out as a string anywhere in it: among the function's
+arguments, or where a `CASE`, a derived table or a `WITH` may hand it on. That is more than SQLite
+reads as the clock (`WHERE name = 'now'` beside a `DATE(joined)` is refused too), and it is not
+all of it: a query may compute the word (`'no' || 'w'`), and a typed row may hold it in a column a
+query hands to `DATE`. There **a proof is of the two queries run at one moment on one machine**,
+and says no more: every reading above holds of any string at one moment, which is why `TIME`,
+`DATETIME` and `%s` are read as they are. The SQLite engine compares no row on which a date
+function reads the clock or the time zone (`docs/fuzz.md`).
+
+**A number as a time value** is a day of the Julian calendar to SQLite, or a count of seconds
+under the modifier `'unixepoch'`. The dialect reads the date functions of strings, and refuses a
+number there.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above over generated rows, and
+`tests/pairs-sqlite/dates/` holds a pair for each reading.
+
 ### What is refused, by name
 
 Each of these is something SQLite accepts and means in its own way. The frontend names it in its
@@ -2431,9 +2493,9 @@ refusal, and a later change reads it once the plan can say what SQLite computes
 
 | in the pair | to SQLite | to PostgreSQL |
 |---|---|---|
-| two kinds in one comparison, `CASE`, `COALESCE`, `IN` or set operation (`name = 1`, `pay = '1'`, `joined < '2020-01-01'`, `COALESCE(pay, 'none')`) | converted by the affinity of the columns, then compared by class: a number is below every string | an error, or the literal read as the column's type |
+| two kinds in one comparison, `CASE`, `COALESCE`, `IN` or set operation (`name = 1`, `pay = '1'`, `joined < '2020-01-01'`, `STRFTIME('%Y', joined) > 2010`, `COALESCE(pay, 'none')`) | converted by the affinity of the columns, then compared by class: a number is below every string | an error, or the literal read as the column's type |
 | an integer column against a float (`pay = rate`, `pay = 1.5`) | compared as the two numbers, exactly | the integer as a float, which past 2^53 is another number |
-| arithmetic over a string (`name + 0`, `-name`, `SUBSTR(joined, 1, 4) + 1`); a cast of one to a number is read ([above](#strings-in-sqlite)) | the number the string begins with, an integer or a float by what it spells, and 0 where it begins with none | an error |
+| arithmetic over a string (`name + 0`, `-name`, `SUBSTR(joined, 1, 4) + 1`, `STRFTIME('%J', joined) + 0`, `STRFTIME('%s', joined) + 0`, `ABS(STRFTIME('%Y', joined))`); a cast of one to a number is read ([above](#strings-in-sqlite)), and so is a `STRFTIME` that writes digits alone ([above](#dates-in-sqlite)) | the number the string begins with, an integer or a float by what it spells, and 0 where it begins with none; `ABS` and `ROUND` make a float of any string | an error |
 | `/` or `%` of what integer arithmetic computes (`(a + b) / c`), `SUM` or `AVG` of it, arithmetic over it read through a column, a `CASE` or a call ([above](#arithmetic-in-sqlite)) | past 64 bits the result is a float, and the operation one of floats | an error past 64 bits |
 | arithmetic over a `CASE` or a `COALESCE` that returns a float or an integer written out (`COALESCE(rate, 0) * 2`) | computed with the one it is | with a float |
 | a condition as an operand of a comparison, of arithmetic, of `IS NULL`, `BETWEEN` or `IN`, outside parentheses (`a = b < c`) | `=`, `<>`, `IS` and `IN` rank below `<`: `a = (b < c)` | an error: its comparison signs rank alike and do not chain |
@@ -2443,7 +2505,9 @@ refusal, and a later change reads it once the plan can say what SQLite computes
 | `LIKE` with a pattern that is no string written out, with a backslash in it, or with `ESCAPE`; `GLOB`, `REGEXP`, `MATCH` | a backslash is itself; `GLOB` tells case apart, `REGEXP` and `MATCH` are no functions until one is loaded | a backslash is an escape; other operators, or none |
 | `SUBSTR` from or for a float or a string (`SUBSTR(name, 2.9)`, `SUBSTR(name, '2')`) | the float cut to an integer; the number the string begins with | an error, or a pattern |
 | `SUBSTRING(x FROM 2)`, `SUBSTR(x, 1 FOR 2)`, `TRIM(BOTH y FROM x)` | an error: SQLite has commas there | what the parser reads them as |
-| a `CAST` to a string or to `NUMERIC`; every function but `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `ABS`, `ROUND` and the functions of strings [above](#strings-in-sqlite); `ROUND` to a number of digits not written out | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
+| `'now'`, `'localtime'`, `'utc'` or `'subsec'` written anywhere in a query that calls a date function; a date function with no time value (`DATE()`, `STRFTIME('%Y')`); `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` | the clock, or the time zone of the machine ([above](#dates-in-sqlite)) | the clock too, under other names |
+| a number as a time value or a modifier (`DATE(pay)`); `UNIXEPOCH`, `TIMEDIFF` | a day of the Julian calendar, or seconds; functions of SQLite's own | no such functions |
+| a `CAST` to a string or to `NUMERIC`; every function but `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `ABS`, `ROUND`, the functions of strings [above](#strings-in-sqlite) and of dates [above](#dates-in-sqlite); `ROUND` to a number of digits not written out | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
 | `SUM` and `AVG` of floats | the sum in the order the rows were met | the same, which is why PostgreSQL's are refused too |
 | `TRUE`, `FALSE` | the integers 1 and 0 | booleans |
 | a string where a condition stands (`WHERE name`) | true where the number it begins with is not 0 | an error |
@@ -2487,7 +2551,8 @@ string; a typed row does not hold one, and the fuzzer draws none.
 `sqleq-solver` and `sqleq-cvc5` are told one thing more, by name: the functions of strings of
 this dialect, and its casts of a string to a number, are NULL where an argument is and of no
 other arguments ([above](#strings-in-sqlite)). `q_lite_replace` is not among them, and neither
-is any name of its arithmetic, which is NULL of a zero divisor.
+is any name of its arithmetic, which is NULL of a zero divisor, or of its date functions, which
+are NULL of a string that is no date.
 
 An order between two strings (`<`, `MIN`, `MAX`, a key of a slice) is in the plan under the name
 it has for PostgreSQL, an order the provers know nothing of but that it is one. SQLite's is the
