@@ -1514,6 +1514,133 @@ fn a_function_of_strings_is_named_as_sqlites_own() {
     }
 }
 
+/// SQLite's date and time functions are functions of their arguments, which are strings: a time
+/// value, the modifiers after it and, of `STRFTIME`, the format before it. Of a time value alone
+/// `DATE`, `TIME` and `DATETIME` are `STRFTIME` under the format each writes. Arithmetic reads a
+/// `STRFTIME` under a format that writes digits alone as the integer it spells. What reads the
+/// clock or the time zone of the machine is refused.
+#[test]
+fn a_date_function_is_a_function_of_its_strings() {
+    assert_eq!(
+        items(
+            "STRFTIME('%Y', joined), strftime('%Y-%m', joined, '+1 month'), DATE(joined), TIME(joined), DATETIME(joined), \
+             DATE(joined, '+1 day'), TIME(name, code), DATETIME(joined, 'start of month', '+1 day'), JULIANDAY(joined), \
+             JULIANDAY(joined, code), STRFTIME(code, name)"
+        ),
+        [
+            "q_lite_strftime(%Y, c5)",
+            "q_lite_strftime(%Y-%m, c5, +1 month)",
+            // Of a time value alone, `DATE` is the format it writes. `TIME` and `DATETIME` keep
+            // their names: of the time value `subsec` they write a fraction, and no format does.
+            "q_lite_strftime(%Y-%m-%d, c5)",
+            "q_lite_time(c5)",
+            "q_lite_datetime(c5)",
+            // With a modifier each keeps its name.
+            "q_lite_date(c5, +1 day)",
+            "q_lite_time(c1, c6)",
+            "q_lite_datetime(c5, start of month, +1 day)",
+            "q_lite_julianday(c5)",
+            "q_lite_julianday(c5, c6)",
+            "q_lite_strftime(c6, c1)",
+        ]
+    );
+    one_plan("SELECT DATE(joined) FROM staff", "SELECT STRFTIME('%Y-%m-%d', joined) FROM staff");
+    two_plans("SELECT datetime(joined) FROM staff", "SELECT STRFTIME('%Y-%m-%d %H:%M:%S', joined) FROM staff");
+    two_plans("SELECT TIME(joined) FROM staff", "SELECT STRFTIME('%H:%M:%S', joined) FROM staff");
+    two_plans("SELECT DATE(joined, code) FROM staff", "SELECT STRFTIME('%Y-%m-%d', joined, code) FROM staff");
+    two_plans("SELECT JULIANDAY(joined) FROM staff", "SELECT CAST(STRFTIME('%J', joined) AS REAL) FROM staff");
+    // A string of digits is the integer it spells to `+`, `-`, `*`, `/`, `%` and the negative.
+    assert_eq!(
+        items(
+            "STRFTIME('%Y', joined) - STRFTIME('%Y', name), -STRFTIME('%d', joined), STRFTIME('%j', joined) / 7, \
+             STRFTIME('%m', joined, '+1 month') % 3, JULIANDAY(joined) - JULIANDAY(name)"
+        ),
+        [
+            "q_lite_sub_int(q_lite_text_int(q_lite_strftime(%Y, c5)), q_lite_text_int(q_lite_strftime(%Y, c1)))",
+            "q_lite_neg_int(q_lite_text_int(q_lite_strftime(%d, c5)))",
+            "q_lite_div_int(q_lite_text_int(q_lite_strftime(%j, c5)), 7)",
+            "q_lite_mod_int(q_lite_text_int(q_lite_strftime(%m, c5, +1 month)), 3)",
+            "q_lite_sub_float(q_lite_julianday(c5), q_lite_julianday(c1))",
+        ]
+    );
+    for (a, b) in [
+        (
+            "SELECT STRFTIME('%Y', joined) - STRFTIME('%Y', name) FROM staff",
+            "SELECT CAST(STRFTIME('%Y', joined) AS INTEGER) - CAST(STRFTIME('%Y', name) AS INTEGER) FROM staff",
+        ),
+        ("SELECT STRFTIME('%m', joined) + 1 FROM staff", "SELECT 1 + CAST(STRFTIME('%m', joined) AS INTEGER) FROM staff"),
+        ("SELECT STRFTIME('%Y', joined) * 1.5 FROM staff", "SELECT CAST(STRFTIME('%Y', joined) AS INTEGER) * 1.5 FROM staff"),
+        // A modifier that is a column changes none of the nine formats' digits.
+        ("SELECT STRFTIME('%Y', joined, name) + 0 FROM staff", "SELECT CAST(STRFTIME('%Y', joined, name) AS INTEGER) + 0 FROM staff"),
+        (
+            "SELECT id FROM staff WHERE STRFTIME('%Y', joined) - STRFTIME('%Y', name) > 50",
+            "SELECT id FROM staff WHERE CAST(STRFTIME('%Y', joined) AS INTEGER) - CAST(STRFTIME('%Y', name) AS INTEGER) > 50",
+        ),
+    ] {
+        one_plan(a, b);
+    }
+    // The string and the integer it spells are two values where nothing computes with them.
+    two_plans("SELECT STRFTIME('%Y', joined) FROM staff", "SELECT CAST(STRFTIME('%Y', joined) AS INTEGER) FROM staff");
+    read("SELECT id FROM staff WHERE STRFTIME('%Y', joined) = '2014' AND DATE(joined) < '2014-06-01'");
+    read("SELECT STRFTIME('%Y', joined) AS year, COUNT(*) FROM staff GROUP BY STRFTIME('%Y', joined)");
+    read("SELECT STRFTIME('%Y', joined) || '-' || STRFTIME('%m', joined) FROM staff");
+    // The word in a query that calls no date function is a string like any other.
+    read("SELECT id FROM staff WHERE name = 'now' OR name = 'utc'");
+    for (q, said) in [
+        // The clock, however it is spelled, wherever the query that calls a date function
+        // writes the word: a COALESCE, a CASE, a derived table or a WITH may hand it on.
+        ("SELECT STRFTIME('%Y', 'now') FROM staff", "'now' in a query that calls STRFTIME: SQLite reads the clock"),
+        ("SELECT DATE('NOW') FROM staff", "'now' in a query that calls DATE"),
+        ("SELECT JULIANDAY(' now ') - JULIANDAY(joined) FROM staff", "'now' in a query that calls JULIANDAY"),
+        ("SELECT STRFTIME('%Y', \"now\") FROM staff", "'now' in a query that calls STRFTIME"),
+        ("SELECT STRFTIME('%Y', COALESCE(joined, 'now')) FROM staff", "'now' in a query that calls STRFTIME"),
+        ("SELECT DATE(CASE WHEN pay > 1 THEN joined ELSE 'now' END) FROM staff", "'now' in a query that calls DATE"),
+        ("SELECT DATETIME(joined, 'localtime') FROM staff", "'localtime' in a query that calls DATETIME"),
+        ("SELECT TIME(joined, 'utc') FROM staff", "'utc' in a query that calls TIME"),
+        ("SELECT DATETIME(joined, 'subsec') FROM staff", "'subsec' in a query that calls DATETIME"),
+        ("SELECT DATE(v.w) FROM staff, (SELECT 'now' AS w) AS v", "'now' in a query that calls DATE"),
+        ("WITH v AS (SELECT 'localtime' AS w) SELECT DATETIME(joined, v.w) FROM staff, v", "'localtime' in a query that calls DATETIME"),
+        ("SELECT TIME((SELECT 'SubSecond')) FROM staff", "'subsecond' in a query that calls TIME"),
+        ("SELECT DATE(joined) FROM staff WHERE name = 'now'", "'now' in a query that calls DATE"),
+        ("SELECT DATE() FROM staff", "DATE with no time value: SQLite reads the clock"),
+        ("SELECT STRFTIME('%Y') FROM staff", "STRFTIME with no time value"),
+        ("SELECT JULIANDAY() FROM staff", "JULIANDAY with no time value"),
+        ("SELECT CURRENT_DATE FROM staff", "CURRENT_DATE: SQLite reads the clock"),
+        ("SELECT id FROM staff WHERE joined < CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP: SQLite reads the clock"),
+        ("SELECT CURRENT_TIME FROM staff", "CURRENT_TIME: SQLite reads the clock"),
+        // A number is a day of the Julian calendar there, or seconds.
+        ("SELECT STRFTIME('%Y', pay) FROM staff", "a date or time function of an integer"),
+        ("SELECT DATE(rate) FROM staff", "a date or time function of a float"),
+        ("SELECT DATE(joined, 1) FROM staff", "a date or time function of an integer"),
+        ("SELECT JULIANDAY(pay + 1) FROM staff", "a date or time function of a whole number"),
+        // A string that may spell an integer or a float, or neither, in arithmetic.
+        ("SELECT STRFTIME('%J', joined) - STRFTIME('%J', name) FROM staff", "arithmetic over a string"),
+        ("SELECT STRFTIME('%Y-%m', joined) + 0 FROM staff", "arithmetic over a string"),
+        ("SELECT STRFTIME(code, joined) + 0 FROM staff", "arithmetic over a string"),
+        ("SELECT DATE(joined) - 1 FROM staff", "arithmetic over a string"),
+        // Under `subsec`, which a time value or a modifier that is a column may hold, `%s`
+        // writes a fraction.
+        ("SELECT STRFTIME('%s', joined) / 60 FROM staff", "arithmetic over a string"),
+        ("SELECT STRFTIME('%s', joined, name) + 0 FROM staff", "arithmetic over a string"),
+        ("SELECT -STRFTIME('%s', joined, '+1 day') FROM staff", "arithmetic over a string"),
+        // `ABS` of a string is a float, whatever the string spells.
+        ("SELECT ABS(STRFTIME('%Y', joined)) FROM staff", "arithmetic over a string"),
+        ("SELECT ROUND(STRFTIME('%Y', joined)) FROM staff", "arithmetic over a string"),
+        // Against a number SQLite compares a string as a string, which sorts after every number.
+        ("SELECT id FROM staff WHERE STRFTIME('%Y', joined) > 2010", "a conversion of an integer to VARCHAR"),
+        ("SELECT id FROM staff WHERE DATE(joined) = joined", "a comparison holds a string and a string of a column declared a date"),
+        // The forms and the functions that are not read.
+        ("SELECT STRFTIME(DISTINCT '%Y', joined) FROM staff", "STRFTIME over 2 argument(s) with DISTINCT or ALL"),
+        ("SELECT UNIXEPOCH(joined) FROM staff", "the function UNIXEPOCH"),
+        ("SELECT TIMEDIFF(joined, name) FROM staff", "the function TIMEDIFF"),
+        ("SELECT DATE '2014-01-01' FROM staff", "after DATE: SQLite reads a name there"),
+        ("SELECT lite_strftime('%Y', joined) FROM staff", "the function LITE_STRFTIME"),
+        ("SELECT lite_julianday(joined) FROM staff", "the function LITE_JULIANDAY"),
+    ] {
+        refused(q, said);
+    }
+}
+
 /// What SQLite computes otherwise than the plan's operator of the same name, or by rules the plan
 /// does not state: each is refused by name, before or after the lowering.
 #[test]
@@ -1600,7 +1727,7 @@ fn what_sqlite_means_otherwise_is_refused() {
         ("SELECT TOTAL(pay) FROM staff", "the function TOTAL"),
         ("SELECT GROUP_CONCAT(name) FROM staff", "the function GROUP_CONCAT"),
         ("SELECT IF(pay > 1, 1, 2) FROM staff", "the function IF"),
-        ("SELECT STRFTIME('%Y', joined) FROM staff", "the function STRFTIME"),
+        ("SELECT UNIXEPOCH(joined) FROM staff", "the function UNIXEPOCH"),
         ("SELECT MIN(pay, 1) FROM staff", "MIN over 2 argument(s)"),
         ("SELECT MAX(DISTINCT pay) FROM staff", "MAX over 1 argument(s) with DISTINCT or ALL"),
         ("SELECT COUNT(DISTINCT *) FROM staff", "COUNT over 1 argument(s) with DISTINCT or ALL"),
