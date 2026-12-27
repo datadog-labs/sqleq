@@ -538,6 +538,11 @@ the command line, the IR or the library's API.
   `SELECT COALESCE(DATE '1970-01-02')`. A temporal value the plan types `VARBINARY` that meets
   another type inside a query, `COALESCE(ts, now()) > DATE '1970-01-02'`, makes the pair
   `unsupported`.
+- **`sqleq-solver` builds on `z3` 0.25.1** (was 0.25.0), the release that closes
+  [RUSTSEC-2026-0725](https://rustsec.org/advisories/RUSTSEC-2026-0725): safe code could hand the
+  objects of two Z3 contexts to one call and read freed memory. `sqleq-solver` makes no context of
+  its own, so each of its threads has the one the crate gives it and nothing of sqleq's could mix
+  two; no answer changes, and Z3 itself is still 5.4.1.
 
 ### Fixed
 
