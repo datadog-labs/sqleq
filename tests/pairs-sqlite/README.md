@@ -57,7 +57,7 @@ The steps of [`tests/pairs`](../pairs/README.md#adding-a-pair), and three more:
 
 ## Last review on every axis
 
-* **frontend**, **sqleq-solver** — this tree, the solver on Z3 5.1.0.
+* **frontend**, **sqleq-solver** — this tree, the solver on Z3 5.4.1.
 * **fuzz** — `sqleq-fuzz --engine sqlite` of this tree, on the SQLite 3.55.0 it compiles in.
 * **cvc5** (`constraints/` and `strings/`), **cvc5-bounded** (`constraints/` only) — `sqleq-cvc5`
   of this tree on the cvc5 `tools/build_cvc5.sh` pins.
