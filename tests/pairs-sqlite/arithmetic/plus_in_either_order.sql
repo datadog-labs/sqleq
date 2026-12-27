@@ -5,12 +5,12 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: to SQLite a number is a condition, true where it is not 0; PostgreSQL rejects it. Not
---   read yet
--- argument: an integer is true where it is not 0, and NULL keeps no row either way
+-- expect sqleq-solver: proved-literal
+-- origin: SQLite's + of two integers is the integer, or past 64 bits the float of the sum of the
+--   two as floats; either way round it is one result, and the plan puts the two in one order
+-- argument: + is the same of its two operands in either order
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -21,5 +21,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT id FROM staff WHERE pay;
-SELECT id FROM staff WHERE pay <> 0;
+SELECT pay + 1 FROM staff;
+SELECT 1 + pay FROM staff;

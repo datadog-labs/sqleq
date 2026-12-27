@@ -245,6 +245,13 @@ fn reads(op: &str, ty: &str, types: &[String]) -> Read {
         // rounded off the digits MySQL keeps of it, which follow the values of a dividend and a
         // divisor of scale 0, the only ones `crate::mysql` admits there.
         _ if op.starts_with("q_my_round_") => Read::Through,
+        // SQLite's arithmetic over floats (`crate::sqlite::arith`): `-0.0` and `0.0` give `=`-equal
+        // results, and NULL of the same operands, a zero divisor of either sign among them. Its
+        // `ROUND` rounds a float by its value, and its conversion to an integer cuts `-0.0` and
+        // `0.0` to one integer.
+        _ if op.starts_with("q_lite_") && op.ends_with("_float") => Read::Through,
+        _ if op.starts_with("q_lite_round_") => Read::Through,
+        "q_lite_int" => Read::Value,
         _ if PASS_THROUGH.contains(&op) || op.starts_with("q_subscript_") || op.starts_with("q_array_") => {
             Read::Through
         }

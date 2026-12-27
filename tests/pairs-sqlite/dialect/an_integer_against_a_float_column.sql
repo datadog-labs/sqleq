@@ -5,9 +5,9 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: emit
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-proof
+-- expect sqleq-solver: proved-literal
 -- origin: an integer written out beside a float column is the float of that integer, to SQLite
 --   as to the plan
 -- argument: 2 and 2.0 are one number
