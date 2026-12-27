@@ -612,6 +612,18 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **The SQLite dialect read a name off a query around, where SQLite reads it off a derived
+  table's column** (#501). SQLite names a derived table's column after the column it selects,
+  in parentheses too, and any other column with no alias after its text as written: the column of
+  `(SELECT (id) FROM team)` is `id`, and that of `(SELECT id - 0 FROM team)` is `id - 0`, which
+  `"id - 0"` or `[ID - 0]` reads. The reader gave both a name nothing spells, so a name that
+  SQLite reads there was read farther out: `SELECT id FROM staff WHERE EXISTS (SELECT 1 FROM
+  (SELECT (id) FROM team) AS d WHERE id = 1)` got the plan of `… WHERE staff.id = 1`, where SQLite
+  reads `d.id`, and the two were proved equivalent. A column in parentheses is now read as the
+  column and named after it. A bare name that may be the text of a select item (one in quotes that
+  is no plain word, one that begins with a digit, `null`) is refused where a derived table or
+  `WITH` query in reach computes a column with no alias (`Scope::no_text_name`), and in an `ON`
+  where a table after its join does.
 - **The SQLite dialect read a name in an `ON` off a query around, where SQLite reads it off a
   table after the join** (#500). SQLite looks a name of an `ON` up in the whole `FROM` of its
   select, the tables to the right of the join among them, and only then in the queries around;

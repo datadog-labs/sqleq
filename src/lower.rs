@@ -3493,16 +3493,17 @@ fn build_join_tree<'a>(
 /// So a name is refused where a table after the join answers to it: a qualified one by its
 /// qualifier, a bare one by a column. Every name in the `ON` is looked at, those of its
 /// subqueries among them, though a subquery may have a table of its own that the name is read
-/// off first: that refuses more than it must. A column of a derived table that has no name here
-/// has one to SQLite, the text it was written as, which only a name in quotes can spell.
+/// off first: that refuses more than it must. A column that a later derived table computes with
+/// no alias has a name to SQLite, the text it was written as, so a name that may be such a text
+/// is refused where a later table has such a column (`Scope::no_text_name` says which names).
 fn sqlite_on_names_no_later_table(on: &Expr, later: &[Binding]) -> Result<()> {
     let column = |name: &str| later.iter().any(|b| b.cols.iter().any(|(c, _)| c == name));
-    let nameless_column = later.iter().any(|b| b.cols.iter().any(|(c, _)| is_unnamed(c)));
+    let text_named = later.iter().any(|b| b.cols.iter().any(|(c, _)| c == crate::mysql::NO_NAME || is_unnamed(c)));
     let found = visit_expressions(on, |e| {
         let named = match e {
             Expr::Identifier(id) => {
                 let name = fold_name(id);
-                (column(&name) || (nameless_column && id.quote_style.is_some())).then_some(name)
+                (column(&name) || (text_named && crate::scope::spells_a_text(&name))).then_some(name)
             }
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
                 let table = fold_name(&parts[parts.len() - 2]);

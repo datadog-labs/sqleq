@@ -811,6 +811,27 @@ fn sqlite_does_what_the_frontends_dialect_takes_it_to_do() {
     }
     lite.expect("SELECT COUNT(*) FROM s HAVING COUNT(*) >= 0", "SELECT COUNT(*) FROM s", two, "NO-COUNTEREXAMPLE");
     lite.expect("SELECT 1 FROM s GROUP BY team HAVING COUNT(*) > 0", "SELECT 1 FROM s GROUP BY team", two, "NO-COUNTEREXAMPLE");
+
+    // A column in parentheses is the column, and a derived table's column of it has its name: the
+    // `id` below is the derived table's, and not that of the `s` around.
+    let over = |item: &str, cond: &str| format!("SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT {item} FROM team) AS d WHERE {cond})");
+    for item in ["(id)", "((id))", "(team.id)"] {
+        lite.expect(&over(item, "id = 1"), &over("id", "d.id = 1"), two, "NO-COUNTEREXAMPLE");
+        lite.expect(&over(item, "id = 1"), &over("id AS x", "s.id = 1"), two, "NOT-EQUIVALENT");
+    }
+    // Any other item with no alias is named after its text as written, which a name in quotes
+    // spells, in either case of its letters: `[id - 0]` below is the derived table's column, and
+    // not the column of that name that `o`, the table around, has. The blanks are part of the
+    // name: `[id-0]` is no column of the derived table, and is read off `o`.
+    let texts = "CREATE TABLE o (k INTEGER PRIMARY KEY, [id - 0] INTEGER, [id-0] INTEGER, [count(id)] INTEGER, [1] INTEGER); \
+                 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT)";
+    let over = |item: &str, cond: &str| format!("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM (SELECT {item} FROM team) AS d WHERE {cond})");
+    for (item, name) in [("id - 0", "[id - 0]"), ("id - 0", "[ID - 0]"), ("COUNT(id)", "[count(id)]"), ("COUNT(id)", "\"COUNT(ID)\""), ("1", "[1]")] {
+        lite.expect(&over(item, &format!("{name} = 1")), &over(&format!("{item} AS x"), "d.x = 1"), texts, "NO-COUNTEREXAMPLE");
+        lite.expect(&over(item, &format!("{name} = 1")), &over(&format!("{item} AS x"), &format!("o.{name} = 1")), texts, "NOT-EQUIVALENT");
+    }
+    lite.expect(&over("id - 0", "[id-0] = 1"), &over("id - 0 AS x", "o.[id-0] = 1"), texts, "NO-COUNTEREXAMPLE");
+    lite.expect(&over("id - 0", "[id-0] = 1"), &over("id - 0 AS x", "d.x = 1"), texts, "NOT-EQUIVALENT");
 }
 
 /// The spellings of SQLite's own that the frontend's dialect reads as what they say, asked of

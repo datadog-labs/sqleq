@@ -45,6 +45,16 @@ pub fn nameless() -> String {
     "\u{0}nameless".to_string()
 }
 
+/// Whether `name`, as the SQLite dialect folds it, may be the text SQLite names a computed column
+/// after: anything but a plain word (ASCII letters, digits and `_`, not beginning with a digit),
+/// which only a name in quotes is, and `null`, the text of a NULL written out.
+pub fn spells_a_text(name: &str) -> bool {
+    let mut chars = name.chars();
+    let word = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    !word || name.eq_ignore_ascii_case("null")
+}
+
 /// What a binding is called in a message: its alias, or "an unnamed subquery" for a [`nameless`] one.
 fn shown_alias(alias: &str) -> &str {
     if alias.starts_with('\u{0}') { "an unnamed subquery" } else { alias }
@@ -215,6 +225,9 @@ impl Scope {
         if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
             self.one_reading(qual, col)?;
         }
+        if crate::dialect::current().pick(ByDialect { postgres: false, mysql: false, sqlite: true }) && qual.is_none() {
+            self.no_text_name(col)?;
+        }
         let find = |b: &Binding| b.cols.iter().position(|(n, _)| !is_unnamed(n) && n == col);
         let has_unnamed = |b: &Binding| b.cols.iter().any(|(n, _)| is_unnamed(n));
         let unknown = |b: &Binding| {
@@ -249,6 +262,39 @@ impl Scope {
             }
         }
         Ok(None)
+    }
+
+    /// In the SQLite dialect: refuse the bare name `col` where it may be the text of a column that
+    /// a derived table or a `WITH` query computes with no alias, and SQLite would read it there.
+    ///
+    /// SQLite names such a column after its text as written: the column of `(SELECT k - 0 FROM a)`
+    /// is `k - 0`, that of `(SELECT COUNT(k) FROM a)` is `COUNT(k)`, and `[k - 0]` or
+    /// `"count(k)"` reads it, through a `*` too. The reader gives the item a name nothing spells
+    /// ([`crate::mysql::NO_NAME`]) and does not keep the text, so the name would miss it here and
+    /// be read farther out, off a query around that has a column of that very name. A name in
+    /// quotes with a blank or a sign in it, one that begins with a digit, and `null` may be such a
+    /// text ([`spells_a_text`]); a plain word is the text of nothing but a column, which is named
+    /// after itself.
+    ///
+    /// So such a name is refused where a binding with such a column is searched before the one
+    /// the name lands on, or beside it: one of this query's own, or, where none of this query's
+    /// own has the name, an enclosing one. Enclosing bindings are one list here, as in
+    /// [`Scope::try_resolve`], which is the conservative side.
+    fn no_text_name(&self, col: &str) -> Result<()> {
+        if !spells_a_text(col) {
+            return Ok(());
+        }
+        let text_named = |b: &&Binding| b.cols.iter().any(|(n, _)| n == crate::mysql::NO_NAME);
+        let (inner, outer) = self.binds.split_at(self.inner_count);
+        let here = inner.iter().any(|b| b.cols.iter().any(|(n, _)| n == col));
+        let Some(b) = inner.iter().find(text_named).or_else(|| if here { None } else { outer.iter().find(text_named) }) else {
+            return Ok(());
+        };
+        Err(unsupported(format!(
+            "in the SQLite dialect, the name {col} where {} has a column with no alias: SQLite names such a column \
+             after its text, which this name may be; give the column an alias",
+            shown_alias(&b.alias)
+        )))
     }
 
     /// In the MySQL dialect and in the SQLite dialect: refuse the name `col` where more than one

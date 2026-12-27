@@ -2245,8 +2245,18 @@ impl Admit<'_> {
         match item {
             SelectItem::UnnamedExpr(e) => {
                 self.value(e)?;
-                // SQLite names a column after itself, and anything else after its text, `(c)`
-                // included: the item gets a name nothing can spell.
+                // SQLite names a column after itself, in parentheses too, which are no part of what
+                // it parses: `(c)` and `((t.c))` are the column `c`, and a query around reads them
+                // by that name. So the parentheses go, and the lowering names the item as it names
+                // the column. Anything else SQLite names after its text: the item gets a name
+                // nothing spells, and a name that may be such a text is refused where it could be
+                // read off the item (`Scope::try_resolve`).
+                while let Expr::Nested(inner) = e {
+                    if !matches!(crate::casts::unwrap_nested(inner), Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                        break;
+                    }
+                    *e = std::mem::replace(&mut **inner, Expr::Value(SqlValue::Null.into()));
+                }
                 match &*e {
                     Expr::Identifier(id) => Ok(Named::Column(id.value.clone())),
                     Expr::CompoundIdentifier(parts) => {

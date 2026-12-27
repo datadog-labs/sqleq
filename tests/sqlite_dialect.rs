@@ -798,7 +798,7 @@ fn a_name_in_double_quotes_that_names_nothing_is_a_string() {
     let (kind, why) = refusal_of(sqlite("SELECT id FROM staff WHERE name = \"2014\"", "SELECT id FROM staff WHERE pay = 2014"), "a number");
     assert_eq!(kind, "schema", "{why}");
     let (kind, why) = refusal_of(sqlite("SELECT \"max(pay)\" FROM (SELECT MAX(pay) FROM staff) d", "SELECT MAX(pay) FROM staff"), "a text name");
-    assert_eq!(kind, "schema", "{why}");
+    assert!(kind == "unsupported" && why.contains("after its text, which this name may be"), "{kind}: {why}");
     refused("SELECT pay AS zz FROM staff WHERE name = \"zz\"", "the select alias zz named in WHERE or ON");
     // A name SQLite makes up for a column of a derived table, and a row id's.
     refused("SELECT d.id FROM (SELECT id, id FROM staff) d WHERE \"id:1\" = 1", "the name \"id:1\"");
@@ -1852,6 +1852,68 @@ fn an_on_that_names_a_table_after_its_join_is_refused() {
     );
 }
 
+/// A column a derived table or a `WITH` query selects has the name SQLite gives it. In parentheses
+/// it is the column, named after it, so a query around reads it by that name before any column of
+/// its own. Computed with no alias it is named after its text, which a name in quotes can spell:
+/// the reader does not keep the text, so a name that may be one is refused where SQLite could read
+/// it off such a column, and is not read off a query around.
+#[test]
+fn a_derived_column_has_the_name_sqlite_gives_it() {
+    // In parentheses: the column, by its name.
+    one_plan("SELECT d.pay FROM (SELECT (pay) FROM staff) AS d", "SELECT d.pay FROM (SELECT pay FROM staff) AS d");
+    one_plan("SELECT pay FROM (SELECT ((staff.pay)) FROM staff) AS d", "SELECT pay FROM (SELECT staff.pay FROM staff) AS d");
+    one_plan("WITH d AS (SELECT (pay), (id) FROM staff) SELECT pay FROM d WHERE id = 1", "WITH d AS (SELECT pay, id FROM staff) SELECT pay FROM d WHERE id = 1");
+    one_plan("SELECT pay FROM (SELECT * FROM (SELECT (pay) FROM staff) AS e) AS d", "SELECT pay FROM (SELECT * FROM (SELECT pay FROM staff) AS e) AS d");
+    let within = |name: &str| format!("SELECT id FROM staff AS o WHERE EXISTS (SELECT 1 FROM (SELECT (pay) FROM staff) AS d WHERE {name} = 1)");
+    one_plan(&within("pay"), &within("d.pay"));
+    two_plans(&within("pay"), &within("o.pay"));
+    // Anything else in parentheses is no column, and has no name a plain word spells.
+    let (kind, why) = refusal_of(sqlite("SELECT d.pay FROM (SELECT (pay + 0) FROM staff) AS d", "SELECT pay FROM staff"), "a sum in parentheses");
+    assert!(kind == "schema" && why.contains("d.pay"), "{kind}: {why}");
+
+    // Named after its text: the tables below have columns whose names are such texts.
+    let ddl = "CREATE TABLE o (k INTEGER, [pay - 0] INTEGER, [count(pay)] INTEGER, [1] INTEGER, [null] INTEGER); \
+               CREATE TABLE a (pay INTEGER, n INTEGER);";
+    #[track_caller]
+    fn text_refused(ddl: &str, q: &str, said: &str) {
+        let (kind, why) = refusal_of(sqlite_over(ddl, q, q), q);
+        assert_eq!(kind, "unsupported", "{q}: {why}");
+        assert!(why.contains(said), "{q}\n  refused for: {why}\n  expected to say: {said}");
+    }
+    for q in [
+        "SELECT (SELECT COUNT(*) FROM (SELECT pay - 0 FROM a) AS d WHERE [pay - 0] = 1) FROM o",
+        "SELECT (SELECT COUNT(*) FROM (SELECT pay - 0 FROM a) AS d WHERE \"pay - 0\" = 1) FROM o",
+        "SELECT (SELECT [count(pay)] FROM (SELECT COUNT(pay) FROM a) AS d) FROM o",
+        "SELECT (SELECT [COUNT(PAY)] FROM (SELECT COUNT(pay) FROM a) AS d) FROM o",
+        "SELECT (SELECT [1] FROM (SELECT 1 FROM a) AS d) FROM o",
+        "SELECT (SELECT [null] FROM (SELECT NULL FROM a) AS d) FROM o",
+        "WITH d AS (SELECT COUNT(pay) FROM a) SELECT (SELECT [count(pay)] FROM d) FROM o",
+        "SELECT (SELECT [count(pay)] FROM (SELECT * FROM (SELECT COUNT(pay) FROM a) AS e) AS d) FROM o",
+        // The column is of a query between the name and the table that has it.
+        "SELECT (SELECT COUNT(*) FROM (SELECT pay - 0 FROM a) AS d WHERE EXISTS (SELECT 1 FROM a WHERE [pay - 0] = 1)) FROM o",
+        // With no table around that has the name, SQLite reads the column all the same.
+        "SELECT [pay - 0] FROM (SELECT pay - 0 FROM a) AS d",
+    ] {
+        text_refused(ddl, q, "SQLite names such a column after its text, which this name may be");
+    }
+    // In an ON, of a table after the join.
+    text_refused(
+        ddl,
+        "SELECT (SELECT COUNT(*) FROM a JOIN a AS b ON b.n = [pay - 0] JOIN (SELECT pay - 0, n FROM a) AS d ON d.n = b.n) FROM o",
+        "an ON that names pay - 0, which a table after its join answers to",
+    );
+    // Read as before: the column has an alias; the name is a plain word; the name is a column
+    // of this query's own table, and the column with no alias is of a query around.
+    for q in [
+        "SELECT (SELECT COUNT(*) FROM (SELECT pay - 0 AS x FROM a) AS d WHERE [pay - 0] = 1) FROM o",
+        "SELECT (SELECT COUNT(*) FROM (SELECT pay - 0 FROM a) AS d WHERE k = 1) FROM o",
+        "SELECT (SELECT COUNT(*) FROM o AS i WHERE [pay - 0] = 1) FROM (SELECT pay - 0 FROM a) AS d",
+        "SELECT [pay - 0], [count(pay)] FROM o",
+    ] {
+        sqlite_over(ddl, q, q).unwrap_or_else(|e| panic!("{q}\n  refused: {e}"));
+    }
+}
+
 /// SQLite takes a `HAVING` only of an aggregate query, one with a `GROUP BY` or with an aggregate
 /// among its select items: an aggregate in the `HAVING` itself does not make it one ("HAVING
 /// clause on a non-aggregate query"). The plan would make one group of the rows.
@@ -1918,7 +1980,7 @@ fn what_sqlite_means_otherwise_is_refused() {
     refused("SELECT d.n FROM (SELECT pay AS \"max(pay)\", MAX(pay), id AS n FROM staff) d", "SQLite names the value after its text");
     read("SELECT d.id FROM (SELECT id, COUNT(*) FROM staff GROUP BY id) d");
     let (kind, why) = refusal_of(sqlite("SELECT \"max(pay)\" FROM (SELECT MAX(pay) FROM staff) d", "SELECT MAX(pay) FROM staff"), "a text name");
-    assert_eq!(kind, "schema", "{why}");
+    assert!(kind == "unsupported" && why.contains("after its text, which this name may be"), "{kind}: {why}");
     // Set operations SQLite does not have, or groups otherwise than the parser.
     refused("SELECT id FROM staff INTERSECT ALL SELECT id FROM team", "SQLite has UNION, UNION ALL, INTERSECT and EXCEPT");
     refused("SELECT id FROM staff EXCEPT ALL SELECT id FROM team", "SQLite has UNION, UNION ALL, INTERSECT and EXCEPT");
