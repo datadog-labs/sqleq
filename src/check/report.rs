@@ -624,7 +624,7 @@ pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64) {
     }
     // Each pair is run on the database of its own dialect ([`fuzz::fuzz_args`]).
     let ran_on: BTreeSet<crate::Dialect> = scored.iter().map(|x| x.dialect).collect();
-    let database = |d: &crate::Dialect| d.pick(crate::ByDialect { postgres: "PostgreSQL", mysql: "MySQL" });
+    let database = |d: &crate::Dialect| d.pick(crate::ByDialect { postgres: "PostgreSQL", mysql: "MySQL", sqlite: "SQLite" });
     let databases = match ran_on.iter().map(database).collect::<Vec<_>>().as_slice() {
         [one] => one.to_string(),
         several => format!("{}, each pair in its own dialect's", several.join(" or ")),

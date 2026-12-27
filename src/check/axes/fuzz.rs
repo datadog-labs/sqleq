@@ -48,6 +48,7 @@ fn engine(dialect: crate::Dialect) -> &'static str {
     match dialect {
         crate::Dialect::Postgres => "postgres",
         crate::Dialect::MySql => "mysql",
+        crate::Dialect::Sqlite => "sqlite",
     }
 }
 
@@ -112,7 +113,7 @@ fn other_engine(ran: Option<&str>, dialect: crate::Dialect) -> Option<String> {
         Some(ran) => {
             Some(format!("sqleq-fuzz ran the pair on {ran}, and the pair is written in {}", dialect.name()))
         }
-        None if dialect.pick(crate::ByDialect { postgres: true, mysql: false }) => None,
+        None if dialect.pick(crate::ByDialect { postgres: true, mysql: false, sqlite: false }) => None,
         None => Some(format!(
             "sqleq-fuzz does not say which engine ran the pair, and the pair is written in {}",
             dialect.name()

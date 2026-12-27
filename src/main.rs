@@ -25,9 +25,10 @@
 //! before the pair's two refuses the pair, since the reader does not read it. It composes with the
 //! inference flags.
 //!
-//! `--dialect mysql` reads the pair as MySQL 8.4 does, as far as [`sqleq::mysql`] says, and
-//! `--dialect postgres` is the default. The MySQL dialect reads its schema from the input's
-//! `CREATE TABLE`s only, so it goes with none of the flags above.
+//! `--dialect mysql` reads the pair as MySQL 8.4 does, as far as [`sqleq::mysql`] says,
+//! `--dialect sqlite` as SQLite 3.55 does over typed rows, as far as [`sqleq::sqlite`] says, and
+//! `--dialect postgres` is the default. The MySQL and SQLite dialects read their schema from the
+//! input's `CREATE TABLE`s only, so they go with none of the flags above.
 //!
 //! `--order ignore` lowers each pair as its rows alone: where two queries sort by values they do
 //! not return, the plan does not carry those values ([`sqleq::rows_alone`]). `--order compare` is
@@ -52,7 +53,7 @@ use std::process::ExitCode;
 use sqleq::{corpus, ByDialect, CatalogSource, Dialect};
 
 const USAGE: &str = "usage: sqleq-frontend [--infer|--infer-seeded] [--ddl <schema.sql>] [--order compare|ignore] <input.sql> [out.json]
-       sqleq-frontend --dialect mysql [--order compare|ignore] <input.sql> [out.json]
+       sqleq-frontend --dialect mysql|sqlite [--order compare|ignore] <input.sql> [out.json]
        sqleq-frontend [--infer|--infer-seeded] [--order compare|ignore] --csv <corpus.csv> -o <dir> [--report <report.json>] [--limit N]
        sqleq-frontend --sqlsolver --ir <input.json> [--name <id>] [-o <job.jsonl>]
 
@@ -123,11 +124,14 @@ fn main() -> ExitCode {
         eprintln!("--ir is only meaningful with --sqlsolver");
         return ExitCode::from(2);
     }
-    // The MySQL dialect reads one pair file, with its own CREATE TABLEs: `--ddl` is Postgres DDL,
-    // the corpus is Postgres's, and a plan already lowered has its dialect in it.
-    let declared_only = dialect.pick(ByDialect { postgres: false, mysql: true });
+    // The MySQL and SQLite dialects read one pair file, with its own CREATE TABLEs: `--ddl` is
+    // Postgres DDL, the corpus is Postgres's, and a plan already lowered has its dialect in it.
+    let declared_only = dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true });
     if declared_only && (ddl_path.is_some() || csv_path.is_some() || sqlsolver) {
-        eprintln!("--dialect mysql reads a pair file: it does not go with --ddl, --csv or --sqlsolver");
+        eprintln!(
+            "--dialect {} reads a pair file: it does not go with --ddl, --csv or --sqlsolver",
+            dialect.name()
+        );
         return ExitCode::from(2);
     }
     // The one SQLSolver-axis mode: package one already-lowered plan. It has no corpus form, because
@@ -189,7 +193,7 @@ fn main() -> ExitCode {
             // The corpus mode gives such a row a status of its own; a single pair says it here,
             // ahead of the refusal, so the refusal is still the line a caller classifies. Only of a
             // pair in Postgres: the question is asked of the text as Postgres reads it.
-            if dialect.pick(ByDialect { postgres: true, mysql: false }) && sqleq::reflexive(&src) {
+            if dialect.pick(ByDialect { postgres: true, mysql: false, sqlite: false }) && sqleq::reflexive(&src) {
                 eprintln!("{}", sqleq::REFLEXIVE_NOTE);
                 // And where the two sides are one query but for an `ORDER BY` each ends in, which
                 // the comparison leaves out, whether the two order their rows alike.

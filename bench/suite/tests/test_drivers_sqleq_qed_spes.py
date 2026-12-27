@@ -224,6 +224,22 @@ class Sqleq(unittest.TestCase):
         self.assertEqual(sqleq.text_literal("a\x01", False), "'a\x01'")
         self.assertEqual(sqleq.model_cex({"tables": []}, tables, False), [])   # the empty database
 
+    def test_a_cvc5_model_of_a_sqlite_pair_is_written_as_typed_rows(self):
+        # In the SQLite dialect a column declared a date holds a string, an integer type of any name 64 bits, a VARCHAR any length
+        tables = {"t": ("t", ["INTEGER", "SMALLINT", "VARCHAR(3)", "TEXT", "DATE", "DATETIME"])}
+        model = {"tables": [{"name": "t", "rows": [[["-1", "70000", "'it's long'", "'a\\b'", "'2020-01-02'", "''"], 1], [[None] * 6, 2]]}]}
+        self.assertEqual(sqleq.model_cex(model, tables, False, True), [
+            """INSERT INTO t VALUES (-1, 70000, 'it''s long', 'a\\b', '2020-01-02', '')"""] + [
+            "INSERT INTO t VALUES (NULL, NULL, NULL, NULL, NULL, NULL)"] * 2)
+        # A string SQLite stores as a number in a column declared a date is no typed row, and a float has no value in a model
+        for value, ty, word in (("'2020'", "DATE", "stores as a number"), ("' -1.5e3 '", "DATETIME", "stores as a number"),
+                                ("'.5'", "TIMESTAMP", "stores as a number"), ("12", "DATE", "the type DATE"),
+                                ("x!1", "REAL", "the type REAL"), ("'a'", "INTEGER", "the type INTEGER"), ("1", "TEXT", "the type TEXT")):
+            with self.assertRaises(sqleq.NoStatements) as e:
+                sqleq.model_value(value, ty, False, True)
+            self.assertIn(word, str(e.exception))
+        self.assertEqual(sqleq.model_value("'0x10'", "DATE", False, True), "'0x10'")   # not a number to SQLite
+
     def test_a_model_that_cannot_be_written_for_certain_is_not_written(self):
         tables = {"t": ("t", ["TIMESTAMP"]), "u": ("u", ["INT", "INT"])}
         for model, word in (({"tables": [{"name": "t", "rows": [[["12"], 1]]}]}, "the type TIMESTAMP"),

@@ -170,7 +170,7 @@ pub struct Case {
 }
 
 fn is_postgres(d: &crate::Dialect) -> bool {
-    d.pick(ByDialect { postgres: true, mysql: false })
+    d.pick(ByDialect { postgres: true, mysql: false, sqlite: false })
 }
 
 fn dialect_name<S: serde::Serializer>(d: &crate::Dialect, s: S) -> Result<S::Ok, S::Error> {
@@ -575,7 +575,7 @@ pub fn run_case(item: &Item, st: &Stage) -> Case {
     // discounted from `case.wall` so a second-opinion run's timings stay comparable to one without
     // it.
     if let Some(job) = &job {
-        if st.ss_jvm && case.dialect.pick(ByDialect { postgres: false, mysql: true }) {
+        if st.ss_jvm && case.dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
             case.s_bucket = Some(s(crate::check::axes::solver::UNSUPPORTED));
             case.s_note = format!("the JVM fork reads PostgreSQL, and the pair is written in {}", case.dialect.name());
         } else {
@@ -640,7 +640,7 @@ pub fn lower(
         argv.extend(flags);
         // Named only where it is not the frontend's own: a PostgreSQL case is lowered by the very
         // command it always was.
-        if case.dialect.pick(ByDialect { postgres: false, mysql: true }) {
+        if case.dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
             argv.extend([s("--dialect"), s(case.dialect.name())]);
         }
         // Where no order is read, the plan is of the rows alone: no sort key is in it to prove.
@@ -904,7 +904,7 @@ const QED_PLAN_SUFFIX: &str = ".qed.json";
 /// `--keep` keeps under the case's name.
 fn qed_plan(dialect: crate::Dialect, workdir: &Path, json_name: &str) -> Result<String, String> {
     let as_written = || Ok(json_name.to_string());
-    if dialect.pick(ByDialect { postgres: false, mysql: true }) {
+    if dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
         return as_written();
     }
     // A plan that is not there to read is the prover's to complain about, as it was.

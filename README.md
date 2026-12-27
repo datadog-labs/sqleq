@@ -243,6 +243,17 @@ them, where MySQL computes something else than PostgreSQL does under the same sp
 [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md#a-pair-written-in-mysql) has the list, and `sqleq-fuzz`
 judges such a pair on a MySQL server, never on Postgres.
 
+Or **in SQLite** (`--dialect sqlite`, `-- dialect: sqlite`), read as SQLite 3.55.0 reads it with
+foreign keys enforced. SQLite stores a value of any class in any column, so a proof there is
+about **typed rows**: databases whose values are of the kind their column declares, or NULL. That
+reader is newer and narrower still. It lowers joins, subqueries, set operations, grouping and
+comparisons between two values of one kind, states what a plan can state (a `NULL` sorts first,
+names in any case and any quotes, a primary key that holds NULL), and refuses the rest by name:
+arithmetic, `LIKE`, `||`, `CAST`, `LIMIT` and every comparison across two kinds, where SQLite
+converts by rules of its own.
+[`docs/SOUNDNESS.md`](docs/SOUNDNESS.md#a-pair-written-in-sqlite) has the list, and `sqleq-fuzz`
+judges such a pair on the SQLite it compiles in.
+
 ## Parameters (`$N`)
 
 A pair with `$1, $2, …` in it lowers each `$N` to one shared symbol: the same value everywhere it
@@ -378,6 +389,7 @@ and failing those the newest Nix-built `qed-prover` it can find.
 | [`docs/INTERNALS.md`](docs/INTERNALS.md) | module map, for reading or changing the code |
 | [`tests/pairs/README.md`](tests/pairs/README.md) | the pinned pairs: known truths, every axis's answer, and how to add one |
 | [`tests/pairs-mysql/README.md`](tests/pairs-mysql/README.md) | the pinned pairs written in MySQL, with truths about MySQL 8.4 |
+| [`tests/pairs-sqlite/README.md`](tests/pairs-sqlite/README.md) | the pinned pairs written in SQLite, with truths about SQLite 3.55.0 over typed rows |
 | [`docs/fuzz.md`](docs/fuzz.md) | the disproving axis, and its own soundness rules |
 | [`tools/README.md`](tools/README.md) | the scripts that are not part of the crate |
 | [`CHANGELOG.md`](CHANGELOG.md) | what each release changed |

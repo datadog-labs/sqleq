@@ -333,7 +333,7 @@ pub fn run_case(item: &Item, ctx: &Ctx) -> Case {
     let is_sql = case.has_pair();
     let dialect = case.dialect;
     // sqleq-lean reads the pair file itself, and reads it as PostgreSQL.
-    let lean_reads = dialect.pick(ByDialect { postgres: true, mysql: false });
+    let lean_reads = dialect.pick(ByDialect { postgres: true, mysql: false, sqlite: false });
     if ctx.lean.is_some() && is_sql && !lean_reads {
         lean::unsupported_dialect(&mut case);
     }

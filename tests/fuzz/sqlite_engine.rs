@@ -678,6 +678,125 @@ fn what_sqlite_rejects_is_an_error() {
     assert_eq!(o.verdict.label(), DIFFER, "{:?}", o.verdict.partial());
 }
 
+/// The keywords of the SQLite this build compiles, by its own count and its own names.
+fn keywords_of_sqlite() -> Vec<String> {
+    use rusqlite::ffi;
+    let mut found = Vec::new();
+    // SAFETY: the two functions read a table that is part of the library's code and take no
+    // connection. `sqlite3_keyword_name` writes a pointer into that table and the length of the
+    // name there, for an index below `sqlite3_keyword_count`, and the bytes are copied out
+    // before either is used again.
+    unsafe {
+        for i in 0..ffi::sqlite3_keyword_count() {
+            let mut text: *const std::ffi::c_char = std::ptr::null();
+            let mut len: std::ffi::c_int = 0;
+            assert_eq!(ffi::sqlite3_keyword_name(i, &mut text, &mut len), ffi::SQLITE_OK, "keyword {i}");
+            assert!(!text.is_null() && len > 0, "keyword {i}");
+            let bytes = std::slice::from_raw_parts(text.cast::<u8>(), len as usize);
+            found.push(String::from_utf8(bytes.to_vec()).expect("a keyword is ASCII"));
+        }
+    }
+    found
+}
+
+/// What the frontend's SQLite dialect (`src/sqlite.rs`) takes SQLite to do, asked of SQLite: the
+/// reader refuses or rewrites on these grounds, and a SQLite that behaved otherwise would make
+/// its list wrong.
+#[test]
+fn sqlite_does_what_the_frontends_dialect_takes_it_to_do() {
+    // The words a name is refused for outside quotes are this SQLite's keywords, all of them.
+    let mut keywords = keywords_of_sqlite();
+    keywords.sort();
+    assert_eq!(keywords, sqleq::sqlite::KEYWORDS, "the keywords of SQLite {}", lite::VERSION);
+
+    let lite = Lite::open();
+    // A primary key holds NULL, unless it is the row id: one column declared INTEGER, and no
+    // more than that word. `INTEGER PRIMARY KEY DESC` on the column is not the row id, and the
+    // same key written after the columns is.
+    let null_key = ["SELECT n FROM t WHERE id IS NULL", "SELECT n FROM t WHERE 1 = 0"];
+    for (ddl, want) in [
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)", SAME),
+        ("CREATE TABLE t (id INTEGER, n INTEGER, PRIMARY KEY (id))", SAME),
+        ("CREATE TABLE t (id INTEGER, n INTEGER, PRIMARY KEY (id DESC))", SAME),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY DESC, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id INTEGER(10) PRIMARY KEY, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id INT PRIMARY KEY, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id BIGINT PRIMARY KEY, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id INTEGER, n INTEGER, PRIMARY KEY (id, n))", DIFFER),
+        ("CREATE TABLE t (id INT NOT NULL PRIMARY KEY, n INTEGER)", SAME),
+    ] {
+        assert_eq!(lite.label(null_key[0], null_key[1], ddl), want, "{ddl}");
+    }
+
+    let two = "CREATE TABLE s (id INTEGER PRIMARY KEY, team INTEGER, pay INTEGER); \
+               CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT)";
+    // A WITH query that names itself is a recursive one, with the word RECURSIVE or without, and
+    // a query of a WITH is in reach of the ones before it.
+    lite.expect(
+        "WITH s AS (SELECT 1 AS id UNION SELECT id FROM s) SELECT id FROM s",
+        "SELECT 1 AS id UNION SELECT id FROM s",
+        two,
+        "NOT-EQUIVALENT",
+    );
+    lite.expect(
+        "WITH s AS (SELECT 1 AS id UNION SELECT id FROM s) SELECT id FROM s",
+        "SELECT 1 AS id",
+        two,
+        "NO-COUNTEREXAMPLE",
+    );
+    lite.expect(
+        "WITH a AS (SELECT id FROM team), team AS (SELECT id FROM s WHERE pay = 1) SELECT id FROM a",
+        "SELECT id FROM team",
+        two,
+        "NOT-EQUIVALENT",
+    );
+    lite.expect(
+        "WITH a AS (SELECT id FROM team), team AS (SELECT id FROM s WHERE pay = 1) SELECT id FROM a",
+        "SELECT id FROM s WHERE pay = 1",
+        two,
+        "NO-COUNTEREXAMPLE",
+    );
+    // An ORDER BY name that is no alias is looked up among the tables: two that have it are an
+    // error, where PostgreSQL reads the select item of that name.
+    lite.refused(
+        "SELECT s.id FROM s JOIN team ON s.team = team.id ORDER BY id",
+        "SELECT s.id FROM s JOIN team ON s.team = team.id ORDER BY 1",
+        two,
+        "ERROR:ambiguous column name: id",
+    );
+    // Under a set operation the name is the first select item that is that column, under any
+    // alias: here the first, where the item named id is the second.
+    let by_name = "SELECT id AS x, id FROM s UNION SELECT pay, team FROM s ORDER BY id";
+    let by_place = |n: usize| format!("SELECT id AS x, id FROM s UNION SELECT pay, team FROM s ORDER BY {n}");
+    lite.expect_sorted(by_name, &by_place(1), two, [Some(&[0]), Some(&[0])], 2, "NO-COUNTEREXAMPLE");
+    lite.expect_sorted(by_name, &by_place(2), two, [Some(&[1]), Some(&[1])], 2, "NOT-EQUIVALENT-ORDER");
+    // And a name the first query does not return is looked up in the next, where PostgreSQL has
+    // an error.
+    lite.expect_sorted(
+        "SELECT pay AS p FROM s UNION SELECT id FROM s ORDER BY id",
+        "SELECT pay AS p FROM s UNION SELECT id FROM s ORDER BY 1",
+        two,
+        [Some(&[0]), Some(&[0])],
+        1,
+        "NO-COUNTEREXAMPLE",
+    );
+    // A chain of set operations is grouped from the left, INTERSECT like the others.
+    lite.expect(
+        "SELECT id FROM s UNION SELECT id FROM team INTERSECT SELECT id FROM team",
+        "SELECT id FROM team",
+        two,
+        "NO-COUNTEREXAMPLE",
+    );
+    // An ON may name a table to its right, which the frontend refuses as a name out of reach.
+    lite.expect(
+        "SELECT a.id FROM s a JOIN s b ON a.id = c.id JOIN s c ON b.id = c.id",
+        "SELECT id FROM s",
+        two,
+        "NO-COUNTEREXAMPLE",
+    );
+}
+
 /// The engine is the one version its verdicts are claims about, and says so.
 #[test]
 fn the_engine_says_which_sqlite_it_is() {
@@ -730,11 +849,18 @@ fn the_command_line_names_the_engine() {
     assert_eq!(text.lines().next(), Some("NO-COUNTEREXAMPLE"), "{text}");
     assert!(text.lines().any(|l| l == engine), "{text}");
 
-    // A final `ORDER BY`: the engine compares the rows and not the two lists, and says so,
-    // unless it is asked for the rows alone.
+    // A final `ORDER BY` the frontend does not show the same on both sides: the engine compares
+    // the rows and not the two lists, and says so, unless it is asked for the rows alone. The
+    // third pair is one the frontend's SQLite dialect does not read, so its keys are not
+    // compared.
     for (a, b, why) in [
         ("SELECT id FROM t ORDER BY s", "SELECT id FROM t", "order: unordered (one-side)"),
-        ("SELECT id FROM t ORDER BY s", "SELECT id FROM t ORDER BY s, id", "order: unordered (not-compared)"),
+        ("SELECT id FROM t ORDER BY s", "SELECT id FROM t ORDER BY s, id", "order: unordered (differs)"),
+        (
+            "SELECT id FROM t WHERE typeof(s) = 'text' ORDER BY s",
+            "SELECT id FROM t WHERE typeof(s) = 'text' ORDER BY s, id",
+            "order: unordered (not-compared)",
+        ),
     ] {
         let sorted =
             write("sorted.sql", &format!("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT NOT NULL);\n{a};\n{b};\n"));
