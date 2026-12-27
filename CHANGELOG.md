@@ -612,6 +612,20 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **The SQLite dialect read a name in an `ON` off a query around, where SQLite reads it off a
+  table after the join** (#500). SQLite looks a name of an `ON` up in the whole `FROM` of its
+  select, the tables to the right of the join among them, and only then in the queries around;
+  the lowering reads an `ON` over the tables up to its join, as PostgreSQL does. A name that
+  only a later table has was out of reach and refused, but one a query around has too was read
+  as that query's column: `SELECT id, (SELECT COUNT(*) FROM team a JOIN team b ON b.id = pay JOIN
+  staff c ON c.id = 1) FROM staff` got the plan of `… ON b.id = staff.pay …`, where SQLite reads
+  `c.pay`, and the two were proved equivalent. An `ON` that names what a table after its join
+  answers to is now refused (`lower::sqlite_on_names_no_later_table`): by a qualifier or by a
+  column, after a comma too, of a derived table or a `WITH` query, and in a subquery of the `ON`.
+  Also refused now: a `HAVING` in a query with no `GROUP BY` and no aggregate among its select
+  items (`SELECT 1 FROM staff HAVING COUNT(*) > 0`), which SQLite rejects and the frontend
+  lowered where the `HAVING` itself held an aggregate.
+
 - **A cvc5 model's values are ones their columns hold** (#470). The plan says `REAL` of a
   `NUMERIC(2,0)` column and nothing of its scale, so `sqleq-cvc5` answered `SELECT course_id FROM
   course WHERE credits > 4` against `... WHERE credits >= 5` with a row whose `credits` is `19/4`,

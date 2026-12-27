@@ -788,13 +788,29 @@ fn sqlite_does_what_the_frontends_dialect_takes_it_to_do() {
         two,
         "NO-COUNTEREXAMPLE",
     );
-    // An ON may name a table to its right, which the frontend refuses as a name out of reach.
+    // An ON may name a table to its right, which the frontend refuses.
     lite.expect(
         "SELECT a.id FROM s a JOIN s b ON a.id = c.id JOIN s c ON b.id = c.id",
         "SELECT id FROM s",
         two,
         "NO-COUNTEREXAMPLE",
     );
+    // And it reads the name there before it reads it in a query around: `pay` in the first ON
+    // below is the pay of `c`, the table after the join, and not that of the `s` the subquery is
+    // run for. So the name is not left to the query around.
+    let within = |on: &str| format!("SELECT id, (SELECT COUNT(*) FROM team a JOIN team b ON {on} JOIN s c ON c.id = 1) FROM s");
+    lite.expect(&within("b.id = pay"), &within("b.id = c.pay"), two, "NO-COUNTEREXAMPLE");
+    lite.expect(&within("b.id = pay"), &within("b.id = s.pay"), two, "NOT-EQUIVALENT");
+    // Of a LEFT JOIN it is an error, and so is a name a table before the join has too.
+    lite.refused(&within("b.id = pay").replace("JOIN team b", "LEFT JOIN team b"), "SELECT id, 0 FROM s", two, "ERROR:ON clause references tables to its right");
+    lite.refused(&within("b.id = id"), "SELECT id, 0 FROM s", two, "ERROR:ambiguous column name: id");
+    // A HAVING is taken of an aggregate query alone, which an aggregate in the HAVING does not
+    // make of a query: one among the select items does, and a GROUP BY.
+    for q in ["SELECT 1 FROM s HAVING COUNT(*) > 0", "SELECT id FROM s WHERE id = 1 HAVING COUNT(*) > 0", "SELECT DISTINCT 1 FROM s HAVING MAX(pay) > 0"] {
+        lite.refused(q, "SELECT 1 FROM s", two, "ERROR:HAVING clause on a non-aggregate query");
+    }
+    lite.expect("SELECT COUNT(*) FROM s HAVING COUNT(*) >= 0", "SELECT COUNT(*) FROM s", two, "NO-COUNTEREXAMPLE");
+    lite.expect("SELECT 1 FROM s GROUP BY team HAVING COUNT(*) > 0", "SELECT 1 FROM s GROUP BY team", two, "NO-COUNTEREXAMPLE");
 }
 
 /// The spellings of SQLite's own that the frontend's dialect reads as what they say, asked of

@@ -3452,6 +3452,13 @@ fn build_join_tree<'a>(
     let inner_count = binds.len();
     binds.extend(outer.iter().cloned()); // outer appended for correlated resolution only
     let scope = Scope { binds, inner_count, base, merged, merged_outer, retyped, coalesced };
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: false, sqlite: true }) {
+        for step in &steps {
+            if let Some(on) = step.on {
+                sqlite_on_names_no_later_table(on, &scope.binds[step.upto..inner_count])?;
+            }
+        }
+    }
 
     let mut rel: Option<Value> = None;
     for (i, step) in steps.iter().enumerate() {
@@ -3470,6 +3477,50 @@ fn build_join_tree<'a>(
         });
     }
     Ok((scope, rel.expect("a join tree has a first factor")))
+}
+
+/// In the SQLite dialect: refuses an `ON` that names a table after its join, one of `later`.
+///
+/// SQLite looks a name of an `ON` up in the whole `FROM` of its select, the tables after the join
+/// among them, and only then in the queries around; a subquery in the `ON` reads its free names
+/// the same way. Of an inner join it then takes the condition as one over the whole `FROM`, as a
+/// conjunct of `WHERE` is (`a JOIN b ON b.k = c.z JOIN c ON 1` runs), and of a `LEFT JOIN` it
+/// rejects it ("ON clause references tables to its right"). A bare name that a table before the
+/// join has too is "ambiguous" to it. The lowering reads an `ON` over the tables up to its join
+/// and the queries around ([`Scope::prefix`]), as PostgreSQL does, so it would read such a name
+/// as a column of a query around where one has it: another column than SQLite reads.
+///
+/// So a name is refused where a table after the join answers to it: a qualified one by its
+/// qualifier, a bare one by a column. Every name in the `ON` is looked at, those of its
+/// subqueries among them, though a subquery may have a table of its own that the name is read
+/// off first: that refuses more than it must. A column of a derived table that has no name here
+/// has one to SQLite, the text it was written as, which only a name in quotes can spell.
+fn sqlite_on_names_no_later_table(on: &Expr, later: &[Binding]) -> Result<()> {
+    let column = |name: &str| later.iter().any(|b| b.cols.iter().any(|(c, _)| c == name));
+    let nameless_column = later.iter().any(|b| b.cols.iter().any(|(c, _)| is_unnamed(c)));
+    let found = visit_expressions(on, |e| {
+        let named = match e {
+            Expr::Identifier(id) => {
+                let name = fold_name(id);
+                (column(&name) || (nameless_column && id.quote_style.is_some())).then_some(name)
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let table = fold_name(&parts[parts.len() - 2]);
+                later.iter().any(|b| b.alias == table).then(|| parts.iter().map(fold_name).collect::<Vec<_>>().join("."))
+            }
+            _ => None,
+        };
+        match named {
+            Some(name) => ControlFlow::Break(name),
+            None => ControlFlow::Continue(()),
+        }
+    });
+    match found {
+        ControlFlow::Break(name) => Err(unsupported(format!(
+            "in the SQLite dialect, an ON that names {name}, which a table after its join answers to: SQLite looks              the name up in the whole FROM, and the ON is read over the tables up to its join"
+        ))),
+        ControlFlow::Continue(()) => Ok(()),
+    }
 }
 
 /// One FROM factor, lowered.

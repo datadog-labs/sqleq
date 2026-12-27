@@ -2182,13 +2182,16 @@ impl Admit<'_> {
             self.condition(e)?;
             refuse_alias(e, &aliases, "HAVING")?;
             // SQLite rejects it of a query that is not an aggregate one, and the plan makes one
-            // group of the rows.
-            let items = projection.iter().filter_map(|item| match item {
+            // group of the rows. A query is one by its `GROUP BY` or by an aggregate among its
+            // select items: one in the `HAVING` itself does not make it one.
+            let mut items = projection.iter().filter_map(|item| match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
                 _ => None,
             });
-            if !grouped && !items.chain([&*e]).any(aggregates) {
-                return Err(unsupported("HAVING in a query with no GROUP BY and no aggregate, which SQLite rejects"));
+            if !grouped && !items.any(aggregates) {
+                return Err(unsupported(
+                    "HAVING in a query with no GROUP BY and no aggregate among its select items, which SQLite rejects",
+                ));
             }
         }
         Ok(())
@@ -2853,6 +2856,7 @@ fn aggregates(e: &Expr) -> bool {
         Expr::Nested(x) | Expr::UnaryOp { expr: x, .. } | Expr::IsNull(x) | Expr::IsNotNull(x) => aggregates(x),
         Expr::BinaryOp { left, right, .. } => aggregates(left) || aggregates(right),
         Expr::Between { expr, low, high, .. } => aggregates(expr) || aggregates(low) || aggregates(high),
+        Expr::Like { expr, pattern, .. } => aggregates(expr) || aggregates(pattern),
         Expr::In { expr, target, .. } => {
             aggregates(expr) || matches!(target, InTarget::List(list) if list.iter().any(aggregates))
         }

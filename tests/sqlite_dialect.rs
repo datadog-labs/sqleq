@@ -1802,6 +1802,86 @@ fn a_date_function_is_a_function_of_its_strings() {
     }
 }
 
+/// SQLite looks a name of an `ON` up in the whole `FROM`, the tables after the join among them,
+/// and only then in the queries around. Of an inner join it takes the condition as one over the
+/// whole `FROM`, and of a `LEFT JOIN` it rejects it. The lowering reads an `ON` over the tables up
+/// to its join, where the name would be a column of a query around that has it: so an `ON` that
+/// names what a table after its join answers to is refused.
+#[test]
+fn an_on_that_names_a_table_after_its_join_is_refused() {
+    let within = |from: &str| format!("SELECT label, (SELECT COUNT(*) FROM {from}) FROM tag AS o");
+    for (from, name) in [
+        // A bare name the query around has too: to SQLite the later table's.
+        ("staff a JOIN staff b ON b.name = label JOIN tag ON tag.staff = a.id", "label"),
+        ("staff a JOIN staff b ON b.name = Label JOIN tag ON tag.staff = a.id", "label"),
+        ("staff a JOIN staff b ON b.name = [label] JOIN tag ON tag.staff = a.id", "label"),
+        // After a comma, in a derived table, in a WITH query's place.
+        ("staff a JOIN staff b ON b.name = label, tag", "label"),
+        ("staff a JOIN staff b ON b.name = label CROSS JOIN tag", "label"),
+        ("staff a JOIN staff b ON b.name = label JOIN (SELECT label FROM tag) AS d ON d.label = a.name", "label"),
+        // Two joins on, and in a subquery of the ON, whose free names SQLite reads the same way.
+        ("staff a JOIN staff b ON b.name = label JOIN team t ON t.id = a.team JOIN tag ON tag.staff = a.id", "label"),
+        ("staff a JOIN staff b ON EXISTS (SELECT 1 FROM team WHERE title = label) JOIN tag ON tag.staff = a.id", "label"),
+        // A qualified name, where the query around answers to the qualifier too.
+        ("staff a JOIN staff b ON b.name = o.label JOIN tag AS o ON o.staff = a.id", "o.label"),
+        // Of a LEFT JOIN SQLite rejects it: "ON clause references tables to its right".
+        ("staff a LEFT JOIN staff b ON b.name = label JOIN tag ON tag.staff = a.id", "label"),
+        // A name a table before the join has too is ambiguous to SQLite.
+        ("staff a JOIN team t ON t.id = a.team AND pay > 0 JOIN staff c ON c.id = a.id", "pay"),
+    ] {
+        let q = within(from);
+        refused(&q, &format!("an ON that names {name}, which a table after its join answers to"));
+    }
+    // With no query around, such a name was out of reach before, and the refusal says why now.
+    refused("SELECT a.id FROM staff a JOIN staff b ON b.name = label JOIN tag ON tag.staff = a.id", "which a table after its join answers to");
+    refused("SELECT a.id FROM staff a JOIN staff b ON b.id = t.id JOIN team t ON t.id = a.team", "an ON that names t.id");
+    // What a table up to the join answers to, or only a query around, is read as before.
+    for from in [
+        "staff a JOIN staff b ON b.team = a.team JOIN team t ON t.id = b.team AND t.title = a.name",
+        "staff a JOIN staff b ON b.name = o.label JOIN team t ON t.id = a.team",
+        "staff a JOIN staff b ON b.name = label JOIN team t ON t.id = a.team",
+        "staff a JOIN team t ON t.id = a.team JOIN tag ON tag.label = a.name AND tag.staff = a.id",
+        "staff a JOIN team t ON t.id = a.team, tag WHERE tag.label = o.label",
+    ] {
+        read(&within(from));
+    }
+    // The name of a query around is read as that query's: the plan is the one that says so.
+    one_plan(
+        &within("staff a JOIN staff b ON b.name = label JOIN team t ON t.id = a.team"),
+        &within("staff a JOIN staff b ON b.name = o.label JOIN team t ON t.id = a.team"),
+    );
+}
+
+/// SQLite takes a `HAVING` only of an aggregate query, one with a `GROUP BY` or with an aggregate
+/// among its select items: an aggregate in the `HAVING` itself does not make it one ("HAVING
+/// clause on a non-aggregate query"). The plan would make one group of the rows.
+#[test]
+fn a_having_is_read_of_an_aggregate_query_alone() {
+    for q in [
+        "SELECT id FROM staff HAVING id > 1",
+        "SELECT 1 FROM staff HAVING COUNT(*) > 0",
+        "SELECT DISTINCT 1 FROM staff HAVING COUNT(*) > 0",
+        "SELECT 1 FROM staff WHERE pay > 0 HAVING MAX(pay) > 0",
+        "SELECT (SELECT COUNT(*) FROM team) FROM staff HAVING COUNT(*) > 0",
+        "SELECT id FROM team WHERE EXISTS (SELECT 1 FROM staff HAVING COUNT(*) > 0)",
+        "SELECT id FROM team WHERE id IN (SELECT 1 FROM staff HAVING MAX(pay) > 0)",
+    ] {
+        refused(q, "HAVING in a query with no GROUP BY and no aggregate among its select items");
+    }
+    for q in [
+        "SELECT COUNT(*) FROM staff HAVING COUNT(*) > 0",
+        "SELECT 1 + MAX(pay) FROM staff HAVING COUNT(*) > 0",
+        "SELECT AVG(pay) FROM staff HAVING COUNT(*) > 0",
+        "SELECT CAST(SUM(pay) AS REAL) FROM staff HAVING COUNT(*) > 0",
+        "SELECT CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM staff HAVING MAX(pay) > 0",
+        "SELECT IIF(MIN(pay) IS NULL, 0, 1) FROM staff HAVING COUNT(*) > 0",
+        "SELECT 1 FROM staff GROUP BY team HAVING COUNT(*) > 1",
+        "SELECT id FROM team WHERE EXISTS (SELECT MAX(pay) FROM staff HAVING COUNT(*) > 0)",
+    ] {
+        read(q);
+    }
+}
+
 /// What SQLite computes otherwise than the plan's operator of the same name, or by rules the plan
 /// does not state: each is refused by name, before or after the lowering.
 #[test]
