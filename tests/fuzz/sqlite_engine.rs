@@ -788,13 +788,50 @@ fn sqlite_does_what_the_frontends_dialect_takes_it_to_do() {
         two,
         "NO-COUNTEREXAMPLE",
     );
-    // An ON may name a table to its right, which the frontend refuses as a name out of reach.
+    // An ON may name a table to its right, which the frontend refuses.
     lite.expect(
         "SELECT a.id FROM s a JOIN s b ON a.id = c.id JOIN s c ON b.id = c.id",
         "SELECT id FROM s",
         two,
         "NO-COUNTEREXAMPLE",
     );
+    // And it reads the name there before it reads it in a query around: `pay` in the first ON
+    // below is the pay of `c`, the table after the join, and not that of the `s` the subquery is
+    // run for. So the name is not left to the query around.
+    let within = |on: &str| format!("SELECT id, (SELECT COUNT(*) FROM team a JOIN team b ON {on} JOIN s c ON c.id = 1) FROM s");
+    lite.expect(&within("b.id = pay"), &within("b.id = c.pay"), two, "NO-COUNTEREXAMPLE");
+    lite.expect(&within("b.id = pay"), &within("b.id = s.pay"), two, "NOT-EQUIVALENT");
+    // Of a LEFT JOIN it is an error, and so is a name a table before the join has too.
+    lite.refused(&within("b.id = pay").replace("JOIN team b", "LEFT JOIN team b"), "SELECT id, 0 FROM s", two, "ERROR:ON clause references tables to its right");
+    lite.refused(&within("b.id = id"), "SELECT id, 0 FROM s", two, "ERROR:ambiguous column name: id");
+    // A HAVING is taken of an aggregate query alone, which an aggregate in the HAVING does not
+    // make of a query: one among the select items does, and a GROUP BY.
+    for q in ["SELECT 1 FROM s HAVING COUNT(*) > 0", "SELECT id FROM s WHERE id = 1 HAVING COUNT(*) > 0", "SELECT DISTINCT 1 FROM s HAVING MAX(pay) > 0"] {
+        lite.refused(q, "SELECT 1 FROM s", two, "ERROR:HAVING clause on a non-aggregate query");
+    }
+    lite.expect("SELECT COUNT(*) FROM s HAVING COUNT(*) >= 0", "SELECT COUNT(*) FROM s", two, "NO-COUNTEREXAMPLE");
+    lite.expect("SELECT 1 FROM s GROUP BY team HAVING COUNT(*) > 0", "SELECT 1 FROM s GROUP BY team", two, "NO-COUNTEREXAMPLE");
+
+    // A column in parentheses is the column, and a derived table's column of it has its name: the
+    // `id` below is the derived table's, and not that of the `s` around.
+    let over = |item: &str, cond: &str| format!("SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT {item} FROM team) AS d WHERE {cond})");
+    for item in ["(id)", "((id))", "(team.id)"] {
+        lite.expect(&over(item, "id = 1"), &over("id", "d.id = 1"), two, "NO-COUNTEREXAMPLE");
+        lite.expect(&over(item, "id = 1"), &over("id AS x", "s.id = 1"), two, "NOT-EQUIVALENT");
+    }
+    // Any other item with no alias is named after its text as written, which a name in quotes
+    // spells, in either case of its letters: `[id - 0]` below is the derived table's column, and
+    // not the column of that name that `o`, the table around, has. The blanks are part of the
+    // name: `[id-0]` is no column of the derived table, and is read off `o`.
+    let texts = "CREATE TABLE o (k INTEGER PRIMARY KEY, [id - 0] INTEGER, [id-0] INTEGER, [count(id)] INTEGER, [1] INTEGER); \
+                 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT)";
+    let over = |item: &str, cond: &str| format!("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM (SELECT {item} FROM team) AS d WHERE {cond})");
+    for (item, name) in [("id - 0", "[id - 0]"), ("id - 0", "[ID - 0]"), ("COUNT(id)", "[count(id)]"), ("COUNT(id)", "\"COUNT(ID)\""), ("1", "[1]")] {
+        lite.expect(&over(item, &format!("{name} = 1")), &over(&format!("{item} AS x"), "d.x = 1"), texts, "NO-COUNTEREXAMPLE");
+        lite.expect(&over(item, &format!("{name} = 1")), &over(&format!("{item} AS x"), &format!("o.{name} = 1")), texts, "NOT-EQUIVALENT");
+    }
+    lite.expect(&over("id - 0", "[id-0] = 1"), &over("id - 0 AS x", "o.[id-0] = 1"), texts, "NO-COUNTEREXAMPLE");
+    lite.expect(&over("id - 0", "[id-0] = 1"), &over("id - 0 AS x", "d.x = 1"), texts, "NOT-EQUIVALENT");
 }
 
 /// The spellings of SQLite's own that the frontend's dialect reads as what they say, asked of

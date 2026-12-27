@@ -2182,13 +2182,16 @@ impl Admit<'_> {
             self.condition(e)?;
             refuse_alias(e, &aliases, "HAVING")?;
             // SQLite rejects it of a query that is not an aggregate one, and the plan makes one
-            // group of the rows.
-            let items = projection.iter().filter_map(|item| match item {
+            // group of the rows. A query is one by its `GROUP BY` or by an aggregate among its
+            // select items: one in the `HAVING` itself does not make it one.
+            let mut items = projection.iter().filter_map(|item| match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
                 _ => None,
             });
-            if !grouped && !items.chain([&*e]).any(aggregates) {
-                return Err(unsupported("HAVING in a query with no GROUP BY and no aggregate, which SQLite rejects"));
+            if !grouped && !items.any(aggregates) {
+                return Err(unsupported(
+                    "HAVING in a query with no GROUP BY and no aggregate among its select items, which SQLite rejects",
+                ));
             }
         }
         Ok(())
@@ -2242,8 +2245,18 @@ impl Admit<'_> {
         match item {
             SelectItem::UnnamedExpr(e) => {
                 self.value(e)?;
-                // SQLite names a column after itself, and anything else after its text, `(c)`
-                // included: the item gets a name nothing can spell.
+                // SQLite names a column after itself, in parentheses too, which are no part of what
+                // it parses: `(c)` and `((t.c))` are the column `c`, and a query around reads them
+                // by that name. So the parentheses go, and the lowering names the item as it names
+                // the column. Anything else SQLite names after its text: the item gets a name
+                // nothing spells, and a name that may be such a text is refused where it could be
+                // read off the item (`Scope::try_resolve`).
+                while let Expr::Nested(inner) = e {
+                    if !matches!(crate::casts::unwrap_nested(inner), Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                        break;
+                    }
+                    *e = std::mem::replace(&mut **inner, Expr::Value(SqlValue::Null.into()));
+                }
                 match &*e {
                     Expr::Identifier(id) => Ok(Named::Column(id.value.clone())),
                     Expr::CompoundIdentifier(parts) => {
@@ -2853,6 +2866,7 @@ fn aggregates(e: &Expr) -> bool {
         Expr::Nested(x) | Expr::UnaryOp { expr: x, .. } | Expr::IsNull(x) | Expr::IsNotNull(x) => aggregates(x),
         Expr::BinaryOp { left, right, .. } => aggregates(left) || aggregates(right),
         Expr::Between { expr, low, high, .. } => aggregates(expr) || aggregates(low) || aggregates(high),
+        Expr::Like { expr, pattern, .. } => aggregates(expr) || aggregates(pattern),
         Expr::In { expr, target, .. } => {
             aggregates(expr) || matches!(target, InTarget::List(list) if list.iter().any(aggregates))
         }

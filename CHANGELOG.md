@@ -612,6 +612,32 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **The SQLite dialect read a name off a query around, where SQLite reads it off a derived
+  table's column** (#501). SQLite names a derived table's column after the column it selects,
+  in parentheses too, and any other column with no alias after its text as written: the column of
+  `(SELECT (id) FROM team)` is `id`, and that of `(SELECT id - 0 FROM team)` is `id - 0`, which
+  `"id - 0"` or `[ID - 0]` reads. The reader gave both a name nothing spells, so a name that
+  SQLite reads there was read farther out: `SELECT id FROM staff WHERE EXISTS (SELECT 1 FROM
+  (SELECT (id) FROM team) AS d WHERE id = 1)` got the plan of `… WHERE staff.id = 1`, where SQLite
+  reads `d.id`, and the two were proved equivalent. A column in parentheses is now read as the
+  column and named after it. A bare name that may be the text of a select item (one in quotes that
+  is no plain word, one that begins with a digit, `null`) is refused where a derived table or
+  `WITH` query in reach computes a column with no alias (`Scope::no_text_name`), and in an `ON`
+  where a table after its join does.
+- **The SQLite dialect read a name in an `ON` off a query around, where SQLite reads it off a
+  table after the join** (#500). SQLite looks a name of an `ON` up in the whole `FROM` of its
+  select, the tables to the right of the join among them, and only then in the queries around;
+  the lowering reads an `ON` over the tables up to its join, as PostgreSQL does. A name that
+  only a later table has was out of reach and refused, but one a query around has too was read
+  as that query's column: `SELECT id, (SELECT COUNT(*) FROM team a JOIN team b ON b.id = pay JOIN
+  staff c ON c.id = 1) FROM staff` got the plan of `… ON b.id = staff.pay …`, where SQLite reads
+  `c.pay`, and the two were proved equivalent. An `ON` that names what a table after its join
+  answers to is now refused (`lower::sqlite_on_names_no_later_table`): by a qualifier or by a
+  column, after a comma too, of a derived table or a `WITH` query, and in a subquery of the `ON`.
+  Also refused now: a `HAVING` in a query with no `GROUP BY` and no aggregate among its select
+  items (`SELECT 1 FROM staff HAVING COUNT(*) > 0`), which SQLite rejects and the frontend
+  lowered where the `HAVING` itself held an aggregate.
+
 - **A cvc5 model's values are ones their columns hold** (#470). The plan says `REAL` of a
   `NUMERIC(2,0)` column and nothing of its scale, so `sqleq-cvc5` answered `SELECT course_id FROM
   course WHERE credits > 4` against `... WHERE credits >= 5` with a row whose `credits` is `19/4`,
