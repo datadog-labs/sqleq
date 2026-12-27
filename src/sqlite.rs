@@ -1,0 +1,2523 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the
+// Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2026-Present Datadog, Inc.
+
+//! The SQLite dialect: a pair written for SQLite 3.55, read as SQLite reads it or refused.
+//!
+//! Like [`crate::mysql`], this module has no lowering of its own. `read` admits the text through
+//! a list of what it knows SQLite and the parser to read alike, and rewrites it into the tree the
+//! one lowering reads as PostgreSQL; `check_plan` then walks the finished plan and refuses every
+//! operation that SQLite does not compute as the plan says. Whatever is on neither list is
+//! refused, by name (CONTRIBUTING, rule 1).
+//!
+//! # Typed rows
+//!
+//! SQLite stores a value of any class in any column. A proof in this dialect is about the
+//! databases whose values are of the kind their column declares, or NULL ([`Kind`], by
+//! [`kind_of`]):
+//!
+//! | declared type | a row holds | in the plan |
+//! |---|---|---|
+//! | a name with `INT` in it | a 64-bit integer | `INTEGER`, of 64 bits |
+//! | `REAL`, `FLOAT`, `DOUBLE` | a float | the opaque type of PostgreSQL's `float8` |
+//! | `TEXT`, `VARCHAR(n)`, `CHAR(n)` | a string of any length | `VARCHAR`, of no length |
+//! | `DATE`, `DATETIME`, `TIMESTAMP` | a string that does not read as a number | `VARCHAR`, marked as declared a date |
+//!
+//! A table with a column of any other type is refused. `sqleq-fuzz --engine sqlite` draws its rows
+//! by the same table, so a counterexample it finds is a database the proof is about.
+//!
+//! A column declared a date has `NUMERIC` affinity: SQLite compares it with a string that reads as
+//! a number as with the number. So such a column is of a kind of its own here (`Of::Date`), and
+//! is compared only with its like.
+//!
+//! # What is read
+//!
+//! `CREATE TABLE` with columns of the types above, `NOT NULL`, `PRIMARY KEY`, `UNIQUE` and
+//! `FOREIGN KEY`, `CREATE INDEX` over columns of such a table, and a pair of `SELECT` statements
+//! over: one table, a chain of `JOIN ... ON`, `LEFT JOIN ... ON` and `CROSS JOIN`, or tables with
+//! a comma between them; derived tables with an alias and non-recursive `WITH`; `WHERE`,
+//! `GROUP BY`, `HAVING`, `DISTINCT`; `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` written as
+//! SQLite groups them; `IN` and `EXISTS`, and a subquery used as a value where it is an aggregate
+//! over all its rows; comparisons between two values of one kind, `AND`, `OR`, `NOT`,
+//! `IS [NOT] NULL`, `BETWEEN`, `IN` over a list, `CASE` and `COALESCE` over one kind; `COUNT`,
+//! `MIN`, `MAX`, and `SUM` of integers; `ORDER BY`, with a NULL first in an ascending order as
+//! SQLite has it.
+//!
+//! And SQLite's own spellings of these: `==`; `IIF`, a `CASE`; `IFNULL`, a `COALESCE` of two; a
+//! name in double quotes that names nothing, a string (`quoted_strings`); and `VIRTUAL` and
+//! `MATCH` where SQLite's grammar takes the word for a name (`guard`).
+//!
+//! # What is not, and why
+//!
+//! * **A primary key may hold NULL.** SQLite enforces `NOT NULL` on a `PRIMARY KEY` column only
+//!   where it says so, or where the column is the table's `INTEGER PRIMARY KEY`, its row id. Any
+//!   other primary key reaches the catalog as `UNIQUE`.
+//! * **Two kinds in one comparison.** SQLite converts by the affinity of the columns (`text_col =
+//!   1` compares strings, `'1' = 1` is false, a number sorts below every string). None of that is
+//!   in the plan, so a comparison, a `CASE`, a `COALESCE` or a set operation over values of two
+//!   kinds is refused. An integer written out and held against a float is the one exception, where
+//!   the float of the integer is the integer.
+//! * **Arithmetic, `||`, `LIKE`, `CAST`, every function not named above.** SQLite's `/` of a zero
+//!   is NULL, its `LIKE` ignores the case of ASCII letters, its `+` of two integers past 64 bits
+//!   is a float. Each is refused until the plan can say it.
+//! * **A condition read as a value, and a value as a condition.** To SQLite a condition is the
+//!   integer 1 or 0.
+//! * **A subquery used as a value that may return several rows.** SQLite takes the first, where
+//!   PostgreSQL raises an error, so no proof says which.
+//! * **`LIMIT` and `OFFSET`**, `USING` and `NATURAL`, `RIGHT` and `FULL` joins, `VALUES`,
+//!   windows.
+//! * **A name SQLite may read otherwise.** A select alias named in `WHERE`, `ON`, `HAVING` or
+//!   inside a key of `GROUP BY` or `ORDER BY` is the select item to SQLite where no table of the
+//!   query has a column of that name; a word of SQLite's own ([`KEYWORDS`]) outside quotes may be
+//!   a keyword where the parser read a name (`a ISNULL`). Both are refused. A name in double
+//!   quotes that names nothing is a string to SQLite: it is read as one only where its text is
+//!   written nowhere else in the pair, and is otherwise left a name, an unknown column to the
+//!   lowering, which refuses it.
+//! * **`CHECK`** is left out of the tables, which only widens the databases a proof is about
+//!   (`left_out`).
+
+use core::ops::ControlFlow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{json, Value};
+use sqlparser::ast::helpers::attached_token::AttachedToken;
+use sqlparser::ast::{
+    visit_expressions, visit_expressions_mut, BinaryOperator, CaseWhen, ColumnDef, ColumnOption, ColumnOptionDef,
+    CreateIndex, CreateTable, Cte, DataType, Distinct, DuplicateTreatment, Expr, ForeignKeyConstraint, Function,
+    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn,
+    Join, JoinConstraint, JoinOperator, NullsDistinctOption, ObjectName, ObjectNamePart, OrderBy, OrderByExpr,
+    OrderByKind, OrderByOptions, OrderBySort, PrimaryKeyConstraint, Query, Select, SelectFlavor, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableConstraint,
+    TableFactor, TableWithJoins, UnaryOperator, UniqueConstraint, Value as SqlValue, Visit, Visitor,
+    WildcardAdditionalOptions, With,
+};
+use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
+
+use crate::error::{unsupported, FrontendError, Result};
+use crate::ir::{self, AggCall, JoinKind, Relation, Type};
+
+/// The words SQLite 3.55.0 gives a meaning of its own somewhere in a statement, in upper case and
+/// sorted: what `sqlite3_keyword_name` lists, which `tests/fuzz/sqlite_engine.rs` holds this list
+/// against. A name spelled as one of them is read only in quotes: where the parser took the word
+/// for a name, SQLite may have taken it for the keyword (`a ISNULL`, `t INDEXED BY i`).
+pub const KEYWORDS: &[&str] = &[
+    "ABORT", "ACTION", "ADD", "AFTER", "ALL", "ALTER", "ALWAYS", "ANALYZE", "AND", "AS", "ASC", "ATTACH",
+    "AUTOINCREMENT", "BEFORE", "BEGIN", "BETWEEN", "BY", "CASCADE", "CASE", "CAST", "CHECK", "COLLATE", "COLUMN",
+    "COMMIT", "CONFLICT", "CONSTRAINT", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME",
+    "CURRENT_TIMESTAMP", "DATABASE", "DEFAULT", "DEFERRABLE", "DEFERRED", "DELETE", "DESC", "DETACH", "DISTINCT", "DO",
+    "DROP", "EACH", "ELSE", "END", "ESCAPE", "EXCEPT", "EXCLUDE", "EXCLUSIVE", "EXISTS", "EXPLAIN", "FAIL", "FILTER",
+    "FIRST", "FOLLOWING", "FOR", "FOREIGN", "FROM", "FULL", "GENERATED", "GLOB", "GROUP", "GROUPS", "HAVING", "IF",
+    "IGNORE", "IMMEDIATE", "IN", "INDEX", "INDEXED", "INITIALLY", "INNER", "INSERT", "INSTEAD", "INTERSECT", "INTO",
+    "IS", "ISNULL", "JOIN", "KEY", "LAST", "LEFT", "LIKE", "LIMIT", "MATCH", "MATERIALIZED", "NATURAL", "NO", "NOT",
+    "NOTHING", "NOTNULL", "NULL", "NULLS", "OF", "OFFSET", "ON", "OR", "ORDER", "OTHERS", "OUTER", "OVER", "PARTITION",
+    "PLAN", "PRAGMA", "PRECEDING", "PRIMARY", "QUERY", "RAISE", "RANGE", "RECURSIVE", "REFERENCES", "REGEXP",
+    "REINDEX", "RELEASE", "RENAME", "REPLACE", "RESTRICT", "RETURNING", "RIGHT", "ROLLBACK", "ROW", "ROWS",
+    "SAVEPOINT", "SELECT", "SET", "TABLE", "TEMP", "TEMPORARY", "THEN", "TIES", "TO", "TRANSACTION", "TRIGGER",
+    "UNBOUNDED", "UNION", "UNIQUE", "UPDATE", "USING", "VACUUM", "VALUES", "VIEW", "VIRTUAL", "WHEN", "WHERE",
+    "WINDOW", "WITH", "WITHOUT",
+];
+
+fn keyword(word: &str) -> bool {
+    KEYWORDS.binary_search(&word.to_ascii_uppercase().as_str()).is_ok()
+}
+
+/// The names of a table's row id, where no column of it is called so, and of the columns
+/// PostgreSQL gives every table: a column of one of these names is another thing to one of the
+/// two readings.
+const HIDDEN_COLUMNS: &[&str] = &["rowid", "_rowid_", "oid", "ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"];
+
+/// How the name of a table or an index begins that SQLite keeps for its own, in any case of the
+/// letters: it creates none under such a name.
+const KEPT: &str = "sqlite_";
+const KEPT_FOR_SQLITE: &str = "a name that begins with sqlite_, which SQLite keeps for tables and indexes of its own";
+
+/// What a name in quotes may hold besides ASCII letters, digits and `_`.
+const QUOTED_MARKS: &str = " -()%/";
+
+/// The prefix of the name an implicit conversion gets in this dialect
+/// ([`crate::types::convert`]), which [`check_plan`] refuses.
+pub(crate) const IMPLICIT: &str = "q_lite_conv_";
+
+/// The alias of a select item SQLite names after its text: no name the dialect reads can spell
+/// it, so no reference resolves to it.
+const NO_NAME: &str = crate::mysql::NO_NAME;
+
+/// What a typed row holds in a column: see the module's "Typed rows".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Integer,
+    Real,
+    Text,
+    /// A string that does not read as a number, in a column declared `DATE`.
+    Date,
+    /// The same, in a column declared `DATETIME` or `TIMESTAMP`.
+    DateTime,
+}
+
+/// The kind of a column from the type it is declared with, by SQLite's own rules for a column's
+/// affinity, in their order (<https://sqlite.org/datatype3.html>, 3.1): `INT` anywhere in the
+/// name makes an integer column, then `CHAR`, `CLOB` or `TEXT` a string one, then `REAL`, `FLOA`
+/// or `DOUB` a float one. What is left has `NUMERIC` affinity or none, and is a kind only where
+/// its first word is `DATE`, `DATETIME` or `TIMESTAMP`. `None` for any other type, and for none.
+pub fn kind_of(declared: &str) -> Option<Kind> {
+    let t = declared.to_ascii_uppercase();
+    if t.contains("INT") {
+        Some(Kind::Integer)
+    } else if t.contains("CHAR") || t.contains("CLOB") || t.contains("TEXT") {
+        Some(Kind::Text)
+    } else if t.contains("BLOB") || t.trim().is_empty() {
+        None
+    } else if t.contains("REAL") || t.contains("FLOA") || t.contains("DOUB") {
+        Some(Kind::Real)
+    } else {
+        let word: String = t.trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        match word.as_str() {
+            "DATE" => Some(Kind::Date),
+            "DATETIME" | "TIMESTAMP" => Some(Kind::DateTime),
+            _ => None,
+        }
+    }
+}
+
+/// The types a column may be declared with here, as the parser writes them back, and whether a
+/// length in parentheses may follow. A type is read where its text is on this list and
+/// [`kind_of`] names a kind for it: the list keeps out a spelling the parser may have changed.
+const COLUMN_TYPES: &[(&str, bool)] = &[
+    ("INT", true),
+    ("INTEGER", true),
+    ("BIGINT", true),
+    ("SMALLINT", true),
+    ("TINYINT", true),
+    ("MEDIUMINT", true),
+    ("REAL", false),
+    ("FLOAT", false),
+    ("DOUBLE", false),
+    ("DOUBLE PRECISION", false),
+    ("TEXT", true),
+    ("VARCHAR", true),
+    ("NVARCHAR", true),
+    ("CHAR", true),
+    ("CHARACTER VARYING", true),
+    ("CLOB", false),
+    ("DATE", false),
+    ("DATETIME", false),
+    ("TIMESTAMP", false),
+];
+
+/// The kind of a column declared `ty`, and whether the type is `INTEGER` and nothing more, which
+/// is what makes a lone primary key the table's row id.
+fn column_kind(ty: &DataType) -> Result<(Kind, bool)> {
+    let text = ty.to_string().to_ascii_uppercase();
+    let (name, length) = match text.split_once('(') {
+        Some((name, rest)) => {
+            let digits = rest.strip_suffix(')').unwrap_or("");
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(unsupported(format!("a column of type {ty}")));
+            }
+            (name.trim(), true)
+        }
+        None => (text.trim(), false),
+    };
+    let listed = COLUMN_TYPES.iter().any(|(t, takes_length)| *t == name && (!length || *takes_length));
+    match kind_of(&text).filter(|_| listed) {
+        Some(kind) => Ok((kind, text == "INTEGER")),
+        None => Err(unsupported(format!(
+            "a column of type {ty}: the SQLite dialect reads integer types, REAL, FLOAT, DOUBLE, TEXT, VARCHAR, \
+             CHAR, DATE, DATETIME and TIMESTAMP, each holding values of its own kind"
+        ))),
+    }
+}
+
+thread_local! {
+    /// The kinds of the columns of each table of the pair [`read`] last read on this thread, by
+    /// the table's name as the plan has it.
+    static DECLARED: RefCell<BTreeMap<String, Vec<Kind>>> = const { RefCell::new(BTreeMap::new()) };
+    /// The constraints SQLite enforces that [`read`] left out of the text it wrote for the pair
+    /// it last read on this thread, as (the table, what the constraint is): see [`left_out`].
+    static LEFT_OUT: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The constraints of the pair [`read`] last read on this thread that SQLite holds the rows of a
+/// table to and the PostgreSQL text does not state, each with its table's name: a `CHECK`, and a
+/// `FOREIGN KEY` the reading does not carry. The catalog never sees them, so the plan says it
+/// lacks them (`lib::attach_constraints`).
+pub(crate) fn left_out() -> Vec<(String, String)> {
+    LEFT_OUT.with(|l| l.borrow().clone())
+}
+
+fn leave_out(table: &str, what: String) {
+    LEFT_OUT.with(|l| l.borrow_mut().push((table.to_string(), what)));
+}
+
+/// Whether `name` is ASCII letters, digits and `_`, not beginning with a digit.
+fn ordinary(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `name` is one a name in quotes may be: [`ordinary`]'s characters and [`QUOTED_MARKS`].
+fn quotable(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || QUOTED_MARKS.contains(c))
+}
+
+/// Admit the name `id` and write it as the lowering reads it: in lower case, which is how SQLite
+/// matches the ASCII letters of a name, and in double quotes, so that PostgreSQL's reading folds
+/// nothing more.
+fn name(id: &mut Ident) -> Result<()> {
+    match id.quote_style {
+        None if keyword(&id.value) => {
+            return Err(unsupported(format!(
+                "{} as a name: it is a keyword of SQLite, and the dialect reads one as a name only in quotes",
+                id.value
+            )))
+        }
+        None if !ordinary(&id.value) => {
+            return Err(unsupported(format!(
+                "the name {}: outside quotes the SQLite dialect reads a name of ASCII letters, digits and `_` \
+                 that does not begin with a digit",
+                id.value
+            )))
+        }
+        None => {}
+        Some('"' | '`' | '[') if quotable(&id.value) => {}
+        Some('"' | '`' | '[') => {
+            return Err(unsupported(format!(
+                "the name {id}: in quotes the SQLite dialect reads a name of ASCII letters, digits, `_`, blanks \
+                 and the signs `-()%/`"
+            )))
+        }
+        Some(q) => return Err(unsupported(format!("a name in {q} quotes, which is a string elsewhere"))),
+    }
+    id.value.make_ascii_lowercase();
+    if HIDDEN_COLUMNS.contains(&id.value.as_str()) {
+        return Err(unsupported(format!(
+            "the name {}: it is a table's row id to SQLite where no column is called so, or a column \
+             PostgreSQL gives every table",
+            id.value
+        )));
+    }
+    id.quote_style = Some('"');
+    Ok(())
+}
+
+/// The statements of `src`, a pair written in SQLite: each one admitted, and rewritten into the
+/// spelling the lowering reads as SQLite means it (see the module docs). `Err` names the first
+/// thing in the text that is not on the list.
+pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
+    DECLARED.with(|d| d.borrow_mut().clear());
+    LEFT_OUT.with(|l| l.borrow_mut().clear());
+    let mut cut = guard(src)?;
+    let mut parser = Parser::new(&SQLiteDialect {})
+        .with_recursion_limit(crate::depth::MAX_DEPTH)
+        .with_tokens_with_locations(std::mem::take(&mut cut.tokens));
+    let mut statements = crate::parse::to_the_end(&mut parser).map_err(|e| FrontendError::Parse(e.to_string()))?;
+    // Before the walks below, which recurse on the tree.
+    crate::depth::check(&mut statements)?;
+    quoted_strings(src, &cut, &mut statements)?;
+    let mut created = Created::default();
+    let mut out = Vec::with_capacity(statements.len());
+    for statement in statements {
+        out.push(match statement {
+            Statement::CreateTable(table) => create_table(&table, &mut created)?,
+            Statement::CreateIndex(index) => create_index(&index, &mut created)?,
+            Statement::Query(mut q) => {
+                let admit = Admit { tables: &created, with: RefCell::new(BTreeSet::new()), ahead: RefCell::new(Vec::new()) };
+                admit.query(&mut q, false)?;
+                Statement::Query(q)
+            }
+            other => {
+                let text = other.to_string();
+                let word = text.split_whitespace().next().unwrap_or("a statement");
+                return Err(unsupported(format!(
+                    "{word}: the SQLite dialect reads CREATE TABLE, CREATE INDEX and a pair of SELECT statements"
+                )));
+            }
+        });
+    }
+    DECLARED.with(|d| {
+        *d.borrow_mut() = created.tables.iter().map(|(name, t)| (name.clone(), t.kinds())).collect();
+    });
+    Ok(out)
+}
+
+/// Whether `text`, written in double quotes, may be read as a string where it names nothing
+/// ([`quoted_strings`]). Not one that holds a quote sign the text of a name may be written
+/// with twice, a backslash, which PostgreSQL may read as an escape, or a control character; not
+/// a row id's name; and not a name SQLite itself makes up for a column of a derived table,
+/// `column1` or `a:1`.
+fn string_in_quotes(text: &str) -> bool {
+    let folded = folded(text);
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    !text.is_empty()
+        && !text.chars().any(|c| matches!(c, '"' | '`' | '\\') || c.is_control())
+        && !HIDDEN_COLUMNS.contains(&folded.as_str())
+        && !folded.rsplit_once(':').is_some_and(|(_, n)| digits(n))
+        && !folded.strip_prefix("column").is_some_and(digits)
+}
+
+/// `text` as SQLite matches a name: the ASCII letters in lower case. Each blank character is a
+/// space here, so that a name SQLite were to keep with one blank for another is still found.
+fn folded(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii_whitespace() || c == '\x0b' { ' ' } else { c.to_ascii_lowercase() }).collect()
+}
+
+/// How many times `part` stands in `text` where it may be a name: not where it begins or ends in
+/// the middle of a word, of letters, digits and `_`, which is no place a name or a select item
+/// begins or ends at.
+fn times(text: &str, part: &str) -> usize {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let (first, last) = (word(part.chars().next()), word(part.chars().next_back()));
+    if part.is_empty() {
+        return 0;
+    }
+    text.char_indices()
+        .filter(|(at, _)| {
+            text[*at..].starts_with(part)
+                && !(first && word(text[..*at].chars().next_back()))
+                && !(last && word(text[*at + part.len()..].chars().next()))
+        })
+        .count()
+}
+
+/// What the queries of a pair spell that the reading of a name in double quotes turns on.
+#[derive(Default)]
+struct Spelled {
+    /// Each name in double quotes that stands where a value stands, as written.
+    quoted: Vec<String>,
+    /// Each string, as it reads.
+    strings: Vec<String>,
+    /// The names in double quotes that are a select item on their own, [`folded`]: of the
+    /// statement being read.
+    items: BTreeSet<String>,
+}
+
+impl Visitor for Spelled {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        for item in &select.projection {
+            if let SelectItem::UnnamedExpr(e) = item {
+                if let Expr::Identifier(Ident { value, quote_style: Some('"'), .. }) = unwrapped(e) {
+                    self.items.insert(folded(value));
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        match e {
+            Expr::Identifier(Ident { value, quote_style: Some('"'), .. }) => self.quoted.push(value.clone()),
+            Expr::Value(v) => {
+                if let SqlValue::SingleQuotedString(text) = &v.value {
+                    self.strings.push(text.clone());
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Read each name in double quotes that names nothing as SQLite reads it: the string of its
+/// text.
+///
+/// SQLite looks a name in double quotes up like any other where a value stands: among the
+/// columns of the query's tables and of the queries around it, a table's row id among them, and
+/// among the aliases of the select list. A derived table's columns are named after an alias, a
+/// column, or the text of the select item as it is written, and where two have one name SQLite
+/// makes one up (`a:1`). Where the name is none of them it is a string. Which names are in reach
+/// at a place is not worked out here. A name is read as a string where its text is written
+/// nowhere in the pair, as a word or words of their own ([`times`]), but in names in double
+/// quotes that stand where a value stands, inside strings, and inside comments: then no table,
+/// column or alias is called so, and no select item is written so, for an item's text holds a
+/// string or a comment whole, quotes and all, and such a name whole, which has no `"` in it. A
+/// name SQLite makes up, and a row id's, are no strings here ([`string_in_quotes`]).
+///
+/// One name is left: a select item that is such a name and nothing more, `SELECT "x" FROM t`, is
+/// the string, and SQLite calls its column `x`. So where the text stands a second time in the
+/// statement it is not read: the second may be that column.
+fn quoted_strings(src: &str, cut: &Cut, statements: &mut [Statement]) -> Result<()> {
+    if cut.quoted.is_empty() {
+        return Ok(());
+    }
+    let mut spelled = Spelled::default();
+    // The names that are a select item and stand once more in the same statement.
+    let mut twice: BTreeSet<String> = BTreeSet::new();
+    for statement in statements.iter().filter(|s| matches!(s, Statement::Query(_))) {
+        let before = spelled.quoted.len();
+        let _ = statement.visit(&mut spelled);
+        let own: Vec<String> = spelled.quoted[before..].iter().map(|name| folded(name)).collect();
+        let items = std::mem::take(&mut spelled.items);
+        twice.extend(items.into_iter().filter(|item| own.iter().filter(|name| *name == item).count() > 1));
+    }
+    // Each value of the tree is one token of the text, or the tree is not the text's.
+    fn count(values: &[String]) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for value in values {
+            *counts.entry(value.as_str()).or_default() += 1;
+        }
+        counts
+    }
+    let (names, strings) = (count(&spelled.quoted), count(&spelled.strings));
+    let within = |tree: &BTreeMap<&str, usize>, text: &BTreeMap<String, usize>| {
+        tree.iter().all(|(value, n)| text.get(*value).is_some_and(|tokens| n <= tokens))
+    };
+    if !within(&names, &cut.quoted) || !within(&strings, &cut.strings) {
+        return Err(unsupported("internal: the queries hold a name or a string the text does not"));
+    }
+    let text = folded(src);
+    // Where a text may stand and be no name: in a name in double quotes that is a value, in a
+    // string as it is written, with each `'` twice, and in a comment.
+    let apart: Vec<String> = (spelled.quoted.iter().map(|name| folded(name)))
+        .chain(spelled.strings.iter().map(|string| folded(&string.replace('\'', "''"))))
+        .chain(cut.comments.iter().map(|comment| folded(comment)))
+        .collect();
+    let mut read: BTreeSet<String> = BTreeSet::new();
+    for name in names.keys().copied().filter(|name| string_in_quotes(name)) {
+        let matched = folded(name);
+        if times(&text, &matched) != apart.iter().map(|part| times(part, &matched)).sum::<usize>() {
+            continue;
+        }
+        if twice.contains(&matched) {
+            return Err(unsupported(format!(
+                "\"{name}\" as a select item and once more in its statement: it names nothing and so is a string \
+                 to SQLite, which calls the item's column {name}, and the other may be that column"
+            )));
+        }
+        read.insert(name.to_string());
+    }
+    // A name that is not one the dialect reads is a string wherever it is written, or refused.
+    for (name, tokens) in &cut.quoted {
+        let a_string = read.contains(name) && names.get(name.as_str()) == Some(tokens);
+        if !quotable(name) && !a_string {
+            return Err(unsupported(not_a_name(&Token::make_word(name, Some('"')))));
+        }
+    }
+    if read.is_empty() {
+        return Ok(());
+    }
+    for statement in statements.iter_mut().filter(|s| matches!(s, Statement::Query(_))) {
+        let _ = visit_expressions_mut(statement, |e| {
+            if let Expr::Identifier(Ident { value, quote_style: Some('"'), .. }) = e {
+                if read.contains(value.as_str()) {
+                    *e = Expr::Value(SqlValue::SingleQuotedString(std::mem::take(value)).into());
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    Ok(())
+}
+
+/// The keywords a string may follow: the ones a value follows. After a name, a number, a string
+/// or `)` a string is an alias to SQLite, and after `AS` as well. After `DEFAULT` it is the value
+/// a column takes where a row names none, which says nothing of the rows a table holds.
+const BEFORE_A_STRING: [&str; 17] = [
+    "ALL", "AND", "BETWEEN", "BY", "CASE", "DEFAULT", "DISTINCT", "ELSE", "HAVING", "IN", "NOT", "ON", "OR", "SELECT",
+    "THEN", "WHEN", "WHERE",
+];
+
+/// The most digits a number may be written with: an integer of so many is one SQLite holds in
+/// 64 bits, and a number with a point of so many is the same float however it is read.
+const INTEGER_DIGITS: usize = 18;
+const FLOAT_DIGITS: usize = 15;
+
+/// What [`guard`] cut a text into.
+struct Cut {
+    /// The tokens for the parser.
+    tokens: Vec<TokenWithSpan>,
+    /// How many tokens are each name in double quotes, by the name as written.
+    quoted: BTreeMap<String, usize>,
+    /// How many tokens are each string, by the string as it reads.
+    strings: BTreeMap<String, usize>,
+    /// The text of each comment, without the signs that open and close it.
+    comments: Vec<String>,
+}
+
+/// The keywords after which SQLite reads `MATCH` as a name, as it does after `(`, `,`, `.` and a
+/// comparison sign: it is the operator only after a value, and a clause of `REFERENCES` after
+/// the table referred to. After `NOT` and `IN` it may be either, and it is left the keyword.
+/// `tests/fuzz/sqlite_engine.rs` asks SQLite of each.
+pub const BEFORE_MATCH_AS_A_NAME: [&str; 20] = [
+    "ALL", "AND", "AS", "BETWEEN", "BY", "CASE", "DISTINCT", "ELSE", "EXISTS", "FROM", "HAVING", "JOIN", "ON", "OR",
+    "REFERENCES", "SELECT", "TABLE", "THEN", "WHEN", "WHERE",
+];
+
+/// The tokens of `src` for the parser, once every one of them is on the list, with what the
+/// reading of a name in double quotes asks of the text ([`quoted_strings`]).
+///
+/// The list is of what SQLite and the parser are known to cut alike: names and keywords, whole
+/// numbers and numbers with one point, strings in single quotes, the comparison signs, `-`, `*`,
+/// parentheses, `.`, `,` and `;`. A token of any other kind is refused before the parser sees it,
+/// which is where `||`, `+`, `/`, `%`, a parameter, a blob and a number with an exponent stop.
+///
+/// Three spellings are SQLite's own, and the parser gets the one it reads the same way: `==`,
+/// which is `=`; and `VIRTUAL` and `MATCH` where SQLite's grammar has no place for the keyword
+/// and so takes the word for a name, which goes to the parser in quotes. `VIRTUAL` is a keyword
+/// only after `CREATE`, and `MATCH` after a value ([`BEFORE_MATCH_AS_A_NAME`]).
+fn guard(src: &str) -> Result<Cut> {
+    // SQLite ends the statement at a NUL.
+    if src.contains('\0') {
+        return Err(unsupported("a NUL character, where SQLite ends the text"));
+    }
+    let lex = |unescape: bool| {
+        Tokenizer::new(&SQLiteDialect {}, src)
+            .with_unescape(unescape)
+            .tokenize_with_location()
+            .map_err(|e| FrontendError::Parse(ParserError::from(e).to_string()))
+    };
+    // Twice: as the parser reads them, and with each string as it is written. SQLite has one
+    // escape in a string, `''`, and a string the two readings differ on has another.
+    let tokens = lex(true)?;
+    let written = lex(false)?;
+    if tokens.len() != written.len() {
+        return Err(unsupported("internal: the text does not cut into the same tokens twice"));
+    }
+    let mut quoted: BTreeMap<String, usize> = BTreeMap::new();
+    let mut strings: BTreeMap<String, usize> = BTreeMap::new();
+    let mut comments: Vec<String> = Vec::new();
+    // The tokens the parser gets under another spelling, by their place.
+    let mut respelled: Vec<(usize, Token)> = Vec::new();
+    // The token before this one, and the one before it that is not blank or a comment.
+    let mut last: Option<&Token> = None;
+    let mut before: Option<&Token> = None;
+    let unquoted = |t: Option<&Token>, words: &[&str]| match t {
+        Some(Token::Word(w)) => w.quote_style.is_none() && words.iter().any(|k| w.value.eq_ignore_ascii_case(k)),
+        _ => false,
+    };
+    for (at, (t, w)) in tokens.iter().zip(&written).enumerate() {
+        let token = &t.token;
+        match token {
+            Token::Whitespace(Whitespace::Space | Whitespace::Newline | Whitespace::Tab) => {}
+            Token::Whitespace(Whitespace::SingleLineComment { prefix, comment }) if prefix == "--" => {
+                comments.push(comment.clone());
+            }
+            // SQLite ends a comment at the first `*/`; the parser may count the `/*` inside one.
+            Token::Whitespace(Whitespace::MultiLineComment(text)) => {
+                if text.contains("/*") {
+                    return Err(unsupported("a comment inside a comment"));
+                }
+                comments.push(text.clone());
+            }
+            Token::Word(word) => {
+                // The parser reads `1e` and `1x` as a number and its alias.
+                if matches!(last, Some(Token::Number(..))) {
+                    return Err(unsupported(format!("the name {token} right after a number")));
+                }
+                let known = match word.quote_style {
+                    None => ordinary(&word.value),
+                    // One that is no name the dialect reads may be a string ([`quoted_strings`]).
+                    Some('"') => quotable(&word.value) || string_in_quotes(&word.value),
+                    Some('`' | '[') => quotable(&word.value),
+                    Some(_) => false,
+                };
+                if !known {
+                    return Err(unsupported(not_a_name(token)));
+                }
+                if word.quote_style == Some('"') {
+                    *quoted.entry(word.value.clone()).or_default() += 1;
+                }
+                let a_name = match word.quote_style {
+                    None if word.value.eq_ignore_ascii_case("VIRTUAL") => !unquoted(before, &["CREATE"]),
+                    None if word.value.eq_ignore_ascii_case("MATCH") => {
+                        unquoted(before, &BEFORE_MATCH_AS_A_NAME)
+                            || matches!(
+                                before,
+                                Some(
+                                    Token::LParen
+                                        | Token::Comma
+                                        | Token::Period
+                                        | Token::Eq
+                                        | Token::DoubleEq
+                                        | Token::Neq
+                                        | Token::Lt
+                                        | Token::Gt
+                                        | Token::LtEq
+                                        | Token::GtEq
+                                )
+                            )
+                    }
+                    _ => false,
+                };
+                if a_name {
+                    respelled.push((at, Token::make_word(&word.value, Some('`'))));
+                }
+            }
+            Token::Number(text, long) => {
+                let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                let (plain, most) = match text.split_once('.') {
+                    None => (digits(text), INTEGER_DIGITS),
+                    Some((int, frac)) => (digits(int) && digits(frac), FLOAT_DIGITS + 1),
+                };
+                if *long || !plain {
+                    return Err(unsupported(format!(
+                        "the number {text}: the SQLite dialect reads digits, with at most one `.` between them"
+                    )));
+                }
+                if text.len() > most {
+                    return Err(unsupported(format!(
+                        "the number {text}: the SQLite dialect reads a whole number of at most {INTEGER_DIGITS} \
+                         digits, which 64 bits hold, and a number with a point of at most {FLOAT_DIGITS}"
+                    )));
+                }
+            }
+            Token::SingleQuotedString(read) => {
+                // `''` is the one escape SQLite has in a string.
+                let as_sqlite = matches!(&w.token, Token::SingleQuotedString(raw) if raw.replace("''", "'") == *read);
+                if !as_sqlite {
+                    return Err(unsupported(format!("the string {token}, which holds an escape SQLite does not have")));
+                }
+                *strings.entry(read.clone()).or_default() += 1;
+                let follows = match before {
+                    None => true,
+                    Some(Token::Word(_)) => unquoted(before, &BEFORE_A_STRING),
+                    Some(
+                        Token::LParen
+                        | Token::Comma
+                        | Token::SemiColon
+                        | Token::Eq
+                        | Token::DoubleEq
+                        | Token::Neq
+                        | Token::Lt
+                        | Token::Gt
+                        | Token::LtEq
+                        | Token::GtEq,
+                    ) => true,
+                    Some(_) => false,
+                };
+                if !follows {
+                    let after = before.map(ToString::to_string).unwrap_or_default();
+                    return Err(unsupported(match before {
+                        Some(Token::Word(word)) if word.quote_style.is_none() && keyword(&word.value) => {
+                            format!("a string after {}: {}", after.to_ascii_uppercase(), after_a_keyword(&word.value))
+                        }
+                        _ => format!("the string {token} after {after}: SQLite reads a name there, an alias"),
+                    }));
+                }
+            }
+            // SQLite's other spelling of `=`.
+            Token::DoubleEq => respelled.push((at, Token::Eq)),
+            Token::Comma
+            | Token::SemiColon
+            | Token::Period
+            | Token::LParen
+            | Token::RParen
+            | Token::Eq
+            | Token::Neq
+            | Token::Lt
+            | Token::Gt
+            | Token::LtEq
+            | Token::GtEq
+            | Token::Minus
+            | Token::Mul
+            | Token::EOF => {}
+            other => return Err(unsupported(format!("`{other}`: {}", not_read(other)))),
+        }
+        last = Some(token);
+        if !matches!(token, Token::Whitespace(_)) {
+            before = Some(token);
+        }
+    }
+    let mut tokens = tokens;
+    for (at, token) in respelled {
+        tokens[at].token = token;
+    }
+    Ok(Cut { tokens, quoted, strings, comments })
+}
+
+/// Why `token`, a name, is not one the dialect reads.
+fn not_a_name(token: &Token) -> String {
+    format!(
+        "the name {token}: the SQLite dialect reads a name of ASCII letters, digits and `_` that does not begin \
+         with a digit, and in quotes one with blanks and the signs `-()%/` as well"
+    )
+}
+
+/// Why a token the list does not hold is not read, for the ones SQLite gives a meaning the plan
+/// does not have yet.
+fn not_read(token: &Token) -> &'static str {
+    match token {
+        Token::StringConcat => "`||` is not read yet: SQLite joins the text of any two values with it",
+        Token::Plus | Token::Div | Token::Mod => {
+            "arithmetic is not read yet: SQLite's is NULL on a zero divisor and a float past 64 bits"
+        }
+        Token::Placeholder(_) | Token::AtSign | Token::Colon => "a parameter is not read in the SQLite dialect",
+        Token::DoubleQuotedString(_) => "a string in double quotes is a name to SQLite where a column has it",
+        _ => "not a token the SQLite dialect reads",
+    }
+}
+
+/// Why a string is not read after the keyword `word`, which is not one of [`BEFORE_A_STRING`].
+fn after_a_keyword(word: &str) -> &'static str {
+    match word.to_ascii_uppercase().as_str() {
+        "LIKE" | "GLOB" | "REGEXP" | "MATCH" | "ESCAPE" => {
+            "LIKE and its kin are not read yet in the SQLite dialect, where LIKE ignores the case of ASCII letters"
+        }
+        "AS" => "SQLite reads a name there, an alias",
+        "IS" => "IS is read before NULL and NOT NULL only: of two values it is SQLite's equality that holds of two NULLs",
+        _ => "the SQLite dialect reads no string there",
+    }
+}
+
+/// A table as [`create_table`] read it.
+struct Table {
+    /// The columns in the order declared: the name, the kind, and whether no row holds NULL there.
+    columns: Vec<(String, Kind, bool)>,
+    /// The columns of the `PRIMARY KEY`, if the table has one.
+    primary: Option<Vec<String>>,
+    /// Every key, the primary one included.
+    keys: Vec<Vec<String>>,
+}
+
+impl Table {
+    fn kinds(&self) -> Vec<Kind> {
+        self.columns.iter().map(|(_, kind, _)| *kind).collect()
+    }
+
+    fn kind(&self, column: &str) -> Option<Kind> {
+        self.columns.iter().find(|(c, ..)| c == column).map(|(_, kind, _)| *kind)
+    }
+}
+
+/// The tables read so far, which a later table's `FOREIGN KEY`s are read against.
+#[derive(Default)]
+struct Created {
+    tables: BTreeMap<String, Table>,
+    /// The names of the indexes, which are no table's: SQLite has one name for either.
+    indexes: BTreeSet<String>,
+    /// The tables a `FOREIGN KEY` read so far points at columns of that were no key of theirs.
+    keyless: BTreeSet<String>,
+}
+
+/// `CREATE TABLE` as the catalog reads it, in PostgreSQL's spelling: the table's name and its
+/// columns in lower case, each under the type that holds what a typed row holds there (`bigint`,
+/// `double precision`, `text`), the keys SQLite enforces, and the `FOREIGN KEY`s it enforces
+/// between columns of one kind.
+///
+/// The statement is built from what is read, never edited: a clause that is not read cannot reach
+/// the catalog. `NOT NULL` is said of a column that says it, and of the table's row id, an
+/// `INTEGER PRIMARY KEY`: any other primary key column holds NULL in SQLite, so its key is
+/// written `UNIQUE`. A `CHECK` is left out ([`left_out`]), and so is a `FOREIGN KEY` to a table
+/// created later, to columns that are no key of their table (SQLite then refuses every row of
+/// the child), or between columns of two kinds, which SQLite compares after a conversion.
+fn create_table(table: &CreateTable, created: &mut Created) -> Result<Statement> {
+    let mut table_name = match table.name.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] => id.clone(),
+        _ => return Err(unsupported(format!("CREATE TABLE {}: a table named with its database", table.name))),
+    };
+    name(&mut table_name)?;
+    let table_name = table_name.value;
+    if created.tables.contains_key(&table_name) {
+        return Err(unsupported(format!("CREATE TABLE {table_name}: the table is created twice")));
+    }
+    if created.indexes.contains(&table_name) {
+        return Err(unsupported(format!("CREATE TABLE {table_name}: an index of that name is there already")));
+    }
+    if table_name.starts_with(KEPT) {
+        return Err(unsupported(format!("CREATE TABLE {table_name}: {KEPT_FOR_SQLITE}")));
+    }
+    let refuse = |what: String| Err(unsupported(format!("CREATE TABLE {table_name}: {what}")));
+    // Each column: its name, its kind, whether it says NOT NULL, whether its type is INTEGER alone.
+    let mut columns: Vec<(String, Kind, bool, bool)> = Vec::new();
+    // The keys: whether it is the primary key, its columns, and whether it is written on a column.
+    let mut keys: Vec<(bool, Vec<String>)> = Vec::new();
+    let mut foreign: Vec<(Vec<String>, &ForeignKeyConstraint)> = Vec::new();
+    let mut checks = 0usize;
+    for ColumnDef { name: column, data_type, options } in &table.columns {
+        let mut column = column.clone();
+        name(&mut column)?;
+        let column = column.value;
+        if columns.iter().any(|(c, ..)| *c == column) {
+            return refuse(format!("two columns named {column}"));
+        }
+        let (kind, integer) = column_kind(data_type)?;
+        let mut not_null = false;
+        let mut autoincrement = false;
+        let mut primary = false;
+        for ColumnOptionDef { name: _, option } in options {
+            match option {
+                ColumnOption::Null | ColumnOption::Default(_) | ColumnOption::OnConflict(_) => {}
+                ColumnOption::NotNull => not_null = true,
+                ColumnOption::PrimaryKey(PrimaryKeyConstraint {
+                    name: _,
+                    index_name: None,
+                    index_type: None,
+                    columns: key,
+                    include,
+                    index_options,
+                    characteristics: None,
+                }) if key.is_empty() && include.is_empty() && index_options.is_empty() => {
+                    primary = true;
+                    keys.push((true, vec![column.clone()]));
+                }
+                ColumnOption::Unique(UniqueConstraint {
+                    name: _,
+                    index_name: None,
+                    index_type_display: _,
+                    index_type: None,
+                    columns: key,
+                    include,
+                    index_options,
+                    characteristics: None,
+                    nulls_distinct: NullsDistinctOption::None,
+                }) if key.is_empty() && include.is_empty() && index_options.is_empty() => {
+                    keys.push((false, vec![column.clone()]));
+                }
+                ColumnOption::ForeignKey(fk) if fk.columns.is_empty() => foreign.push((vec![column.clone()], fk)),
+                ColumnOption::Check(_) => checks += 1,
+                ColumnOption::DialectSpecific(tokens)
+                    if matches!(tokens.as_slice(), [Token::Word(w)] if w.value.eq_ignore_ascii_case("AUTOINCREMENT")) =>
+                {
+                    autoincrement = true;
+                }
+                other => {
+                    return refuse(format!(
+                        "the column option {other}: the SQLite dialect reads NULL, NOT NULL, DEFAULT, PRIMARY KEY, \
+                         AUTOINCREMENT, UNIQUE, CHECK and REFERENCES"
+                    ))
+                }
+            }
+        }
+        // SQLite takes it on an `INTEGER PRIMARY KEY` and nowhere else.
+        if autoincrement && !(primary && integer) {
+            return refuse(format!("AUTOINCREMENT on {column}, which is not an INTEGER PRIMARY KEY"));
+        }
+        columns.push((column, kind, not_null, integer));
+    }
+    for constraint in &table.constraints {
+        let (primary, key) = match constraint {
+            TableConstraint::PrimaryKey(PrimaryKeyConstraint {
+                name: _,
+                index_name: None,
+                index_type: None,
+                columns: key,
+                include,
+                index_options,
+                characteristics: None,
+            }) if include.is_empty() && index_options.is_empty() => (true, key),
+            TableConstraint::Unique(UniqueConstraint {
+                name: _,
+                index_name: None,
+                index_type_display: _,
+                index_type: None,
+                columns: key,
+                include,
+                index_options,
+                characteristics: None,
+                nulls_distinct: NullsDistinctOption::None,
+            }) if include.is_empty() && index_options.is_empty() => (false, key),
+            TableConstraint::Check(_) => {
+                checks += 1;
+                continue;
+            }
+            TableConstraint::ForeignKey(fk) => {
+                let mut own = Vec::with_capacity(fk.columns.len());
+                for id in &fk.columns {
+                    let mut id = id.clone();
+                    name(&mut id)?;
+                    own.push(id.value);
+                }
+                foreign.push((own, fk));
+                continue;
+            }
+            other => return refuse(format!("the table constraint {other}")),
+        };
+        let mut names = Vec::with_capacity(key.len());
+        for IndexColumn { column, operator_class } in key {
+            // A key over a column in an order, under a collation or over an expression is not a
+            // key of the column as it is compared here.
+            let OrderByExpr {
+                expr: Expr::Identifier(id),
+                options: OrderByOptions { sort: None, nulls_first: None },
+                with_fill: None,
+            } = column
+            else {
+                return refuse(format!("a key over {column}, which is not a column by its name"));
+            };
+            if operator_class.is_some() {
+                return refuse("a key with an operator class".to_string());
+            }
+            let mut id = id.clone();
+            name(&mut id)?;
+            if !columns.iter().any(|(c, ..)| *c == id.value) {
+                return refuse(format!("a key over {}, which is not a column of the table", id.value));
+            }
+            if names.contains(&id.value) {
+                return refuse(format!("a key over the column {} twice", id.value));
+            }
+            names.push(id.value);
+        }
+        if names.is_empty() {
+            return refuse("a key over no column".to_string());
+        }
+        keys.push((primary, names));
+    }
+    // One primary key, as SQLite has it: a second is an error there.
+    let primary: Vec<&Vec<String>> = keys.iter().filter(|(primary, _)| *primary).map(|(_, key)| key).collect();
+    if primary.len() > 1 {
+        return refuse("two primary keys".to_string());
+    }
+    let primary: Option<Vec<String>> = primary.first().map(|key| (*key).clone());
+    // The row id: a primary key of one column whose declared type is INTEGER, which SQLite gives
+    // a value of its own in place of a NULL. `INTEGER PRIMARY KEY DESC`, which is not the row id,
+    // the parser does not read.
+    let rowid: Option<&str> = match primary.as_deref() {
+        Some([one]) if columns.iter().any(|(c, _, _, integer)| c == one && *integer) => Some(one.as_str()),
+        _ => None,
+    };
+    let read: Vec<(String, Kind, bool)> = columns
+        .iter()
+        .map(|(c, kind, not_null, _)| (c.clone(), *kind, *not_null || rowid == Some(c.as_str())))
+        .collect();
+    let own = Table { columns: read, primary, keys: keys.iter().map(|(_, key)| key.clone()).collect() };
+    let never_null = |c: &String| own.columns.iter().any(|(name, _, not_null)| name == c && *not_null);
+    let quoted = |n: &str| format!("\"{n}\"");
+    let list = |names: &[String]| names.iter().map(|c| quoted(c)).collect::<Vec<_>>().join(", ");
+    let mut parts: Vec<String> = own
+        .columns
+        .iter()
+        .map(|(c, kind, not_null)| {
+            let ty = match kind {
+                Kind::Integer => "bigint",
+                Kind::Real => "double precision",
+                Kind::Text | Kind::Date | Kind::DateTime => "text",
+            };
+            format!("{} {ty}{}", quoted(c), if *not_null { " NOT NULL" } else { "" })
+        })
+        .collect();
+    for (primary, key) in &keys {
+        let enforced = *primary && key.iter().all(never_null);
+        parts.push(format!("{} ({})", if enforced { "PRIMARY KEY" } else { "UNIQUE" }, list(key)));
+    }
+    for (columns, fk) in &foreign {
+        match reference(&table_name, &own, columns, fk, created)? {
+            Ok(carried) => parts.push(carried),
+            Err((why, keyless)) => {
+                leave_out(&table_name, format!("FOREIGN KEY ({}), {why}", columns.join(", ")));
+                created.keyless.extend(keyless);
+            }
+        }
+    }
+    if checks > 0 {
+        leave_out(&table_name, format!("{checks} CHECK constraint(s), which the SQLite dialect does not read"));
+    }
+    let text = format!("CREATE TABLE {} ({})", quoted(&table_name), parts.join(", "));
+    let read = crate::parse::sql(&PostgreSqlDialect {}, &text)
+        .map_err(|e| unsupported(format!("internal: the table as read does not parse: {e}")))?;
+    let [Statement::CreateTable(read)] = read.as_slice() else {
+        return Err(unsupported("internal: the table as read is not one CREATE TABLE"));
+    };
+    // Whatever else the statement says: with the name, the columns and the constraints read above
+    // put aside, it has to be the bare statement. `WITHOUT ROWID`, `STRICT`, `TEMPORARY` and
+    // `AS SELECT` are not. `IF NOT EXISTS` says nothing of a table created once.
+    let mut rest = table.clone();
+    rest.name = read.name.clone();
+    rest.columns = read.columns.clone();
+    rest.constraints = read.constraints.clone();
+    rest.if_not_exists = false;
+    if rest != *read {
+        return refuse(
+            "the SQLite dialect reads a name, columns and keys, and this states something more (WITHOUT ROWID, \
+             STRICT, TEMPORARY or AS SELECT)"
+                .to_string(),
+        );
+    }
+    created.tables.insert(table_name, own);
+    Ok(Statement::CreateTable(read.clone()))
+}
+
+/// `CREATE INDEX` as the catalog reads it, in PostgreSQL's spelling: an index over columns of a
+/// table created before it, each by its name. A `UNIQUE` one is a key of the table, to the
+/// provers and to a `FOREIGN KEY` of a later table, as SQLite has it.
+///
+/// Built from what is read, as [`create_table`] builds its statement: an index over part of the
+/// table (`WHERE`), over an expression or under a collation is refused. So is a name in double
+/// quotes that is no column, which SQLite takes for a string and makes an index over, a `UNIQUE`
+/// one a table of one row at most.
+fn create_index(index: &CreateIndex, created: &mut Created) -> Result<Statement> {
+    let one = |written: &ObjectName| match written.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] => {
+            let mut id = id.clone();
+            name(&mut id).map(|()| id.value)
+        }
+        _ => Err(unsupported(format!("CREATE INDEX: {written}, named with its database"))),
+    };
+    let Some(index_name) = &index.name else {
+        return Err(unsupported("CREATE INDEX with no name"));
+    };
+    let index_name = one(index_name)?;
+    let table_name = one(&index.table_name)?;
+    let refuse = |what: String| Err(unsupported(format!("CREATE INDEX {index_name}: {what}")));
+    if created.tables.contains_key(&index_name) || created.indexes.contains(&index_name) {
+        return refuse("a table or an index of that name is there already".to_string());
+    }
+    if index_name.starts_with(KEPT) {
+        return refuse(KEPT_FOR_SQLITE.to_string());
+    }
+    let Some(table) = created.tables.get_mut(&table_name) else {
+        return refuse(format!("{table_name} is no table created before it"));
+    };
+    let mut columns: Vec<String> = Vec::with_capacity(index.columns.len());
+    for IndexColumn { column, operator_class } in &index.columns {
+        let OrderByExpr {
+            expr: Expr::Identifier(id),
+            options: OrderByOptions { sort: None | Some(OrderBySort::Asc | OrderBySort::Desc), nulls_first: None },
+            with_fill: None,
+        } = column
+        else {
+            return refuse(format!("an index over {column}, which is not a column by its name"));
+        };
+        if operator_class.is_some() {
+            return refuse("an index with an operator class".to_string());
+        }
+        let mut id = id.clone();
+        name(&mut id)?;
+        if table.kind(&id.value).is_none() {
+            return refuse(format!(
+                "an index over {}, which is no column of {table_name}: in double quotes SQLite takes it for a string",
+                id.value
+            ));
+        }
+        if columns.contains(&id.value) {
+            return refuse(format!("an index over the column {} twice", id.value));
+        }
+        columns.push(id.value);
+    }
+    if columns.is_empty() {
+        return refuse("an index over no column".to_string());
+    }
+    // A `FOREIGN KEY` read before the index was read as one to no key, which the index may be.
+    if index.unique && created.keyless.contains(&table_name) {
+        return refuse(format!(
+            "a UNIQUE index on {table_name} after a FOREIGN KEY to columns of it that were no key: create the index \
+             before the table that refers to it"
+        ));
+    }
+    let list = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    let unique = if index.unique { "UNIQUE " } else { "" };
+    let text = format!("CREATE {unique}INDEX \"{index_name}\" ON \"{table_name}\" ({list})");
+    let read = crate::parse::sql(&PostgreSqlDialect {}, &text)
+        .map_err(|e| unsupported(format!("internal: the index as read does not parse: {e}")))?;
+    let [Statement::CreateIndex(read)] = read.as_slice() else {
+        return Err(unsupported("internal: the index as read is not one CREATE INDEX"));
+    };
+    // Whatever else the statement says: with the names and the columns read above put aside, it
+    // has to be the bare statement. `IF NOT EXISTS` says nothing of an index created once.
+    let mut rest = index.clone();
+    rest.name = read.name.clone();
+    rest.table_name = read.table_name.clone();
+    rest.columns = read.columns.clone();
+    rest.if_not_exists = false;
+    if rest != *read {
+        return refuse(
+            "the SQLite dialect reads a name, a table and its columns, and this states something more (WHERE, for one)"
+                .to_string(),
+        );
+    }
+    if index.unique {
+        table.keys.push(columns);
+    }
+    created.indexes.insert(index_name);
+    Ok(Statement::CreateIndex(read.clone()))
+}
+
+/// The `FOREIGN KEY` `fk` of `table` over its `columns`, in PostgreSQL's spelling, or why it is
+/// left out, with the table it points at where that is for want of a key there. `Err` of the
+/// function is a statement SQLite itself rejects.
+fn reference(
+    table: &str,
+    own: &Table,
+    columns: &[String],
+    fk: &ForeignKeyConstraint,
+    created: &Created,
+) -> Result<std::result::Result<String, (String, Option<String>)>> {
+    let refuse = |what: String| Err(unsupported(format!("CREATE TABLE {table}: {what}")));
+    let mut seen = BTreeSet::new();
+    for c in columns {
+        if own.kind(c).is_none() {
+            return refuse(format!("a FOREIGN KEY over {c}, a column the table does not have"));
+        }
+        if !seen.insert(c) {
+            return refuse(format!("a FOREIGN KEY over the column {c} twice"));
+        }
+    }
+    let mut target = match fk.foreign_table.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] => id.clone(),
+        _ => return refuse(format!("a FOREIGN KEY to {}, a table named with its database", fk.foreign_table)),
+    };
+    name(&mut target)?;
+    let parent = if target.value == table {
+        own
+    } else if let Some(parent) = created.tables.get(&target.value) {
+        parent
+    } else {
+        return Ok(Err((format!("to {}, a table not created before it", target.value), None)));
+    };
+    let mut to: Vec<String> = Vec::with_capacity(fk.referred_columns.len());
+    for id in &fk.referred_columns {
+        let mut id = id.clone();
+        name(&mut id)?;
+        to.push(id.value);
+    }
+    // With no columns named, the parent's primary key.
+    if to.is_empty() {
+        match &parent.primary {
+            Some(primary) => to = primary.clone(),
+            None => return Ok(Err((format!("to {}, which has no primary key", target.value), None))),
+        }
+    }
+    if to.len() != columns.len() {
+        return Ok(Err((format!("to {} columns of {}", to.len(), target.value), None)));
+    }
+    // SQLite takes a row of the child only where the columns named are a key of the parent, all
+    // of one and no more.
+    let same = |key: &Vec<String>| key.len() == to.len() && key.iter().all(|c| to.contains(c));
+    if !parent.keys.iter().any(same) {
+        return Ok(Err((format!("to columns of {} that are not a key of it", target.value), Some(target.value))));
+    }
+    for (c, p) in columns.iter().zip(&to) {
+        // SQLite compares the two under the parent column's affinity: between two kinds that is
+        // a conversion the plan does not have.
+        if own.kind(c) != parent.kind(p) {
+            return Ok(Err((format!("between {c} and {p} of {}, columns of two kinds", target.value), None)));
+        }
+    }
+    let list = |names: &[String]| names.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    Ok(Ok(format!("FOREIGN KEY ({}) REFERENCES \"{}\" ({})", list(columns), target.value, list(&to))))
+}
+
+/// The walk that admits a query, node by node, and rewrites it for the lowering.
+struct Admit<'a> {
+    /// The tables of the pair.
+    tables: &'a Created,
+    /// The names of the `WITH` queries met so far, in the whole statement: a table of one of
+    /// these names may be the query, whose columns are not followed.
+    with: RefCell<BTreeSet<String>>,
+    /// The names of the `WITH` queries that the query being admitted is one of, or that come
+    /// after it in its `WITH`: see [`Admit::with`].
+    ahead: RefCell<Vec<String>>,
+}
+
+/// Whether `e` is a condition as it is written: a comparison, a test, or `AND`, `OR`, `NOT` over
+/// them. To SQLite it is a value as well, the integer 1 or 0, which is not read.
+fn is_condition(e: &Expr) -> bool {
+    use BinaryOperator::{And, Eq, Gt, GtEq, Lt, LtEq, NotEq, Or};
+    match e {
+        Expr::Nested(x) => is_condition(x),
+        Expr::BinaryOp { op, .. } => matches!(op, And | Or | Eq | NotEq | Lt | LtEq | Gt | GtEq),
+        Expr::UnaryOp { op: UnaryOperator::Not, .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::Between { .. }
+        | Expr::In { .. }
+        | Expr::Exists { .. } => true,
+        _ => false,
+    }
+}
+
+/// The expression under the parentheses around `e`.
+fn unwrapped(e: &Expr) -> &Expr {
+    let mut inner = e;
+    while let Expr::Nested(x) = inner {
+        inner = x;
+    }
+    inner
+}
+
+/// The aliases a select gives to anything but the column of that name, as [`Admit`] left them:
+/// in lower case.
+fn aliases_of(projection: &[SelectItem]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for item in projection {
+        let SelectItem::ExprWithAlias { expr, alias } = item else { continue };
+        let itself = match unwrapped(expr) {
+            Expr::Identifier(id) => id.value == alias.value,
+            Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|id| id.value == alias.value),
+            _ => false,
+        };
+        if !itself && alias.value != NO_NAME {
+            found.insert(alias.value.clone());
+        }
+    }
+    found
+}
+
+/// The names a select gives its items, as [`Admit`] left them: every alias written, the ones of
+/// a column's own name among them.
+fn names_given(projection: &[SelectItem]) -> BTreeSet<&str> {
+    projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } if alias.value != NO_NAME => Some(alias.value.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many items of `projection` are the column `name`, or may hold it: a column of that name,
+/// under any alias and of any table, and a `*`.
+fn columns_named(projection: &[SelectItem], name: &str) -> usize {
+    projection
+        .iter()
+        .filter(|item| match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match unwrapped(e) {
+                Expr::Identifier(id) => id.value == name,
+                Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|id| id.value == name),
+                _ => false,
+            },
+            _ => true,
+        })
+        .count()
+}
+
+/// The first select of `body`: its own, or the leftmost of a chain of set operations.
+fn leftmost(body: &SetExpr) -> Option<&Select> {
+    match body {
+        SetExpr::Select(s) => Some(s),
+        SetExpr::SetOperation { left, .. } => leftmost(left),
+        _ => None,
+    }
+}
+
+/// Refuse `e`, an expression of the clause `clause`, where it names one of `aliases` without a
+/// table, anywhere in it, a subquery included.
+///
+/// SQLite looks such a name up among the columns of the query's tables, and where none has it,
+/// among the aliases of its select list, before it looks at a query around: `SELECT a + 1 AS x
+/// FROM t WHERE x > 0` is a query of SQLite, and PostgreSQL reads `x` as a column of a query
+/// around or not at all. Whether a table of the query has the name is not known here, so the
+/// name is refused wherever it stands for more than the whole of a key.
+fn refuse_alias(e: &Expr, aliases: &BTreeSet<String>, clause: &str) -> Result<()> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let found = visit_expressions(e, |x| match x {
+        Expr::Identifier(id) if aliases.contains(&id.value) => ControlFlow::Break(id.value.clone()),
+        _ => ControlFlow::Continue(()),
+    });
+    match found {
+        ControlFlow::Break(alias) => Err(unsupported(format!(
+            "the select alias {alias} named in {clause}: SQLite reads the select item there where no table of the \
+             query has a column of that name, and PostgreSQL never does"
+        ))),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// A key of `GROUP BY` or `ORDER BY` that is a literal: a whole number written out is a position
+/// in the select list to SQLite and to PostgreSQL, and any other literal is a constant to one and
+/// an error to the other.
+fn literal_key(e: &Expr, clause: &str) -> Result<()> {
+    let literal = match e {
+        Expr::Value(v) => !matches!(&v.value, SqlValue::Number(n, false) if n.bytes().all(|b| b.is_ascii_digit())),
+        Expr::Nested(_) | Expr::UnaryOp { .. } => matches!(unwrapped(e), Expr::Value(_) | Expr::UnaryOp { .. }),
+        _ => false,
+    };
+    if literal {
+        return Err(unsupported(format!(
+            "the {clause} key {e}: a constant that is not a whole number written out, a position in the select list"
+        )));
+    }
+    Ok(())
+}
+
+fn plain_wildcard(options: &WildcardAdditionalOptions) -> Result<()> {
+    let WildcardAdditionalOptions {
+        wildcard_token: _,
+        opt_ilike,
+        opt_exclude,
+        opt_except,
+        opt_replace,
+        opt_rename,
+        opt_alias,
+    } = options;
+    if opt_ilike.is_some()
+        || opt_exclude.is_some()
+        || opt_except.is_some()
+        || opt_replace.is_some()
+        || opt_rename.is_some()
+        || opt_alias.is_some()
+    {
+        return Err(unsupported("`*` with EXCLUDE, EXCEPT, REPLACE, RENAME or an alias"));
+    }
+    Ok(())
+}
+
+/// The float `text` spells, a number with a point, as the lowering reads a float: PostgreSQL's
+/// `float8 '…'` over the shortest text of that float, so that `1.50` and `1.5` are one literal.
+/// To PostgreSQL a number with a point is a `numeric`, which SQLite does not have.
+fn float_literal(text: &str) -> Result<Expr> {
+    let value: f64 = text.parse().map_err(|_| unsupported(format!("the number {text}")))?;
+    if !value.is_finite() {
+        return Err(unsupported(format!("the number {text}")));
+    }
+    // `-0.0` is the float 0.0 to every comparison SQLite makes.
+    let value = if value == 0.0 { 0.0 } else { value };
+    let read = crate::parse::sql(&PostgreSqlDialect {}, &format!("SELECT float8 '{value:?}'"))
+        .map_err(|e| unsupported(format!("internal: the float as read does not parse: {e}")))?;
+    let item = match read.as_slice() {
+        [Statement::Query(q)] => match q.body.as_ref() {
+            SetExpr::Select(s) => s.projection.first(),
+            _ => None,
+        },
+        _ => None,
+    };
+    match item {
+        Some(SelectItem::UnnamedExpr(e)) => Ok(e.clone()),
+        _ => Err(unsupported("internal: the float as read is not one select item")),
+    }
+}
+
+/// The text of `e` where it is a number written out.
+fn number(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Value(v) => match &v.value {
+            SqlValue::Number(text, false) => Some(text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl Admit<'_> {
+    /// How many of the tables of `from` have a column named `column`, or may have one: a table
+    /// of the pair is known to, and a derived table or a `WITH` query is counted as one that may.
+    fn having(&self, from: &[TableWithJoins], column: &str) -> usize {
+        let factors = from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
+        factors
+            .filter(|factor| match factor {
+                TableFactor::Table { name: ObjectName(parts), .. } => match parts.as_slice() {
+                    [ObjectNamePart::Identifier(id)] if !self.with.borrow().contains(&id.value) => {
+                        self.tables.tables.get(&id.value).is_none_or(|table| table.kind(column).is_some())
+                    }
+                    _ => true,
+                },
+                _ => true,
+            })
+            .count()
+    }
+
+    /// Admit `q`. `nameable` says its columns can be named from outside, a derived table's or a
+    /// `WITH` query's.
+    fn query(&self, q: &mut Query, nameable: bool) -> Result<()> {
+        let Query {
+            with,
+            body,
+            order_by,
+            limit_clause,
+            fetch,
+            locks,
+            for_clause,
+            settings,
+            format_clause,
+            pipe_operators,
+        } = q;
+        if fetch.is_some() || for_clause.is_some() || settings.is_some() || format_clause.is_some() {
+            return Err(unsupported("FETCH, FOR or a clause of another dialect after a query"));
+        }
+        if !locks.is_empty() || !pipe_operators.is_empty() {
+            return Err(unsupported("a locking clause or a pipe operator, which SQLite does not have"));
+        }
+        if limit_clause.is_some() {
+            return Err(unsupported(
+                "LIMIT or OFFSET: not read yet in the SQLite dialect, where the rows a query keeps follow \
+                 SQLite's own order of NULLs and of ties",
+            ));
+        }
+        if let Some(with) = with {
+            self.with(with)?;
+        }
+        self.body(body, nameable, true)?;
+        let (aliases, compound) = match body.as_ref() {
+            SetExpr::Select(s) => (aliases_of(&s.projection), false),
+            _ => (BTreeSet::new(), true),
+        };
+        if let Some(OrderBy { kind, interpolate }) = order_by {
+            let OrderByKind::Expressions(keys) = kind else {
+                return Err(unsupported("ORDER BY ALL"));
+            };
+            if interpolate.is_some() {
+                return Err(unsupported("ORDER BY ... INTERPOLATE"));
+            }
+            for OrderByExpr { expr, options: OrderByOptions { sort, nulls_first }, with_fill } in keys {
+                if with_fill.is_some() {
+                    return Err(unsupported("ORDER BY ... WITH FILL"));
+                }
+                // SQLite sorts a NULL below every value: first in an ascending order and last in
+                // a descending one, unless the key says. Written out, so that the lowering does
+                // not read PostgreSQL's default, which is the other way round.
+                let descending = match sort {
+                    None | Some(OrderBySort::Asc) => false,
+                    Some(OrderBySort::Desc) => true,
+                    Some(OrderBySort::Using(_)) => return Err(unsupported("ORDER BY ... USING")),
+                };
+                if nulls_first.is_none() {
+                    *nulls_first = Some(!descending);
+                }
+                literal_key(expr, "ORDER BY")?;
+                let whole = matches!(expr, Expr::Identifier(_)) || number(expr).is_some();
+                // Under a set operation SQLite looks a key up in each of its queries in turn.
+                if compound && !whole {
+                    return Err(unsupported(format!(
+                        "the ORDER BY key {expr} of a set operation: the SQLite dialect reads a position or a \
+                         column's name there"
+                    )));
+                }
+                self.value(expr)?;
+                if !whole {
+                    refuse_alias(expr, &aliases, "an ORDER BY key")?;
+                }
+                // A name that is no alias of the select list SQLite looks up among the tables,
+                // where PostgreSQL reads the column of that name the select returns. With two
+                // tables that have it SQLite rejects the query, or, under a set operation, goes
+                // on to the next query's columns.
+                if let (Expr::Identifier(id), Some(first)) = (&*expr, leftmost(body)) {
+                    let alias = names_given(&first.projection).contains(id.value.as_str());
+                    if !alias && self.having(&first.from, &id.value) > 1 {
+                        return Err(unsupported(format!(
+                            "the ORDER BY key {}: no alias of the select list, and more than one table of the query \
+                             may have a column of that name, which SQLite then rejects or reads off another query \
+                             of the set operation",
+                            id.value
+                        )));
+                    }
+                    // Under a set operation SQLite then takes the first select item that is the
+                    // column, under whatever alias, where PostgreSQL takes the item of that name.
+                    if !alias && compound && columns_named(&first.projection, &id.value) != 1 {
+                        return Err(unsupported(format!(
+                            "the ORDER BY key {} of a set operation: no alias of its first select list, where \
+                             SQLite sorts by the first item that is the column of that name, under any alias, and \
+                             PostgreSQL by the item of that name",
+                            id.value
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Admit the queries of `with`, each in turn.
+    ///
+    /// To SQLite every query of a `WITH` is in reach of every other, and of itself: `RECURSIVE` is
+    /// a word it does not need. So a query that names itself is a recursive one, and one that
+    /// names a later query of its `WITH` reads that query, where PostgreSQL reads the table of
+    /// that name, or nothing. While a query is admitted its own name and the later ones are
+    /// therefore no tables ([`Admit::factor`]).
+    fn with(&self, with: &mut With) -> Result<()> {
+        let With { with_token: _, recursive, cte_tables } = with;
+        if *recursive {
+            return Err(unsupported("WITH RECURSIVE"));
+        }
+        let mut names: Vec<String> = Vec::new();
+        for Cte { alias, query: _, from, materialized, closing_paren_token: _ } in cte_tables.iter_mut() {
+            if from.is_some() || materialized.is_some() {
+                return Err(unsupported("a WITH query with FROM or MATERIALIZED"));
+            }
+            self.table_alias(alias)?;
+            if names.contains(&alias.name.value) {
+                return Err(unsupported(format!("two WITH queries named {} in one WITH", alias.name.value)));
+            }
+            names.push(alias.name.value.clone());
+        }
+        for (i, cte) in cte_tables.iter_mut().enumerate() {
+            let outside = self.ahead.borrow().len();
+            self.ahead.borrow_mut().extend(names[i..].iter().cloned());
+            let admitted = self.query(&mut cte.query, true);
+            self.ahead.borrow_mut().truncate(outside);
+            admitted?;
+            self.with.borrow_mut().insert(names[i].clone());
+        }
+        Ok(())
+    }
+
+    /// An alias of a table, a derived table or a `WITH` query: a name, and no list of columns.
+    fn table_alias(&self, alias: &mut TableAlias) -> Result<()> {
+        let TableAlias { explicit: _, name: alias, columns, at } = alias;
+        if !columns.is_empty() || at.is_some() {
+            return Err(unsupported(format!("the alias {alias} with a list of column names")));
+        }
+        name(alias)
+    }
+
+    /// Admit `body`. `leftmost` says it is the first query of its set operation, or no part of
+    /// one.
+    fn body(&self, body: &mut SetExpr, nameable: bool, leftmost: bool) -> Result<()> {
+        match body {
+            SetExpr::Select(s) => self.select(s, nameable && leftmost),
+            SetExpr::SetOperation { left, op, set_quantifier, right } => {
+                let read = matches!(
+                    (&*op, &*set_quantifier),
+                    (SetOperator::Union, SetQuantifier::None | SetQuantifier::All)
+                        | (SetOperator::Intersect | SetOperator::Except, SetQuantifier::None)
+                );
+                if !read {
+                    return Err(unsupported(format!(
+                        "{op} {set_quantifier}: SQLite has UNION, UNION ALL, INTERSECT and EXCEPT"
+                    )));
+                }
+                // SQLite groups a chain of set operations from the left, whatever they are, and
+                // takes no parentheses around one. The parser binds INTERSECT first, so a set
+                // operation on the right of another is one SQLite groups otherwise.
+                if !matches!(right.as_ref(), SetExpr::Select(_)) {
+                    return Err(unsupported(
+                        "a set operation to the right of another: SQLite groups a chain of them from the left, \
+                         INTERSECT included, and takes no parentheses around one",
+                    ));
+                }
+                self.body(left, nameable, leftmost)?;
+                self.body(right, nameable, false)
+            }
+            SetExpr::Query(_) => Err(unsupported("a query in parentheses as a query, which SQLite does not take")),
+            SetExpr::Values(_) => Err(unsupported("VALUES as a query")),
+            SetExpr::Table(_) => Err(unsupported("TABLE as a query")),
+            _ => Err(unsupported("a statement that changes data, as a query")),
+        }
+    }
+
+    fn select(&self, s: &mut Select, nameable: bool) -> Result<()> {
+        let Select {
+            select_token: _,
+            optimizer_hints,
+            distinct,
+            select_modifiers,
+            top,
+            top_before_distinct,
+            projection,
+            exclude,
+            into,
+            from,
+            lateral_views,
+            prewhere,
+            selection,
+            connect_by,
+            group_by,
+            cluster_by,
+            distribute_by,
+            sort_by,
+            having,
+            named_window,
+            qualify,
+            window_before_qualify,
+            value_table_mode,
+            flavor,
+        } = s;
+        if !matches!(distinct, None | Some(Distinct::Distinct | Distinct::All)) {
+            return Err(unsupported("DISTINCT ON"));
+        }
+        if !named_window.is_empty() {
+            return Err(unsupported("a WINDOW clause"));
+        }
+        if !optimizer_hints.is_empty()
+            || select_modifiers.is_some()
+            || top.is_some()
+            || *top_before_distinct
+            || exclude.is_some()
+            || into.is_some()
+            || !lateral_views.is_empty()
+            || prewhere.is_some()
+            || !connect_by.is_empty()
+            || !cluster_by.is_empty()
+            || !distribute_by.is_empty()
+            || !sort_by.is_empty()
+            || qualify.is_some()
+            || *window_before_qualify
+            || value_table_mode.is_some()
+            || !matches!(flavor, SelectFlavor::Standard)
+        {
+            return Err(unsupported("a clause of another dialect in SELECT (TOP, INTO, QUALIFY, ...)"));
+        }
+        // A comma between two tables is a join to SQLite, of the rank of `JOIN` and grouped with it
+        // from the left: `a, b JOIN c ON ...` joins `c` to the rows of `a` and `b`, where
+        // PostgreSQL joins it to `b` alone.
+        if from.len() > 1 {
+            let after = from.split_off(1);
+            for TableWithJoins { relation, joins } in after {
+                let join_operator = JoinOperator::CrossJoin(JoinConstraint::None);
+                from[0].joins.push(Join { relation, global: false, join_operator });
+                from[0].joins.extend(joins);
+            }
+        }
+        for TableWithJoins { relation, joins } in from.iter_mut() {
+            self.factor(relation)?;
+            for Join { relation, global, join_operator } in joins {
+                if *global {
+                    return Err(unsupported("GLOBAL JOIN"));
+                }
+                self.factor(relation)?;
+                match join_operator {
+                    JoinOperator::Join(JoinConstraint::On(on))
+                    | JoinOperator::Inner(JoinConstraint::On(on))
+                    | JoinOperator::Left(JoinConstraint::On(on))
+                    | JoinOperator::LeftOuter(JoinConstraint::On(on)) => self.condition(on)?,
+                    JoinOperator::CrossJoin(JoinConstraint::None) => {}
+                    // To SQLite `JOIN` and `INNER JOIN` with no `ON` are `CROSS JOIN`.
+                    JoinOperator::Join(JoinConstraint::None) | JoinOperator::Inner(JoinConstraint::None) => {
+                        *join_operator = JoinOperator::CrossJoin(JoinConstraint::None);
+                    }
+                    _ => {
+                        return Err(unsupported(
+                            "a join that is not [INNER] JOIN [... ON], LEFT [OUTER] JOIN ... ON or CROSS JOIN \
+                             (NATURAL, USING, RIGHT and FULL are not read)",
+                        ))
+                    }
+                }
+            }
+        }
+        // Two tables of one name in a `FROM`: which of them a column is read off is SQLite's to say.
+        let mut named = BTreeSet::new();
+        for factor in from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
+            let name = match factor {
+                TableFactor::Table { alias: Some(alias), .. } | TableFactor::Derived { alias: Some(alias), .. } => {
+                    &alias.name.value
+                }
+                TableFactor::Table { name: ObjectName(parts), .. } => match parts.as_slice() {
+                    [ObjectNamePart::Identifier(id)] => &id.value,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if !named.insert(name.clone()) {
+                return Err(unsupported(format!("two tables named {name} in one FROM")));
+            }
+        }
+        // What the rest of the query, or a query around a derived table, can call each item.
+        let mut unnamed = false;
+        let mut names: Vec<Option<String>> = Vec::new();
+        for item in projection.iter_mut() {
+            match self.item(item)? {
+                Named::Column(name) | Named::Alias(name) => names.push(Some(name)),
+                Named::Columns => names.push(None),
+                Named::ByItsText => unnamed = true,
+            }
+        }
+        // SQLite names an item with no alias after its text, `count(*)` or `a + 1`, and a query
+        // around can spell that name in quotes. The lowering gives the item no name, so a name
+        // that could be such a text must not be another item's.
+        if nameable && unnamed && !names.iter().all(|n| n.as_deref().is_some_and(|n| ordinary(n) && n != "null")) {
+            return Err(unsupported(
+                "a derived table or WITH query that selects a value with no alias beside `*` or a name that is not \
+                 a plain word: SQLite names the value after its text, which such a name may be; give it an alias",
+            ));
+        }
+        if let Some(e) = selection {
+            self.condition(e)?;
+        }
+        let aliases = aliases_of(projection);
+        let on = from.iter().flat_map(|t| &t.joins).filter_map(|join| match &join.join_operator {
+            JoinOperator::Join(JoinConstraint::On(on))
+            | JoinOperator::Inner(JoinConstraint::On(on))
+            | JoinOperator::Left(JoinConstraint::On(on))
+            | JoinOperator::LeftOuter(JoinConstraint::On(on)) => Some(on),
+            _ => None,
+        });
+        for e in on.chain(selection.iter()) {
+            refuse_alias(e, &aliases, "WHERE or ON")?;
+        }
+        let grouped = match group_by {
+            GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => {
+                for key in keys.iter_mut() {
+                    literal_key(key, "GROUP BY")?;
+                    self.value(key)?;
+                    if !matches!(key, Expr::Identifier(_)) {
+                        refuse_alias(key, &aliases, "a GROUP BY key")?;
+                    }
+                }
+                !keys.is_empty()
+            }
+            _ => return Err(unsupported("GROUP BY ALL, or GROUP BY with a modifier")),
+        };
+        if let Some(e) = having {
+            self.condition(e)?;
+            refuse_alias(e, &aliases, "HAVING")?;
+            // SQLite rejects it of a query that is not an aggregate one, and the plan makes one
+            // group of the rows.
+            let items = projection.iter().filter_map(|item| match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+                _ => None,
+            });
+            if !grouped && !items.chain([&*e]).any(aggregates) {
+                return Err(unsupported("HAVING in a query with no GROUP BY and no aggregate, which SQLite rejects"));
+            }
+        }
+        Ok(())
+    }
+
+    fn factor(&self, factor: &mut TableFactor) -> Result<()> {
+        match factor {
+            TableFactor::Table {
+                name: ObjectName(parts),
+                alias,
+                args: None,
+                with_hints,
+                version: None,
+                with_ordinality: false,
+                partitions,
+                json_path: None,
+                sample: None,
+                index_directives,
+                inheritance: None,
+            } if with_hints.is_empty() && partitions.is_empty() && index_directives.is_empty() => {
+                let [ObjectNamePart::Identifier(id)] = parts.as_mut_slice() else {
+                    return Err(unsupported("a table named with its database"));
+                };
+                name(id)?;
+                if self.ahead.borrow().contains(&id.value) {
+                    return Err(unsupported(format!(
+                        "the WITH query {0} named in itself, or in a query of its WITH before it: to SQLite that is \
+                         the WITH query, a recursive one where it names itself, and to PostgreSQL the table {0}",
+                        id.value
+                    )));
+                }
+                alias.as_mut().map_or(Ok(()), |a| self.table_alias(a))
+            }
+            TableFactor::Table { name, .. } => {
+                Err(unsupported(format!("the table {name} with a hint, an index or arguments")))
+            }
+            TableFactor::Derived { lateral: false, subquery, alias: Some(alias), sample: None } => {
+                self.table_alias(alias)?;
+                self.query(subquery, true)
+            }
+            TableFactor::Derived { lateral: true, .. } => Err(unsupported("LATERAL")),
+            TableFactor::Derived { .. } => Err(unsupported(
+                "a derived table without an alias: not read yet in the SQLite dialect; give it one",
+            )),
+            TableFactor::NestedJoin { .. } => Err(unsupported("a join in parentheses: not read in the SQLite dialect")),
+            _ => Err(unsupported("a FROM item that is not a table or a derived table")),
+        }
+    }
+
+    fn item(&self, item: &mut SelectItem) -> Result<Named> {
+        match item {
+            SelectItem::UnnamedExpr(e) => {
+                self.value(e)?;
+                // SQLite names a column after itself, and anything else after its text, `(c)`
+                // included: the item gets a name nothing can spell.
+                match &*e {
+                    Expr::Identifier(id) => Ok(Named::Column(id.value.clone())),
+                    Expr::CompoundIdentifier(parts) => {
+                        Ok(Named::Column(parts.last().map(|id| id.value.clone()).unwrap_or_default()))
+                    }
+                    _ => {
+                        let expr = std::mem::replace(e, Expr::Value(SqlValue::Null.into()));
+                        *item = SelectItem::ExprWithAlias { expr, alias: Ident::with_quote('"', NO_NAME) };
+                        Ok(Named::ByItsText)
+                    }
+                }
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                self.value(expr)?;
+                name(alias)?;
+                Ok(Named::Alias(alias.value.clone()))
+            }
+            SelectItem::ExprWithAliases { .. } => Err(unsupported("a select item with several aliases")),
+            SelectItem::Wildcard(options) => plain_wildcard(options).map(|()| Named::Columns),
+            SelectItem::QualifiedWildcard(kind, options) => {
+                plain_wildcard(options)?;
+                let SelectItemQualifiedWildcardKind::ObjectName(ObjectName(parts)) = kind else {
+                    return Err(unsupported("`.*` after an expression"));
+                };
+                let [ObjectNamePart::Identifier(id)] = parts.as_mut_slice() else {
+                    return Err(unsupported("`.*` after a table named with its database"));
+                };
+                name(id)?;
+                Ok(Named::Columns)
+            }
+        }
+    }
+
+    /// Admit `e`, which stands where SQLite reads a value.
+    fn value(&self, e: &mut Expr) -> Result<()> {
+        if let Expr::Nested(x) = e {
+            return self.value(x);
+        }
+        if is_condition(e) {
+            return Err(unsupported(format!(
+                "the condition {e} where a value stands: to SQLite it is the integer 1 or 0, which is not read yet"
+            )));
+        }
+        self.walk(e)
+    }
+
+    /// Admit `e`, which stands where SQLite reads a condition: `WHERE`, `ON`, `HAVING`, `WHEN`,
+    /// and the operands of `AND`, `OR` and `NOT`.
+    fn condition(&self, e: &mut Expr) -> Result<()> {
+        if let Expr::Nested(x) = e {
+            return self.condition(x);
+        }
+        if !is_condition(e) {
+            // A form that is read nowhere says so itself.
+            let written = e.to_string();
+            self.walk(e)?;
+            return Err(unsupported(format!(
+                "the value {written} where a condition stands: to SQLite a number is one, true where it is not 0, \
+                 which is not read yet"
+            )));
+        }
+        self.walk(e)
+    }
+
+    /// Admit `e` and what is under it, each part where SQLite reads it, as a value or as a
+    /// condition. A value is never a condition here, in parentheses or not, so the order in which
+    /// SQLite and the parser group two comparisons, which differs (`a = b < c`), is never asked.
+    fn walk(&self, e: &mut Expr) -> Result<()> {
+        // A number with a point, with its sign: a float, which is no `numeric` of PostgreSQL's.
+        let float = match &*e {
+            Expr::Value(_) => number(e).filter(|text| text.contains('.')).map(str::to_string),
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr } => {
+                number(expr).filter(|text| text.contains('.')).map(|text| format!("-{text}"))
+            }
+            _ => None,
+        };
+        if let Some(text) = float {
+            *e = float_literal(&text)?;
+            return Ok(());
+        }
+        if let Expr::Function(f) = e {
+            let named = |id: &Ident| id.quote_style.is_none() && id.value.eq_ignore_ascii_case("IIF");
+            if matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(id)] if named(id)) {
+                *e = iif(f)?;
+            }
+        }
+        match e {
+            Expr::Identifier(id) => name(id),
+            Expr::CompoundIdentifier(parts) => match parts.as_mut_slice() {
+                [table, column] => {
+                    name(table)?;
+                    name(column)
+                }
+                _ => Err(unsupported("a column named with its database")),
+            },
+            Expr::Value(v) => match &v.value {
+                SqlValue::Number(_, false) | SqlValue::SingleQuotedString(_) | SqlValue::Null => Ok(()),
+                SqlValue::Boolean(_) => {
+                    Err(unsupported("TRUE or FALSE: to SQLite the integers 1 and 0, which are not read as such yet"))
+                }
+                other => Err(unsupported(format!("the literal {other}"))),
+            },
+            Expr::Nested(x) => self.value(x),
+            Expr::UnaryOp { op: UnaryOperator::Not, expr } => self.condition(expr),
+            // The sign of a number written out. Of anything else it is arithmetic.
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match number(expr) {
+                Some(_) => Ok(()),
+                None => Err(unsupported(format!("`-` before {expr}: arithmetic is not read yet in the SQLite dialect"))),
+            },
+            Expr::UnaryOp { op, .. } => Err(unsupported(format!("the operator {op}"))),
+            Expr::BinaryOp { left, op, right } => {
+                use BinaryOperator::{And, Eq, Gt, GtEq, Lt, LtEq, NotEq, Or};
+                match op {
+                    And | Or => {
+                        self.condition(left)?;
+                        self.condition(right)
+                    }
+                    Eq | NotEq | Lt | LtEq | Gt | GtEq => {
+                        self.value(left)?;
+                        self.value(right)
+                    }
+                    _ => Err(unsupported(format!("the operator {op}: not read yet in the SQLite dialect"))),
+                }
+            }
+            Expr::IsNull(x) | Expr::IsNotNull(x) => self.value(x),
+            Expr::Between { expr, negated: _, low, high } => {
+                self.value(expr)?;
+                self.value(low)?;
+                self.value(high)
+            }
+            Expr::In { expr, target: InTarget::List(list), negated: _, global: false } if !list.is_empty() => {
+                self.value(expr)?;
+                list.iter_mut().try_for_each(|x| self.value(x))
+            }
+            Expr::In { expr, target: InTarget::Subquery(q), negated: _, global: false } => {
+                self.value(expr)?;
+                self.query(q, false)
+            }
+            Expr::Exists { subquery, negated: _ } => self.query(subquery, false),
+            Expr::Subquery(q) => self.query(q, false),
+            // `CASE x WHEN v` compares `x` with each `v`, values; `CASE WHEN c` tests `c`.
+            Expr::Case { case_token: _, end_token: _, operand, conditions, else_result } => {
+                let simple = operand.is_some();
+                if let Some(x) = operand {
+                    self.value(x)?;
+                }
+                for CaseWhen { condition, result } in conditions {
+                    if simple {
+                        self.value(condition)?;
+                    } else {
+                        self.condition(condition)?;
+                    }
+                    self.value(result)?;
+                }
+                else_result.as_mut().map_or(Ok(()), |x| self.value(x))
+            }
+            Expr::Function(f) => self.call(f),
+            Expr::Tuple(_) => Err(unsupported("a row of several values")),
+            Expr::Cast { .. } => Err(unsupported(
+                "CAST: not read yet in the SQLite dialect, where it converts by SQLite's own rules",
+            )),
+            Expr::Like { .. } | Expr::ILike { .. } => Err(unsupported(
+                "LIKE: not read yet in the SQLite dialect, where it ignores the case of ASCII letters",
+            )),
+            other => Err(unsupported(format!("the expression {other}: not a form the SQLite dialect reads"))),
+        }
+    }
+
+    /// A call: one of the four aggregates over one argument, `COUNT(*)`, `COALESCE` of two
+    /// values or more, or `IFNULL`, which is `COALESCE` of two. SQLite has a function of its own
+    /// under most other names, `MIN` and `MAX` of several arguments among them, and none of them
+    /// is read yet.
+    fn call(&self, f: &mut Function) -> Result<()> {
+        let (function, duplicate_treatment, args) = plain_call(f)?;
+        let distinct = matches!(duplicate_treatment, Some(DuplicateTreatment::Distinct));
+        let star = matches!(args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]);
+        let plain = !star && duplicate_treatment.is_none();
+        let admitted = match function.as_str() {
+            "COUNT" => (star && duplicate_treatment.is_none()) || (!star && args.len() == 1 && (plain || distinct)),
+            "SUM" => !star && args.len() == 1 && (plain || distinct),
+            "MIN" | "MAX" => plain && args.len() == 1,
+            "COALESCE" => plain && args.len() >= 2,
+            "IFNULL" => plain && args.len() == 2,
+            _ => {
+                return Err(unsupported(format!(
+                    "the function {function}: the SQLite dialect reads COUNT, SUM, MIN and MAX of one argument, \
+                     COALESCE, IFNULL and IIF"
+                )))
+            }
+        };
+        if !admitted {
+            return Err(unsupported(format!(
+                "{function} over {} argument(s){}",
+                args.len(),
+                if duplicate_treatment.is_some() { " with DISTINCT or ALL" } else { "" }
+            )));
+        }
+        for arg in args.iter_mut() {
+            match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => self.value(x)?,
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {}
+                _ => return Err(unsupported(format!("{function} with a named argument or `t.*`"))),
+            }
+        }
+        if function == "IFNULL" {
+            f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("COALESCE"))]);
+        }
+        Ok(())
+    }
+}
+
+/// The name of the call `f`, in upper case, with what stands before its arguments (`DISTINCT`,
+/// `ALL`) and the arguments, where it is a call of a function named by one word, over a list of
+/// arguments and with nothing after it.
+fn plain_call(f: &mut Function) -> Result<(String, &Option<DuplicateTreatment>, &mut Vec<FunctionArg>)> {
+    let Function { name, uses_odbc_syntax, parameters, args, within_group, filter, null_treatment, over } = f;
+    let function = match name.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] if id.quote_style.is_none() => id.value.to_ascii_uppercase(),
+        _ => return Err(unsupported(format!("the function {name}"))),
+    };
+    if over.is_some() {
+        return Err(unsupported(format!("the window function {function} ... OVER")));
+    }
+    if *uses_odbc_syntax
+        || !matches!(parameters, FunctionArguments::None)
+        || !within_group.is_empty()
+        || filter.is_some()
+        || null_treatment.is_some()
+    {
+        return Err(unsupported(format!("{function} with FILTER, WITHIN GROUP or a clause of another dialect")));
+    }
+    let FunctionArguments::List(FunctionArgumentList { duplicate_treatment, args, clauses }) = args else {
+        return Err(unsupported(format!("{function} without a list of arguments")));
+    };
+    if !clauses.is_empty() {
+        return Err(unsupported(format!("{function} with a clause after its arguments")));
+    }
+    Ok((function, duplicate_treatment, args))
+}
+
+/// `IIF` as the `CASE` it is to SQLite: `IIF(c, a, b)` is `CASE WHEN c THEN a ELSE b END`, with a
+/// `WHEN` for each further pair of a condition and a value, and with no `ELSE` where no value is
+/// left over.
+fn iif(f: &mut Function) -> Result<Expr> {
+    let (_, duplicate_treatment, args) = plain_call(f)?;
+    let mut values: Vec<Expr> = Vec::with_capacity(args.len());
+    for arg in std::mem::take(args) {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => values.push(x),
+            _ => return Err(unsupported("IIF with `*`, `t.*` or a named argument")),
+        }
+    }
+    if values.len() < 2 || duplicate_treatment.is_some() {
+        return Err(unsupported(format!(
+            "IIF over {} argument(s){}",
+            values.len(),
+            if duplicate_treatment.is_some() { " with DISTINCT or ALL" } else { "" }
+        )));
+    }
+    let else_result = if values.len() % 2 == 1 { values.pop().map(Box::new) } else { None };
+    let mut conditions = Vec::with_capacity(values.len() / 2);
+    let mut values = values.into_iter();
+    while let (Some(condition), Some(result)) = (values.next(), values.next()) {
+        conditions.push(CaseWhen { condition, result });
+    }
+    let (case_token, end_token) = (AttachedToken::empty(), AttachedToken::empty());
+    Ok(Expr::Case { case_token, end_token, operand: None, conditions, else_result })
+}
+
+/// What the rest of a query can call a select item.
+enum Named {
+    /// A column, which both readings name after itself.
+    Column(String),
+    /// An alias, as written.
+    Alias(String),
+    /// The columns of `*`, whose names are the tables' to say.
+    Columns,
+    /// A value with no alias, which SQLite names after its text.
+    ByItsText,
+}
+
+/// The aggregates the dialect reads.
+const AGGREGATES: [&str; 4] = ["COUNT", "SUM", "MIN", "MAX"];
+
+/// Whether `e` holds a call of an aggregate that is this query's own: one of [`AGGREGATES`], and
+/// not inside a subquery.
+fn aggregates(e: &Expr) -> bool {
+    let call = |f: &Function| match f.name.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] => AGGREGATES.iter().any(|a| id.value.eq_ignore_ascii_case(a)),
+        _ => false,
+    };
+    let args = |f: &Function| match &f.args {
+        FunctionArguments::List(FunctionArgumentList { args, .. }) => args
+            .iter()
+            .any(|arg| matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) if aggregates(x))),
+        _ => false,
+    };
+    match e {
+        Expr::Function(f) => call(f) || args(f),
+        Expr::Nested(x) | Expr::UnaryOp { expr: x, .. } | Expr::IsNull(x) | Expr::IsNotNull(x) => aggregates(x),
+        Expr::BinaryOp { left, right, .. } => aggregates(left) || aggregates(right),
+        Expr::Between { expr, low, high, .. } => aggregates(expr) || aggregates(low) || aggregates(high),
+        Expr::In { expr, target, .. } => {
+            aggregates(expr) || matches!(target, InTarget::List(list) if list.iter().any(aggregates))
+        }
+        Expr::Case { operand, conditions, else_result, .. } => {
+            operand.as_deref().is_some_and(aggregates)
+                || conditions.iter().any(|CaseWhen { condition, result }| aggregates(condition) || aggregates(result))
+                || else_result.as_deref().is_some_and(aggregates)
+        }
+        _ => false,
+    }
+}
+
+/// The kind of the values an expression of a plan returns, where it is of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    Int,
+    Float,
+    Text,
+    /// A string of a column declared a date, or of a value computed from such columns alone: it
+    /// does not read as a number, and SQLite holds a string that does against it as the number.
+    Date,
+    /// NULL written out, which is of every kind.
+    Null,
+}
+
+impl Of {
+    /// The kind the audit gives a column declared `kind`.
+    fn declared(kind: Kind) -> Of {
+        match kind {
+            Kind::Integer => Of::Int,
+            Kind::Real => Of::Float,
+            Kind::Text => Of::Text,
+            Kind::Date | Kind::DateTime => Of::Date,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Of::Int => "an integer",
+            Of::Float => "a float",
+            Of::Text => "a string",
+            Of::Date => "a string of a column declared a date",
+            Of::Null => "NULL",
+        }
+    }
+
+    /// The one kind `self` and `other` are of, if they are of one: a NULL is of any.
+    fn with(self, other: Of) -> Option<Of> {
+        match (self, other) {
+            (Of::Null, kind) | (kind, Of::Null) => Some(kind),
+            (a, b) if a == b => Some(a),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of this kind is of the type `ty` in a plan. The sum of integers is one of
+    /// PostgreSQL's `numeric` there.
+    fn fits(self, ty: Type) -> bool {
+        match self {
+            Of::Int => matches!(ty, Type::Integer | Type::Real),
+            Of::Float => ty == Type::Varbinary,
+            Of::Text | Of::Date => ty == Type::Varchar,
+            Of::Null => true,
+        }
+    }
+}
+
+fn refuse<T>(what: impl std::fmt::Display) -> Result<T> {
+    Err(unsupported(format!("in the SQLite dialect, {what}")))
+}
+
+const AS_VALUE: &str = "a condition read as a value: to SQLite it is the integer 1 or 0";
+const AS_CONDITION: &str = "a value read as a condition: to SQLite a number is one, true where it is not 0";
+const SEVERAL_ROWS: &str = "a subquery used as a value that may return several rows: SQLite takes the first of them, \
+                            where PostgreSQL raises an error";
+const INTEGER_AS_FLOAT: &str = "an integer held against a float, other than one written out that a float holds \
+                                exactly: SQLite compares the two numbers, and the plan the integer as a float";
+
+const TWO_NUMBERS: &str = "a value converted to the type of the value it is held against, as PostgreSQL converts an \
+                           integer beside a float: SQLite compares the two numbers as they are";
+
+/// The largest whole number below which every one is a float exactly: 2^53.
+const EXACT_IN_A_FLOAT: u64 = 1 << 53;
+
+/// Whether `r` returns one row at most, whatever its tables hold: an aggregate over all the rows
+/// of its source, or the one row a query over no table reads.
+fn one_row(r: &Relation) -> bool {
+    match r {
+        Relation::Group { keys, .. } => keys.is_empty(),
+        Relation::Values { content, .. } => content.len() <= 1,
+        Relation::Project { source, .. }
+        | Relation::Filter { source, .. }
+        | Relation::Distinct(source)
+        | Relation::Sort { source, .. } => one_row(source),
+        Relation::Scan(_)
+        | Relation::Join { .. }
+        | Relation::Union(_)
+        | Relation::Except(_)
+        | Relation::Intersect(_)
+        | Relation::IntersectAll(_)
+        | Relation::ExceptAll(_) => false,
+    }
+}
+
+/// The audit of a plan: what each column holds, and whether SQLite computes each operation over
+/// values of those kinds as the plan says.
+struct Plan<'a> {
+    schemas: &'a [ir::Schema],
+    declared: BTreeMap<String, Vec<Kind>>,
+}
+
+impl Plan<'_> {
+    /// The kinds of the columns `r` returns. `outer` holds the kinds of the columns of the
+    /// queries around, which an expression of `r` numbers before `r`'s own.
+    fn relation(&self, r: &Relation, outer: &[Of]) -> Result<Vec<Of>> {
+        let within = |own: &[Of]| -> Vec<Of> { outer.iter().chain(own).copied().collect() };
+        match r {
+            Relation::Scan(i) => {
+                let Some(schema) = self.schemas.get(*i) else { return refuse("internal: a scan of no table") };
+                let Some(kinds) = self.declared.get(&schema.name) else {
+                    return refuse(format!("internal: the table {} is not one the pair creates", schema.name));
+                };
+                let kinds: Vec<Of> = kinds.iter().map(|k| Of::declared(*k)).collect();
+                let typed = kinds.len() == schema.types.len() && kinds.iter().zip(&schema.types).all(|(k, ty)| k.fits(*ty));
+                if !typed {
+                    return refuse(format!("internal: the table {} is not typed as it is declared", schema.name));
+                }
+                Ok(kinds)
+            }
+            Relation::Distinct(source) => self.relation(source, outer),
+            Relation::Filter { source, condition } => {
+                let own = self.relation(source, outer)?;
+                self.condition(condition, &within(&own))?;
+                Ok(own)
+            }
+            Relation::Project { source, target } => {
+                let env = within(&self.relation(source, outer)?);
+                target.iter().map(|e| self.value(e, &env)).collect()
+            }
+            Relation::Join { left, right, kind, condition } => {
+                if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                    return refuse("a RIGHT or FULL join");
+                }
+                let mut own = self.relation(left, outer)?;
+                own.extend(self.relation(right, outer)?);
+                self.condition(condition, &within(&own))?;
+                Ok(own)
+            }
+            Relation::Group { source, keys, function } => {
+                let env = within(&self.relation(source, outer)?);
+                let mut own = keys.iter().map(|e| self.value(e, &env)).collect::<Result<Vec<Of>>>()?;
+                for f in function {
+                    own.push(self.aggregate(f, &env)?);
+                }
+                Ok(own)
+            }
+            Relation::Sort { source, offset: None, limit: None, keys: _ } => self.relation(source, outer),
+            Relation::Sort { .. } => refuse("LIMIT or OFFSET"),
+            Relation::Values { schema, content } => {
+                let mut own = vec![Of::Null; schema.len()];
+                for row in content {
+                    if row.len() != own.len() {
+                        return refuse("internal: a row of another width than its relation");
+                    }
+                    for (kind, e) in own.iter_mut().zip(row) {
+                        let found = self.value(e, outer)?;
+                        *kind = match kind.with(found) {
+                            Some(kind) => kind,
+                            None => return refuse(across("two rows of values hold", *kind, found)),
+                        };
+                    }
+                }
+                Ok(own)
+            }
+            Relation::Union(sides) | Relation::Except(sides) | Relation::Intersect(sides) => {
+                let (a, b) = (self.relation(&sides[0], outer)?, self.relation(&sides[1], outer)?);
+                if a.len() != b.len() {
+                    return refuse("internal: a set operation over two widths");
+                }
+                a.into_iter()
+                    .zip(b)
+                    .map(|(x, y)| match x.with(y) {
+                        Some(kind) => Ok(kind),
+                        None => refuse(across("the two sides of a set operation hold", x, y)),
+                    })
+                    .collect()
+            }
+            Relation::IntersectAll(_) | Relation::ExceptAll(_) => refuse("INTERSECT ALL or EXCEPT ALL"),
+        }
+    }
+
+    /// The kind of the value `e`, over columns of the kinds `env`.
+    fn value(&self, e: &ir::Expr, env: &[Of]) -> Result<Of> {
+        match e {
+            ir::Expr::Column { index, ty } => match env.get(*index as usize) {
+                Some(kind) if kind.fits(*ty) => Ok(*kind),
+                Some(kind) => refuse(format!("internal: a column of {} typed {}", kind.name(), ty.name())),
+                None => refuse("internal: a column of no relation in reach"),
+            },
+            ir::Expr::Literal { value, .. } if value == "NULL" => Ok(Of::Null),
+            ir::Expr::Literal { value, ty: Type::Integer | Type::Real } if whole(value).is_some() => Ok(Of::Int),
+            ir::Expr::Literal { ty: Type::Varchar, .. } => Ok(Of::Text),
+            ir::Expr::Literal { ty: Type::Boolean, .. } => refuse(AS_VALUE),
+            ir::Expr::Literal { value, ty } => refuse(format!("the constant {value} of type {}", ty.name())),
+            ir::Expr::Cast { ty, operand } => match (self.value(operand, env)?, ty) {
+                (Of::Null, _) => Ok(Of::Null),
+                // The sum of integers beside an integer: the same number.
+                (Of::Int, Type::Real | Type::Integer) => Ok(Of::Int),
+                (kind, _) => refuse(format!("a conversion of {} to {}", kind.name(), ty.name())),
+            },
+            ir::Expr::Call { operator, operand, .. } => match (operator.as_str(), operand.as_slice()) {
+                // `[when, then, …, else]`.
+                ("CASE", [.., _]) if operand.len() % 2 == 1 => {
+                    let mut found = Of::Null;
+                    for (i, x) in operand.iter().enumerate() {
+                        if i % 2 == 0 && i + 1 < operand.len() {
+                            self.condition(x, env)?;
+                        } else {
+                            let kind = self.value(x, env)?;
+                            found = match found.with(kind) {
+                                Some(kind) => kind,
+                                None => return refuse(across("a CASE returns", found, kind)),
+                            };
+                        }
+                    }
+                    Ok(found)
+                }
+                ("COALESCE", [_, _, ..]) => {
+                    let mut found = Of::Null;
+                    for x in operand {
+                        let kind = self.value(x, env)?;
+                        found = match found.with(kind) {
+                            Some(kind) => kind,
+                            None => return refuse(across("a COALESCE returns", found, kind)),
+                        };
+                    }
+                    Ok(found)
+                }
+                ("-", [ir::Expr::Literal { value, ty: Type::Integer }]) if whole(value).is_some() => Ok(Of::Int),
+                ("q_cast_float8", [ir::Expr::Literal { ty: Type::Varchar, .. }]) => Ok(Of::Float),
+                ("q_cast_double_precision", [x]) => {
+                    let written = match x {
+                        ir::Expr::Literal { value, ty: Type::Integer } => whole(value),
+                        ir::Expr::Call { operator, operand, .. } if operator == "-" => match operand.as_slice() {
+                            [ir::Expr::Literal { value, ty: Type::Integer }] => whole(value),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match written {
+                        Some(n) if n <= EXACT_IN_A_FLOAT => Ok(Of::Float),
+                        _ => refuse(INTEGER_AS_FLOAT),
+                    }
+                }
+                (name, _) if name.starts_with(IMPLICIT) => refuse(format!(
+                    "a conversion SQLite makes by its own rules, {}",
+                    name[IMPLICIT.len()..].replace('_', " to ")
+                )),
+                (name, _) if CONDITIONS.contains(&name) => refuse(AS_VALUE),
+                // A conversion the lowering puts between the two sides of a comparison, a `CASE`
+                // or a set operation, named after the other side's type.
+                (name, _) if name.starts_with("q_cast__") => refuse(TWO_NUMBERS),
+                (name, _) => refuse(format!("the operation {name}, which is not one the dialect reads")),
+            },
+            ir::Expr::Subquery { operator, operand, query, .. } => match (operator.as_str(), operand.as_slice()) {
+                ("$SCALAR_QUERY", []) => {
+                    let own = self.relation(query, env)?;
+                    let [kind] = own.as_slice() else { return refuse("a subquery used as a value that returns several columns") };
+                    if !one_row(query) {
+                        return refuse(SEVERAL_ROWS);
+                    }
+                    Ok(*kind)
+                }
+                ("IN" | "EXISTS", _) => refuse(AS_VALUE),
+                (name, _) => refuse(format!("the subquery operation {name}, which is not one the dialect reads")),
+            },
+        }
+    }
+
+    /// Admit the condition `e`, over columns of the kinds `env`.
+    fn condition(&self, e: &ir::Expr, env: &[Of]) -> Result<()> {
+        match e {
+            // What the lowering writes for a join with no condition.
+            ir::Expr::Literal { value, ty: Type::Boolean } if value != "NULL" => Ok(()),
+            ir::Expr::Call { operator, operand, .. } => match (operator.as_str(), operand.as_slice()) {
+                ("AND" | "OR", [_, ..]) => operand.iter().try_for_each(|x| self.condition(x, env)),
+                ("NOT", [x]) => self.condition(x, env),
+                ("IS NULL" | "IS NOT NULL", [x]) => self.value(x, env).map(|_| ()),
+                ("=" | "<>" | "<" | "<=" | ">" | ">=" | "q_str_lt" | "q_str_le", [a, b]) => {
+                    let (x, y) = (self.value(a, env)?, self.value(b, env)?);
+                    let Some(kind) = x.with(y) else { return refuse(across("a comparison holds", x, y)) };
+                    // An order of strings is spelled by its own name, and of numbers by the sign.
+                    let strings = matches!(kind, Of::Text | Of::Date);
+                    let read = match operator.as_str() {
+                        "=" | "<>" => true,
+                        "q_str_lt" | "q_str_le" => strings || kind == Of::Null,
+                        _ => !strings,
+                    };
+                    if read {
+                        Ok(())
+                    } else {
+                        refuse(format!("internal: {operator} over {}", kind.name()))
+                    }
+                }
+                (name, _) if CONDITIONS.contains(&name) => refuse(format!("internal: {name} over {} operands", operand.len())),
+                (name, _) if name.starts_with(IMPLICIT) || VALUES.contains(&name) => refuse(AS_CONDITION),
+                (name, _) => refuse(format!("the operation {name}, which is not one the dialect reads")),
+            },
+            ir::Expr::Subquery { operator, operand, query, .. } => match (operator.as_str(), operand.as_slice()) {
+                ("IN", [x]) => {
+                    let kind = self.value(x, env)?;
+                    let own = self.relation(query, env)?;
+                    let [found] = own.as_slice() else { return refuse("IN over a subquery of several columns") };
+                    match kind.with(*found) {
+                        Some(_) => Ok(()),
+                        None => refuse(across("IN holds", kind, *found)),
+                    }
+                }
+                ("EXISTS", []) => self.relation(query, env).map(|_| ()),
+                ("$SCALAR_QUERY", _) => refuse(AS_CONDITION),
+                (name, _) => refuse(format!("the subquery operation {name}, which is not one the dialect reads")),
+            },
+            ir::Expr::Column { .. } | ir::Expr::Literal { .. } | ir::Expr::Cast { .. } => refuse(AS_CONDITION),
+        }
+    }
+
+    /// The kind of what the aggregate `f` returns, over columns of the kinds `env`.
+    fn aggregate(&self, f: &AggCall, env: &[Of]) -> Result<Of> {
+        match (f.operator.as_str(), f.operand.as_slice()) {
+            ("COUNT", []) => Ok(Of::Int),
+            ("COUNT", [x]) => self.value(x, env).map(|_| Of::Int),
+            ("MIN" | "MAX", [x]) => self.value(x, env),
+            // The sum of integers is their sum, or an error where it leaves 64 bits. Of floats it
+            // is the sum in the order SQLite met them.
+            ("SUM", [x]) => match self.value(x, env)? {
+                kind @ (Of::Int | Of::Null) => Ok(kind),
+                kind => refuse(format!("SUM of {}: the dialect reads the sum of integers", kind.name())),
+            },
+            (name, _) => refuse(format!("the aggregate {name} over {} argument(s)", f.operand.len())),
+        }
+    }
+}
+
+/// The operations of a plan that are conditions, and the ones this module reads that are values.
+const CONDITIONS: &[&str] =
+    &["AND", "OR", "NOT", "IS NULL", "IS NOT NULL", "=", "<>", "<", "<=", ">", ">=", "q_str_lt", "q_str_le"];
+const VALUES: &[&str] = &["CASE", "COALESCE", "-", "q_cast_float8", "q_cast_double_precision"];
+
+/// The whole number `text` spells in digits alone.
+fn whole(text: &str) -> Option<u64> {
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse().ok()).flatten()
+}
+
+/// Why two kinds do not go together, in words: `what` is where they met.
+fn across(what: &str, a: Of, b: Of) -> String {
+    format!(
+        "{what} {} and {}: SQLite compares values of two kinds by their affinity and their class, which the plan \
+         does not say",
+        a.name(),
+        b.name()
+    )
+}
+
+/// Refuse the plan `input` where it holds an operation SQLite does not compute as the plan says,
+/// over typed rows; then mark it as lowered under this dialect.
+///
+/// The walk gives every column a kind ([`Of`]): a table's from what [`read`] declared, and a
+/// computed one from its expression. An operation is admitted where it is on the list and its
+/// operands are of one kind, since SQLite compares two values of one class as PostgreSQL compares
+/// two of one type: integers and floats as numbers, strings byte by byte, which is the order of
+/// their code points.
+pub(crate) fn check_plan(input: &mut Value) -> Result<()> {
+    let plan =
+        ir::Input::parse(input).map_err(|e| unsupported(format!("internal: the plan does not read back: {e}")))?;
+    let check = Plan { schemas: &plan.schemas, declared: DECLARED.with(|d| d.borrow().clone()) };
+    for q in &plan.queries {
+        check.relation(q, &[])?;
+    }
+    input["dialect"] = json!(crate::Dialect::Sqlite.name());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keywords_are_sorted_for_the_search() {
+        assert!(KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+        assert!(keyword("isnull") && keyword("Select") && !keyword("year") && !keyword("date"));
+    }
+
+    #[test]
+    fn a_column_is_of_the_kind_its_type_names() {
+        let kind = |ty: &str| {
+            let sql = format!("CREATE TABLE t (c {ty})");
+            match crate::parse::sql(&SQLiteDialect {}, &sql).expect("parses").remove(0) {
+                Statement::CreateTable(t) => column_kind(&t.columns[0].data_type).ok(),
+                other => panic!("not a table: {other}"),
+            }
+        };
+        assert_eq!(kind("INTEGER"), Some((Kind::Integer, true)));
+        assert_eq!(kind("integer"), Some((Kind::Integer, true)));
+        assert_eq!(kind("INT"), Some((Kind::Integer, false)));
+        assert_eq!(kind("BIGINT"), Some((Kind::Integer, false)));
+        assert_eq!(kind("INTEGER(4)"), Some((Kind::Integer, false)));
+        assert_eq!(kind("REAL"), Some((Kind::Real, false)));
+        assert_eq!(kind("FLOAT"), Some((Kind::Real, false)));
+        assert_eq!(kind("DOUBLE"), Some((Kind::Real, false)));
+        assert_eq!(kind("TEXT"), Some((Kind::Text, false)));
+        assert_eq!(kind("VARCHAR(20)"), Some((Kind::Text, false)));
+        assert_eq!(kind("CHAR(3)"), Some((Kind::Text, false)));
+        assert_eq!(kind("DATE"), Some((Kind::Date, false)));
+        assert_eq!(kind("DATETIME"), Some((Kind::DateTime, false)));
+        assert_eq!(kind("TIMESTAMP"), Some((Kind::DateTime, false)));
+        for other in ["NUMERIC", "DECIMAL(10,2)", "BOOLEAN", "BLOB", "FLOAT(10)", "DATETIME(6)", "POINT"] {
+            assert_eq!(kind(other), None, "{other}");
+        }
+    }
+}

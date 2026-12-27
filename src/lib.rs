@@ -58,6 +58,9 @@ mod lower;
 // list. What the MySQL dialect reads and what it refuses is the module's own documentation; a doc
 // comment here would have rustdoc resolve that documentation's links from this file.
 pub mod mysql;
+// Public for `sqlite::KEYWORDS` and `sqlite::kind_of`, which `tests/fuzz/sqlite_engine.rs` holds
+// against the engine's own, and which the fuzzer's SQLite engine draws its rows by.
+pub mod sqlite;
 mod normalize;
 mod order;
 /// Where the parameter assumption is checked: `$N` on one side is `$N` on the other.
@@ -136,7 +139,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use catalog::{parse_declare, FnDecl};
-pub use dialect::Dialect;
+pub use dialect::{ByDialect, Dialect};
 pub use error::{FrontendError, Result};
 pub use order::{rows_alone, Order, Orderings, RowsAlone, SortKeys, Unordered};
 pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
@@ -241,10 +244,11 @@ pub fn lower_with(src: &str, source: CatalogSource) -> Result<Value> {
 /// for it, so any `source` but [`CatalogSource::Declared`] is refused. The plan it returns says
 /// `"dialect": "mysql"`.
 pub fn lower_with_dialect(src: &str, source: CatalogSource, dialect: Dialect) -> Result<Value> {
-    if dialect.is_mysql() && source != CatalogSource::Declared {
-        return Err(error::unsupported(
-            "type inference in the MySQL dialect: it reads the schema from the pair's CREATE TABLE statements",
-        ));
+    if dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true }) && source != CatalogSource::Declared {
+        let database = dialect.pick(ByDialect { postgres: "PostgreSQL", mysql: "MySQL", sqlite: "SQLite" });
+        return Err(error::unsupported(format!(
+            "type inference in the {database} dialect: it reads the schema from the pair's CREATE TABLE statements"
+        )));
     }
     let _entered = dialect::enter(dialect);
     lower_inner(src, None, source)
@@ -368,8 +372,12 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
         }
         return;
     }
-    // What the MySQL reader left out of the text the catalog was read from, by table.
-    let unwritten = if dialect::current().is_mysql() { mysql::left_out() } else { Vec::new() };
+    // What the dialect's reader left out of the text the catalog was read from, by table.
+    let unwritten = match dialect::current() {
+        Dialect::Postgres => Vec::new(),
+        Dialect::MySql => mysql::left_out(),
+        Dialect::Sqlite => sqlite::left_out(),
+    };
     // A schema the declared table's columns line up with, one for one.
     let schemas = input["schemas"].clone();
     let aligned = |si: usize, t: &catalog::Table| {
@@ -499,7 +507,7 @@ fn attach_constraints(input: &mut Value, declared: &catalog::Catalog, source: Ca
     // are all `INT` in the text the catalog read, so their widths are the reader's own, and the
     // catalog's 32 bits are not said of any of them: a limit narrower than the engine's is one a
     // proof could wrongly rest on.
-    let mysql = dialect::current().is_mysql();
+    let mysql = dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: false });
     let widths = if mysql { mysql::widths() } else { Vec::new() };
     for t in &declared.tables {
         let Some(si) = at(&t.name).filter(|&si| held.contains(&si) && aligned(si, t)) else { continue };
@@ -560,7 +568,7 @@ fn check_violation(
     let table = t.path.iter().map(|p| format!("\"{}\"", p.replace('"', "\"\""))).collect::<Vec<_>>().join(".");
     let sql = format!("SELECT 1 FROM {table} WHERE NOT ({check});\nSELECT 2 FROM {table} WHERE NOT ({check});\n");
     // In MySQL the `CHECK` was admitted with its table, and written in PostgreSQL's spelling.
-    let _own = dialect::current().is_mysql().then(mysql::own_text);
+    let _own = dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: false }).then(mysql::own_text);
     // The refusal's first line: the rest of it is advice about a query, which this is not.
     let refused = |e: FrontendError| {
         let said = e.to_string();
@@ -850,7 +858,7 @@ fn pipeline(
     // not with the other strips, since it asks the lowering what each locked subquery is: the trees
     // are the ones `emit` lowers, parameters typed, and the catalog and declarations are the ones it
     // lowers them with. Postgres's row locks; MySQL's clause stays refused out of place.
-    if !dialect::current().is_mysql() {
+    if dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
         let narrowed = collation::narrow(catalog, &queries);
         normalize::strip_locks_on_equal_subqueries(&mut queries, narrowed.as_ref().unwrap_or(catalog), &decls);
     }
@@ -959,10 +967,12 @@ fn emit(
             input["identity_params"] = json!(identity);
         }
         types::rename_emitted_types(&mut input);
-        // Last, on the plan as the provers will read it: whether every operation in it is one MySQL
-        // computes as the plan says. See [`mysql`].
-        if dialect::current().is_mysql() {
-            mysql::check_plan(&mut input)?;
+        // Last, on the plan as the provers will read it: whether every operation in it is one the
+        // pair's database computes as the plan says. See [`mysql`] and [`sqlite`].
+        match dialect::current() {
+            Dialect::Postgres => {}
+            Dialect::MySql => mysql::check_plan(&mut input)?,
+            Dialect::Sqlite => sqlite::check_plan(&mut input)?,
         }
         Ok(input)
     };
@@ -1560,14 +1570,16 @@ pub fn pair_order(src: &str, dialect: Dialect) -> Option<Order> {
 /// is read off the text, where a key's place among the columns the database returns is not
 /// settled (a `SELECT *` has as many as the table). A tool told none compares the rows alone.
 pub fn pair_orderings(src: &str, dialect: Dialect) -> Option<Orderings> {
-    let sources: &[CatalogSource] = if dialect.is_mysql() { &CATALOG_SOURCES[..1] } else { &CATALOG_SOURCES };
+    // Only PostgreSQL's reading has a type inference: the others read the tables the pair states.
+    let sources: &[CatalogSource] =
+        dialect.pick(ByDialect { postgres: &CATALOG_SOURCES[..], mysql: &CATALOG_SOURCES[..1], sqlite: &CATALOG_SOURCES[..1] });
     for source in sources {
         if let Ok(plan) = lower_with_dialect(src, *source, dialect) {
             return Orderings::of_lowered(&plan, *source);
         }
     }
     let _entered = dialect::enter(dialect);
-    text_order(src).unwrap_or_else(|| order::of_source(src, dialect.is_mysql())).map(Orderings::unread)
+    text_order(src).unwrap_or_else(|| order::of_source(src, dialect)).map(Orderings::unread)
 }
 
 /// The catalogs [`pair_order`] tries, in order.
@@ -1579,21 +1591,24 @@ const CATALOG_SOURCES: [CatalogSource; 3] =
 ///
 /// In PostgreSQL, off the trees [`reflexive`] compares, with the `ORDER BY` each ends in left in
 /// place (`order::of_trees`): a key is placed by the text alone, so only what the text settles is
-/// the same order. In MySQL, and of a pair those normalizations decline, nothing here reads a key:
-/// one query is ordered as itself, and any other final ordering was not compared
+/// the same order. In MySQL and in SQLite, and of a pair those normalizations decline, nothing
+/// here reads a key: one query is ordered as itself, and any other final ordering was not compared
 /// (`order::of_unread`).
 ///
 /// The outer `None` is of text the dialect's reader does not take: there is no tree to read then,
 /// and the caller reads the tokens.
 fn text_order(src: &str) -> Option<Option<Order>> {
     use sqlparser::ast::Statement;
-    let mysql = dialect::current().is_mysql();
-    if !mysql {
-        if let Some((_, _, kept)) = normalized(src, Rewrites::ALL) {
-            return Some(kept.and_then(|[x, y]| order::of_trees(&x, &y)));
+    let statements = match dialect::current() {
+        Dialect::Postgres => {
+            if let Some((_, _, kept)) = normalized(src, Rewrites::ALL) {
+                return Some(kept.and_then(|[x, y]| order::of_trees(&x, &y)));
+            }
+            parse_statements(src).ok()?.1
         }
-    }
-    let statements = if mysql { mysql::read(src).ok()? } else { parse_statements(src).ok()?.1 };
+        Dialect::MySql => mysql::read(src).ok()?,
+        Dialect::Sqlite => sqlite::read(src).ok()?,
+    };
     // The queries among the statements: a pair of two, or no pair to find an order of.
     let queries: Vec<sqlparser::ast::Query> = statements
         .into_iter()
@@ -1874,21 +1889,23 @@ fn parse_input(
     ddl_catalog: Option<catalog::Catalog>,
     resolve: bool,
 ) -> Result<ParsedInput> {
-    // A pair in MySQL is read by its own reader, which admits and rewrites it ([`mysql::read`]); the
-    // passes below then see a tree Postgres reads the same way. It has no `declare` lines. A text
-    // that reader wrote, a `CHECK`'s violation, is parsed as it is spelled ([`mysql::own_text`]).
-    let mysql = dialect::current().is_mysql();
-    let (mut fns, mut statements) = if mysql && !mysql::is_own_text() {
-        (HashMap::new(), mysql::read(src)?)
-    } else {
-        postgres_parses(src)?;
-        // Postgres parses the text, so if sqlparser does not, that is a gap in this frontend's parser.
-        parse_statements(src).map_err(|e| match e {
-            FrontendError::Parse(m) => {
-                error::unsupported(format!("Postgres syntax the frontend's parser does not read: {m}"))
-            }
-            e => e,
-        })?
+    // A pair in MySQL or in SQLite is read by its dialect's own reader, which admits and rewrites it
+    // ([`mysql::read`], [`sqlite::read`]); the passes below then see a tree Postgres reads the same
+    // way. It has no `declare` lines. A text the MySQL reader wrote, a `CHECK`'s violation, is
+    // parsed as it is spelled ([`mysql::own_text`]).
+    let (mut fns, mut statements) = match dialect::current() {
+        Dialect::MySql if !mysql::is_own_text() => (HashMap::new(), mysql::read(src)?),
+        Dialect::Sqlite => (HashMap::new(), sqlite::read(src)?),
+        Dialect::Postgres | Dialect::MySql => {
+            postgres_parses(src)?;
+            // Postgres parses the text, so if sqlparser does not, that is a gap in this frontend's parser.
+            parse_statements(src).map_err(|e| match e {
+                FrontendError::Parse(m) => {
+                    error::unsupported(format!("Postgres syntax the frontend's parser does not read: {m}"))
+                }
+                e => e,
+            })?
+        }
     };
     // Before anything reads the tree: sqlparser mis-parses `IS [NOT] DISTINCT FROM`, and lowering
     // the mis-parse is a false-proof channel. See `normalize`.
@@ -1985,8 +2002,9 @@ fn parse_input(
     normalize::inline_ctes(&mut queries);
     // After `inline_ctes`, so a `LATERAL` item in a binding is read where it now sits, and before
     // everything that reads a join: a `LATERAL` subquery that only filters one table becomes the
-    // join on its filter (#316). Postgres's reading of it; MySQL's `LATERAL` is left refused.
-    if !mysql {
+    // join on its filter (#316). Postgres's reading of it; MySQL's `LATERAL` is left refused, and
+    // SQLite has none.
+    if dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
         normalize::lateral_filters_to_joins(&mut queries, &catalog);
     }
     // After `inline_ctes`, so a `RANK()` in a binding is rewritten where it now sits, over the
@@ -2012,7 +2030,7 @@ fn parse_input(
     // Not in MySQL, which rejects a query over an `ORDER BY` key it does not take whether or not
     // anything takes a slice of the rows (ERROR 1055, 3065): there the lowering reads every key
     // before it drops an `ORDER BY` that orders nothing (`lower::apply_pagination`).
-    if !mysql {
+    if dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: true }) {
         normalize::strip_dead_order_by(&mut queries);
     }
     // Against the declared catalog, where lowering reads one; the inferring catalog is built from the
@@ -2024,8 +2042,8 @@ fn parse_input(
     }
     // Last, so it reads the trees lowering will actually see. After the DML reduction on purpose: an
     // `UPDATE`'s projection is the declared table shape, not the widened one. They are Postgres's:
-    // to MySQL `ctid` is a column the table does not have.
-    if !mysql {
+    // to MySQL and to SQLite `ctid` is a column the table does not have.
+    if dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
         catalog::add_system_columns(&mut catalog, &queries);
     }
     Ok((fns, catalog, queries, seen, stores, unread, order))

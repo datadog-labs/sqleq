@@ -12,6 +12,7 @@ cargo test --features lean         # adds the Lean axis (needs Lean, see below)
 cargo test --features cvc5         # adds the cvc5 axis (after `sh tools/build_cvc5.sh`, see docs/CVC5.md)
 cargo test --features duckdb       # adds sqleq-fuzz's DuckDB engine and the tests that drive it
 cargo test --features mysql        # adds sqleq-fuzz's MySQL engine; its tests need a MySQL 8.4 (below)
+cargo test --features sqlite       # adds sqleq-fuzz's SQLite engine, compiled in (needs Rust 1.89)
 cargo build
 target/debug/sqleq-check --expect pinned --axes frontend,fuzz,sqleq-solver tests/pairs examples/*.sql
 ```
@@ -41,6 +42,11 @@ drop, and are skipped without one unless `SQLEQ_MYSQL_REQUIRED` is set, as CI's 
 (mysql)` job sets it. `docker run -d -e MYSQL_ROOT_PASSWORD=… -p 127.0.0.1:3306:3306 mysql:8.4`
 is such a server. A pair written for those tests is written by hand, like any other pair here.
 
+Its SQLite engine (the `sqlite` feature) needs nothing at run time: SQLite 3.55.0 is compiled
+into `sqleq-fuzz` from the source the `rusqlite` crate carries. That crate declares Rust 1.89, one
+release above this crate's `rust-version`, so the feature builds from 1.89 on and the `msrv` job
+does not build it. CI's `sqleq-fuzz (sqlite)` job runs its tests.
+
 sqleq is one crate, with a cargo feature for each axis whose build is heavy. The defaults, `fuzz`
 and `solver`, make a bare `cargo build` or `cargo test` slow the first time: the `fuzz` feature
 downloads the PostgreSQL it runs on (the DuckDB engine and its ~30 MB library are the off-by-default
@@ -67,8 +73,8 @@ cargo install dd-rust-license-tool --version 1.0.6 --locked   # once
 sh tools/update_license_3rdparty.sh
 ```
 
-Components that are not crates (the DuckDB and Z3 libraries, and what the SQLSolver bridge compiles
-against) are listed by hand in [`tools/license-3rdparty-extra.csv`](tools/license-3rdparty-extra.csv).
+Components that are not crates (the DuckDB and Z3 libraries, the SQLite source the `sqlite`
+feature compiles in, and what the SQLSolver bridge compiles against) are listed by hand in [`tools/license-3rdparty-extra.csv`](tools/license-3rdparty-extra.csv).
 Dependencies must be under a permissive licence: `cargo deny check licenses` enforces
 the allow-list in [`deny.toml`](deny.toml), and a licence outside it needs a discussion first.
 

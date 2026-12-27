@@ -16,6 +16,7 @@
 //! name and `"A"` is another. Every name a [`Binding`] holds, and every name a caller passes to
 //! [`Scope::try_resolve`], is already in that form.
 
+use crate::ByDialect;
 use crate::error::{unsupported, Result};
 
 /// The name of an output column whose Postgres name this frontend does not know: an unaliased
@@ -211,7 +212,7 @@ impl Scope {
     /// refuses, even at the match's own level, where Postgres would have read the match or raised an
     /// ambiguity. That is the conservative side.
     pub fn try_resolve(&self, qual: Option<&str>, col: &str) -> Result<Option<(usize, String)>> {
-        if crate::dialect::current().is_mysql() {
+        if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
             self.one_reading(qual, col)?;
         }
         let find = |b: &Binding| b.cols.iter().position(|(n, _)| !is_unnamed(n) && n == col);
@@ -250,8 +251,8 @@ impl Scope {
         Ok(None)
     }
 
-    /// In the MySQL dialect: refuse the name `col` where more than one column in reach answers to
-    /// it, which [`Scope::try_resolve`] settles by taking the first.
+    /// In the MySQL dialect and in the SQLite dialect: refuse the name `col` where more than one
+    /// column in reach answers to it, which [`Scope::try_resolve`] settles by taking the first.
     ///
     /// Postgres rejects a bare name two tables of one query have, wherever it stands, so a pair read
     /// as Postgres holds none and the first match is the only one. MySQL rejects it in `WHERE`, in
@@ -259,17 +260,24 @@ impl Scope {
     /// `SELECT u.a FROM t JOIN u ... GROUP BY ... HAVING a > 0` the `a` is `u.a`, the select item,
     /// though `t` has an `a` and comes first. So in that dialect the first match is not the answer.
     /// Nor is it for a derived table with two columns of one name, which MySQL does not accept.
+    /// SQLite rejects a bare name two tables of one query have, and where it does not (a name the
+    /// select list has as an alias, a derived table with two columns of one name) it reads by rules
+    /// of its own, so there too the first match is not relied on.
     ///
     /// The bindings of the queries around are one list here, so a bare name that two of them have is
     /// refused though they may be of two queries, where the nearer one is read by both dialects.
     fn one_reading(&self, qual: Option<&str>, col: &str) -> Result<()> {
         let count = |b: &Binding| b.cols.iter().filter(|(n, _)| n == col).count();
+        let sqlite = crate::dialect::current().pick(ByDialect { postgres: false, mysql: false, sqlite: true });
         let twice = |b: &Binding| {
-            unsupported(format!(
-                "in the MySQL dialect, the column {col} of {}, which has two columns of that name: MySQL does not \
-                 accept such a derived table",
-                shown_alias(&b.alias)
-            ))
+            let why = if sqlite {
+                "in the SQLite dialect, the column {col} of {table}, which has two columns of that name: which of \
+                 them SQLite reads is not read here"
+            } else {
+                "in the MySQL dialect, the column {col} of {table}, which has two columns of that name: MySQL does \
+                 not accept such a derived table"
+            };
+            unsupported(why.replace("{col}", col).replace("{table}", shown_alias(&b.alias)))
         };
         if let Some(q) = qual {
             return match self.binds.iter().find(|b| b.alias == q) {
@@ -285,9 +293,14 @@ impl Scope {
                 (Some(b), None) if count(b) > 1 => return Err(twice(b)),
                 (Some(_), None) => return Ok(()),
                 (Some(a), Some(b)) => {
+                    let (database, reads) = if sqlite {
+                        ("SQLite", "SQLite rejects the name, or reads it off the select list")
+                    } else {
+                        ("MySQL", "MySQL rejects the name, or reads it off the select list or the GROUP BY keys")
+                    };
                     return Err(unsupported(format!(
-                        "in the MySQL dialect, the column {col} without its table, where {} and {} both have one: \
-                         MySQL rejects the name, or reads it off the select list or the GROUP BY keys",
+                        "in the {database} dialect, the column {col} without its table, where {} and {} both have \
+                         one: {reads}",
                         shown_alias(&a.alias),
                         shown_alias(&b.alias)
                     )))

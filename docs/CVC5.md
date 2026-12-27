@@ -382,8 +382,10 @@ schema, beside `left_out`:
 | `SMALLINT`, `INTEGER`, `BIGINT`, the `SERIAL`s | `{"column": k, "bits": b}` | the two's complement integers of `b` bits |
 
 A domain's column holds what the domain's type does. MySQL's `TINYINT` to `BIGINT` are 8, 16, 24,
-32 and 64 bits, and its bare `DECIMAL` is `DECIMAL(10,0)`. A bare `numeric`, a `text` and a type
-the plan gives another type than these three have no entry.
+32 and 64 bits, and its bare `DECIMAL` is `DECIMAL(10,0)`. A SQLite column of integers is 64 bits
+whatever its type is named, and its `VARCHAR(n)` has no entry: SQLite holds a string of any
+length there. A bare `numeric`, a `text` and a type the plan gives another type than these three
+have no entry.
 
 No proof needs the limits, so the first question is asked without them, as it always was. A model
 with a value outside one is not reported. The problem is asked again, within what is left of the
@@ -618,12 +620,14 @@ Any other text, and the conversion of a value that is not a literal, stays unint
   `'a'`, on which the two queries agree: the API hands a string back as an array that ends at its
   first zero. The driver now reads a string off the term as cvc5 prints it, every character, and
   checks the count against cvc5's `str.len`. A model with a string the engine's text does not
-  hold (U+0000 in PostgreSQL; a surrogate in either engine; MySQL's `utf8mb4` holds U+0000) is
-  not reported. The problem is asked a second time, within what is left of the time, with every
-  string of every table held to the engine's alphabet: `unsat` there is a proof, since every
-  database is among those it quantifies over, and `sat` is a model the engine can load. Only that
-  second question carries the constraint, so no other pair pays for it. cvc5 does not always
-  finish it: `s > 'a'` against `s >= 'a' || U+0001` is `timeout` unbounded.
+  hold (U+0000 in PostgreSQL; a surrogate in any engine; MySQL's `utf8mb4` holds U+0000; a row
+  of a pair written in SQLite holds none, see
+  [SOUNDNESS.md](SOUNDNESS.md#a-pair-written-in-sqlite)) is not reported. The problem is asked
+  a second time, within what is left of the time, with every string of every table held to the
+  engine's alphabet: `unsat` there is a proof, since every database is among those it quantifies
+  over, and `sat` is a model the engine can load. Only that second question carries the
+  constraint, so no other pair pays for it. cvc5 does not always finish it: `s > 'a'` against
+  `s >= 'a' || U+0001` is `timeout` unbounded.
 * **A model's values are ones their columns hold** (#470). A model with a number off its
   `numeric(p, s)` column's scale or past its precision, a string longer than its `varchar(n)`, or
   an integer outside its type's range is not reported: the engine stores another value, or

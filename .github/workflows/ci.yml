@@ -3,7 +3,7 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2026-Present Datadog, Inc.
 
-# Nine jobs, eight of them split on build cost, or on what the build runs against, rather than on
+# Ten jobs, nine of them split on build cost, or on what the build runs against, rather than on
 # subject.
 #
 # The crate has a cargo feature for each heavy build. `duckdb` links DuckDB, whose release library its
@@ -11,7 +11,9 @@
 # `lean` needs a Lean toolchain, the largest download of all, and `cvc5` links a cvc5 that no
 # release has yet, built from source here: a quarter of an hour, cached apart from everything
 # else so that it is paid for only when the pinned commit changes. `mysql` builds little, a MySQL
-# client, but its tests run on a MySQL server, which only its job starts. Each job builds with
+# client, but its tests run on a MySQL server, which only its job starts. `sqlite` compiles SQLite
+# itself, a C build of its own, and its crate needs a newer Rust than the `msrv` job installs.
+# Each job builds with
 # `--no-default-features` plus its own feature, which means the frontend's answer -- the one that
 # gates most changes -- arrives in under a minute, and the caches do not evict each other. Each job
 # lints everything its feature set compiles, so every feature is linted alone. No code is compiled
@@ -150,14 +152,15 @@ jobs:
 
       # The pinned pairs on the frontend axis. A non-equivalent pair that lowers to the same IR on
       # both sides fails here, with no prover anywhere in the job. Those written in MySQL
-      # (tests/pairs-mysql) name their dialect in the file: a construct MySQL gives another meaning
-      # that starts to lower moves its `refuse:unsupported` here.
+      # (tests/pairs-mysql) and in SQLite (tests/pairs-sqlite) name their dialect in the file: a
+      # construct the dialect gives another meaning that starts to lower moves its
+      # `refuse:unsupported` here.
       - run: cargo build --no-default-features --bin sqleq-frontend --bin sqleq-check
       - name: pinned pairs (frontend)
         run: |
           test -x target/debug/sqleq-frontend
           target/debug/sqleq-check --expect pinned --axes frontend \
-            --frontend target/debug/sqleq-frontend tests/pairs tests/pairs-mysql examples/*.sql
+            --frontend target/debug/sqleq-frontend tests/pairs tests/pairs-mysql tests/pairs-sqlite examples/*.sql
 
       # bench/compare is Python's standard library and nothing else, so its tests need no build.
       # SQLite is the one engine a runner is sure to have: the PostgreSQL and MySQL tests skip
@@ -376,6 +379,64 @@ jobs:
           target/debug/sqleq-check --expect pinned --axes frontend,fuzz \
             --frontend target/debug/sqleq-frontend --fuzz-bin target/debug/sqleq-fuzz tests/pairs-mysql
 
+  sqlite:
+    name: sqleq-fuzz (sqlite)
+    # The fuzz job's image, for its reason: this job's tests ask Postgres too, to show a pair that
+    # the two databases answer differently, and Postgres is the one the build fetches. SQLite needs
+    # no service and no download: the engine is compiled into the test binary, from the source the
+    # `rusqlite` crate carries, at the version Cargo.lock pins.
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      SQLEQ_PG_REQUIRED: "1"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rustc
+        run: |
+          rustc --version && cargo --version
+          echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      # A cache of its own, as every job has: this one carries the SQLite build and the fetched
+      # PostgreSQL, and no DuckDB.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: sqlite-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sqlite-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
+
+      # The library's unit tests as this feature set compiles them (the engine's own among them:
+      # one fails if the SQLite that was built is another version, has another setting, or has a
+      # function the engine does not list), the binaries', and the engine's integration tests,
+      # which are named apart from the `fuzz_*` suites the fuzz job runs.
+      - run: cargo test --no-default-features --features sqlite --lib --bins --test 'sqlite_*'
+      - run: cargo clippy --no-default-features --features sqlite --all-targets -- -D warnings
+      # As in the frontend job: intra-doc links are checked only when the docs are built.
+      - name: docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps --no-default-features --features sqlite
+          cargo doc --no-deps --no-default-features --features sqlite --document-private-items
+
+      # The pinned pairs written in SQLite, judged by the SQLite compiled in: `sqleq-check` names
+      # the SQLite engine for each from its `-- dialect: sqlite` header. The frontend runs beside
+      # it, so a pair the frontend finds reflexive and SQLite tells apart is an alarm here, and
+      # the truth of every pair, a claim about SQLite 3.55.0 over typed rows, is checked against
+      # the one axis that can refute it.
+      - run: cargo build --no-default-features --features sqlite --bin sqleq-frontend --bin sqleq-fuzz --bin sqleq-check
+      - name: pinned pairs (frontend and fuzz, SQLite)
+        run: |
+          test -x target/debug/sqleq-fuzz
+          target/debug/sqleq-check --expect pinned --axes frontend,fuzz \
+            --frontend target/debug/sqleq-frontend --fuzz-bin target/debug/sqleq-fuzz tests/pairs-sqlite
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
@@ -430,7 +491,10 @@ jobs:
       # newer than the toolchain, so the way a dependency bump breaks the floor is by declaring a
       # newer one, and that is read here from the lockfile's packages without building any of them:
       # none that the default features or `cvc5` bring in may declare a Rust above the floor. A
-      # package that declares none says nothing, and what its code needs is not checked.
+      # package that declares none says nothing, and what its code needs is not checked. The
+      # `sqlite` feature is not asked for here, on purpose: its crate declares a Rust one release
+      # above the floor, which Cargo.toml says where the feature is, and no other feature
+      # resolves that crate.
       - name: no locked package of the default features or cvc5 declares a newer Rust
         run: |
           set -euo pipefail
@@ -561,12 +625,13 @@ jobs:
 
       # The pinned pairs on sqleq-solver. It proves from the frontend's IR, so this job builds the
       # frontend binary too; the frontend's own pins are checked again on the way, at no extra cost.
-      # The pairs written in MySQL are among them: a proof of one that MySQL tells apart fails here.
+      # The pairs written in MySQL and in SQLite are among them: a proof of one that its database
+      # tells apart fails here.
       - name: pinned pairs (sqleq-solver)
         run: |
           target/debug/sqleq-check --expect pinned --axes sqleq-solver \
             --frontend target/debug/sqleq-frontend --sqleq-solver-bin target/debug/sqleq-solver \
-            tests/pairs tests/pairs-mysql examples/*.sql
+            tests/pairs tests/pairs-mysql tests/pairs-sqlite examples/*.sql
 
   lean:
     name: sqleq-lean
@@ -750,7 +815,8 @@ jobs:
           rc=0
           target/debug/sqleq-check --expect pinned --axes cvc5 --timeout 60 --no-retry \
             --frontend target/debug/sqleq-frontend --cvc5-bin target/debug/sqleq-cvc5 \
-            --json "$report" tests/pairs tests/pairs-mysql/constraints examples/*.sql || rc=$?
+            --json "$report" tests/pairs tests/pairs-mysql/constraints tests/pairs-sqlite/constraints \
+            examples/*.sql || rc=$?
           # 0: every case holds. 1: something did not, which the report names. Anything else is
           # sqleq-check failing to run.
           if [ "$rc" -gt 1 ]; then
@@ -768,9 +834,9 @@ jobs:
             echo "::error::the pinned pairs do not hold on cvc5: see the table above for what moved"
             exit 1
           fi
-          # What the command above names: tests/pairs all the way down, the MySQL pairs that carry
-          # cvc5 pins, and examples/*.sql.
-          files=$(( $(find tests/pairs tests/pairs-mysql/constraints -name '*.sql' | wc -l) \
+          # What the command above names: tests/pairs all the way down, the MySQL and the SQLite
+          # pairs that carry cvc5 pins, and examples/*.sql.
+          files=$(( $(find tests/pairs tests/pairs-mysql/constraints tests/pairs-sqlite/constraints -name '*.sql' | wc -l) \
             + $(find examples -maxdepth 1 -name '*.sql' | wc -l) ))
           judged=$(jq '.meta.pinned.total' "$report")
           if [ "$judged" -ne "$files" ]; then

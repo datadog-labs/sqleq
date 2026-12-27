@@ -832,10 +832,10 @@ fn the_command_line_names_the_engine() {
         assert!(v["row0"]["engine"].as_str().unwrap_or_default().starts_with("mysql 8.4."), "{v}");
     }
 
-    // An engine that is no engine is the usage error it was, and names all three.
+    // An engine that is no engine is the usage error it was, and names all four.
     let out = run(&["file", pair, "--engine", "oracle"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("expected postgres, duckdb or mysql"), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("expected postgres, duckdb, mysql or sqlite"), "{out:?}");
 
     // An engine this build has not got is an error, not a verdict of another engine.
     #[cfg(not(feature = "duckdb"))]

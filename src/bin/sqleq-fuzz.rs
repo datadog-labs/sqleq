@@ -14,14 +14,16 @@
 //!     two statements).
 //!
 //! Options: `--jobs N` (or `-j N`), `--trials N`, `--rows N`, `--seed N`,
-//! `--engine postgres|duckdb|mysql` (default `$SQLEQ_FUZZ_ENGINE`, else `postgres`; see
-//! `sqleq::fuzz::pg`, and `sqleq::fuzz::my` for MySQL, which reads the pair as MySQL does), and
+//! `--engine postgres|duckdb|mysql|sqlite` (default `$SQLEQ_FUZZ_ENGINE`, else `postgres`; see
+//! `sqleq::fuzz::pg`, `sqleq::fuzz::my` for MySQL, which reads the pair as MySQL does, and
+//! `sqleq::fuzz::lite` for SQLite, which reads it as SQLite does), and
 //! `--order compare|ignore` (default `compare`: where a query of the pair ends in an `ORDER BY`,
 //! the two lists are compared as well as the two bags, by the columns the frontend finds each
 //! query to sort by, see `sqleq::pair_orderings`; the same rows in an order the other query's
 //! `ORDER BY` never gives are `NOT-EQUIVALENT-ORDER`, and a pair with no counterexample whose two
 //! queries the frontend does not show ordered alike is `NO-COUNTEREXAMPLE-UNORDERED`; `ignore`
-//! compares the rows alone and says `NO-COUNTEREXAMPLE`, as before #474). Any
+//! compares the rows alone and says `NO-COUNTEREXAMPLE`, as before #474; see [`orderings_of`]).
+//! Any
 //! verdict exits 0; an input that cannot be read, a missing argument, or an engine this build has
 //! not got, exits 1; no mode, an unknown one, an unknown engine, or an unknown `--order`, prints the
 //! usage and exits 2. A
@@ -35,7 +37,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use sqleq::fuzz::lex::{split_statements, split_statements_mysql};
+use sqleq::fuzz::lex::{split_statements, split_statements_mysql, split_statements_sqlite};
+#[cfg(feature = "sqlite")]
+use sqleq::fuzz::lite;
 #[cfg(feature = "mysql")]
 use sqleq::fuzz::my;
 #[cfg(feature = "duckdb")]
@@ -43,7 +47,23 @@ use sqleq::fuzz::test_pair;
 use sqleq::fuzz::{pg, Config, Verdict};
 
 /// The engines `--engine` names, whether or not this build has them.
-const ENGINES: [&str; 3] = ["postgres", "duckdb", "mysql"];
+const ENGINES: [&str; 4] = ["postgres", "duckdb", "mysql", "sqlite"];
+
+/// How an unknown engine's error names them.
+const ENGINES_LISTED: &str = "postgres, duckdb, mysql or sqlite";
+
+/// The dialect the pairs of `engine` are written in: the engine's own SQL for PostgreSQL, MySQL
+/// and SQLite, and PostgreSQL's for DuckDB, which runs PostgreSQL pairs as far as it reads them.
+/// `None` for a name that is none of [`ENGINES`]: an engine's name is not read as PostgreSQL's
+/// because no line here names it.
+fn written_for(engine: &str) -> Option<sqleq::Dialect> {
+    match engine {
+        "postgres" | "duckdb" => Some(sqleq::Dialect::Postgres),
+        "mysql" => Some(sqleq::Dialect::MySql),
+        "sqlite" => Some(sqleq::Dialect::Sqlite),
+        _ => None,
+    }
+}
 
 /// The stack of a `csv` worker's thread: 64 MiB, of which only what is touched is ever memory.
 const WORKER_STACK: usize = 64 << 20;
@@ -61,9 +81,11 @@ options:
   --seed N       RNG seed (default 0)
   --engine E     where the statements run: postgres (default; $SQLEQ_FUZZ_ENGINE overrides), a
                  private PostgreSQL 17 cluster from $SQLEQ_PG_BIN or PATH; duckdb (a build
-                 with the `duckdb` feature); or mysql (a build with the `mysql` feature), the
+                 with the `duckdb` feature); mysql (a build with the `mysql` feature), the
                  MySQL 8.4 server $SQLEQ_MYSQL_URL names, which reads the pair as MySQL does
-                 and compares SELECT pairs only
+                 and compares SELECT pairs only; or sqlite (a build with the `sqlite`
+                 feature), the SQLite 3.55.0 compiled into it, which reads the pair as SQLite
+                 does and compares SELECT pairs only, on rows of the kinds their columns declare
   --order O      compare (default): where a query ends in an ORDER BY, the order of the rows is
                  compared too. The same rows in an order the other query's ORDER BY never gives
                  are NOT-EQUIVALENT-ORDER; no counterexample, where the frontend does not show
@@ -119,7 +141,7 @@ fn main() -> ExitCode {
     }
 
     if !ENGINES.contains(&engine.as_str()) {
-        eprintln!("unknown engine {engine:?}: expected postgres, duckdb or mysql\n{USAGE}");
+        eprintln!("unknown engine {engine:?}: expected {ENGINES_LISTED}\n{USAGE}");
         return ExitCode::from(2);
     }
     let ordered = match order.as_str() {
@@ -200,26 +222,35 @@ enum Text<'a> {
 /// `ORDER BY`, and where `ordered` is off (`--order ignore`). Read before the pair is run, since
 /// the engine compares the two lists by those columns.
 ///
-/// The pair is read as the engine's dialect reads it: MySQL's for the MySQL engine, PostgreSQL's
-/// for the other two. A panic in the frontend is a defect in it and no finding about the pair.
+/// The pair is read as the engine's dialect reads it: MySQL's for the MySQL engine, SQLite's for
+/// the SQLite engine, PostgreSQL's for PostgreSQL and DuckDB. A panic in the frontend is a defect
+/// in it and no finding about the pair.
+///
+/// A pair the frontend does not read in its dialect, which is most of what SQLite runs, has the
+/// finding its text gives (`sqleq::pair_orderings`): one query that ends in an `ORDER BY` and one
+/// that does not, or two orders not compared. The two lists are then compared by no column, and
+/// no counterexample is `NO-COUNTEREXAMPLE-UNORDERED`, the word every part of sqleq puts on such
+/// a pair (#474).
 fn orderings_of(text: &Text, engine: &str, ordered: bool) -> Option<sqleq::Orderings> {
     if !ordered {
         return None;
     }
-    let found = || match (text, engine) {
-        (Text::File(src), "mysql") => sqleq::pair_orderings(src, sqleq::Dialect::MySql),
-        (Text::File(src), _) => sqleq::pair_orderings(src, sqleq::Dialect::Postgres),
-        // MySQL's reader takes the DDL where the pair is.
-        (Text::Row(_, a, b, ddl), "mysql") => {
+    let dialect = written_for(engine)?;
+    let found = || match (text, dialect) {
+        (Text::File(src), _) => sqleq::pair_orderings(src, dialect),
+        // MySQL's reader, and SQLite's, takes the DDL where the pair is.
+        (Text::Row(_, a, b, ddl), sqleq::Dialect::MySql | sqleq::Dialect::Sqlite) => {
             let end = |s: &str| s.trim().trim_end_matches(';').to_string();
-            sqleq::pair_orderings(&format!("{};\n{};\n{};", end(ddl), end(a), end(b)), sqleq::Dialect::MySql)
+            sqleq::pair_orderings(&format!("{};\n{};\n{};", end(ddl), end(a), end(b)), dialect)
         }
-        (Text::Row(index, a, b, ddl), _) => sqleq::corpus::pair_orderings(&sqleq::corpus::Row {
-            index: *index,
-            a: a.to_string(),
-            b: b.to_string(),
-            ddl: Some(ddl.to_string()).filter(|d| !d.trim().is_empty()),
-        }),
+        (Text::Row(index, a, b, ddl), sqleq::Dialect::Postgres) => {
+            sqleq::corpus::pair_orderings(&sqleq::corpus::Row {
+                index: *index,
+                a: a.to_string(),
+                b: b.to_string(),
+                ddl: Some(ddl.to_string()).filter(|d| !d.trim().is_empty()),
+            })
+        }
     };
     catch_unwind(AssertUnwindSafe(found)).unwrap_or(None)
 }
@@ -235,7 +266,7 @@ fn order_of(v: &Verdict, found: &Option<sqleq::Orderings>) -> Option<sqleq::Orde
 static UNSORTED: [Option<sqleq::SortKeys>; 2] = [None, None];
 
 /// Where the pairs run: in-process DuckDB, a private Postgres cluster with a database per worker,
-/// or a MySQL server that is already up, with a connection per worker.
+/// a MySQL server that is already up, with a connection per worker, or the SQLite compiled in.
 enum Runner {
     /// DuckDB's version, as `SELECT version()` reports it.
     #[cfg(feature = "duckdb")]
@@ -243,6 +274,8 @@ enum Runner {
     Pg(pg::Server),
     #[cfg(feature = "mysql")]
     My(my::Server),
+    #[cfg(feature = "sqlite")]
+    Lite,
 }
 
 impl Runner {
@@ -269,13 +302,19 @@ impl Runner {
             "mysql" => {
                 Err("the MySQL engine is not in this build: build sqleq with `--features mysql`".to_string())
             }
-            other => Err(format!("unknown engine {other:?}: expected postgres, duckdb or mysql")),
+            #[cfg(feature = "sqlite")]
+            "sqlite" => lite::version().map(|_| Runner::Lite),
+            #[cfg(not(feature = "sqlite"))]
+            "sqlite" => {
+                Err("the SQLite engine is not in this build: build sqleq with `--features sqlite`".to_string())
+            }
+            other => Err(format!("unknown engine {other:?}: expected {ENGINES_LISTED}")),
         }
     }
 
-    /// `postgres 17.11`, `duckdb 2.0.1` or `mysql 8.4.13`: the engine a verdict is a claim about. A
-    /// DuckDB verdict is about DuckDB's semantics and a MySQL one about MySQL's, which is why it
-    /// always says so.
+    /// `postgres 17.11`, `duckdb 2.0.1`, `mysql 8.4.13` or `sqlite 3.55.0`: the engine a verdict is
+    /// a claim about. A DuckDB verdict is about DuckDB's semantics, a MySQL one about MySQL's and a
+    /// SQLite one about SQLite's, which is why it always says so.
     fn engine(&self) -> String {
         match self {
             #[cfg(feature = "duckdb")]
@@ -283,6 +322,8 @@ impl Runner {
             Runner::Pg(s) => format!("postgres {}", s.version()),
             #[cfg(feature = "mysql")]
             Runner::My(s) => format!("mysql {}", s.version()),
+            #[cfg(feature = "sqlite")]
+            Runner::Lite => format!("sqlite {}", lite::VERSION),
         }
     }
 
@@ -293,6 +334,8 @@ impl Runner {
             Runner::Pg(s) => Ok(Worker::Pg(Box::new(s.worker(i)?))),
             #[cfg(feature = "mysql")]
             Runner::My(s) => Ok(Worker::My(Box::new(s.session()?))),
+            #[cfg(feature = "sqlite")]
+            Runner::Lite => Ok(Worker::Lite(lite::Session::open()?)),
         }
     }
 }
@@ -303,6 +346,8 @@ enum Worker {
     Pg(Box<postgres::Client>),
     #[cfg(feature = "mysql")]
     My(Box<my::Session>),
+    #[cfg(feature = "sqlite")]
+    Lite(lite::Session),
 }
 
 impl Worker {
@@ -367,6 +412,19 @@ impl Worker {
                     session.recover();
                 }
                 (v, caveat, trials, engine_refused)
+            }
+            // A pair's database is its own and is gone with the pair, a panic or none.
+            #[cfg(feature = "sqlite")]
+            Worker::Lite(session) => {
+                let mut caveat = None;
+                let mut trials = cfg.total_trials();
+                let v = guarded(|| {
+                    let o = lite::test_pair_sqlite_sorted(session, a, b, ddl, cfg, sort);
+                    caveat = o.timing.caveat();
+                    trials = trials.max(o.timing.trials);
+                    o.verdict
+                });
+                (v, caveat, trials, false)
             }
         }
     }
@@ -548,8 +606,14 @@ fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result
     let mut ddl_parts: Vec<String> = Vec::new();
     let mut queries: Vec<String> = Vec::new();
     // A file for MySQL is cut where MySQL's lexer ends a statement: a backslash escapes in its
-    // strings, `"…"` is a string and `#` starts a comment.
-    let cut = if engine == "mysql" { split_statements_mysql(&cleaned) } else { split_statements(&cleaned) };
+    // strings, `"…"` is a string and `#` starts a comment. One for SQLite where SQLite's does:
+    // nothing escapes in a string, and `[…]` and `` `…` `` are names.
+    let cut = match written_for(engine) {
+        Some(sqleq::Dialect::MySql) => split_statements_mysql(&cleaned),
+        Some(sqleq::Dialect::Postgres) => split_statements(&cleaned),
+        Some(sqleq::Dialect::Sqlite) => split_statements_sqlite(&cleaned),
+        None => Err(format!("{engine} is not an engine: one of {}", ENGINES.join(", "))),
+    };
     let stmts = cut.map_err(|e| format!("cannot cut {path} into statements: {e}"))?;
     for s in stmts {
         let upper = s.to_uppercase();
@@ -628,7 +692,7 @@ fn report(v: &Verdict, engine: &str, caveat: Option<&str>, engine_refused: bool,
 
 #[cfg(test)]
 mod tests {
-    use super::{default_out, guarded};
+    use super::{default_out, guarded, written_for, ENGINES, ENGINES_LISTED};
     use sqleq::fuzz::Verdict;
 
     /// A panic inside one pair's test is that pair's `ERROR` verdict. It used to unwind through the
@@ -644,6 +708,18 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(guarded(|| Verdict::NoSchema), Verdict::NoSchema));
+    }
+
+    #[test]
+    fn every_engine_has_the_sql_its_pairs_are_written_in() {
+        for engine in ENGINES {
+            assert!(written_for(engine).is_some(), "{engine}");
+            assert!(ENGINES_LISTED.contains(engine), "{engine}");
+        }
+        assert_eq!(written_for("mysql"), Some(sqleq::Dialect::MySql));
+        assert_eq!(written_for("duckdb"), Some(sqleq::Dialect::Postgres));
+        assert_eq!(written_for("sqlite"), Some(sqleq::Dialect::Sqlite));
+        assert_eq!(written_for("oracle"), None);
     }
 
     #[test]

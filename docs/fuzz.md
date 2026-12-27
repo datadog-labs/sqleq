@@ -27,7 +27,8 @@ For a query pair `(A, B)` under a schema, it repeatedly:
    functions;
 4. runs both statements on **PostgreSQL 17**, in a private cluster it starts for the run (see
    [Engines](#engines)) — or, with `--engine duckdb`, on DuckDB, as DuckDB evaluates them, or,
-   with `--engine mysql`, on a MySQL 8.4 server, as MySQL does ([The MySQL engine](#the-mysql-engine));
+   with `--engine mysql`, on a MySQL 8.4 server, as MySQL does ([The MySQL engine](#the-mysql-engine)),
+   or, with `--engine sqlite`, on SQLite 3.55.0, as SQLite does ([The SQLite engine](#the-sqlite-engine));
 5. compares the outputs as **sorted multisets** (bag semantics). Where the two results are the
    same rows and a query ends in an `ORDER BY` on columns it returns, the PostgreSQL and the
    MySQL engine then compare the two lists by those columns: the same rows in an order the other
@@ -59,6 +60,8 @@ of the DDL, which enforces `NOT NULL`, primary keys and unique constraints but n
 another, or that another inherits from, is `NOT-COMPARABLE` there. Its output always says
 `engine: duckdb`, and `sqleq-check` never runs it. `--engine mysql` runs them on a
 MySQL server, as MySQL reads them; it has a section of its own, [The MySQL engine](#the-mysql-engine).
+`--engine sqlite` runs them on the SQLite that is compiled into the binary, as SQLite reads them:
+[The SQLite engine](#the-sqlite-engine).
 An engine that is not in the build, or that has no server to run on, is an error: no engine stands
 in for another.
 The Postgres engine starts a private PostgreSQL 17 cluster for the run — from `$SQLEQ_PG_BIN`, else
@@ -69,7 +72,8 @@ temp directory, and stops and removes it when the run ends (or when the process 
 first run builds a template cluster under `$SQLEQ_PG_CACHE` (default `~/.cache/sqleq`); every later
 one copies it. `$SQLEQ_FUZZ_ENGINE` sets the default for a run that names no `--engine`.
 `sqleq-check` always names one, from the dialect of the pair and from nothing else: Postgres, or
-MySQL for [a pair written in MySQL](check.md#a-pair-written-in-mysql).
+MySQL for [a pair written in MySQL](check.md#a-pair-written-in-mysql). It names neither DuckDB
+nor SQLite.
 
 How the Postgres engine differs from the DuckDB one:
 
@@ -272,12 +276,181 @@ answer differently in two orders, as on the other engines. The generated values 
 are sums of halves, which add up exactly in any order, so it takes a literal of the pair or an
 arithmetic of its own (`SUM(f / 3)`) to get there.
 
+### The SQLite engine
+
+`--engine sqlite` runs a pair of `SELECT` statements on SQLite and reads them as SQLite does. Its
+verdict is a claim about **SQLite 3.55.0, with foreign keys enforced and every other setting as
+SQLite ships it, on rows of the kinds their columns declare**, and about nothing else. The same
+text can be equivalent to one database and not to another: to SQLite `7 / 0` is NULL where
+Postgres raises an error, `LIKE` does not tell `a` from `A`, a NULL sorts first, a condition is
+the number `1` or `0`, `"x"` is the string `'x'` where no column is called `x`, a column of
+strings is compared with a number as text (`s = 1` holds for `'1'` and not for `'01'`), and a
+query may return a column it does not group by. `tests/fuzz/sqlite_engine.rs` runs such pairs on
+both engines. It is the `sqlite` feature, off by default. `sqleq-check` runs it on a pair written
+in SQLite ([check.md](check.md#a-pair-written-in-sqlite)), and the frontend's SQLite dialect is a
+claim about the same database ([SOUNDNESS.md](SOUNDNESS.md#a-pair-written-in-sqlite)). The engine
+runs far more of SQLite than the frontend reads: it needs no plan.
+
+- **The engine is compiled in.** SQLite's own source, at 3.55.0, is built with the crate (the
+  `rusqlite` crate's `bundled` source) and linked into `sqleq-fuzz`. There is no server to start
+  or to name, nothing is downloaded, and the engine is the same on every machine; a build that
+  links another SQLite is refused. Each pair runs in a database of its own, in memory, that is
+  gone with the pair. The feature needs Rust 1.89, one release above the crate's own floor: that
+  is `rusqlite`'s.
+- **The settings are pinned.** Every setting a statement's meaning rests on is set on each
+  connection to the value SQLite ships with (`SETTINGS` and `PRAGMAS` in `src/fuzz/lite.rs`):
+  a double-quoted string is read, `LIKE` ignores the case of ASCII letters, a `CHECK` is
+  enforced, a scan runs forwards. One is not SQLite's default: foreign keys are enforced, as
+  the crate that builds it has them. `PRAGMA case_sensitive_like` is never run, whichever way:
+  running it makes SQLite register `LIKE` again, as a function it no longer knows to be one of
+  its arguments.
+- **Typed rows.** SQLite stores any value in any column. The engine draws, for each column, a
+  value of the kind its declared type names, or NULL, and no other:
+
+  | declared type | a row holds |
+  |---|---|
+  | a name containing `INT` | a 64-bit integer |
+  | `REAL`, `FLOAT`, `DOUBLE` | a float |
+  | `TEXT`, `VARCHAR(n)`, `CHAR(n)`, `CLOB` | a string of any length (SQLite enforces none) |
+  | `DATE`, `DATETIME`, `TIMESTAMP` | a string that does not read as a number, which SQLite would store as one |
+
+  The kind is found by SQLite's own rule for a type's name, in its order, so a `CHARINT` is an
+  integer. A table with a column of any other type (`NUMERIC`, `DECIMAL`, `BOOLEAN`, `BLOB`,
+  none) is `NOT-COMPARABLE`. What SQLite holds is read back after each load, and a value it
+  stored as another kind ends the trial. So a counterexample is a database of typed rows, and
+  `NO-COUNTEREXAMPLE` says nothing of a database that holds `'abc'` in an `INTEGER` column.
+- **Only a `SELECT` over the pair's own tables is run.** Each DDL statement is a `CREATE TABLE`,
+  a `CREATE INDEX`, a `DROP TABLE` or a `DROP INDEX`, and each side is one `SELECT`, with no
+  parameter (`?`, `:x`, `@x`, `$x`). That is read off the text first, and then held by SQLite
+  itself: its authorizer is asked about every table, function and action while a statement is
+  compiled, and lets a side read the pair's tables and call the functions below, and the DDL
+  create and drop tables and indexes of the pair's database. A view, a trigger, a virtual or
+  a temporary table, a generated column, `CREATE TABLE … AS`, `ATTACH`, a `PRAGMA`, the schema
+  tables, a table-valued function: none is run, and the pair is `NOT-COMPARABLE`. So is a
+  statement that names a collation (`COLLATE`), and a side that names the `rowid` (or `oid`,
+  `_rowid_`) where no column of every table declares that name: it is the order the rows were
+  stored in. So there are no mutations, no parameters and no views on this engine.
+- **Only a function known to be one of its arguments is called**: the scalar and window
+  functions of `KNOWN_FUNCS` in `src/fuzz/lite.rs`, the aggregates `AVG`, `COUNT`,
+  `GROUP_CONCAT`, `MAX`, `MIN`, `STRING_AGG`, `SUM` and `TOTAL`, and the date and time functions.
+  A test lists every function this SQLite has and fails on one that is neither on a list nor
+  left out by name, so a new SQLite cannot add one unseen. `random()` and `randomblob()` are
+  `NONDET-SKIP`. `changes()`, `sqlite_version()` and the others that read the connection or the
+  library are `NOT-COMPARABLE`, and so are the JSON, full-text and R-tree functions, which no
+  pair has been checked against. This build of SQLite has no mathematical functions (`sqrt`,
+  `pow`, `ceil`), so a side that calls one is an `ERROR`, SQLite's own.
+- **The clock is not read.** SQLite gives no way to hold it. A side that reads it
+  (`CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `date('now')`, a date function with no
+  time value, which means now, and one whose time value is `'subsec'` or `'subsecond'`, which
+  means now as well and is a modifier in any other place) is `NOT-COMPARABLE`, and so is one
+  that reads the machine's time zone (`'localtime'`, `'utc'`). Where the word is not in the text
+  (`date(c)` over a column that holds `'now'`, `date('n' || 'ow')`, `'now'` followed by a NUL,
+  where SQLite stops reading), the function itself refuses it: `date`, `time`, `datetime`,
+  `julianday`, `unixepoch`, `strftime` and `timediff` are replaced, on the pair's connection, by
+  ones that refuse those arguments and hand every other call to SQLite's own.
+- **A side is cut and read as SQLite does.** `file` cuts the file into statements as SQLite's
+  lexer does: `"…"`, `` `…` `` and `[…]` quote a name, `''` is the only escape in a string, and
+  a `;` ends a statement whatever parentheses it is in. Text that SQLite and the parser may read
+  two ways is refused: a `$…$` string, a string with a letter before its quote, a byte order
+  mark inside a word. A side nested more than 1024 levels deep is `NOT-COMPARABLE`, as on
+  MySQL.
+- **The DDL runs as written, and the rows are SQLite's to accept.** The tables are read back
+  from SQLite (`PRAGMA table_xinfo`, `index_list`, `foreign_key_list`), so a `PRIMARY KEY`
+  column may hold NULL unless it says `NOT NULL`, is the `INTEGER PRIMARY KEY` that is the
+  table's `rowid`, or is of a `WITHOUT ROWID` table. Rows are drawn for every table, the tables
+  a foreign key references first, and a row SQLite rejects (a key, a `CHECK`, a foreign key)
+  is left out, so every instance is one the DDL allows. A `caveat` line says when no generated
+  row of a table was accepted. One table never has a row: a `FOREIGN KEY` that names no key of
+  its parent is a table SQLite creates and then, with foreign keys enforced, compiles no
+  `INSERT` into (`foreign key mismatch`).
+- **The values.** The small domains of the other engines, then, in another `--trials / 4` trials
+  each, the literals the pair compares a column with and the values SQLite treats in a way of
+  its own. Of the literals: a number and its two neighbours for an integer column, the number,
+  one less and one more for a float column, the text of a number for a string column, a day
+  either side of a date, and what a `LIKE` or `GLOB` pattern is without its wildcards, in the
+  case it is written in and in the other. A literal counts for a column where an expression of
+  the column is held against it too (`a + b > 10`, `CAST(strftime('%Y', d) AS INTEGER) = 2014`),
+  and where a `CHECK` of the DDL holds the column to it, which also gives the numbers two and
+  three away, so that more than one value is on the side the `CHECK` allows. A part of a date
+  stands for dates: `'2014'` for the first and last day of that year, one in between and the
+  days either side of it, `'2014-05'` for the same of the month, two digits for a date of that
+  month and of that day. A date column takes them from any literal it is held against, a
+  string column from one an expression of it is held against (`substr(s, 1, 4) = '2014'`) and
+  from a pattern, since the string `'2014'` is itself a value it may hold. After the trials
+  that draw half their cells from these values comes a block of as many that draw nine in ten,
+  since a query that puts three conditions on a row is met only by rows nearly all of whose
+  cells are; with the default 120 trials that is 30 and 30, and 30 more on SQLite's own values,
+  each block on a stream of random numbers of its own. Of SQLite's own: the two ends of the
+  64-bit integers, where `+` turns into a float; a float that is no integer; strings that
+  differ by the case of an ASCII letter or a trailing space, and the strings `'1'`, `'01'` and
+  `'1.0'`; a leap day, the last date, and a date with and without a time.
+- **Rows are compared under SQLite's own equality.** SQLite has no `EXCEPT ALL`, so the two
+  bags are compared by the engine, by SQLite's rule for `=`: the integer `1` and the float
+  `1.0` are one value, a string is never a number (`'1'` is not `1`), and two NULLs are the
+  same row, as they are to `DISTINCT`. Rows of two widths are not the same rows.
+- **A float is compared as a number, to a tolerance.** A sum or an average of floats is
+  accumulated in the order the rows are read in, which two statements need not share. Two
+  floats are one value when they are within a billionth of the larger of them, or of 1 where
+  both are smaller. A difference smaller than that is not reported. Rows with floats are paired
+  off one to one where sorting does not line them up, in results of up to 512 rows; a trial with
+  more is `uncomparable`.
+- **A choice among rows is no difference**, by the rules
+  [below](#soundness-rules-a-false-positive-is-a-bug), read with SQLite's equality. An equality
+  fixes a column of strings only against a literal: `s = 1` and `s = '1'` each hold of one
+  string, and `s = n`, for a column of numbers `n`, holds of `'1'`, `'01'` and `'1.0'` alike.
+  SQLite makes three more choices, and where the rows do not settle one the trials compare the
+  number of rows alone, or the pair is `NONDET-SKIP`:
+  - *A column outside the `GROUP BY`* takes its value from some row of its group, and beside
+    one `MIN` or `MAX` from a row that holds that least or greatest value. It is no choice
+    where every such row holds one value: the column is grouped by, or is the argument of that
+    `MIN` or `MAX`, or follows from those (a table's other columns once a key of it is among
+    them, a column held equal to one of them). Otherwise, where the statement's own select list
+    or `ORDER BY` reads it, the trials compare the number of rows; read anywhere else (a
+    `HAVING`, under a `DISTINCT`, in a subquery) the pair is `NONDET-SKIP`.
+  - *A subquery used as a value* returns its first row where it has several. It is read as
+    the same subquery under `LIMIT 1`, and that cut by the rules for any other, unless it is
+    one aggregate with no `GROUP BY`, which returns one row.
+  - *`GROUP_CONCAT` and `STRING_AGG`* join their values in the order SQLite met them.
+- **A side's own `LIMIT` is asked about on each instance.** `ORDER BY score DESC LIMIT 1` is
+  how these pairs ask for the top row, and by the rules it is a choice wherever two rows can
+  tie on `score`, which is nearly always: read off the text, such a pair compares the number
+  of rows and nothing else. On one instance it is a fact whether rows tie across the cut. So
+  for a side that ends in `LIMIT n`, with `n` written out and no `OFFSET`, and that leaves
+  nothing else to the order of its rows, the engine runs the side twice more on each instance,
+  with every column it returns added to its `ORDER BY`, ascending and then descending. The
+  rows that tie across the cut are one group, of which the first run takes those with the
+  least columns and the second those with the greatest: where the two runs return the same
+  rows, every row of the group returns the same columns, the result is the same whichever
+  SQLite takes, and the instance compares the rows. Where they differ it compares the number
+  of rows, as before. Under `DISTINCT` this is asked only where every sort key is a returned
+  column (SQLite sorts the others by the key of whichever duplicate it kept), and never under
+  an `OFFSET`, where rows that tie across both ends of the window would pass.
+- **Each side is run three times on each instance**: as it is, with SQLite reading every
+  unordered scan backwards (`PRAGMA reverse_unordered_selects`), and with the rows stored in
+  the opposite order. A side whose three results differ returned what the order of its rows
+  chose, and that trial is not compared; a pair with no trial left is `NONDET-SKIP`. This is a
+  net under the rules above, which find such a choice from the text: three runs find one
+  often, and not always.
+- **A pair ends.** A statement has ten seconds, a result a million rows, a value 16 MB, and a
+  pair two minutes; the verdict is then of the trials that were run, and its `partial` line
+  says so.
+
+What it does not do yet. The two lists of a pair that ends in an `ORDER BY` are compared only
+where the frontend's SQLite dialect reads the pair ([below](#the-order-of-the-rows)). sqlparser's
+SQLite dialect does not parse `CROSS JOIN … ON`,
+so a pair that uses one is `NOT-COMPARABLE`. And one choice nothing here finds: where a `DISTINCT`, a
+`GROUP BY` or a `UNION` meets the integer `1` and the float `1.0` in one column it keeps the one
+it met first, and a query that tells the two apart afterwards (`typeof`, `/`, `||`) returns what
+that order chose. The three runs catch it where the two values are stored in one column, which
+typed rows never do; it takes two columns of two kinds under one `UNION`, or an arithmetic that
+turns an integer into a float.
+
 ## The order of the rows
 
 A query that ends in an `ORDER BY` returns a list. The tester compares two results as bags
 first: it sorts both before it compares them, and a difference there is a `NOT-EQUIVALENT`,
-whatever the pair's order. Where the bags agree, the PostgreSQL and the MySQL engine go on to the
-two lists.
+whatever the pair's order. Where the bags agree, the PostgreSQL, the MySQL and the SQLite engine
+go on to the two lists.
 
 **What a query sorts by.** Before it runs a pair, `sqleq-fuzz` asks the frontend's library
 (`sqleq::pair_orderings`; [SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)) for two
@@ -329,6 +502,13 @@ an alarm against a proof of the pair.
   something that can pin a column ([the rule below](#soundness-rules-a-false-positive-is-a-bug)
   on the server's mistake): 17 sorts such a level without the pinned column, so its list is not
   the query's. The rows of such a pair are still compared.
+- On SQLite, a pair the frontend's SQLite dialect does not read, which for now is most of what
+  the engine runs ([#484](https://github.com/datadog-labs/sqleq/issues/484)): the frontend then
+  names no column a query sorts by, and the finding is read off the text. Where a query ends in
+  an `ORDER BY`, such a pair with no counterexample is `NO-COUNTEREXAMPLE-UNORDERED`, with
+  `one-side` where the other does not and `not-compared` where both do. On a pair the dialect
+  reads, the lists are compared under SQLite's `=`, a float to the tolerance its rows are
+  compared to, and no column after the first float.
 - On MySQL the lists are compared from the texts the server sent, with no further question to
   it, so only on a trial whose two results are the same texts, or the same but for the last
   digits of a `FLOAT` or `DOUBLE`. An integer, a decimal, a date, a time and a string are read
@@ -582,7 +762,8 @@ in time ends them. They are not run once a special, a row or an extended trial h
 time, nor where no trial before them ran both statements. A pair with no such parameter runs
 exactly the trials it ran without.
 
-The DuckDB and the MySQL engines bind no NULL yet: on them a parameter is always a value.
+The DuckDB and the MySQL engines bind no NULL yet: on them a parameter is always a value. The
+SQLite engine binds no parameter at all.
 
 ### The gather rule
 
@@ -673,13 +854,17 @@ Two things this test does **not** cover, both stated rather than papered over:
 
 sqleq-fuzz is the crate's `fuzz` feature, on by default. The DuckDB engine is the `duckdb` feature,
 off by default; its first build downloads DuckDB's release library. The MySQL engine is the
-`mysql` feature, off by default too; it compiles a MySQL client and downloads nothing.
+`mysql` feature, off by default too; it compiles a MySQL client and downloads nothing. The SQLite
+engine is the `sqlite` feature, off by default as well; it compiles SQLite 3.55.0 from the source
+its crate carries, downloads nothing, and needs Rust 1.89.
 
 ```
 cargo build --release                                                # the Postgres engine
 cargo test --no-default-features --features duckdb --lib --bins --test 'fuzz_*'   # the suite below, both engines
 cargo build --release --features mysql                               # and the MySQL engine
 SQLEQ_MYSQL_URL=mysql://… cargo test --no-default-features --features mysql --lib --test mysql_engine
+cargo build --release --features sqlite                              # and the SQLite engine
+cargo test --no-default-features --features sqlite --lib --test sqlite_engine
 ```
 
 Running pairs needs a PostgreSQL 17, found as [Engines](#engines) says — a build from a checkout
@@ -687,7 +872,8 @@ fetches one for the common platforms, and an installed one uses the one on `PATH
 `SQLEQ_PG_BIN`; `--engine duckdb` needs none, but a build with the `duckdb` feature;
 `--engine mysql` needs a build with the `mysql` feature and a MySQL 8.4 server in
 `SQLEQ_MYSQL_URL`. The MySQL tests are skipped without that server, unless `SQLEQ_MYSQL_REQUIRED`
-is set.
+is set. `--engine sqlite` needs a build with the `sqlite` feature and nothing else; its tests
+ask Postgres too, for the pairs the two databases answer differently.
 
 `sqleq-check` passes the trial budget explicitly (`--trials 120 --rows 5 --seed 0`), so a change to
 the defaults below cannot move its answers. Its `--fuzz-seed N` passes another seed, for a second
@@ -700,20 +886,21 @@ sqleq-fuzz row  <corpus.csv> <index>                  # one corpus row (counting
 sqleq-fuzz file <pair.sql>                            # DDL (CREATE, ALTER, DROP) + exactly two statements
 
 options: -j/--jobs N (csv workers, default 1)  --trials N (default 120)  --rows N (default 5)
-         --seed N (default 0)  --engine postgres|duckdb|mysql (default $SQLEQ_FUZZ_ENGINE, else postgres)
+         --seed N (default 0)  --engine postgres|duckdb|mysql|sqlite (default $SQLEQ_FUZZ_ENGINE, else postgres)
          --order compare|ignore (default compare)
 ```
 
 With `--engine mysql`, `file` cuts the file into statements as MySQL's lexer does (a backslash
-escapes in a string, `"…"` is a string, `#` starts a comment).
+escapes in a string, `"…"` is a string, `#` starts a comment), and with `--engine sqlite` as
+SQLite's does ([The SQLite engine](#the-sqlite-engine)).
 
 `row` and `file` print the verdict on the first line. A `NOT-EQUIVALENT` is followed by a
 `counterexample: …` line holding the instance, and a `NO-COUNTEREXAMPLE` that only some trials
 reached by a `partial: K trials compared both sides; last error: …` line. An `engine: postgres
-17.N` (or `engine: duckdb …`, or `engine: mysql 8.4.N`) line follows, and with the Postgres engine
-a `caveat: …` line when the verdict rests on a stood-in type or a dropped default, or, with it or
-the MySQL engine, when the server accepted no generated row of a table, which every trial then
-compared empty. A `NOT-EQUIVALENT-ORDER` is followed by the same `counterexample: …` line, whose
+17.N` (or `engine: duckdb …`, `engine: mysql 8.4.N`, or `engine: sqlite 3.55.0`) line follows, and with the Postgres engine
+a `caveat: …` line when the verdict rests on a stood-in type or a dropped default, or, with it,
+the MySQL or the SQLite engine, when the database accepted no generated row of a table, which
+every trial then compared empty. A `NOT-EQUIVALENT-ORDER` is followed by the same `counterexample: …` line, whose
 text begins with `order: ` and says which query's `ORDER BY` the other's list broke, before the
 instance. It ends, as a `NO-COUNTEREXAMPLE-UNORDERED` does, with a line for the frontend's
 finding: `order: unordered (<reason>)` or, with a counterexample only, `order: same`
@@ -741,7 +928,7 @@ to `out.json` (default: beside the corpus, its extension replaced by `.fuzz.json
 `ok_trials` and `trial_error` for a partial run, `engine`, `order` (the finding, as the frontend
 writes it in a plan) for a pair in which a query ends in an `ORDER BY` and whose verdict is no
 counterexample or a `NOT-EQUIVALENT-ORDER`,
-and with the Postgres or the MySQL engine, where there is one, `caveat`. A name whose digits number no row gets `NO-ROW`. A
+and with the Postgres, the MySQL or the SQLite engine, where there is one, `caveat`. A name whose digits number no row gets `NO-ROW`. A
 panic while testing one row is that row's `ERROR:panic: …`, and the run goes on to the next one.
 
 Verdicts: `NOT-EQUIVALENT`, `NOT-EQUIVALENT-ORDER` (the same rows, in an order one query's

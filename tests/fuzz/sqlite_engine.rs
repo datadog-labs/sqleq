@@ -1,0 +1,1073 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the
+// Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2026-Present Datadog, Inc.
+
+//! `sqleq-fuzz --engine sqlite`: a pair as SQLite 3.55.0 runs it.
+//!
+//! The first test is the reason the engine exists: pairs that Postgres and SQLite answer
+//! differently, each run on both, so that a verdict of this engine is shown to be SQLite's. The
+//! rest hold the engine to what its module says of it: rows of the kinds their columns declare,
+//! SQLite's own equality deciding what differs, a float compared as a number, rows the DDL
+//! allows, the clock not read, no value SQLite chose taken for a difference, and nothing run
+//! that was not read as a `SELECT` over the pair's own tables.
+//!
+//! The engine is compiled in, so the tests need no server. The Postgres half of the first test
+//! starts a private cluster and is skipped without a PostgreSQL 17, unless `$SQLEQ_PG_REQUIRED`
+//! is set.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use sqleq::fuzz::lite::{self, test_pair_sqlite, test_pair_sqlite_sorted};
+use sqleq::fuzz::pg::{self, test_pair_pg, Outcome};
+use sqleq::fuzz::{Config, Verdict};
+
+const BIN: &str = env!("CARGO_BIN_EXE_sqleq-fuzz");
+
+/// The budget `sqleq-check` passes.
+const CFG: Config = Config {
+    trials: 120,
+    nrows: 5,
+    seed: 0,
+};
+
+/// The engine.
+struct Lite(lite::Session);
+
+impl Lite {
+    fn open() -> Lite {
+        Lite(lite::Session::open().expect("the SQLite this build compiles"))
+    }
+
+    fn outcome(&self, a: &str, b: &str, ddl: &str) -> Outcome {
+        test_pair_sqlite(&self.0, a, b, ddl, CFG)
+    }
+
+    fn label(&self, a: &str, b: &str, ddl: &str) -> String {
+        self.outcome(a, b, ddl).verdict.label()
+    }
+
+    #[track_caller]
+    fn expect(&self, a: &str, b: &str, ddl: &str, want: &str) {
+        let got = self.outcome(a, b, ddl).verdict;
+        let label = got.label();
+        let more = match &got {
+            Verdict::NotEquivalent(ce) | Verdict::NotEquivalentOrder(ce) => ce.clone(),
+            other => other.partial().map(|(ok, why)| format!("{ok} trials, then: {why}")).unwrap_or_default(),
+        };
+        assert_eq!(kind(&label), want, "{label}  {more}\n  A: {a}\n  B: {b}\n  DDL: {ddl}");
+    }
+
+    /// The pair's label where it is refused, which must start with `want`.
+    #[track_caller]
+    fn refused(&self, a: &str, b: &str, ddl: &str, want: &str) {
+        let got = self.label(a, b, ddl);
+        assert!(got.starts_with(want), "{got}, not {want}\n  A: {a}\n  B: {b}\n  DDL: {ddl}");
+    }
+
+    /// The pair's label with the two lists read by the columns given, `a`'s then `b`'s, from 0.
+    #[track_caller]
+    fn expect_sorted(&self, a: &str, b: &str, ddl: &str, columns: [Option<&[usize]>; 2], width: usize, want: &str) {
+        let keys = |c: Option<&[usize]>| c.map(|c| sqleq::SortKeys { columns: c.to_vec(), width });
+        let got = test_pair_sqlite_sorted(&self.0, a, b, ddl, CFG, &[keys(columns[0]), keys(columns[1])]).verdict.label();
+        assert_eq!(kind(&got), want, "{got}\n  A: {a}\n  B: {b}\n  DDL: {ddl}");
+    }
+
+    /// The instance a counterexample of the pair is.
+    #[track_caller]
+    fn witness(&self, a: &str, b: &str, ddl: &str) -> String {
+        match self.outcome(a, b, ddl).verdict {
+            Verdict::NotEquivalent(ce) => ce,
+            other => panic!("{}\n  A: {a}\n  B: {b}", other.label()),
+        }
+    }
+}
+
+/// The part of a label before its `:`.
+fn kind(label: &str) -> String {
+    label.split(':').next().unwrap_or_default().to_string()
+}
+
+/// A private Postgres to ask the same pairs of, or `None` when no PostgreSQL is there.
+fn postgres() -> Option<(pg::Server, postgres::Client)> {
+    let server = match pg::Server::start(1) {
+        Ok(s) => s,
+        Err(e) if std::env::var_os("SQLEQ_PG_REQUIRED").is_none() => {
+            eprintln!("Postgres half skipped, no PostgreSQL {}: {e}", pg::MAJOR);
+            return None;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let client = server.worker(0).expect("connect");
+    Some((server, client))
+}
+
+const SAME: &str = "NO-COUNTEREXAMPLE";
+const DIFFER: &str = "NOT-EQUIVALENT";
+
+const NUMBERS: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL)";
+const NULLABLE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
+const STRINGS: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT NOT NULL)";
+const FLOATS: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, f REAL NOT NULL)";
+const DATES: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, ts DATETIME)";
+/// Every kind a typed row has, and no key.
+const MIXED: &str = "CREATE TABLE t (a INTEGER, b BIGINT, f REAL, s TEXT, v VARCHAR(3), d DATE, ts DATETIME)";
+
+/// Each pair is equivalent to one of the two databases and not to the other. `(a, b, ddl,
+/// SQLite's answer, Postgres's)`. Then what Postgres does not run at all.
+#[test]
+fn a_pair_is_read_as_sqlite_reads_it() {
+    let lite = Lite::open();
+    let mut pg = postgres();
+    for (a, b, ddl, on_sqlite, on_postgres) in [
+        // `LIKE` does not tell `a` from `A` to SQLite, and does to Postgres.
+        (
+            "SELECT id FROM t WHERE s LIKE 'A%'",
+            "SELECT id FROM t WHERE s LIKE 'a%'",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, s VARCHAR(5) NOT NULL)",
+            SAME,
+            DIFFER,
+        ),
+        // A NULL sorts first to SQLite and last to Postgres.
+        (
+            "SELECT id FROM t ORDER BY a, id LIMIT 1",
+            "SELECT id FROM t ORDER BY a IS NULL, a, id LIMIT 1",
+            NULLABLE,
+            DIFFER,
+            SAME,
+        ),
+        (
+            "SELECT id FROM t ORDER BY a, id LIMIT 1",
+            "SELECT id FROM t ORDER BY a IS NOT NULL, a, id LIMIT 1",
+            NULLABLE,
+            SAME,
+            DIFFER,
+        ),
+    ] {
+        lite.expect(a, b, ddl, on_sqlite);
+        if let Some((_, client)) = &mut pg {
+            let got = test_pair_pg(client, a, b, ddl, CFG).verdict.label();
+            assert_eq!(kind(&got), on_postgres, "on Postgres: {got}\n  A: {a}\n  B: {b}");
+        }
+    }
+    // A division by zero is NULL, and so is a remainder.
+    lite.expect("SELECT id, a / (a - a), a % 0 FROM t", "SELECT id, NULL, NULL FROM t", NUMBERS, SAME);
+    lite.expect("SELECT id FROM t WHERE 7 / a > 0 OR a = 0", "SELECT id FROM t WHERE a BETWEEN 1 AND 7", NUMBERS, DIFFER);
+    // A string column against a number: the number is compared as its text, so `'1'` is it and
+    // `'01'` and `'1.0'` are not. Two values no column gives a kind to are of two kinds.
+    lite.expect("SELECT id FROM t WHERE s = 1", "SELECT id FROM t WHERE s = '1'", STRINGS, SAME);
+    lite.expect("SELECT id FROM t WHERE s = 1", "SELECT id FROM t WHERE s IN ('1', '01')", STRINGS, DIFFER);
+    lite.expect("SELECT id FROM t WHERE '1' = 1", "SELECT id FROM t WHERE 1 = 0", STRINGS, SAME);
+    // An integer column against a string that reads as a number: compared as numbers.
+    lite.expect("SELECT id FROM t WHERE a = '1'", "SELECT id FROM t WHERE a = 1", NUMBERS, SAME);
+    lite.expect("SELECT id FROM t WHERE a + 0 = '1'", "SELECT id FROM t WHERE 1 = 0", NUMBERS, SAME);
+    // A number sorts before every string.
+    lite.expect("SELECT id FROM t WHERE s > 5", "SELECT id FROM t WHERE s > '5'", STRINGS, SAME);
+    lite.expect("SELECT id FROM t WHERE s || '' > 5", "SELECT id FROM t", STRINGS, SAME);
+    // A condition is a number, and an average is a float.
+    lite.expect("SELECT SUM(a > 1) FROM t", "SELECT SUM(CASE WHEN a > 1 THEN 1 ELSE 0 END) FROM t", NUMBERS, SAME);
+    lite.expect("SELECT AVG(a) FROM t", "SELECT SUM(a) / COUNT(*) FROM t", NUMBERS, DIFFER);
+    lite.expect("SELECT AVG(a) FROM t", "SELECT CAST(SUM(a) AS REAL) / COUNT(*) FROM t", NUMBERS, SAME);
+    // A name in double quotes that is no column is a string.
+    lite.expect("SELECT id FROM t WHERE s = \"a\"", "SELECT id FROM t WHERE s = 'a'", STRINGS, SAME);
+    lite.expect("SELECT id FROM t WHERE s = \"s\"", "SELECT id FROM t", STRINGS, SAME);
+    // `=` tells `a` from `A`, which `LIKE` does not, and the rows hold both.
+    lite.expect("SELECT id FROM t WHERE s LIKE 'ab'", "SELECT id FROM t WHERE s = 'ab'", STRINGS, DIFFER);
+    lite.expect("SELECT id FROM t WHERE s LIKE 'ab'", "SELECT id FROM t WHERE LOWER(s) = 'ab'", STRINGS, SAME);
+    // A sum past 64 bits is an error, and a `+` past them a float.
+    lite.expect(
+        "SELECT id, a + 9223372036854775807 FROM t WHERE a = 1",
+        "SELECT id, 9223372036854775808.0 FROM t WHERE a = 1",
+        NUMBERS,
+        SAME,
+    );
+}
+
+/// A row holds, in each column, a value of the kind the column declares, or NULL: SQLite stores
+/// it as that kind, and a counterexample is such a database. A table with a column of no kind is
+/// not loaded.
+#[test]
+fn the_rows_are_of_the_kinds_their_columns_declare() {
+    let lite = Lite::open();
+    for (column, class) in
+        [("a", "integer"), ("b", "integer"), ("f", "real"), ("s", "text"), ("v", "text"), ("d", "text"), ("ts", "text")]
+    {
+        lite.expect(
+            &format!("SELECT {column} FROM t WHERE typeof({column}) IN ('{class}', 'null')"),
+            &format!("SELECT {column} FROM t"),
+            MIXED,
+            SAME,
+        );
+        // And each column does hold a value, and a NULL.
+        lite.expect(&format!("SELECT {column} FROM t WHERE {column} IS NULL"), &format!("SELECT {column} FROM t"), MIXED, DIFFER);
+        lite.expect(&format!("SELECT {column} FROM t WHERE {column} IS NOT NULL"), &format!("SELECT {column} FROM t"), MIXED, DIFFER);
+    }
+    // A `VARCHAR(3)` holds a string of any length, as SQLite lets it.
+    lite.expect("SELECT v FROM t WHERE v = 'abcdef'", "SELECT v FROM t WHERE 1 = 0", MIXED, DIFFER);
+    // A date column holds strings that are dates, with and without a time.
+    lite.expect("SELECT d FROM t WHERE date(d) IS NOT NULL", "SELECT d FROM t WHERE d IS NOT NULL", MIXED, SAME);
+    lite.expect("SELECT d FROM t WHERE length(d) = 10", "SELECT d FROM t WHERE d IS NOT NULL", MIXED, DIFFER);
+    // The pair's own strings are among them, where SQLite stores them as strings: `'2020'` in a
+    // date column would be the number.
+    lite.expect("SELECT d FROM t WHERE d = '1999-07-04'", "SELECT d FROM t WHERE 1 = 0", MIXED, DIFFER);
+    lite.expect("SELECT d FROM t WHERE d = '2020'", "SELECT d FROM t WHERE 1 = 0", MIXED, SAME);
+    // A year that a part of a date is held against is the year of some dates, in a column of
+    // dates and in one of strings; so is a month.
+    let none = "SELECT a FROM t WHERE 1 = 0";
+    lite.expect("SELECT a FROM t WHERE strftime('%Y', d) = '1987'", none, MIXED, DIFFER);
+    lite.expect("SELECT a FROM t WHERE CAST(strftime('%Y', ts) AS INTEGER) = 1987", none, MIXED, DIFFER);
+    lite.expect("SELECT a FROM t WHERE substr(s, 1, 4) = '1987' AND length(s) = 10", none, MIXED, DIFFER);
+    lite.expect("SELECT a FROM t WHERE d LIKE '1987-03%' AND date(d) IS NOT NULL", none, MIXED, DIFFER);
+    lite.expect("SELECT a FROM t WHERE strftime('%Y', d) = '1987' AND strftime('%Y', d) <> '1987'", none, MIXED, SAME);
+    // The instance is written with SQLite's literals.
+    let ce = lite.witness("SELECT s FROM t WHERE s = 'it''s'", "SELECT s FROM t WHERE 1 = 0", MIXED);
+    assert!(ce.starts_with("t=[(") && ce.contains("'it''s'"), "{ce}");
+
+    for (declared, why) in [
+        ("NUMERIC", "typed rows"),
+        ("DECIMAL(10, 2)", "typed rows"),
+        ("BOOLEAN", "typed rows"),
+        ("BLOB", "typed rows"),
+        ("", "typed rows"),
+        ("JSON", "typed rows"),
+    ] {
+        let ddl = format!("CREATE TABLE t (id INTEGER PRIMARY KEY, x {declared})");
+        lite.refused("SELECT id FROM t", "SELECT id FROM t", &ddl, &format!("NOT-COMPARABLE:{why}"));
+    }
+    // SQLite's own rule for a type's name, in its order: `INT` anywhere, then `CHAR`.
+    lite.expect(
+        "SELECT x FROM t WHERE typeof(x) = 'integer'",
+        "SELECT x FROM t WHERE x IS NOT NULL",
+        "CREATE TABLE t (x POINT)",
+        SAME,
+    );
+    lite.expect(
+        "SELECT x FROM t WHERE typeof(x) = 'text'",
+        "SELECT x FROM t WHERE x IS NOT NULL",
+        "CREATE TABLE t (x NCHAR(4))",
+        SAME,
+    );
+    // A generated column is not a column a row is given a value for.
+    lite.refused(
+        "SELECT id FROM t",
+        "SELECT id FROM t",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER GENERATED ALWAYS AS (a + 1))",
+        "NOT-COMPARABLE:the column `t.b` is generated",
+    );
+}
+
+/// Two results are the same where SQLite's `=` finds each row of one in the other: the integer
+/// 1 is the float 1.0, a string is never a number, and a NULL is a NULL.
+#[test]
+fn sqlites_own_equality_decides_what_differs() {
+    let lite = Lite::open();
+    lite.expect("SELECT id, a FROM t", "SELECT id, a + 0.0 FROM t", NUMBERS, SAME);
+    lite.expect("SELECT id, a FROM t", "SELECT id, a + 0.5 FROM t", NUMBERS, DIFFER);
+    lite.expect("SELECT id, a FROM t", "SELECT id, CAST(a AS TEXT) FROM t", NUMBERS, DIFFER);
+    lite.expect("SELECT id, a FROM t", "SELECT id, NULLIF(a, a) FROM t", NUMBERS, DIFFER);
+    lite.expect("SELECT id, a FROM t", "SELECT id, COALESCE(a, a) FROM t", NULLABLE, SAME);
+    // Rows of two widths are no one's same rows.
+    lite.expect("SELECT id FROM t", "SELECT id, a FROM t", NUMBERS, DIFFER);
+    // A string is compared byte for byte.
+    lite.expect("SELECT id, s FROM t", "SELECT id, UPPER(s) FROM t", STRINGS, DIFFER);
+    lite.expect("SELECT id, s FROM t", "SELECT id, s || '' FROM t", STRINGS, SAME);
+    // The rows are compared as a bag: how many times a row is there counts.
+    lite.expect("SELECT a FROM t", "SELECT DISTINCT a FROM t", NUMBERS, DIFFER);
+    lite.expect("SELECT a FROM t UNION ALL SELECT a FROM t", "SELECT a FROM t", NUMBERS, DIFFER);
+}
+
+/// A float is a number: `-0.0` is `0.0`, and the last digits of a sum, which are the order's the
+/// rows were read in, are no difference.
+#[test]
+fn a_float_is_compared_as_a_number() {
+    let lite = Lite::open();
+    lite.expect("SELECT id, -f FROM t", "SELECT id, 0 - f FROM t", FLOATS, SAME);
+    let two = "CREATE TABLE t (a INTEGER NOT NULL, f REAL NOT NULL); CREATE TABLE u (a INTEGER NOT NULL, f REAL NOT NULL)";
+    for select in ["SUM(f / 3)", "AVG(f / 7), TOTAL(f / 3)", "a, SUM(f / 3), COUNT(*)"] {
+        let group = if select.starts_with("a,") { " GROUP BY a" } else { "" };
+        let a = format!("SELECT {select} FROM (SELECT a, f FROM t UNION ALL SELECT a, f FROM u) x{group}");
+        let b = format!("SELECT {select} FROM (SELECT a, f FROM u UNION ALL SELECT a, f FROM t) x{group}");
+        lite.expect(&a, &b, two, SAME);
+    }
+    // Another number is a difference, and so is a number where the other side has none.
+    lite.expect("SELECT id, f FROM t", "SELECT id, f + 0.001 FROM t", FLOATS, DIFFER);
+    lite.expect("SELECT id, f FROM t", "SELECT id, NULLIF(f, 1) FROM t", FLOATS, DIFFER);
+    // Beside a float, what is no float is compared exactly.
+    lite.expect("SELECT id, f FROM t", "SELECT id + 0.0, f FROM t", FLOATS, SAME);
+    lite.expect("SELECT id, f FROM t", "SELECT id + 1, f FROM t", FLOATS, DIFFER);
+    // A float column holds floats that are no integers too.
+    lite.expect("SELECT id, f FROM t", "SELECT id, CAST(f AS INTEGER) FROM t", FLOATS, DIFFER);
+}
+
+/// The rows are ones SQLite accepts under the DDL, read as SQLite reads it: a `PRIMARY KEY`
+/// holds NULL unless it is the `rowid` or says otherwise, a `UNIQUE` column holds NULL in many
+/// rows, a `CHECK` and a foreign key are enforced.
+#[test]
+fn the_rows_are_ones_the_ddl_allows() {
+    let lite = Lite::open();
+    let null_key = "SELECT a FROM t WHERE id IS NULL";
+    let none = "SELECT a FROM t WHERE 1 = 0";
+    // `INT PRIMARY KEY` is not the rowid, and holds NULL.
+    lite.expect(null_key, none, "CREATE TABLE t (id INT PRIMARY KEY, a INTEGER)", DIFFER);
+    lite.expect(null_key, none, "CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER)", DIFFER);
+    lite.expect(null_key, none, "CREATE TABLE t (id INT, a INTEGER, PRIMARY KEY (id, a))", DIFFER);
+    lite.expect(null_key, none, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", SAME);
+    lite.expect(null_key, none, "CREATE TABLE t (id INT PRIMARY KEY NOT NULL, a INTEGER)", SAME);
+    lite.expect(null_key, none, "CREATE TABLE t (id INT PRIMARY KEY, a INTEGER) WITHOUT ROWID", SAME);
+    // A key is a key: no two rows hold one value of it.
+    for ddl in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INTEGER)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+        "CREATE TABLE t (id INT UNIQUE, a INTEGER)",
+        "CREATE TABLE t (id INT, a INTEGER); CREATE UNIQUE INDEX t_id ON t (id)",
+    ] {
+        lite.expect(
+            "SELECT id FROM t WHERE id IS NOT NULL",
+            "SELECT DISTINCT id FROM t WHERE id IS NOT NULL",
+            ddl,
+            SAME,
+        );
+    }
+    // And NULL is in it as often as rows have it.
+    lite.expect(
+        "SELECT COUNT(*) FROM t WHERE id IS NULL",
+        "SELECT MIN(COUNT(*), 1) FROM t WHERE id IS NULL",
+        "CREATE TABLE t (id INT UNIQUE, a INTEGER)",
+        DIFFER,
+    );
+    // A partial index, or one over an expression, is no key of the column.
+    lite.expect(
+        "SELECT id FROM t",
+        "SELECT DISTINCT id FROM t",
+        "CREATE TABLE t (id INT NOT NULL, a INTEGER); CREATE UNIQUE INDEX t_id ON t (id) WHERE a > 0",
+        DIFFER,
+    );
+    lite.expect(
+        "SELECT a FROM t WHERE a <= 0",
+        none,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL CHECK (a > 0))",
+        SAME,
+    );
+    // A `CHECK` on values no small domain holds still lets rows in, and more than one value.
+    lite.expect(
+        "SELECT MIN(w) FROM t",
+        "SELECT MAX(w) FROM t",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, w REAL CHECK (w > 500))",
+        DIFFER,
+    );
+    lite.expect(
+        "SELECT MIN(n) FROM t",
+        "SELECT MAX(n) FROM t",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, CHECK (n BETWEEN 1000 AND 2000))",
+        DIFFER,
+    );
+    // Foreign keys are enforced, in whichever order the tables are declared.
+    let orphans = "SELECT c.id FROM c WHERE c.p IS NOT NULL AND c.p NOT IN (SELECT id FROM p)";
+    let no_child = "SELECT id FROM c WHERE 1 = 0";
+    for ddl in [
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p (id))",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p (id)); CREATE TABLE p (id INTEGER PRIMARY KEY)",
+    ] {
+        lite.expect(orphans, no_child, ddl, SAME);
+        // And there are children.
+        lite.expect("SELECT id FROM c WHERE p IS NOT NULL", no_child, ddl, DIFFER);
+    }
+    lite.expect(
+        orphans,
+        no_child,
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER)",
+        DIFFER,
+    );
+    // A `FOREIGN KEY` that names no key of its parent: SQLite creates the table and, with foreign
+    // keys enforced, takes no row of it. The verdict is of the other tables' rows, and says so.
+    let mismatch = "CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER); \
+                    CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p (k))";
+    lite.expect("SELECT id FROM c", no_child, mismatch, SAME);
+    lite.expect("SELECT id FROM p", "SELECT id FROM p WHERE 1 = 0", mismatch, DIFFER);
+    let caveat = lite.outcome("SELECT id FROM c", no_child, mismatch).timing.caveat();
+    assert_eq!(caveat.as_deref(), Some("no generated row of c was accepted"));
+    // A table dropped is not there, and one that stays is.
+    lite.refused("SELECT id FROM t", "SELECT id FROM t", &format!("{NUMBERS}; DROP TABLE t"), "NO-SCHEMA");
+    lite.expect(
+        "SELECT id FROM t",
+        "SELECT id FROM t WHERE a = a",
+        &format!("CREATE TABLE gone (x INTEGER); {NUMBERS}; DROP TABLE gone"),
+        SAME,
+    );
+}
+
+/// SQLite gives no way to hold the clock, so a side that reads it is not compared, however it
+/// spells the reading; nor is one that reads the machine's time zone. A date function of a
+/// column and of strings is run.
+#[test]
+fn the_clock_is_not_read() {
+    let lite = Lite::open();
+    let plain = "SELECT id FROM t";
+    for a in [
+        "SELECT id, date('now') FROM t",
+        "SELECT id, DATE('NOW') FROM t",
+        "SELECT id, date(\"now\") FROM t",
+        "SELECT id, datetime() FROM t",
+        "SELECT id, strftime('%Y') FROM t",
+        "SELECT id, julianday('now') - julianday(d) FROM t",
+        "SELECT id, CURRENT_DATE FROM t",
+        "SELECT id FROM t WHERE ts < CURRENT_TIMESTAMP",
+        "SELECT id, current_time FROM t",
+        // In the place of the time value, `subsec` is now.
+        "SELECT id, unixepoch('subsec') FROM t",
+        "SELECT id, strftime('%Y', 'SUBSECOND') FROM t",
+        "SELECT id, timediff(d, 'subsec') FROM t",
+        // Spelled so that no reading of the text finds it: the function itself refuses.
+        "SELECT id, date('n' || 'ow') FROM t",
+        "SELECT id, date('sub' || 'sec') FROM t",
+        "SELECT id, date('now' || char(0) || 'x') FROM t",
+        "SELECT id, strftime('%Y', lower('NOW')) FROM t",
+        "SELECT id, unixepoch(d, 'start of day', replace('xnow', 'x', '')) FROM t WHERE 1 = 0 OR d IS NULL OR 1",
+    ] {
+        lite.refused(a, plain, DATES, "NOT-COMPARABLE:clock");
+    }
+    for a in [
+        "SELECT id, datetime(ts, 'localtime') FROM t",
+        "SELECT id, datetime(ts, 'utc') FROM t",
+    ] {
+        lite.refused(a, plain, DATES, "NOT-COMPARABLE:session");
+    }
+    lite.refused("SELECT id, datetime(ts, 'local' || 'time') FROM t", plain, DATES, "NOT-COMPARABLE:clock");
+    // A date function is otherwise SQLite's own.
+    lite.expect("SELECT id, strftime('%Y', d) FROM t", "SELECT id, substr(d, 1, 4) FROM t", DATES, SAME);
+    lite.expect("SELECT id, strftime('%Y', d) FROM t", "SELECT id, substr(d, 1, 3) FROM t", DATES, DIFFER);
+    lite.expect("SELECT id, date(d, '+1 day', '-1 day') FROM t", "SELECT id, date(d) FROM t", DATES, SAME);
+    lite.expect("SELECT id, date(d, '+1 day') FROM t", "SELECT id, date(d) FROM t", DATES, DIFFER);
+    // After the time value `subsec` is a modifier, which reads nothing.
+    lite.expect("SELECT id, time(ts, 'subsec') FROM t", "SELECT id, strftime('%H:%M:%f', ts) FROM t", DATES, SAME);
+    lite.expect(
+        "SELECT id, julianday(ts) - julianday(d) FROM t",
+        "SELECT id, julianday(ts) - julianday(d, '+0 days') FROM t",
+        DATES,
+        SAME,
+    );
+    lite.expect("SELECT id FROM t WHERE d < '2020-01-02'", "SELECT id FROM t WHERE date(d) < '2020-01-02'", DATES, SAME);
+}
+
+/// Only a `SELECT` over the pair's own tables is run, and only a DDL of tables and indexes. What
+/// the text does not show, SQLite's authorizer is asked.
+#[test]
+fn only_a_select_over_the_pairs_own_tables_is_run() {
+    let lite = Lite::open();
+    let plain = "SELECT a FROM t";
+    for (a, why) in [
+        ("DELETE FROM t", "NOT-COMPARABLE:not a query"),
+        ("INSERT INTO t VALUES (9, 9) RETURNING a", "NOT-COMPARABLE:not a query"),
+        ("WITH q AS (SELECT 1) DELETE FROM t", "NOT-COMPARABLE"),
+        ("EXPLAIN SELECT a FROM t", "NOT-COMPARABLE:explain"),
+        ("EXPLAIN QUERY PLAN SELECT a FROM t", "NOT-COMPARABLE:explain"),
+        ("PRAGMA table_info(t)", "NOT-COMPARABLE"),
+        ("SELECT a FROM t; SELECT a FROM t", "NOT-COMPARABLE:a side is 2 statements"),
+        ("SELECT a FROM t WHERE a = ?", "NOT-COMPARABLE:parameters"),
+        ("SELECT a FROM t WHERE a = ?1", "NOT-COMPARABLE:parameters"),
+        ("SELECT a FROM t WHERE a = :a", "NOT-COMPARABLE:parameters"),
+        ("SELECT a FROM t WHERE a = @a", "NOT-COMPARABLE:parameters"),
+        ("SELECT a FROM t WHERE a = $a", "NOT-COMPARABLE:parameters"),
+        ("SELECT a COLLATE NOCASE FROM t", "NOT-COMPARABLE:collation"),
+        ("SELECT a FROM t ORDER BY a COLLATE RTRIM", "NOT-COMPARABLE:collation"),
+        ("SELECT a FROM main.t", "NOT-COMPARABLE:a table named with its database"),
+        ("SELECT name FROM sqlite_master", "NOT-COMPARABLE:the table `sqlite_master`"),
+        ("SELECT name FROM sqlite_schema", "NOT-COMPARABLE:the table"),
+        ("SELECT a FROM t WHERE EXISTS (SELECT 1 FROM sqlite_temp_master)", "NOT-COMPARABLE:the table"),
+        ("SELECT name FROM pragma_table_info('t')", "NOT-COMPARABLE:a table that is a function's result"),
+        ("SELECT value FROM json_each('[1]')", "NOT-COMPARABLE:a table that is a function's result"),
+        ("SELECT rowid FROM t", "NOT-COMPARABLE:the `rowid`"),
+        ("SELECT a FROM t ORDER BY _rowid_", "NOT-COMPARABLE:the `_rowid_`"),
+        ("SELECT t.\"oid\" FROM t", "NOT-COMPARABLE:the `oid`"),
+        ("SELECT a, random() FROM t", "NONDET-SKIP"),
+        ("SELECT a FROM t ORDER BY RANDOM()", "NONDET-SKIP"),
+        ("SELECT a, randomblob(4) FROM t", "NONDET-SKIP"),
+        ("SELECT a, sqlite_version() FROM t", "NOT-COMPARABLE:session"),
+        ("SELECT a, last_insert_rowid() FROM t", "NOT-COMPARABLE:session"),
+        ("SELECT a, changes() FROM t", "NOT-COMPARABLE:session"),
+        ("SELECT a, load_extension('x') FROM t", "NOT-COMPARABLE:session"),
+        ("SELECT a, json_extract('{}', '$.a') FROM t", "NOT-COMPARABLE:the function `json_extract`"),
+        ("SELECT a, no_such_function(a) FROM t", "ERROR:no such function"),
+    ] {
+        lite.refused(a, plain, NUMBERS, why);
+        lite.refused(plain, a, NUMBERS, why);
+    }
+    // A table that declares a column called `rowid` has one.
+    lite.expect(
+        "SELECT rowid FROM t",
+        "SELECT t.rowid FROM t",
+        "CREATE TABLE t (rowid INTEGER NOT NULL, a INTEGER)",
+        SAME,
+    );
+    for (ddl, why) in [
+        ("CREATE VIEW v AS SELECT 1 AS a", "NOT-COMPARABLE:ddl"),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER); CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t; END", "NOT-COMPARABLE:ddl"),
+        ("CREATE VIRTUAL TABLE t USING fts5 (a)", "NOT-COMPARABLE:ddl"),
+        ("CREATE TEMP TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", "NOT-COMPARABLE:ddl"),
+        ("CREATE TABLE t AS SELECT 1 AS a", "NOT-COMPARABLE:ddl: CREATE TABLE … AS SELECT"),
+        ("CREATE TABLE main.t (id INTEGER PRIMARY KEY, a INTEGER)", "NOT-COMPARABLE:ddl: a name with a `.`"),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE)", "NOT-COMPARABLE:ddl: collation"),
+        ("ATTACH DATABASE ':memory:' AS other; CREATE TABLE t (a INTEGER)", "NOT-COMPARABLE:ddl"),
+        ("PRAGMA foreign_keys = OFF; CREATE TABLE t (a INTEGER)", "NOT-COMPARABLE:ddl"),
+        ("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1)", "NOT-COMPARABLE:ddl"),
+        ("CREATE TABLE t (a INTEGER); ALTER TABLE t ADD COLUMN b INTEGER", "NOT-COMPARABLE:ddl"),
+        ("CREATE TABLE t (a INTEGER DEFAULT (random()))", "NONDET-SKIP"),
+        ("CREATE TABLE t (a INTEGER CHECK (a > sqlite_version()))", "NOT-COMPARABLE:session"),
+        ("CREATE TABLE t (a INTEGER); CREATE INDEX i ON t (json_extract(a, '$'))", "NOT-COMPARABLE:the function"),
+        ("", "NO-SCHEMA"),
+        ("CREATE TABLE u (a INTEGER)", "NO-TABLES"),
+    ] {
+        lite.refused(plain, plain, ddl, why);
+    }
+    // A `CHECK` that reads the clock is not run either.
+    lite.refused(
+        plain,
+        plain,
+        "CREATE TABLE t (a INTEGER, d DATE CHECK (d < date('now')))",
+        "NOT-COMPARABLE:clock",
+    );
+}
+
+/// A side is the one statement SQLite reads it as, with or without the `;` it ends with.
+#[test]
+fn a_side_is_one_statement_however_it_ends() {
+    let lite = Lite::open();
+    for a in [
+        "SELECT a FROM t;",
+        "SELECT a FROM t ; ",
+        "SELECT a FROM t -- the end",
+        "SELECT a FROM t; -- the end",
+        "SELECT a FROM t /* the end */ ;",
+        "  \n SELECT a\nFROM t\n",
+        "SELECT a FROM [t]",
+        "SELECT `a` FROM \"t\"",
+        "SELECT a FROM t WHERE ';' <> 'x;'",
+    ] {
+        lite.expect(a, "SELECT a FROM t", NUMBERS, SAME);
+    }
+    lite.refused("SELECT a FROM t WHERE a = 'unterminated", "SELECT a FROM t", NUMBERS, "NOT-COMPARABLE:lex");
+    lite.refused("SELECT a FROM", "SELECT a FROM t", NUMBERS, "NOT-COMPARABLE:parse");
+    // What sqlparser reads and SQLite does not is SQLite's to refuse.
+    lite.refused("SELECT a FROM t WHERE a = ANY (SELECT a FROM t)", "SELECT a FROM t", NUMBERS, "ERROR:");
+    lite.refused("SELECT nope FROM t", "SELECT a FROM t", NUMBERS, "ERROR:no such column");
+}
+
+/// A row SQLite picks among several is no difference: a column outside the `GROUP BY`, the first
+/// row of a subquery used as a value, the order `GROUP_CONCAT` met its values in, the rows a
+/// `LIMIT` keeps. Where the rows settle the choice, the values are compared.
+#[test]
+fn a_choice_among_rows_is_no_difference() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, s TEXT NOT NULL); \
+               CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, s TEXT NOT NULL)";
+    for (a, b, want) in [
+        // A column outside the `GROUP BY`: some row's. How many groups there are is compared.
+        ("SELECT a, s FROM t GROUP BY a", "SELECT a, MIN(s) FROM t GROUP BY a", SAME),
+        ("SELECT a, s FROM t GROUP BY a", "SELECT a, MAX(s) FROM t GROUP BY a", SAME),
+        ("SELECT a, s FROM t GROUP BY a", "SELECT a, s FROM t", DIFFER),
+        ("SELECT s FROM t GROUP BY a ORDER BY s", "SELECT MIN(s) FROM t GROUP BY a ORDER BY 1", SAME),
+        // One that decides which rows there are: nothing is compared.
+        ("SELECT a FROM t GROUP BY a HAVING s = 'a'", "SELECT a FROM t GROUP BY a HAVING MIN(s) = 'a'", "NONDET-SKIP"),
+        ("SELECT DISTINCT s FROM (SELECT a, s FROM t GROUP BY a) x", "SELECT DISTINCT s FROM t", "NONDET-SKIP"),
+        ("SELECT DISTINCT a, s FROM t GROUP BY a", "SELECT a, MIN(s) FROM t GROUP BY a", "NONDET-SKIP"),
+        // The rows of a group agree on it: the values are compared.
+        ("SELECT id, s FROM t GROUP BY id", "SELECT id, s FROM t", SAME),
+        ("SELECT id, s FROM t GROUP BY id", "SELECT id, s || 'x' FROM t", DIFFER),
+        ("SELECT t.id, t.s, COUNT(*) FROM t JOIN u ON u.a = t.id GROUP BY u.a", "SELECT t.id, t.s || '', COUNT(*) FROM t JOIN u ON u.a = t.id GROUP BY t.id", SAME),
+        ("SELECT a, s FROM t WHERE s = 'a' GROUP BY a", "SELECT DISTINCT a, 'a' FROM t WHERE s = 'a'", SAME),
+        ("SELECT a, s FROM t WHERE s = 'a' GROUP BY a", "SELECT DISTINCT a, 'b' FROM t WHERE s = 'a'", DIFFER),
+        ("SELECT a AS k, a + 1 FROM t GROUP BY k", "SELECT DISTINCT a, a + 1 FROM t", SAME),
+        ("SELECT a, a + 1 FROM t GROUP BY 1", "SELECT DISTINCT a, a + 2 FROM t", DIFFER),
+        // Beside one `MAX`, the row that holds it: one row where its argument is a key.
+        ("SELECT s, MAX(id) FROM t", "SELECT (SELECT s FROM t ORDER BY id DESC LIMIT 1), MAX(id) FROM t", SAME),
+        ("SELECT s, MAX(id) FROM t", "SELECT (SELECT s FROM t ORDER BY id LIMIT 1), MAX(id) FROM t", DIFFER),
+        ("SELECT s, MIN(id) FROM t", "SELECT (SELECT s FROM t ORDER BY id LIMIT 1), MIN(id) FROM t", SAME),
+        // Several rows where it is not, and with two of them, a row of either.
+        ("SELECT s, MAX(a) FROM t", "SELECT (SELECT MIN(s) FROM t WHERE a = (SELECT MAX(a) FROM t)), MAX(a) FROM t", SAME),
+        ("SELECT id, MAX(a), MIN(a) FROM t", "SELECT MIN(id), MAX(a), MIN(a) FROM t", SAME),
+        // A subquery used as a value returns its first row.
+        ("SELECT id, (SELECT s FROM u) FROM t", "SELECT id, (SELECT MIN(s) FROM u) FROM t", "NONDET-SKIP"),
+        ("SELECT id FROM t WHERE s = (SELECT s FROM u)", "SELECT id FROM t WHERE s = (SELECT MIN(s) FROM u)", "NONDET-SKIP"),
+        ("SELECT id FROM t WHERE s = (SELECT s FROM u ORDER BY a)", "SELECT id FROM t WHERE s = (SELECT MIN(s) FROM u)", "NONDET-SKIP"),
+        ("SELECT id FROM t WHERE s = (SELECT s FROM u ORDER BY id)", "SELECT id FROM t WHERE s = (SELECT u.s FROM u ORDER BY u.id ASC LIMIT 1)", SAME),
+        ("SELECT id FROM t WHERE s = (SELECT s FROM u ORDER BY id)", "SELECT id FROM t WHERE s = (SELECT s FROM u ORDER BY id DESC)", DIFFER),
+        // One row where a key is held to a value, and the values are compared.
+        ("SELECT id, (SELECT s FROM u WHERE u.id = t.a) FROM t", "SELECT t.id, u.s FROM t LEFT JOIN u ON u.id = t.a", SAME),
+        ("SELECT id, (SELECT s FROM u WHERE u.id = t.a) FROM t", "SELECT t.id, u.s || 'x' FROM t LEFT JOIN u ON u.id = t.a", DIFFER),
+        ("SELECT id FROM t WHERE s = (SELECT s FROM u WHERE u.id = 1)", "SELECT t.id FROM t JOIN u ON u.id = 1 AND u.s = t.s", SAME),
+        ("SELECT id FROM t WHERE a > (SELECT AVG(a) FROM u)", "SELECT id FROM t WHERE a > (SELECT AVG(a) FROM u WHERE 1)", SAME),
+        // `GROUP_CONCAT` joins in the order it met the rows.
+        ("SELECT GROUP_CONCAT(s) FROM t", "SELECT GROUP_CONCAT(s) FROM (SELECT s FROM t ORDER BY s DESC) x", SAME),
+        ("SELECT a FROM t GROUP BY a HAVING GROUP_CONCAT(s) = 'a,b'", "SELECT a FROM t GROUP BY a HAVING MIN(s) = 'a'", "NONDET-SKIP"),
+        ("SELECT COUNT(*), GROUP_CONCAT('x') FROM t", "SELECT COUNT(*), GROUP_CONCAT('x', ',') FROM t", SAME),
+        // The rows a `LIMIT` keeps among those that tie are SQLite's choice, and SQLite takes the
+        // first it stored: on an instance where rows tie across the cut, no more is compared
+        // than how many rows there are.
+        ("SELECT id FROM t ORDER BY a LIMIT 1", "SELECT id FROM t ORDER BY a, id LIMIT 1", SAME),
+        ("SELECT id FROM t ORDER BY a LIMIT 1", "SELECT id FROM t ORDER BY a, id DESC LIMIT 1", SAME),
+        ("SELECT id, s FROM t ORDER BY a LIMIT 2", "SELECT id, s FROM t ORDER BY a, s DESC, id DESC LIMIT 2", SAME),
+        ("SELECT s FROM t ORDER BY a DESC LIMIT 1", "SELECT MAX(s) FROM t WHERE a = (SELECT MAX(a) FROM t) HAVING COUNT(*) > 0", SAME),
+        ("SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY COUNT(*) DESC LIMIT 1", "SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY COUNT(*) DESC, a DESC LIMIT 1", SAME),
+        ("SELECT id FROM t LIMIT 1", "SELECT MAX(id) FROM t HAVING COUNT(*) > 0", SAME),
+        ("SELECT id FROM t ORDER BY a LIMIT 1", "SELECT id FROM t ORDER BY a", DIFFER),
+        ("SELECT id FROM t ORDER BY id LIMIT 2", "SELECT id FROM t ORDER BY id DESC LIMIT 2", DIFFER),
+        // And on an instance where none do, the rows are the query's own, and are compared.
+        ("SELECT id FROM t ORDER BY a LIMIT 1", "SELECT id FROM t ORDER BY a DESC LIMIT 1", DIFFER),
+        ("SELECT s FROM t ORDER BY a DESC LIMIT 1", "SELECT MIN(s) FROM t HAVING COUNT(*) > 0", DIFFER),
+        ("SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY COUNT(*) DESC LIMIT 1", "SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY COUNT(*) LIMIT 1", DIFFER),
+        ("SELECT id FROM t LIMIT 1", "SELECT id + 1 FROM t LIMIT 1", DIFFER),
+        ("SELECT t.id FROM t JOIN u ON u.a = t.a ORDER BY u.s LIMIT 1", "SELECT t.id FROM t JOIN u ON u.a = t.a ORDER BY u.s DESC LIMIT 1", DIFFER),
+        // That is asked of a side's own `LIMIT`, with no `OFFSET`, and under `DISTINCT` only of
+        // keys the side returns. Any other still compares how many rows there are.
+        ("SELECT id FROM t ORDER BY a LIMIT 1 OFFSET 1", "SELECT id FROM t ORDER BY a DESC LIMIT 1 OFFSET 1", SAME),
+        ("SELECT DISTINCT s FROM t ORDER BY a LIMIT 1", "SELECT DISTINCT s FROM t ORDER BY a DESC LIMIT 1", SAME),
+        ("SELECT id FROM (SELECT id, a FROM t ORDER BY a LIMIT 2) x", "SELECT id FROM (SELECT id, a FROM t ORDER BY a DESC LIMIT 2) x", SAME),
+        ("SELECT id FROM t ORDER BY a LIMIT 1 OFFSET 1", "SELECT id FROM t ORDER BY a LIMIT 2 OFFSET 1", DIFFER),
+        // Rows of two widths are two results, whichever rows SQLite chose.
+        ("SELECT id FROM t ORDER BY a LIMIT 1 OFFSET 1", "SELECT id, a FROM t ORDER BY a LIMIT 1 OFFSET 1", DIFFER),
+        ("SELECT a FROM t WHERE id IN (SELECT id FROM u LIMIT 1)", "SELECT a FROM t WHERE id IN (SELECT MIN(id) FROM u)", "NONDET-SKIP"),
+    ] {
+        lite.expect(a, b, ddl, want);
+    }
+}
+
+/// Two queries that return the same rows as two lists are told apart, with the instance, by the
+/// columns the caller says each sorts by. Rows that tie on every key are no difference.
+#[test]
+fn the_same_rows_in_another_order_are_a_counterexample_of_their_own() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER, f REAL NOT NULL)";
+    let first: Option<&[usize]> = Some(&[0]);
+    let order = "NOT-EQUIVALENT-ORDER";
+    lite.expect_sorted("SELECT a, id FROM t ORDER BY a", "SELECT a, id FROM t ORDER BY a DESC", ddl, [first, first], 2, order);
+    lite.expect_sorted("SELECT a, id FROM t ORDER BY a", "SELECT a, id FROM t ORDER BY a, id DESC", ddl, [first, Some(&[0, 1])], 2, order);
+    lite.expect_sorted("SELECT a, id FROM t ORDER BY a", "SELECT a, id FROM t", ddl, [first, None], 2, order);
+    // Ties are no difference, nor is an order spelled another way.
+    lite.expect_sorted("SELECT a, id FROM t ORDER BY a", "SELECT a, id FROM t ORDER BY a, id DESC", ddl, [first, first], 2, SAME);
+    lite.expect_sorted("SELECT a, id FROM t ORDER BY a", "SELECT a, id FROM t ORDER BY a + 0", ddl, [first, first], 2, SAME);
+    // A NULL sorts first, as SQLite sorts it.
+    lite.expect_sorted("SELECT b, id FROM t ORDER BY b", "SELECT b, id FROM t ORDER BY b NULLS FIRST", ddl, [first, first], 2, SAME);
+    lite.expect_sorted("SELECT b, id FROM t ORDER BY b", "SELECT b, id FROM t ORDER BY b NULLS LAST", ddl, [first, first], 2, order);
+    // A float key is a number, and what follows it is not read.
+    lite.expect_sorted("SELECT f, id FROM t ORDER BY f", "SELECT f + 0, id FROM t ORDER BY 1", ddl, [first, first], 2, SAME);
+    lite.expect_sorted("SELECT f, id FROM t ORDER BY f", "SELECT f, id FROM t ORDER BY f DESC", ddl, [first, first], 2, order);
+    // Two results that differ are that, whatever their order.
+    lite.expect_sorted("SELECT a, id FROM t ORDER BY a", "SELECT a + 1, id FROM t ORDER BY a DESC", ddl, [first, first], 2, DIFFER);
+    // And with no columns given, the lists are bags.
+    lite.expect("SELECT a, id FROM t ORDER BY a", "SELECT a, id FROM t ORDER BY a DESC", ddl, SAME);
+}
+
+/// What SQLite rejects of a side is an error, and what it raises on some rows and not on others
+/// is said with the trials that ran.
+#[test]
+fn what_sqlite_rejects_is_an_error() {
+    let lite = Lite::open();
+    lite.refused("SELECT a FROM t GROUP BY", "SELECT a FROM t", NUMBERS, "NOT-COMPARABLE:parse");
+    lite.refused("SELECT a, b FROM t", "SELECT a FROM t", NUMBERS, "ERROR:no such column: b");
+    lite.refused("SELECT a FROM t UNION SELECT a, id FROM t", "SELECT a FROM t", NUMBERS, "ERROR:");
+    // A sum past 64 bits raises an error, on the rows that reach it and on no others: the
+    // trials that ran without one are the pair's, and the verdict says there were others.
+    let o = lite.outcome("SELECT SUM(a) FROM t", "SELECT SUM(a + 0) FROM t", NUMBERS);
+    assert_eq!(o.verdict.label(), SAME);
+    let (ok, why) = o.verdict.partial().expect("some trials raise");
+    // The sum is added up in the order of the rows, so whether it passes 64 bits on the way is
+    // that order's too.
+    assert!(ok > 0 && (why.contains("integer overflow") || why.contains("another order")), "{ok} {why}");
+    let o = lite.outcome("SELECT a + 9223372036854775807 FROM t WHERE a < 0", "SELECT a FROM t WHERE 1 = 0", NUMBERS);
+    assert_eq!(o.verdict.label(), DIFFER, "{:?}", o.verdict.partial());
+}
+
+/// The keywords of the SQLite this build compiles, by its own count and its own names.
+fn keywords_of_sqlite() -> Vec<String> {
+    use rusqlite::ffi;
+    let mut found = Vec::new();
+    // SAFETY: the two functions read a table that is part of the library's code and take no
+    // connection. `sqlite3_keyword_name` writes a pointer into that table and the length of the
+    // name there, for an index below `sqlite3_keyword_count`, and the bytes are copied out
+    // before either is used again.
+    unsafe {
+        for i in 0..ffi::sqlite3_keyword_count() {
+            let mut text: *const std::ffi::c_char = std::ptr::null();
+            let mut len: std::ffi::c_int = 0;
+            assert_eq!(ffi::sqlite3_keyword_name(i, &mut text, &mut len), ffi::SQLITE_OK, "keyword {i}");
+            assert!(!text.is_null() && len > 0, "keyword {i}");
+            let bytes = std::slice::from_raw_parts(text.cast::<u8>(), len as usize);
+            found.push(String::from_utf8(bytes.to_vec()).expect("a keyword is ASCII"));
+        }
+    }
+    found
+}
+
+/// What the frontend's SQLite dialect (`src/sqlite.rs`) takes SQLite to do, asked of SQLite: the
+/// reader refuses or rewrites on these grounds, and a SQLite that behaved otherwise would make
+/// its list wrong.
+#[test]
+fn sqlite_does_what_the_frontends_dialect_takes_it_to_do() {
+    // The words a name is refused for outside quotes are this SQLite's keywords, all of them.
+    let mut keywords = keywords_of_sqlite();
+    keywords.sort();
+    assert_eq!(keywords, sqleq::sqlite::KEYWORDS, "the keywords of SQLite {}", lite::VERSION);
+
+    let lite = Lite::open();
+    // A primary key holds NULL, unless it is the row id: one column declared INTEGER, and no
+    // more than that word. `INTEGER PRIMARY KEY DESC` on the column is not the row id, and the
+    // same key written after the columns is.
+    let null_key = ["SELECT n FROM t WHERE id IS NULL", "SELECT n FROM t WHERE 1 = 0"];
+    for (ddl, want) in [
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)", SAME),
+        ("CREATE TABLE t (id INTEGER, n INTEGER, PRIMARY KEY (id))", SAME),
+        ("CREATE TABLE t (id INTEGER, n INTEGER, PRIMARY KEY (id DESC))", SAME),
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY DESC, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id INTEGER(10) PRIMARY KEY, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id INT PRIMARY KEY, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id BIGINT PRIMARY KEY, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER)", DIFFER),
+        ("CREATE TABLE t (id INTEGER, n INTEGER, PRIMARY KEY (id, n))", DIFFER),
+        ("CREATE TABLE t (id INT NOT NULL PRIMARY KEY, n INTEGER)", SAME),
+    ] {
+        assert_eq!(lite.label(null_key[0], null_key[1], ddl), want, "{ddl}");
+    }
+
+    let two = "CREATE TABLE s (id INTEGER PRIMARY KEY, team INTEGER, pay INTEGER); \
+               CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT)";
+    // A WITH query that names itself is a recursive one, with the word RECURSIVE or without, and
+    // a query of a WITH is in reach of the ones before it.
+    lite.expect(
+        "WITH s AS (SELECT 1 AS id UNION SELECT id FROM s) SELECT id FROM s",
+        "SELECT 1 AS id UNION SELECT id FROM s",
+        two,
+        "NOT-EQUIVALENT",
+    );
+    lite.expect(
+        "WITH s AS (SELECT 1 AS id UNION SELECT id FROM s) SELECT id FROM s",
+        "SELECT 1 AS id",
+        two,
+        "NO-COUNTEREXAMPLE",
+    );
+    lite.expect(
+        "WITH a AS (SELECT id FROM team), team AS (SELECT id FROM s WHERE pay = 1) SELECT id FROM a",
+        "SELECT id FROM team",
+        two,
+        "NOT-EQUIVALENT",
+    );
+    lite.expect(
+        "WITH a AS (SELECT id FROM team), team AS (SELECT id FROM s WHERE pay = 1) SELECT id FROM a",
+        "SELECT id FROM s WHERE pay = 1",
+        two,
+        "NO-COUNTEREXAMPLE",
+    );
+    // An ORDER BY name that is no alias is looked up among the tables: two that have it are an
+    // error, where PostgreSQL reads the select item of that name.
+    lite.refused(
+        "SELECT s.id FROM s JOIN team ON s.team = team.id ORDER BY id",
+        "SELECT s.id FROM s JOIN team ON s.team = team.id ORDER BY 1",
+        two,
+        "ERROR:ambiguous column name: id",
+    );
+    // Under a set operation the name is the first select item that is that column, under any
+    // alias: here the first, where the item named id is the second.
+    let by_name = "SELECT id AS x, id FROM s UNION SELECT pay, team FROM s ORDER BY id";
+    let by_place = |n: usize| format!("SELECT id AS x, id FROM s UNION SELECT pay, team FROM s ORDER BY {n}");
+    lite.expect_sorted(by_name, &by_place(1), two, [Some(&[0]), Some(&[0])], 2, "NO-COUNTEREXAMPLE");
+    lite.expect_sorted(by_name, &by_place(2), two, [Some(&[1]), Some(&[1])], 2, "NOT-EQUIVALENT-ORDER");
+    // And a name the first query does not return is looked up in the next, where PostgreSQL has
+    // an error.
+    lite.expect_sorted(
+        "SELECT pay AS p FROM s UNION SELECT id FROM s ORDER BY id",
+        "SELECT pay AS p FROM s UNION SELECT id FROM s ORDER BY 1",
+        two,
+        [Some(&[0]), Some(&[0])],
+        1,
+        "NO-COUNTEREXAMPLE",
+    );
+    // A chain of set operations is grouped from the left, INTERSECT like the others.
+    lite.expect(
+        "SELECT id FROM s UNION SELECT id FROM team INTERSECT SELECT id FROM team",
+        "SELECT id FROM team",
+        two,
+        "NO-COUNTEREXAMPLE",
+    );
+    // An ON may name a table to its right, which the frontend refuses as a name out of reach.
+    lite.expect(
+        "SELECT a.id FROM s a JOIN s b ON a.id = c.id JOIN s c ON b.id = c.id",
+        "SELECT id FROM s",
+        two,
+        "NO-COUNTEREXAMPLE",
+    );
+}
+
+/// The spellings of SQLite's own that the frontend's dialect reads as what they say, asked of
+/// SQLite: `==`, `IIF`, `IFNULL`, a comma between tables, a name in double quotes that names
+/// nothing, `VIRTUAL` and `MATCH` as names, and an index.
+#[test]
+fn sqlite_reads_its_own_spellings_as_the_frontends_dialect_does() {
+    let lite = Lite::open();
+    let two = "CREATE TABLE s (id INTEGER PRIMARY KEY, name TEXT, team INTEGER, pay INTEGER, code TEXT); \
+               CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT)";
+    for (own, shared) in [
+        ("SELECT id FROM s WHERE pay == 1 AND name == 'a'", "SELECT id FROM s WHERE pay = 1 AND name = 'a'"),
+        ("SELECT IIF(pay > 1, 'a', 'b') FROM s", "SELECT CASE WHEN pay > 1 THEN 'a' ELSE 'b' END FROM s"),
+        ("SELECT iif(pay > 1, name) FROM s", "SELECT CASE WHEN pay > 1 THEN name END FROM s"),
+        (
+            "SELECT IIF(pay > 1, 'a', pay > 0, 'b', 'c') FROM s",
+            "SELECT CASE WHEN pay > 1 THEN 'a' WHEN pay > 0 THEN 'b' ELSE 'c' END FROM s",
+        ),
+        (
+            "SELECT IIF(pay > 1, 'a', pay > 0, 'b') FROM s",
+            "SELECT CASE WHEN pay > 1 THEN 'a' WHEN pay > 0 THEN 'b' END FROM s",
+        ),
+        ("SELECT IFNULL(name, 'x'), ifnull(pay, team) FROM s", "SELECT COALESCE(name, 'x'), COALESCE(pay, team) FROM s"),
+        // A comma is a join with no ON, grouped from the left with the joins beside it: the ON
+        // of a join after it reads the table before it.
+        ("SELECT a.id FROM s a, team t WHERE a.team = t.id", "SELECT a.id FROM s a CROSS JOIN team t WHERE a.team = t.id"),
+        (
+            "SELECT a.id, t.id FROM s a, s b JOIN team t ON a.team = t.id",
+            "SELECT a.id, t.id FROM s a CROSS JOIN s b JOIN team t ON a.team = t.id",
+        ),
+        (
+            "SELECT a.id, t.id FROM s a, s b LEFT JOIN team t ON a.team = t.id, team u",
+            "SELECT a.id, t.id FROM s a CROSS JOIN s b LEFT JOIN team t ON a.team = t.id CROSS JOIN team u",
+        ),
+        // A name in double quotes that names nothing is the string.
+        ("SELECT id FROM s WHERE name = \"a\" OR code IN (\"b\", \"C\")", "SELECT id FROM s WHERE name = 'a' OR code IN ('b', 'C')"),
+        ("SELECT \"zz\", id FROM s", "SELECT 'zz', id FROM s"),
+    ] {
+        lite.expect(own, shared, two, "NO-COUNTEREXAMPLE");
+    }
+    lite.refused("SELECT IIF(pay > 1) FROM s", "SELECT id FROM s", two, "ERROR:");
+    lite.refused("SELECT IFNULL(pay) FROM s", "SELECT id FROM s", two, "ERROR:");
+    lite.refused("SELECT IFNULL(pay, 1, 2) FROM s", "SELECT id FROM s", two, "ERROR:");
+
+    // What a name in double quotes names, it is, and no string: a column, an alias of the select
+    // list, a column of a derived table called by its item's text, with a comment in it, or by a
+    // name SQLite makes up. Each pair is the name against the thing it names, and then against
+    // the string. (A row id's name the engine does not compare, and the frontend does not read.)
+    for (name, named, string) in [
+        ("SELECT id FROM s WHERE name = \"code\"", "SELECT id FROM s WHERE name = code", "SELECT id FROM s WHERE name = 'code'"),
+        ("SELECT pay AS zz FROM s WHERE \"zz\" = 1", "SELECT pay FROM s WHERE pay = 1", "SELECT pay FROM s WHERE 'zz' = 1"),
+        (
+            "SELECT * FROM (SELECT COUNT(*) FROM s) WHERE \"COUNT(*)\" > 1",
+            "SELECT * FROM (SELECT COUNT(*) AS n FROM s) WHERE n > 1",
+            "SELECT * FROM (SELECT COUNT(*) AS n FROM s) WHERE 'COUNT(*)' > 1",
+        ),
+        (
+            "SELECT * FROM (SELECT COUNT(*) /* k */ FROM s) WHERE \"COUNT(*) /* k */\" > 1",
+            "SELECT * FROM (SELECT COUNT(*) AS n FROM s) WHERE n > 1",
+            "SELECT * FROM (SELECT COUNT(*) AS n FROM s) WHERE 'COUNT(*) /* k */' > 1",
+        ),
+        (
+            "SELECT * FROM (SELECT id, id FROM s) WHERE \"id:1\" = 1",
+            "SELECT id, id FROM s WHERE id = 1",
+            "SELECT id, id FROM s WHERE 'id:1' = 1",
+        ),
+        // A select item that is such a name is the string, and its column is called by the text.
+        (
+            "SELECT a.id FROM s a LEFT JOIN (SELECT \"zz\", id FROM team) d ON d.id = a.team WHERE \"zz\" IS NULL",
+            "SELECT a.id FROM s a LEFT JOIN (SELECT 'zz' AS z, id FROM team) d ON d.id = a.team WHERE d.z IS NULL",
+            "SELECT a.id FROM s a LEFT JOIN (SELECT 'zz' AS z, id FROM team) d ON d.id = a.team WHERE 'zz' IS NULL",
+        ),
+        (
+            "SELECT a.id FROM s a LEFT JOIN (SELECT (\"zz\"), id FROM team) d ON d.id = a.team WHERE \"ZZ\" IS NULL",
+            "SELECT a.id FROM s a LEFT JOIN (SELECT 'zz' AS z, id FROM team) d ON d.id = a.team WHERE d.z IS NULL",
+            "SELECT a.id FROM s a LEFT JOIN (SELECT 'zz' AS z, id FROM team) d ON d.id = a.team WHERE 'zz' IS NULL",
+        ),
+    ] {
+        lite.expect(name, named, two, "NO-COUNTEREXAMPLE");
+        lite.expect(name, string, two, "NOT-EQUIVALENT");
+    }
+    // After IN it is a table's name.
+    lite.refused("SELECT id FROM s WHERE pay IN \"zz\"", "SELECT id FROM s", two, "ERROR:no such table: zz");
+
+    // `VIRTUAL` and `MATCH` are names where the grammar has no place for the keyword: `MATCH`
+    // after each word the frontend reads it as a name after, and after each sign.
+    let words = "CREATE TABLE schools (id INTEGER PRIMARY KEY, Virtual TEXT); \
+                 CREATE TABLE IF NOT EXISTS Match (id INTEGER PRIMARY KEY, Match INTEGER, home INTEGER); \
+                 CREATE TABLE fan (id INTEGER PRIMARY KEY, m INTEGER REFERENCES Match (id))";
+    let after = [
+        ("ALL", "SELECT ALL Match FROM \"match\""),
+        ("AND", "SELECT id FROM \"match\" WHERE id = 1 AND Match = 2"),
+        ("AS", "SELECT id AS Match FROM \"match\""),
+        ("BETWEEN", "SELECT id FROM \"match\" WHERE id BETWEEN Match AND 3"),
+        ("BY", "SELECT COUNT(*) FROM \"match\" GROUP BY Match"),
+        ("CASE", "SELECT CASE Match WHEN 1 THEN 2 END FROM \"match\""),
+        ("DISTINCT", "SELECT DISTINCT Match FROM \"match\""),
+        ("ELSE", "SELECT CASE WHEN id = 1 THEN 2 ELSE Match END FROM \"match\""),
+        // In the tables above.
+        ("EXISTS", ""),
+        ("FROM", "SELECT id FROM Match"),
+        ("HAVING", "SELECT id FROM \"match\" GROUP BY id, \"match\" HAVING Match > 1"),
+        ("JOIN", "SELECT s.id FROM schools s JOIN Match ON \"match\".home = s.id"),
+        ("ON", "SELECT s.id FROM schools s JOIN \"match\" m ON Match = s.id"),
+        ("OR", "SELECT id FROM \"match\" WHERE id = 1 OR Match = 2"),
+        ("REFERENCES", ""),
+        ("SELECT", "SELECT Match FROM \"match\""),
+        ("TABLE", ""),
+        ("THEN", "SELECT CASE WHEN id = 1 THEN Match END FROM \"match\""),
+        ("WHEN", "SELECT CASE id WHEN Match THEN 1 END FROM \"match\""),
+        ("WHERE", "SELECT id FROM \"match\" WHERE Match = 1"),
+    ];
+    assert_eq!(after.map(|(word, _)| word), sqleq::sqlite::BEFORE_MATCH_AS_A_NAME);
+    let signs = [
+        "SELECT COUNT(Match) FROM \"match\"",
+        "SELECT id, Match FROM \"match\"",
+        "SELECT \"match\".Match FROM \"match\"",
+        "SELECT id FROM \"match\" WHERE id = Match",
+        "SELECT id FROM \"match\" WHERE id == Match",
+        "SELECT id FROM \"match\" WHERE id <> Match",
+        "SELECT id FROM \"match\" WHERE id != Match",
+        "SELECT id FROM \"match\" WHERE id < Match",
+        "SELECT id FROM \"match\" WHERE id > Match",
+        "SELECT id FROM \"match\" WHERE id <= Match",
+        "SELECT id FROM \"match\" WHERE id >= Match",
+        "SELECT Virtual, s.Virtual FROM schools s WHERE Virtual = 'a' AND NOT Virtual = 'b' GROUP BY Virtual ORDER BY Virtual",
+        "SELECT id Virtual FROM schools",
+    ];
+    for bare in after.iter().map(|(_, q)| *q).filter(|q| !q.is_empty()).chain(signs) {
+        let quoted = bare.replace("Match", "\"match\"").replace("Virtual", "\"virtual\"");
+        assert_ne!(bare, quoted);
+        lite.expect(bare, &quoted, words, "NO-COUNTEREXAMPLE");
+    }
+    // After a value it is the operator, which this SQLite has no function for.
+    let o = lite.label("SELECT id FROM schools WHERE Virtual MATCH 'x'", "SELECT id FROM schools", words);
+    assert_ne!(kind(&o), SAME, "{o}");
+
+    // A UNIQUE index is a key of its columns, which holds any number of NULLs, and a FOREIGN KEY
+    // may point at it, created before the index or after. An index that is not UNIQUE is no key.
+    let twice = ["SELECT a.id FROM t a JOIN t b ON a.n = b.n AND a.id <> b.id", "SELECT id FROM t WHERE 1 = 0"];
+    let nulls = ["SELECT a.id FROM t a JOIN t b ON a.n IS NULL AND b.n IS NULL AND a.id <> b.id", "SELECT id FROM t WHERE 1 = 0"];
+    let unique = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER); CREATE UNIQUE INDEX IF NOT EXISTS i ON t (n DESC)";
+    lite.expect(twice[0], twice[1], unique, "NO-COUNTEREXAMPLE");
+    lite.expect(nulls[0], nulls[1], unique, "NOT-EQUIVALENT");
+    lite.expect(twice[0], twice[1], &unique.replace("UNIQUE ", ""), "NOT-EQUIVALENT");
+    let orphan = ["SELECT id FROM c WHERE w IS NOT NULL AND NOT EXISTS (SELECT 1 FROM p WHERE p.w = c.w)", "SELECT id FROM c WHERE 1 = 0"];
+    let any = ["SELECT id FROM c WHERE w IS NOT NULL", "SELECT id FROM c WHERE 1 = 0"];
+    let (parent, index) = ("CREATE TABLE p (id INTEGER PRIMARY KEY, w TEXT)", "CREATE UNIQUE INDEX pw ON p (w)");
+    let child = "CREATE TABLE c (id INTEGER PRIMARY KEY, w TEXT REFERENCES p (w))";
+    for ddl in [format!("{parent}; {index}; {child}"), format!("{parent}; {child}; {index}")] {
+        lite.expect(orphan[0], orphan[1], &ddl, "NO-COUNTEREXAMPLE");
+        lite.expect(any[0], any[1], &ddl, "NOT-EQUIVALENT");
+    }
+    // In double quotes, what is no column of the table is a string, and a UNIQUE index over it
+    // leaves the table one row at most.
+    let one_row = ["SELECT a.id FROM t a JOIN t b ON a.id <> b.id", "SELECT id FROM t WHERE 1 = 0"];
+    lite.expect(one_row[0], one_row[1], &format!("{NULLABLE}; CREATE UNIQUE INDEX i ON t (\"zz\")"), "NO-COUNTEREXAMPLE");
+    lite.expect(one_row[0], one_row[1], NULLABLE, "NOT-EQUIVALENT");
+    // A table and an index have one name between them, and none begins with `sqlite_`.
+    let q = "SELECT id FROM t";
+    for (ddl, said) in [
+        (format!("{NULLABLE}; CREATE INDEX T ON t (a)"), "ERROR:ddl: there is already a table named"),
+        (format!("{NULLABLE}; CREATE INDEX i ON t (a); CREATE INDEX I ON t (id)"), "ERROR:ddl: index I already exists"),
+        (format!("{NULLABLE}; CREATE INDEX i ON t (a); CREATE TABLE I (b INTEGER)"), "ERROR:ddl: there is already an index named"),
+        (format!("{NULLABLE}; CREATE INDEX sqlite_i ON t (a)"), "ERROR:ddl: object name reserved for internal use"),
+        (format!("{NULLABLE}; CREATE TABLE SQLite_u (b INTEGER)"), "ERROR:ddl: object name reserved for internal use"),
+        (format!("{NULLABLE}; CREATE INDEX i ON u (a)"), "ERROR:ddl: no such table"),
+    ] {
+        lite.refused(q, q, &ddl, said);
+    }
+}
+
+/// The engine is the one version its verdicts are claims about, and says so.
+#[test]
+fn the_engine_says_which_sqlite_it_is() {
+    assert_eq!(lite::version(), Ok(lite::VERSION));
+    assert_eq!(lite::VERSION, "3.55.0");
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sqleq-sqlite-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
+/// `sqleq-fuzz --engine sqlite` runs a pair file and a batch on the engine, names it, and says
+/// of a pair whose two lists it does not compare that it did not.
+#[test]
+fn the_command_line_names_the_engine() {
+    let dir = scratch("cli");
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN).args(args).output().expect("run sqleq-fuzz");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("write");
+        path.to_string_lossy().into_owned()
+    };
+    let engine = format!("engine: sqlite {}", lite::VERSION);
+    // Cut as SQLite cuts: a `;` in a string, a comment, a name in brackets, a backslash that
+    // escapes nothing.
+    let differ = write(
+        "differ.sql",
+        "CREATE TABLE [t] (id INTEGER PRIMARY KEY, s TEXT NOT NULL); -- one; table\n\
+         SELECT id FROM t WHERE s LIKE 'a;\\';\n\
+         SELECT id FROM t WHERE s = 'a;\\';\n",
+    );
+    let text = run(&["file", &differ, "--engine", "sqlite"]);
+    assert_eq!(text.lines().next(), Some("NOT-EQUIVALENT"), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("counterexample: t=[(")), "{text}");
+    assert!(text.lines().any(|l| l == engine), "{text}");
+    let same = write(
+        "same.sql",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT NOT NULL);\n\
+         SELECT id FROM t WHERE s LIKE 'A%';\n\
+         SELECT id FROM t WHERE s LIKE 'a%';\n",
+    );
+    let text = run(&["file", &same, "--engine", "sqlite"]);
+    assert_eq!(text.lines().next(), Some("NO-COUNTEREXAMPLE"), "{text}");
+    assert!(text.lines().any(|l| l == engine), "{text}");
+
+    // A final `ORDER BY` the frontend does not show the same on both sides: the engine compares
+    // the rows and not the two lists, and says so, unless it is asked for the rows alone. The
+    // third pair is one the frontend's SQLite dialect does not read, so its keys are not
+    // compared.
+    for (a, b, why) in [
+        ("SELECT id FROM t ORDER BY s", "SELECT id FROM t", "order: unordered (one-side)"),
+        ("SELECT id FROM t ORDER BY s", "SELECT id FROM t ORDER BY s, id", "order: unordered (differs)"),
+        (
+            "SELECT id FROM t WHERE typeof(s) = 'text' ORDER BY s",
+            "SELECT id FROM t WHERE typeof(s) = 'text' ORDER BY s, id",
+            "order: unordered (not-compared)",
+        ),
+    ] {
+        let sorted =
+            write("sorted.sql", &format!("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT NOT NULL);\n{a};\n{b};\n"));
+        let text = run(&["file", &sorted, "--engine", "sqlite"]);
+        assert_eq!(text.lines().next(), Some("NO-COUNTEREXAMPLE-UNORDERED"), "{text}");
+        assert!(text.lines().any(|l| l == why), "{text}");
+        let text = run(&["file", &sorted, "--engine", "sqlite", "--order", "ignore"]);
+        assert_eq!(text.lines().next(), Some("NO-COUNTEREXAMPLE"), "{text}");
+    }
+    // An `ORDER BY` that is not the query's last word orders no list.
+    let inner = write(
+        "inner.sql",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT NOT NULL);\n\
+         SELECT id FROM (SELECT id FROM t ORDER BY s) x;\nSELECT id FROM t;\n",
+    );
+    assert_eq!(run(&["file", &inner, "--engine", "sqlite"]).lines().next(), Some("NO-COUNTEREXAMPLE"));
+
+    // A batch, on two workers.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL)";
+    let corpus = write(
+        "corpus.csv",
+        &format!(
+            "\"SELECT id FROM t WHERE a / 2 = 0\",\"SELECT id FROM t WHERE a IN (-1, 0, 1)\",\"{ddl}\"\n\
+             \"SELECT id FROM t WHERE a / 2 = 0\",\"SELECT id FROM t WHERE a = 0\",\"{ddl}\"\n\
+             \"SELECT id FROM t\",\"DELETE FROM t\",\"{ddl}\"\n\
+             \"SELECT id FROM t ORDER BY a\",\"SELECT id FROM t ORDER BY a DESC\",\"{ddl}\"\n"
+        ),
+    );
+    let names = write("names.txt", "row0\nrow1\nrow2\nrow3\n");
+    let out_json = dir.join("out.json");
+    run(&["csv", &corpus, &names, &out_json.to_string_lossy(), "--engine", "sqlite", "--jobs", "2", "--trials", "40"]);
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out_json).expect("read")).expect("json");
+    let verdict = |row: &str| v[row]["verdict"].as_str().unwrap_or_default().to_string();
+    assert_eq!(verdict("row0"), "NO-COUNTEREXAMPLE", "{v}");
+    assert_eq!(verdict("row1"), "NOT-EQUIVALENT", "{v}");
+    assert!(verdict("row2").starts_with("NOT-COMPARABLE"), "{v}");
+    assert_eq!(verdict("row3"), "NO-COUNTEREXAMPLE-UNORDERED", "{v}");
+    assert_eq!(v["row0"]["engine"].as_str(), Some(format!("sqlite {}", lite::VERSION).as_str()), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

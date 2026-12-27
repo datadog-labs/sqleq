@@ -83,6 +83,7 @@
 use serde_json::{json, Value};
 use sqlparser::ast::DataType;
 
+use crate::ByDialect;
 use crate::error::{unsupported, Result};
 
 /// The temporal types this module keeps apart, as the type strings the rest of the frontend uses.
@@ -1160,11 +1161,11 @@ fn common_type_of_names(a: &str, b: &str) -> String {
 /// lowering writes one, and how both provers read one.
 ///
 /// Every caller asks in order to read the literal as Postgres does, at the type of what it meets.
-/// To MySQL a string literal is a string, so in that dialect nothing is one here: it is typed
-/// VARCHAR like any other string, and a conversion MySQL would make shows in the plan
-/// ([`crate::mysql`]).
+/// To MySQL and to SQLite a string literal is a string, so in those dialects nothing is one here:
+/// it is typed VARCHAR like any other string, and a conversion the database would make shows in
+/// the plan ([`crate::mysql`], [`crate::sqlite`]).
 pub(crate) fn is_string_literal(v: &Value) -> bool {
-    !crate::dialect::current().is_mysql()
+    crate::dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false })
         && ty_of(v) == "VARCHAR"
         && !is_null_lit(v)
         && v.get("operand").and_then(|o| o.as_array()).is_some_and(|a| a.is_empty())
@@ -1313,15 +1314,18 @@ pub fn conv_name(from: &str, to: &str, qualifier: Option<&str>) -> String {
 /// operand. In the MySQL dialect it is named apart, `q_my_conv_<from>_<to>`: MySQL converts there
 /// too, by rules of its own (a string beside a `DATE` column is read as a date in a comparison,
 /// and the `DATE` as a string in a `COALESCE`), so it is not the function a typed literal's
-/// `q_conv_varchar_date` is, and [`crate::mysql::check_plan`] refuses it.
+/// `q_conv_varchar_date` is, and [`crate::mysql::check_plan`] refuses it. In the SQLite dialect
+/// it is named apart as well, `q_lite_conv_<from>_<to>`: no column of a typed row holds a date
+/// that is not a string, so nothing SQLite computes is that conversion, and
+/// [`crate::sqlite::check_plan`] refuses it.
 pub fn convert(v: Value, to: &str) -> Value {
-    if crate::dialect::current().is_mysql() && !is_null_lit(&v) {
-        let name = format!(
-            "{}{}_{}",
-            crate::mysql::IMPLICIT,
-            name_part(&ty_of(&v)).to_lowercase(),
-            name_part(to).to_lowercase()
-        );
+    let implicit = match crate::dialect::current() {
+        crate::Dialect::Postgres => None,
+        crate::Dialect::MySql => Some(crate::mysql::IMPLICIT),
+        crate::Dialect::Sqlite => Some(crate::sqlite::IMPLICIT),
+    };
+    if let Some(implicit) = implicit.filter(|_| !is_null_lit(&v)) {
+        let name = format!("{implicit}{}_{}", name_part(&ty_of(&v)).to_lowercase(), name_part(to).to_lowercase());
         return json!({ "operator": name, "operand": [v], "type": to });
     }
     convert_qualified(v, to, None)

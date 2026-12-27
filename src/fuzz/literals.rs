@@ -103,6 +103,16 @@ pub fn harvest_wide(a: &str, b: &str) -> BTreeMap<String, Vec<Side>> {
     h.0
 }
 
+/// [`harvest_wide`] of statements already parsed, by whichever dialect's parser: a query, or a
+/// `CREATE TABLE`, whose `CHECK`s hold a column against a constant as a condition does.
+pub fn harvest_wide_parsed<'a>(stmts: impl IntoIterator<Item = &'a Statement>) -> BTreeMap<String, Vec<Side>> {
+    let mut h = Wide(BTreeMap::new());
+    for st in stmts {
+        let _ = st.visit(&mut h);
+    }
+    h.0
+}
+
 struct Wide(BTreeMap<String, Vec<Side>>);
 
 impl Wide {

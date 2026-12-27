@@ -663,11 +663,11 @@ pub(crate) fn of_unread(queries: &[Query]) -> Option<Order> {
 
 /// The tokens of `text` in the dialect, without its spaces and comments: `None` of text that does
 /// not tokenize.
-fn tokens(text: &str, mysql: bool) -> Option<Vec<Token>> {
-    let all = if mysql {
-        Tokenizer::new(&sqlparser::dialect::MySqlDialect {}, text).tokenize()
-    } else {
-        Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, text).tokenize()
+fn tokens(text: &str, dialect: crate::Dialect) -> Option<Vec<Token>> {
+    let all = match dialect {
+        crate::Dialect::Postgres => Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, text).tokenize(),
+        crate::Dialect::MySql => Tokenizer::new(&sqlparser::dialect::MySqlDialect {}, text).tokenize(),
+        crate::Dialect::Sqlite => Tokenizer::new(&sqlparser::dialect::SQLiteDialect {}, text).tokenize(),
     };
     Some(all.ok()?.into_iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect())
 }
@@ -752,9 +752,9 @@ fn of_tokens(a: &[Token], b: &[Token]) -> Option<Order> {
 /// ([`ends_ordered`]). One text twice is one query, ordered as itself; an ordering on one side
 /// only is that; any other two were not compared. Text that does not tokenize either is taken to
 /// end in an `ORDER BY` wherever it says the words at all.
-pub(crate) fn of_texts(a: &str, b: &str, mysql: bool) -> Option<Order> {
+pub(crate) fn of_texts(a: &str, b: &str, dialect: crate::Dialect) -> Option<Order> {
     let cut = |t: Vec<Token>| -> Vec<Token> { t.into_iter().filter(|t| *t != Token::SemiColon).collect() };
-    match (tokens(a, mysql), tokens(b, mysql)) {
+    match (tokens(a, dialect), tokens(b, dialect)) {
         (Some(x), Some(y)) => of_tokens(&cut(x), &cut(y)),
         _ if !says_order_by(a) && !says_order_by(b) => None,
         _ if a.trim() == b.trim() => Some(Order::Same),
@@ -763,8 +763,8 @@ pub(crate) fn of_texts(a: &str, b: &str, mysql: bool) -> Option<Order> {
 }
 
 /// [`of_texts`] for a pair file: its last two statements are the pair, after the DDL.
-pub(crate) fn of_source(src: &str, mysql: bool) -> Option<Order> {
-    let Some(all) = tokens(src, mysql) else {
+pub(crate) fn of_source(src: &str, dialect: crate::Dialect) -> Option<Order> {
+    let Some(all) = tokens(src, dialect) else {
         return says_order_by(src).then_some(Order::Unordered(Unordered::NotCompared));
     };
     let statements: Vec<&[Token]> = all.split(|t| *t == Token::SemiColon).filter(|s| !s.is_empty()).collect();
@@ -945,8 +945,9 @@ mod tests {
     fn text_nothing_parses_is_read_off_its_tokens() {
         let not_compared = Some(Order::Unordered(Unordered::NotCompared));
         let one_side = Some(Order::Unordered(Unordered::OneSide));
-        for mysql in [false, true] {
-            let of = |a: &str, b: &str| of_texts(a, b, mysql);
+        use crate::Dialect::{MySql, Postgres, Sqlite};
+        for dialect in [Postgres, MySql, Sqlite] {
+            let of = |a: &str, b: &str| of_texts(a, b, dialect);
             assert_eq!(of("SELECT a FROM t ORDER BY a", "SELECT a FROM t ORDER BY a DESC"), not_compared);
             assert_eq!(of("SELECT a FROM t ORDER BY a;", "SELECT a FROM t"), one_side);
             assert_eq!(of("SELECT a FROM t", "select a from t order\n by 1 limit 3"), one_side);
@@ -967,16 +968,16 @@ mod tests {
         }
         // The pair of a file is its last two statements.
         let ddl = "CREATE TABLE t (a INT); CREATE TABLE u (a INT);";
-        assert_eq!(of_source(&format!("{ddl}\nSELECT a FROM t ORDER BY a;\nSELECT a FROM t;\n"), true), one_side);
-        assert_eq!(of_source(&format!("{ddl} SELECT a FROM t; SELECT a FROM u"), false), None);
-        assert_eq!(of_source("SELECT a FROM t ORDER BY a", false), None);
+        assert_eq!(of_source(&format!("{ddl}\nSELECT a FROM t ORDER BY a;\nSELECT a FROM t;\n"), MySql), one_side);
+        assert_eq!(of_source(&format!("{ddl} SELECT a FROM t; SELECT a FROM u"), Postgres), None);
+        assert_eq!(of_source("SELECT a FROM t ORDER BY a", Postgres), None);
         // Text that does not tokenize: an `ORDER BY` anywhere is one not compared.
         let broken = "SELECT 'unterminated FROM t ORDER BY a";
-        assert_eq!(tokens(broken, false), None);
-        assert_eq!(of_texts(broken, "SELECT a FROM t", false), not_compared);
-        assert_eq!(of_texts(broken, broken, false), Some(Order::Same));
-        assert_eq!(of_texts("SELECT 'unterminated", "SELECT a FROM t", false), None);
-        assert_eq!(of_source(&format!("{ddl} {broken}; SELECT 1"), false), not_compared);
+        assert_eq!(tokens(broken, Postgres), None);
+        assert_eq!(of_texts(broken, "SELECT a FROM t", Postgres), not_compared);
+        assert_eq!(of_texts(broken, broken, Postgres), Some(Order::Same));
+        assert_eq!(of_texts("SELECT 'unterminated", "SELECT a FROM t", Postgres), None);
+        assert_eq!(of_source(&format!("{ddl} {broken}; SELECT 1"), Postgres), not_compared);
     }
 
     #[test]

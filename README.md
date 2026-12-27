@@ -78,7 +78,9 @@ it needs:
 `DUCKDB_LIB_DIR` the build downloads a libduckdb into its own build directory, which
 `cargo install` deletes, and the installed `sqleq-fuzz` does not start. `--features mysql` adds
 its MySQL engine, which runs pairs as MySQL 8.4 reads them, on a server `SQLEQ_MYSQL_URL` names
-([docs/fuzz.md](docs/fuzz.md#the-mysql-engine)). The Lean and
+([docs/fuzz.md](docs/fuzz.md#the-mysql-engine)). `--features sqlite` adds its SQLite engine, which
+runs pairs as SQLite 3.55.0 reads them, on the SQLite it compiles in
+([docs/fuzz.md](docs/fuzz.md#the-sqlite-engine)); that feature needs Rust 1.89. The Lean and
 cvc5 axes build from a checkout only (see [Building](#building)), and the QED prover is a separate
 project.
 
@@ -241,6 +243,17 @@ them, where MySQL computes something else than PostgreSQL does under the same sp
 [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md#a-pair-written-in-mysql) has the list, and `sqleq-fuzz`
 judges such a pair on a MySQL server, never on Postgres.
 
+Or **in SQLite** (`--dialect sqlite`, `-- dialect: sqlite`), read as SQLite 3.55.0 reads it with
+foreign keys enforced. SQLite stores a value of any class in any column, so a proof there is
+about **typed rows**: databases whose values are of the kind their column declares, or NULL. That
+reader is newer and narrower still. It lowers joins, subqueries, set operations, grouping and
+comparisons between two values of one kind, states what a plan can state (a `NULL` sorts first,
+names in any case and any quotes, a primary key that holds NULL), and refuses the rest by name:
+arithmetic, `LIKE`, `||`, `CAST`, `LIMIT` and every comparison across two kinds, where SQLite
+converts by rules of its own.
+[`docs/SOUNDNESS.md`](docs/SOUNDNESS.md#a-pair-written-in-sqlite) has the list, and `sqleq-fuzz`
+judges such a pair on the SQLite it compiles in.
+
 ## Parameters (`$N`)
 
 A pair with `$1, $2, …` in it lowers each `$N` to one shared symbol: the same value everywhere it
@@ -320,7 +333,10 @@ needs no feature: it runs each backend as a subprocess.
   build downloads DuckDB's release library (~30 MB), or links the libduckdb `DUCKDB_LIB_DIR` names,
   which the build script checks before it considers downloading anything. A third, MySQL
   (`--engine mysql`), is the `mysql` feature, off by default too: it compiles a MySQL client,
-  downloads nothing, and runs on a MySQL 8.4 server that is already up. To run
+  downloads nothing, and runs on a MySQL 8.4 server that is already up. A fourth, SQLite
+  (`--engine sqlite`), is the `sqlite` feature, off by default as well: it compiles SQLite 3.55.0
+  into the binary, downloads nothing, needs no server, and needs Rust 1.89, which is above the
+  MSRV. To run
   pairs on a PostgreSQL 17 of your own, set `SQLEQ_PG_BIN` to its `bin` directory, and
   `SQLEQ_PG_DOWNLOAD=0` to skip the download. On Linux the fetched PostgreSQL uses the system's
   OpenSSL 3, libxml2, Kerberos, zstd and lz4 libraries; where one is missing it cannot start, and
@@ -373,6 +389,7 @@ and failing those the newest Nix-built `qed-prover` it can find.
 | [`docs/INTERNALS.md`](docs/INTERNALS.md) | module map, for reading or changing the code |
 | [`tests/pairs/README.md`](tests/pairs/README.md) | the pinned pairs: known truths, every axis's answer, and how to add one |
 | [`tests/pairs-mysql/README.md`](tests/pairs-mysql/README.md) | the pinned pairs written in MySQL, with truths about MySQL 8.4 |
+| [`tests/pairs-sqlite/README.md`](tests/pairs-sqlite/README.md) | the pinned pairs written in SQLite, with truths about SQLite 3.55.0 over typed rows |
 | [`docs/fuzz.md`](docs/fuzz.md) | the disproving axis, and its own soundness rules |
 | [`tools/README.md`](tools/README.md) | the scripts that are not part of the crate |
 | [`CHANGELOG.md`](CHANGELOG.md) | what each release changed |

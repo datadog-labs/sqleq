@@ -73,7 +73,7 @@ pub struct Item {
 /// Dialects a benchmark names in a pair's `-- dialect:` header that `sqleq-check` has no reading
 /// of. A pair written in one is passed over, not an error: a suite of pairs in several dialects
 /// is then one input, of which each tool reads its part.
-pub const OTHER_DIALECTS: [&str; 6] = ["sqlite", "spark", "calcite", "cockroach", "tsql", "standard"];
+pub const OTHER_DIALECTS: [&str; 5] = ["spark", "calcite", "cockroach", "tsql", "standard"];
 
 /// What a pair file's dialect makes of it: read in a dialect, or passed over as written in one
 /// of [`OTHER_DIALECTS`].

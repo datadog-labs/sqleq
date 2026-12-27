@@ -9,14 +9,68 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The SQLite dialect reads SQLite's own spellings of what the plan states** (#484). `==` is
+  `=`; `IIF` is the `CASE` of its conditions and values, with an `ELSE` where a value is left
+  over; `IFNULL` is `COALESCE` of two; a comma between tables is a join with no `ON`, grouped
+  with the joins beside it from the left as SQLite groups it, so that the `ON` of a join after
+  it reads the table before it. A name in double quotes that names nothing is the string of its
+  text, as SQLite has it, where the text is written nowhere else in the pair but inside
+  strings, comments and other such names, so that no table, column, alias or select item can be
+  called by it; anywhere else the name is left a name. `VIRTUAL`, and `MATCH` where no value
+  stands before it, are names, as they are to SQLite's grammar there. `CREATE INDEX` over
+  columns of a table is read, and a `UNIQUE` one is a key of the table, which a `FOREIGN KEY`
+  of a later table may point at. Refused by name: an index over part of a table, over an
+  expression, or over a name in double quotes that is no column (to SQLite an index over a
+  string), and a table or an index named `sqlite_…`, which SQLite does not create and the
+  reader took for a table until now. `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each
+  reading; see `docs/SOUNDNESS.md`, "A name in double quotes" and "A keyword that is a name".
+
+- **`--dialect sqlite`: a pair written in SQLite, read as SQLite reads it or refused** (#484).
+  `sqleq-frontend --dialect sqlite`, `sqleq-check --dialect sqlite` and a pair file headed
+  `-- dialect: sqlite` ask whether two queries are equivalent to SQLite 3.55.0 with foreign keys
+  enforced, **over typed rows**: databases whose values are of the kind their column declares
+  (an integer, a float, a string, a date as text), or NULL. SQLite stores any value in any
+  column, and a proof says nothing of a database that does. The reader (`src/sqlite.rs`) follows
+  the MySQL one: a list of the tokens and the constructs it reads, the one PostgreSQL lowering,
+  and an audit of the finished plan that gives every column a kind and refuses an operation over
+  two. It reads joins, derived tables, `WITH`, `GROUP BY`, `HAVING`, `DISTINCT`, set operations,
+  `IN`, `EXISTS`, comparisons of two values of one kind, `CASE`, `COALESCE`, `COUNT`, `MIN`,
+  `MAX` and `SUM` of integers, and a final `ORDER BY` with a NULL first as SQLite sorts it. It
+  states what SQLite holds a table's rows to: a primary key holds NULL unless it says `NOT NULL`
+  or is the row id, a `VARCHAR(n)` has no length, every integer type is of 64 bits. It refuses
+  by name what SQLite means otherwise: two kinds in one comparison, arithmetic, `||`, `LIKE`,
+  `CAST`, `LIMIT`, a condition read as a value, a column outside the `GROUP BY`, a select alias
+  named in `WHERE`. The plan says `"dialect": "sqlite"`; `sqleq-solver` and `sqleq-cvc5` echo
+  it, and `sqleq-check` runs the fuzz axis of such a pair on `sqleq-fuzz --engine sqlite`, which
+  now compares the two lists of a pair the dialect reads. `--other-dialects-as` takes `sqlite`,
+  and a suite's `sqlite` pairs are no longer passed over. Pins in `tests/pairs-sqlite`; see
+  `docs/SOUNDNESS.md`, "A pair written in SQLite".
+
+- **`sqleq-fuzz --engine sqlite`: a pair as SQLite reads it** (#484). A fourth engine runs a pair
+  of `SELECT` statements on SQLite 3.55.0, compiled into the binary behind the new `sqlite`
+  feature (off by default; no server, nothing downloaded; needs Rust 1.89). Its verdict is a
+  claim about that SQLite, with foreign keys enforced and every other setting as SQLite ships
+  it: `7 / 0` is NULL, `LIKE` ignores the case of ASCII letters, a NULL sorts first, a column of
+  strings is compared with a number as text, `"x"` is a string where no column is called `x`.
+  Rows are typed: each column holds values of the kind its declared type names (an integer, a
+  float, a string, a date as text), or NULL, and a table with a column of another type is
+  `NOT-COMPARABLE`. Only a `SELECT` over the pair's own tables is run, which SQLite's authorizer
+  holds it to, and a side that reads the clock is `NOT-COMPARABLE`. Results are compared as bags
+  under SQLite's `=`. The choices SQLite makes among rows (a column outside the `GROUP BY`, a
+  subquery used as a value that returns several rows, `GROUP_CONCAT`) are no difference, and each
+  side is run three times per instance, with its rows read in other orders, so a result that
+  order chose is not compared. A side that ends in `ORDER BY … LIMIT n` is asked, on each
+  instance, whether rows tie across the cut: where none do its rows are compared, and where
+  some do, the number of rows. See `docs/fuzz.md`.
+
 - **`sqleq-check` takes a benchmark suite whose pairs are written in several dialects.** A case
-  whose `-- dialect:` header names `sqlite`, `spark`, `calcite`, `cockroach`, `tsql` or `standard`
-  is passed over, with one `note:` line that counts such cases by dialect, where it was a setup
-  error before. `--other-dialects-as postgres` (or `mysql`) reads them as that dialect instead:
-  the answers are then about the text as that dialect reads it. Under `--expect pinned` such a
-  case is still an error, and any other name still is one everywhere. A pair's header may carry a
-  suite's `-- id:` and `-- note:`; neither is read. `bench/compare`'s reader takes the same
-  dialect names.
+  whose `-- dialect:` header names `spark`, `calcite`, `cockroach`, `tsql` or `standard` is
+  passed over, with one `note:` line that counts such cases by dialect, where it was a setup
+  error before. `--other-dialects-as postgres` (or `mysql`, `sqlite`) reads them as that dialect
+  instead: the answers are then about the text as that dialect reads it. Under `--expect pinned`
+  such a case is still an error, and any other name still is one everywhere. A pair's header may
+  carry a suite's `-- id:` and `-- note:`; neither is read. `bench/compare`'s reader takes the
+  same dialect names.
 
 - **The MySQL dialect reads `ROUND`** (#402), to a whole number of digits from 0 to 3 written out.
   MySQL rounds a quotient off the digits it keeps, not off the four it shows:
@@ -282,10 +336,14 @@ the command line, the IR or the library's API.
     `sqleq::reflexive_order` and `sqleq::rows_alone`; the fuzz engines have `test_pair_pg_sorted` and
     `test_pair_mysql_sorted`, which take the columns to compare the lists by, and
     `Verdict::NotEquivalentOrder`.
-  - **The benchmark drivers** (`bench/suite`, `bench/verieql-comparison`) count an `-unordered`
-    proof as a proof only for the reason `one-side`, where the engines compare no order either,
-    and as no answer otherwise. `bench/suite` reads a `counterexample-order` as a refutation,
-    with its instance, and for the reason `one-side` as no answer.
+  - **The benchmark drivers.** `bench/suite` gives an `-unordered` proof a verdict of its own,
+    `EQ-UNORDERED`, whatever the reason, and its tables an outcome of its own, `proof-unordered`,
+    counted as decided. Such a proof grades a pair as proved only for the reason `one-side`,
+    where the engines compare no order either; a confirmed counterexample contradicts it, and a
+    source's "not equivalent" does only for that reason. `bench/verieql-comparison` counts an
+    `-unordered` proof as a proof for the reason `one-side` and as no answer otherwise.
+    `bench/suite` reads a `counterexample-order` as a refutation, with its instance, and for the
+    reason `one-side` as no answer.
 
   See `docs/SOUNDNESS.md`, "And the order they come in".
 

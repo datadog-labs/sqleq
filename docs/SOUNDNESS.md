@@ -109,8 +109,9 @@ select's `ORDER BY max(b)`), or whose value is of another type than the key it i
 that holds a parameter or calls a volatile function; a key the frontend does not read (`ORDER BY
 a USING <`); one returned column of two types; and a string key of two different queries where a
 column the pair reads declares a collation, since two columns of equal strings may then sort in
-two orders. A pair in MySQL that the lowering refuses is read off its text alone, where MySQL's
-own rules for a key's name are not followed, so two orderings there are not compared either.
+two orders. A pair in MySQL or in SQLite that the lowering refuses is read off its text alone,
+where the dialect's own rules for a key's name are not followed, so two orderings there are not
+compared either.
 
 A slice does not settle the order of what it returns: `ORDER BY a OFFSET 0` and
 `ORDER BY a DESC OFFSET 0` are one plan, since `OFFSET 0` drops nothing, and two lists. So the
@@ -2008,6 +2009,272 @@ types the dialect reads was tried on MySQL 8.4.13:
 The two lists are the frontend's. A plan handed over as a `.json` file is read as it is, in this
 dialect as in the other, and one that says `"dialect": "mysql"` without having come through them
 is its writer's claim.
+
+## A pair written in SQLite
+
+`--dialect sqlite`, or a pair file headed `-- dialect: sqlite`, asks a third question: are the two
+queries equivalent **as SQLite reads them**. The answer is about one build of SQLite, one
+configuration and one kind of database, and about no other:
+
+* SQLite 3.55.0;
+* with `FOREIGN KEY` constraints enforced (`PRAGMA foreign_keys = ON`), and every other setting as
+  SQLite ships it: `LIKE` ignores the case of ASCII letters, strings compare byte by byte
+  (`BINARY`), a name in double quotes that names nothing is a string;
+* over **typed rows** ([below](#typed-rows)): databases in which every value is of the kind its
+  column declares, or NULL.
+
+That is the database `sqleq-fuzz --engine sqlite` builds and runs a pair on
+([fuzz.md](fuzz.md#the-sqlite-engine)), and `sqleq-check` picks that engine for a pair written in
+SQLite, and for no other. As for MySQL, it reads which engine answered, and an answer that names
+another engine than the pair's is an `error` and no verdict.
+
+### Typed rows
+
+SQLite stores a value of any class in any column: the text `'abc'` in a column declared `INTEGER`,
+a number in one declared `TEXT`. What a comparison then does depends on the class of each value it
+meets, row by row. A proof in this dialect does not speak of such databases. It is about the ones
+whose rows hold, in each column, a value of the kind the column's declared type names, or NULL:
+
+| declared type | a row holds | in the plan |
+|---|---|---|
+| a name with `INT` in it (`INTEGER`, `INT`, `BIGINT`, `SMALLINT`, `TINYINT`, `MEDIUMINT`) | an integer of 64 bits, whatever the name | `INTEGER`, bounded to 64 bits for `sqleq-cvc5` |
+| `REAL`, `FLOAT`, `DOUBLE`, `DOUBLE PRECISION` | a float | the opaque type PostgreSQL's `float8` has |
+| `TEXT`, `TEXT(n)`, `VARCHAR(n)`, `NVARCHAR(n)`, `CHAR(n)`, `CHARACTER VARYING(n)`, `CLOB` | a string of any length, with no NUL character in it: SQLite enforces no length | `VARCHAR`, of no length |
+| `DATE`, `DATETIME`, `TIMESTAMP` | a string that SQLite does not read as a number, with no NUL character in it | `VARCHAR`, marked as declared a date |
+
+The kind is found by SQLite's own rule for a type's name
+(<https://sqlite.org/datatype3.html>, 3.1), and a table with a column of any other type (`NUMERIC`,
+`DECIMAL`, `BOOLEAN`, `BLOB`, no type at all) is refused. `sqleq-fuzz --engine sqlite` draws its
+rows by the same table and reads back what SQLite stored, so a counterexample it finds is a
+database a proof is about.
+
+A column declared a date has `NUMERIC` affinity: SQLite stores `'2020'` there as the integer 2020,
+and holds a string that reads as a number against the column as the number. A typed row holds no
+such string, and the column is of a kind of its own, compared only with its like.
+
+What the restriction leaves out is real: SQLite accepts the row `('abc')` into an `INTEGER`
+column, and two queries proved equivalent here can differ on a database that holds it. The proof
+is of the databases a schema's types describe, and says so.
+
+### Sound by refusal, twice
+
+There is no third lowering. As a pair written in MySQL does, one written in SQLite goes through
+the PostgreSQL lowering, and only where the two dialects give the text one meaning over typed
+rows. Two lists of what is read decide that (`src/sqlite.rs`), so a construct nobody thought of
+is refused:
+
+1. **Before the lowering, the text.** It is cut into tokens, and a token is read only if SQLite
+   and the parser are known to cut it alike: names and keywords, whole numbers and numbers with
+   one point, strings in single quotes, the comparison signs `=`, `==`, `<>`, `!=`, `<`, `<=`,
+   `>`, `>=`, `-` before a number, `*`, parentheses, `.`, `,` and `;`. A whole number has at most
+   18 digits, which 64 bits hold, and a number with a point at most 15, so that it is one float
+   however it is read. A string has no escape but `''`, and stands only where SQLite reads a
+   value: after a name, a number, a string or `)` it is an alias to SQLite. A name outside quotes
+   is ASCII letters, digits and `_`, and is none of SQLite's keywords, since SQLite may read the
+   keyword where the parser read a name (`a ISNULL`); in double quotes, backticks or brackets it
+   may also hold blanks and the signs `-()%/`. `rowid`, `_rowid_` and `oid` are no names here.
+   Two keywords are names where SQLite's grammar has no place for the keyword, and are read as
+   SQLite reads them ([below](#a-keyword-that-is-a-name)).
+
+   Then the statement is parsed with sqlparser's SQLite grammar and admitted node by node:
+   `CREATE TABLE` over the types above with `NOT NULL`, `DEFAULT`, `PRIMARY KEY`,
+   `AUTOINCREMENT`, `UNIQUE`, `CHECK` and `FOREIGN KEY`
+   ([below](#check-and-foreign-key-in-sqlite)); `CREATE INDEX` over columns of a table created
+   before it, a `UNIQUE` one being a key of the table; and `SELECT` over one table, a chain of
+   `JOIN … ON`, `LEFT JOIN … ON` and `CROSS JOIN`, or tables with a comma between them, derived
+   tables with an alias, non-recursive `WITH`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`,
+   `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`, `ORDER BY`, subqueries under `IN` and `EXISTS`
+   and as a value, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `IN`
+   over a list, `CASE` and `IIF`, `COALESCE` and `IFNULL`, and the aggregates `COUNT`, `SUM`,
+   `MIN` and `MAX` of one argument. A condition stands only where SQLite reads a condition, and
+   a value only where it reads a value: to SQLite each is also the other (a condition is the
+   integer 1 or 0, a number is true where it is not 0), which no plan says yet.
+2. **After the lowering, the plan.** The plan the provers are about to read is walked with a kind
+   for every column and every expression: an integer, a float, a string, a string of a column
+   declared a date, or NULL written out, which is of every kind. A column of a table has the kind
+   its type declares; a computed one, the kind of its expression. The plan is admitted only if
+   every operation in it is on the list and meets values of one kind: a comparison, the branches
+   of a `CASE`, the arguments of `COALESCE`, the two sides of a set operation column by column,
+   `IN` and its subquery. Two values of one class SQLite compares as PostgreSQL compares two of
+   one type: integers and floats as numbers, strings byte by byte, which is the order of their
+   code points. Two of different kinds it compares by the affinity of the columns they came from
+   and the class of each (`text_col = 1` compares two strings, `'1' = 1` is false, every number
+   sorts below every string), and none of that is in a plan. `SUM` is read of integers, `MIN`,
+   `MAX` and `COUNT` of any kind, and a subquery used as a value only where it returns one row at
+   most whatever the tables hold: an aggregate over all the rows of its source.
+
+   One meeting of two kinds is read. An integer written out and held against a float (`rate = 1`,
+   `rate > -3`) is the float of that integer, where it is at most 2^53 and so a float exactly:
+   SQLite compares the two numbers, and the two numbers are then the two floats. An integer
+   *column* against a float is refused, because past 2^53 the float of an integer is another
+   number.
+
+The second list reads the plan the lowering made, so it is also what keeps a conversion PostgreSQL
+would make out of a SQLite proof. Where the lowering would convert a value for the comparison it
+stands in (`pay = '1'` read as the integer 1, an integer beside a float), it writes the conversion
+under a name of this dialect's own (`q_lite_conv_…`) or of the type it converts to, and the walk
+refuses both.
+
+### What SQLite reads otherwise, and the plan states
+
+| in the pair | to SQLite | how the plan says it |
+|---|---|---|
+| `ORDER BY x` | a `NULL` sorts below every value: first ascending, last descending | the order's `NULLS FIRST` or `NULLS LAST`, written out, which the comparison of the two final orderings reads ([above](#and-the-order-they-come-in)) |
+| a name of a table, a column, an alias or a `WITH` query | matched without regard to the case of ASCII letters, in `"…"`, `` `…` ``, `[…]` or no quotes | folded to lower case wherever it is written |
+| `1.5`, `-0.25` | a float | PostgreSQL's `float8` of the shortest text of that float, so `1.50` and `1.5` are one constant; never a `numeric`, which SQLite does not have |
+| an integer written out against a float | the two compared as numbers | the float of the integer, where it is exact (the second list) |
+| `VARCHAR(n)`, `CHAR(n)` | no length is enforced, and none is padded to | a string of no length |
+| `SMALLINT`, `INT`, `TINYINT` | an integer of 64 bits | `bigint` |
+| `PRIMARY KEY` | unique, and `NOT NULL` only where the column says so or is the table's row id, a lone `INTEGER PRIMARY KEY`: any other primary key column holds NULL, any number of them | `PRIMARY KEY` where no column of it holds NULL, and `UNIQUE` elsewhere |
+| `JOIN` or `INNER JOIN` without `ON` | a cross join | `CROSS JOIN` |
+| a comma between tables (`FROM a, b JOIN c ON …`) | a join with no `ON`, of the rank of `JOIN` and grouped with the joins beside it from the left: the `ON` of a join after it reads the table before it | `CROSS JOIN`, in that grouping; to PostgreSQL a comma groups last, and that table is out of reach |
+| `==` | `=` | `=` |
+| `IIF(c, a, b)`, `IIF(c, a)`, `IIF(c1, a1, c2, a2, …, e)` | the value after the first condition that holds; the value left over where none does, or NULL where none is left over | the `CASE` of those conditions and values, under the rules a `CASE` is read by |
+| `IFNULL(a, b)` | the first of the two that is not NULL | `COALESCE(a, b)` |
+| a name in double quotes that names nothing (`name = "ann"`) | the string of its text | that string, where the name is known to name nothing ([below](#a-name-in-double-quotes)) |
+| `VIRTUAL`, and `MATCH` where no value stands before it (`SELECT Match.id FROM Match`) | a name: the grammar has no place for the keyword there | the name ([below](#a-keyword-that-is-a-name)) |
+| `CREATE UNIQUE INDEX i ON t (a, b)` | no two rows of `t` alike in `a` and `b` where neither is NULL; a `FOREIGN KEY` may point at the two | a unique key of the table, which a `FOREIGN KEY` of a table created after the index is read against |
+| a select item with no alias that is not a column (`COUNT(*)`, `(a)`, `1`) | named after its text | given a name no reference can spell, so that a reference by the name PostgreSQL would give it (`count`) does not resolve |
+| a chain of `UNION`, `INTERSECT` and `EXCEPT` | grouped from the left, `INTERSECT` like the others, with no parentheses | read only where the parser groups it so too: no set operation to the right of another |
+| a final `ORDER BY` | read by SQLite's rules for a name: an alias of the select list first, then a column of the query's tables | compared apart from the plan as in the other dialects; a name that is no alias and that more than one table of the query may have is refused, since SQLite rejects it or, under a set operation, reads another query's column |
+
+### A name in double quotes
+
+SQLite looks a name in double quotes up like any other where a value stands: among the columns of
+the query's tables and of the queries around it, a table's row id among them, and among the
+aliases of the select list. A derived table's columns are called by an alias, by a column's own
+name, or by the text of the select item as it is written (`"COUNT(*)"`), and where two would be
+called alike SQLite makes a name up (`a:1`). Only where the name is none of these is it a string.
+
+The frontend does not work out which names are in reach at a place. It reads such a name as a
+string where **its text is written nowhere else in the pair**: not in the tables, not in either
+query, in any case of its letters. Then no table, column or alias is called so, and no select
+item is written so. Three places do not count, because no name begins or ends inside one: the
+inside of a string, the inside of a comment, and another name in double quotes that stands where
+a value stands, which is the same string. Nor does the middle of a word: `"T"` is not written in
+`t1`. So `name = "ann"` against `name = 'ann'` is read, and against `SELECT id AS ann` it is not:
+the name is left a name, and the lowering refuses the column it does not find.
+
+Three more are no strings. A row id's name (`"rowid"`) and a name SQLite makes up (`"a:1"`,
+`"column1"`) are never read as one. A text with `"`, a backtick, a backslash or a control
+character in it is not read: another way of quoting writes the first two twice, and PostgreSQL
+may take the third for an escape. And a select item that is such a name and nothing more,
+`SELECT "x" FROM t`, is the string while SQLite calls its column `x`, so where the same name
+stands once more in the statement the pair is refused: the other may be that column, which under
+a `LEFT JOIN` is NULL where the string is not.
+
+A name that the dialect's rule for names does not allow (`"St. Louis"`, `"O'Brien"`) is read
+where it is such a string, wherever it is written, and refused otherwise.
+
+### A keyword that is a name
+
+SQLite's parser takes a keyword for a name wherever its grammar has no place for the keyword.
+For most keywords that depends on what follows, and the frontend reads none of them as a name
+outside quotes. Two it reads, because the place is decided by the token before:
+
+* `VIRTUAL` is a keyword only in `CREATE VIRTUAL TABLE`. Anywhere but after `CREATE` it is a
+  name.
+* `MATCH` is an operator, which follows a value, and a clause of `REFERENCES`, which follows the
+  table referred to and its columns. After `(`, `,`, `.`, a comparison sign, and the keywords
+  `SELECT`, `DISTINCT`, `ALL`, `FROM`, `JOIN`, `ON`, `WHERE`, `AND`, `OR`, `BY`, `HAVING`,
+  `CASE`, `WHEN`, `THEN`, `ELSE`, `BETWEEN`, `AS`, `TABLE`, `EXISTS` and `REFERENCES` no value
+  has ended, and it is a name. After `NOT` it may be either (`a NOT MATCH b`), and it is left
+  the keyword, as it is after any other keyword and after a name, a number, a string and `)`.
+  Left the keyword, it is refused wherever SQLite would take it for a name.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite of each of these places.
+
+### What is refused, by name
+
+Each of these is something SQLite accepts and means in its own way. The frontend names it in its
+refusal, and a later change reads it once the plan can say what SQLite computes
+([#484](https://github.com/datadog-labs/sqleq/issues/484)).
+
+| in the pair | to SQLite | to PostgreSQL |
+|---|---|---|
+| two kinds in one comparison, `CASE`, `COALESCE`, `IN` or set operation (`name = 1`, `pay = '1'`, `joined < '2020-01-01'`, `COALESCE(pay, 'none')`) | converted by the affinity of the columns, then compared by class: a number is below every string | an error, or the literal read as the column's type |
+| an integer column against a float (`pay = rate`, `pay = 1.5`) | compared as the two numbers, exactly | the integer as a float, which past 2^53 is another number |
+| `+`, `-`, `*`, `/`, `%` | NULL on a zero divisor; a float where two integers leave 64 bits; a string read as the number it begins with | errors, or other results |
+| `\|\|` | the text of any two values, joined | of strings only |
+| `LIKE`, `GLOB`, `REGEXP`, `MATCH` | `LIKE` ignores the case of ASCII letters | exact |
+| `CAST`, and every function but `COALESCE`, `IFNULL` and `IIF` | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
+| `SUM` of floats; `AVG` | the sum in the order the rows were met; always a float | a `numeric` average of integers |
+| a condition where a value is read (`SELECT a = 1`, `SUM(a > 0)`), a value where a condition is (`WHERE a`), `TRUE`, `FALSE` | the integers 1 and 0; true where not 0 | a boolean, or an error |
+| `a IS b`, `a IS NOT b` other than of `NULL` | an equality that holds of two NULLs | of booleans only |
+| a subquery used as a value that may return several rows | the first of them | an error |
+| `LIMIT`, `OFFSET` | the rows kept follow SQLite's order of NULLs and of ties | theirs |
+| `USING`, `NATURAL`, `RIGHT` and `FULL` joins, a join in parentheses, a derived table without an alias | read | read otherwise in part (the columns of `USING`), or not at all |
+| a select alias named in `WHERE`, `ON`, `HAVING`, or inside a key of `GROUP BY` or `ORDER BY` | the select item, where no table of the query has a column of that name | a column of a query around, or an error |
+| a keyword of SQLite as a name outside quotes, but `VIRTUAL` and `MATCH` where they are names ([above](#a-keyword-that-is-a-name)); `rowid`, `_rowid_`, `oid` | a keyword where the grammar takes one; the table's row id | a name; a column of its own |
+| a name in double quotes that names nothing, and whose text is written elsewhere in the pair, or is a select item and stands once more in its statement ([above](#a-name-in-double-quotes)) | the string | an error, which is how the lowering refuses it |
+| an index over part of a table (`WHERE`), over an expression or under a collation; one over a name in double quotes that is no column; one named as a table or another index is; a `UNIQUE` one created after a `FOREIGN KEY` to its columns was read | read; an index over the string, a `UNIQUE` one leaving the table one row at most; an error; a key the `FOREIGN KEY` is then enforced against | read otherwise, or an error |
+| a table or an index whose name begins with `sqlite_` | an error: SQLite keeps such names for its own | a table |
+| a column outside the `GROUP BY` keys that is not one value in each group | the value of some row of the group, of the row `MIN` or `MAX` chose beside one such aggregate | an error, which is how the lowering refuses it |
+| a set operation to the right of another, or in parentheses | grouped from the left; no parentheses | `INTERSECT` first |
+| a `WITH` query named in itself, or in a query of its `WITH` before it (`WITH t AS (SELECT 1 AS a UNION SELECT a FROM t)`, `WITH a AS (SELECT … FROM b), b AS (…)`) | the `WITH` query: every query of a `WITH` is in reach of every other and of itself, and one that names itself is recursive, with the word `RECURSIVE` or without | the table of that name, or an error |
+| an `ORDER BY` name of a set operation that is no alias of its first select list, where that list holds the column of that name twice, under another alias, beside a `*`, or not at all (`SELECT id AS x, id … UNION … ORDER BY id`) | the first select item that is the column, under any alias; failing that, a column of the next query | the item of that name; an error |
+| `WITH RECURSIVE`, `VALUES`, windows, `INTERSECT ALL`, `EXCEPT ALL`, a number with an exponent, a blob, a parameter | read, or not SQLite's at all | read otherwise |
+| a table `WITHOUT ROWID`, `STRICT`, temporary or `AS SELECT`; a key over a column in an order or under a collation; a column of a type outside the table above | read | not the table the typed rows describe |
+
+A column outside the `GROUP BY` keys is read where PostgreSQL reads it: where the keys hold a
+primary key of its table that the catalog has as one, which in this dialect is a key no column of
+which holds NULL. Each group then has one value of the column, which is what SQLite returns.
+
+### What the provers are told
+
+The plan of such a pair says `"dialect": "sqlite"`. As with MySQL, the field changes the meaning
+of no operator: a plan node has the name of a PostgreSQL operation only where SQLite computes the
+same over typed rows, which is what the two lists are for. `sqleq-solver` and `sqleq-cvc5` refuse
+a plan whose dialect they do not know and echo the one they read, and `sqleq-check` counts a proof
+of a SQLite pair only from a row that says `sqlite`. The QED prover does not know the field, and
+its proof rests on the names alone. The Lean axis and the JVM fork's bridge answer `unsupported`.
+
+`sqleq-cvc5` reads three things off the dialect. Every integer column is one of 64 bits, whatever
+its declared name. A string column has no length. And a string is over SQLite's alphabet as a
+typed row has it: every code point but U+0000 and the surrogates. SQLite can store a NUL in a
+string; a typed row does not hold one, and the fuzzer draws none.
+
+An order between two strings (`<`, `MIN`, `MAX`) is in the plan under the name it has for
+PostgreSQL, an order the provers know nothing of but that it is one. SQLite's is the order of the
+bytes, which is one such order, so a proof holds of it.
+
+What is said above of errors holds here as well. SQLite fails on a `SUM` of integers that leaves
+64 bits, where the plan's integers are unbounded for every prover but `sqleq-cvc5`; a proof says
+the two sides return the same rows wherever both return any. Nor does the frontend check
+everything SQLite checks before it runs a query, and it refuses some of what SQLite takes (an `ON`
+that names a table to its right). A pair it reads and SQLite rejects can be proved, and returns
+rows on no database. The SQLite engine says `error` of it, so a run with the fuzz axis shows which
+proofs are of that kind.
+
+### `CHECK` and `FOREIGN KEY` in SQLite
+
+A `CHECK` is left out of the table the catalog reads, and the plan says so (`left_out`). Leaving a
+constraint out widens the databases a proof is about and never narrows them: it costs
+`sqleq-cvc5` proofs and nothing more. The fuzzer's rows pass the `CHECK`, since SQLite itself
+takes or refuses each row.
+
+A `FOREIGN KEY` is enforced by the reference configuration, and is carried, for `sqleq-cvc5` alone
+as in PostgreSQL ([above](#check-and-foreign-key-constraints)), where SQLite holds every row of
+the child to it and compares the two columns without a conversion:
+
+| `FOREIGN KEY` | here |
+|---|---|
+| to a table created before it, or to its own, whose referenced columns are all the columns of its `PRIMARY KEY` or of a `UNIQUE` key, each of the kind of the column that references it; with no columns named, to the primary key | carried |
+| to a table created after it | left out: SQLite enforces it, and the reading is of one statement at a time |
+| to columns that are no key of their table, to a table with no primary key and no columns named, or to another number of columns | left out: SQLite then refuses every row of the child (a foreign key mismatch) |
+| between columns of two kinds | left out: SQLite compares them under the parent column's affinity |
+| over a column the table does not have, or one named twice | refused |
+
+A row of the child with a NULL in any of its columns references nothing, in SQLite as in
+PostgreSQL. `ON DELETE`, `ON UPDATE` and `DEFERRABLE` say how a statement or a transaction is held
+to the key, and nothing of the rows a database holds once it is committed.
+
+A refusal costs a proof and nothing else. The constructs above are pinned under
+[`tests/pairs-sqlite`](../tests/pairs-sqlite/README.md), each as a pair on which SQLite and
+PostgreSQL part, with what the SQLite engine found of it.
+
+The two lists are the frontend's. A plan handed over as a `.json` file is read as it is, and one
+that says `"dialect": "sqlite"` without having come through them is its writer's claim.
 
 ## Reading further
 

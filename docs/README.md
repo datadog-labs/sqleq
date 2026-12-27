@@ -11,6 +11,7 @@ it is useful.
 | [check.md](check.md) | `sqleq-check`, the command you run: pair files or a corpus CSV in, per-axis answers and a CI exit code out — the flags, the pinned-pair suite, the portfolio's combined verdict, and long corpus runs. |
 | [../tests/pairs/README.md](../tests/pairs/README.md) | The pinned pairs: pairs whose truth is known, with every axis's last answer, and how to add one. |
 | [../tests/pairs-mysql/README.md](../tests/pairs-mysql/README.md) | The pinned pairs written in MySQL: what the MySQL reader shares with the Postgres one, what it reads otherwise, and what it refuses. |
+| [../tests/pairs-sqlite/README.md](../tests/pairs-sqlite/README.md) | The pinned pairs written in SQLite: the same three, and what SQLite holds a table's rows to. |
 
 ## What a verdict is worth
 
