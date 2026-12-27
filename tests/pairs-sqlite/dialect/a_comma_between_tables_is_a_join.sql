@@ -5,12 +5,11 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:schema
+-- expect frontend: emit
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: a name in double quotes that names no column is a string to SQLite, and an unknown
---   column to the lowering
--- argument: staff has no column ann, so "ann" is the string 'ann'
+-- expect sqleq-solver: proved
+-- origin: a comma between tables is a join with no ON
+-- argument: a comma is a cross join, and the filter is the join's condition
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -21,5 +20,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT id FROM staff WHERE name = "ann";
-SELECT id FROM staff WHERE name = 'ann';
+SELECT s.id FROM staff s, team t WHERE s.team = t.id;
+SELECT s.id FROM staff s JOIN team t ON s.team = t.id;

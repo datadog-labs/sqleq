@@ -5,11 +5,13 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: refuse:schema
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: no-plan
--- origin: a comma between tables is not read yet
--- argument: a comma is a cross join, and the filter is the join's condition
+-- origin: a name in double quotes is read as a string only where its text is written nowhere else
+--   in the pair: here it is an alias of the other query, which SQLite does not look at, and the
+--   frontend leaves the name a name, an unknown column to the lowering
+-- argument: staff has no column bob, so "bob" is the string 'bob'
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -20,5 +22,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT s.id FROM staff s, team t WHERE s.team = t.id;
-SELECT s.id FROM staff s JOIN team t ON s.team = t.id;
+SELECT id FROM staff WHERE name = "bob";
+SELECT id AS bob FROM staff WHERE name = 'bob';

@@ -34,14 +34,19 @@
 //! # What is read
 //!
 //! `CREATE TABLE` with columns of the types above, `NOT NULL`, `PRIMARY KEY`, `UNIQUE` and
-//! `FOREIGN KEY`, and a pair of `SELECT` statements over: one table or a chain of `JOIN ... ON`,
-//! `LEFT JOIN ... ON` and `CROSS JOIN`; derived tables with an alias and non-recursive `WITH`;
-//! `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`; `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`
-//! written as SQLite groups them; `IN` and `EXISTS`, and a subquery used as a value where it is
-//! an aggregate over all its rows; comparisons between two values of one kind, `AND`, `OR`, `NOT`,
+//! `FOREIGN KEY`, `CREATE INDEX` over columns of such a table, and a pair of `SELECT` statements
+//! over: one table, a chain of `JOIN ... ON`, `LEFT JOIN ... ON` and `CROSS JOIN`, or tables with
+//! a comma between them; derived tables with an alias and non-recursive `WITH`; `WHERE`,
+//! `GROUP BY`, `HAVING`, `DISTINCT`; `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` written as
+//! SQLite groups them; `IN` and `EXISTS`, and a subquery used as a value where it is an aggregate
+//! over all its rows; comparisons between two values of one kind, `AND`, `OR`, `NOT`,
 //! `IS [NOT] NULL`, `BETWEEN`, `IN` over a list, `CASE` and `COALESCE` over one kind; `COUNT`,
 //! `MIN`, `MAX`, and `SUM` of integers; `ORDER BY`, with a NULL first in an ascending order as
 //! SQLite has it.
+//!
+//! And SQLite's own spellings of these: `==`; `IIF`, a `CASE`; `IFNULL`, a `COALESCE` of two; a
+//! name in double quotes that names nothing, a string (`quoted_strings`); and `VIRTUAL` and
+//! `MATCH` where SQLite's grammar takes the word for a name (`guard`).
 //!
 //! # What is not, and why
 //!
@@ -60,14 +65,15 @@
 //!   integer 1 or 0.
 //! * **A subquery used as a value that may return several rows.** SQLite takes the first, where
 //!   PostgreSQL raises an error, so no proof says which.
-//! * **`LIMIT` and `OFFSET`**, `USING` and `NATURAL`, a comma between tables, `RIGHT` and `FULL`
-//!   joins, `VALUES`, windows.
+//! * **`LIMIT` and `OFFSET`**, `USING` and `NATURAL`, `RIGHT` and `FULL` joins, `VALUES`,
+//!   windows.
 //! * **A name SQLite may read otherwise.** A select alias named in `WHERE`, `ON`, `HAVING` or
 //!   inside a key of `GROUP BY` or `ORDER BY` is the select item to SQLite where no table of the
 //!   query has a column of that name; a word of SQLite's own ([`KEYWORDS`]) outside quotes may be
 //!   a keyword where the parser read a name (`a ISNULL`). Both are refused. A name in double
-//!   quotes that names no column is a string to SQLite, and an unknown column to the lowering,
-//!   which refuses it.
+//!   quotes that names nothing is a string to SQLite: it is read as one only where its text is
+//!   written nowhere else in the pair, and is otherwise left a name, an unknown column to the
+//!   lowering, which refuses it.
 //! * **`CHECK`** is left out of the tables, which only widens the databases a proof is about
 //!   (`left_out`).
 
@@ -76,14 +82,16 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    visit_expressions, BinaryOperator, CaseWhen, ColumnDef, ColumnOption, ColumnOptionDef, CreateTable, Cte, DataType,
-    Distinct, DuplicateTreatment, Expr, ForeignKeyConstraint, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn, Join, JoinConstraint,
-    JoinOperator, NullsDistinctOption, ObjectName, ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
-    OrderBySort, PrimaryKeyConstraint, Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetOperator, SetQuantifier, Statement, TableAlias, TableConstraint, TableFactor, TableWithJoins, UnaryOperator,
-    UniqueConstraint, Value as SqlValue, WildcardAdditionalOptions, With,
+    visit_expressions, visit_expressions_mut, BinaryOperator, CaseWhen, ColumnDef, ColumnOption, ColumnOptionDef,
+    CreateIndex, CreateTable, Cte, DataType, Distinct, DuplicateTreatment, Expr, ForeignKeyConstraint, Function,
+    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn,
+    Join, JoinConstraint, JoinOperator, NullsDistinctOption, ObjectName, ObjectNamePart, OrderBy, OrderByExpr,
+    OrderByKind, OrderByOptions, OrderBySort, PrimaryKeyConstraint, Query, Select, SelectFlavor, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableConstraint,
+    TableFactor, TableWithJoins, UnaryOperator, UniqueConstraint, Value as SqlValue, Visit, Visitor,
+    WildcardAdditionalOptions, With,
 };
 use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::{Parser, ParserError};
@@ -121,6 +129,11 @@ fn keyword(word: &str) -> bool {
 /// PostgreSQL gives every table: a column of one of these names is another thing to one of the
 /// two readings.
 const HIDDEN_COLUMNS: &[&str] = &["rowid", "_rowid_", "oid", "ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"];
+
+/// How the name of a table or an index begins that SQLite keeps for its own, in any case of the
+/// letters: it creates none under such a name.
+const KEPT: &str = "sqlite_";
+const KEPT_FOR_SQLITE: &str = "a name that begins with sqlite_, which SQLite keeps for tables and indexes of its own";
 
 /// What a name in quotes may hold besides ASCII letters, digits and `_`.
 const QUOTED_MARKS: &str = " -()%/";
@@ -298,18 +311,20 @@ fn name(id: &mut Ident) -> Result<()> {
 pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
     DECLARED.with(|d| d.borrow_mut().clear());
     LEFT_OUT.with(|l| l.borrow_mut().clear());
-    let tokens = guard(src)?;
+    let mut cut = guard(src)?;
     let mut parser = Parser::new(&SQLiteDialect {})
         .with_recursion_limit(crate::depth::MAX_DEPTH)
-        .with_tokens_with_locations(tokens);
+        .with_tokens_with_locations(std::mem::take(&mut cut.tokens));
     let mut statements = crate::parse::to_the_end(&mut parser).map_err(|e| FrontendError::Parse(e.to_string()))?;
-    // Before the walk below, which recurses on the tree.
+    // Before the walks below, which recurse on the tree.
     crate::depth::check(&mut statements)?;
+    quoted_strings(src, &cut, &mut statements)?;
     let mut created = Created::default();
     let mut out = Vec::with_capacity(statements.len());
     for statement in statements {
         out.push(match statement {
             Statement::CreateTable(table) => create_table(&table, &mut created)?,
+            Statement::CreateIndex(index) => create_index(&index, &mut created)?,
             Statement::Query(mut q) => {
                 let admit = Admit { tables: &created, with: RefCell::new(BTreeSet::new()), ahead: RefCell::new(Vec::new()) };
                 admit.query(&mut q, false)?;
@@ -319,7 +334,7 @@ pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
                 let text = other.to_string();
                 let word = text.split_whitespace().next().unwrap_or("a statement");
                 return Err(unsupported(format!(
-                    "{word}: the SQLite dialect reads CREATE TABLE and a pair of SELECT statements"
+                    "{word}: the SQLite dialect reads CREATE TABLE, CREATE INDEX and a pair of SELECT statements"
                 )));
             }
         });
@@ -328,6 +343,176 @@ pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
         *d.borrow_mut() = created.tables.iter().map(|(name, t)| (name.clone(), t.kinds())).collect();
     });
     Ok(out)
+}
+
+/// Whether `text`, written in double quotes, may be read as a string where it names nothing
+/// ([`quoted_strings`]). Not one that holds a quote sign the text of a name may be written
+/// with twice, a backslash, which PostgreSQL may read as an escape, or a control character; not
+/// a row id's name; and not a name SQLite itself makes up for a column of a derived table,
+/// `column1` or `a:1`.
+fn string_in_quotes(text: &str) -> bool {
+    let folded = folded(text);
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    !text.is_empty()
+        && !text.chars().any(|c| matches!(c, '"' | '`' | '\\') || c.is_control())
+        && !HIDDEN_COLUMNS.contains(&folded.as_str())
+        && !folded.rsplit_once(':').is_some_and(|(_, n)| digits(n))
+        && !folded.strip_prefix("column").is_some_and(digits)
+}
+
+/// `text` as SQLite matches a name: the ASCII letters in lower case. Each blank character is a
+/// space here, so that a name SQLite were to keep with one blank for another is still found.
+fn folded(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii_whitespace() || c == '\x0b' { ' ' } else { c.to_ascii_lowercase() }).collect()
+}
+
+/// How many times `part` stands in `text` where it may be a name: not where it begins or ends in
+/// the middle of a word, of letters, digits and `_`, which is no place a name or a select item
+/// begins or ends at.
+fn times(text: &str, part: &str) -> usize {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let (first, last) = (word(part.chars().next()), word(part.chars().next_back()));
+    if part.is_empty() {
+        return 0;
+    }
+    text.char_indices()
+        .filter(|(at, _)| {
+            text[*at..].starts_with(part)
+                && !(first && word(text[..*at].chars().next_back()))
+                && !(last && word(text[*at + part.len()..].chars().next()))
+        })
+        .count()
+}
+
+/// What the queries of a pair spell that the reading of a name in double quotes turns on.
+#[derive(Default)]
+struct Spelled {
+    /// Each name in double quotes that stands where a value stands, as written.
+    quoted: Vec<String>,
+    /// Each string, as it reads.
+    strings: Vec<String>,
+    /// The names in double quotes that are a select item on their own, [`folded`]: of the
+    /// statement being read.
+    items: BTreeSet<String>,
+}
+
+impl Visitor for Spelled {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        for item in &select.projection {
+            if let SelectItem::UnnamedExpr(e) = item {
+                if let Expr::Identifier(Ident { value, quote_style: Some('"'), .. }) = unwrapped(e) {
+                    self.items.insert(folded(value));
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        match e {
+            Expr::Identifier(Ident { value, quote_style: Some('"'), .. }) => self.quoted.push(value.clone()),
+            Expr::Value(v) => {
+                if let SqlValue::SingleQuotedString(text) = &v.value {
+                    self.strings.push(text.clone());
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Read each name in double quotes that names nothing as SQLite reads it: the string of its
+/// text.
+///
+/// SQLite looks a name in double quotes up like any other where a value stands: among the
+/// columns of the query's tables and of the queries around it, a table's row id among them, and
+/// among the aliases of the select list. A derived table's columns are named after an alias, a
+/// column, or the text of the select item as it is written, and where two have one name SQLite
+/// makes one up (`a:1`). Where the name is none of them it is a string. Which names are in reach
+/// at a place is not worked out here. A name is read as a string where its text is written
+/// nowhere in the pair, as a word or words of their own ([`times`]), but in names in double
+/// quotes that stand where a value stands, inside strings, and inside comments: then no table,
+/// column or alias is called so, and no select item is written so, for an item's text holds a
+/// string or a comment whole, quotes and all, and such a name whole, which has no `"` in it. A
+/// name SQLite makes up, and a row id's, are no strings here ([`string_in_quotes`]).
+///
+/// One name is left: a select item that is such a name and nothing more, `SELECT "x" FROM t`, is
+/// the string, and SQLite calls its column `x`. So where the text stands a second time in the
+/// statement it is not read: the second may be that column.
+fn quoted_strings(src: &str, cut: &Cut, statements: &mut [Statement]) -> Result<()> {
+    if cut.quoted.is_empty() {
+        return Ok(());
+    }
+    let mut spelled = Spelled::default();
+    // The names that are a select item and stand once more in the same statement.
+    let mut twice: BTreeSet<String> = BTreeSet::new();
+    for statement in statements.iter().filter(|s| matches!(s, Statement::Query(_))) {
+        let before = spelled.quoted.len();
+        let _ = statement.visit(&mut spelled);
+        let own: Vec<String> = spelled.quoted[before..].iter().map(|name| folded(name)).collect();
+        let items = std::mem::take(&mut spelled.items);
+        twice.extend(items.into_iter().filter(|item| own.iter().filter(|name| *name == item).count() > 1));
+    }
+    // Each value of the tree is one token of the text, or the tree is not the text's.
+    fn count(values: &[String]) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for value in values {
+            *counts.entry(value.as_str()).or_default() += 1;
+        }
+        counts
+    }
+    let (names, strings) = (count(&spelled.quoted), count(&spelled.strings));
+    let within = |tree: &BTreeMap<&str, usize>, text: &BTreeMap<String, usize>| {
+        tree.iter().all(|(value, n)| text.get(*value).is_some_and(|tokens| n <= tokens))
+    };
+    if !within(&names, &cut.quoted) || !within(&strings, &cut.strings) {
+        return Err(unsupported("internal: the queries hold a name or a string the text does not"));
+    }
+    let text = folded(src);
+    // Where a text may stand and be no name: in a name in double quotes that is a value, in a
+    // string as it is written, with each `'` twice, and in a comment.
+    let apart: Vec<String> = (spelled.quoted.iter().map(|name| folded(name)))
+        .chain(spelled.strings.iter().map(|string| folded(&string.replace('\'', "''"))))
+        .chain(cut.comments.iter().map(|comment| folded(comment)))
+        .collect();
+    let mut read: BTreeSet<String> = BTreeSet::new();
+    for name in names.keys().copied().filter(|name| string_in_quotes(name)) {
+        let matched = folded(name);
+        if times(&text, &matched) != apart.iter().map(|part| times(part, &matched)).sum::<usize>() {
+            continue;
+        }
+        if twice.contains(&matched) {
+            return Err(unsupported(format!(
+                "\"{name}\" as a select item and once more in its statement: it names nothing and so is a string \
+                 to SQLite, which calls the item's column {name}, and the other may be that column"
+            )));
+        }
+        read.insert(name.to_string());
+    }
+    // A name that is not one the dialect reads is a string wherever it is written, or refused.
+    for (name, tokens) in &cut.quoted {
+        let a_string = read.contains(name) && names.get(name.as_str()) == Some(tokens);
+        if !quotable(name) && !a_string {
+            return Err(unsupported(not_a_name(&Token::make_word(name, Some('"')))));
+        }
+    }
+    if read.is_empty() {
+        return Ok(());
+    }
+    for statement in statements.iter_mut().filter(|s| matches!(s, Statement::Query(_))) {
+        let _ = visit_expressions_mut(statement, |e| {
+            if let Expr::Identifier(Ident { value, quote_style: Some('"'), .. }) = e {
+                if read.contains(value.as_str()) {
+                    *e = Expr::Value(SqlValue::SingleQuotedString(std::mem::take(value)).into());
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    Ok(())
 }
 
 /// The keywords a string may follow: the ones a value follows. After a name, a number, a string
@@ -343,13 +528,40 @@ const BEFORE_A_STRING: [&str; 17] = [
 const INTEGER_DIGITS: usize = 18;
 const FLOAT_DIGITS: usize = 15;
 
-/// The tokens of `src` for the parser, once every one of them is on the list.
+/// What [`guard`] cut a text into.
+struct Cut {
+    /// The tokens for the parser.
+    tokens: Vec<TokenWithSpan>,
+    /// How many tokens are each name in double quotes, by the name as written.
+    quoted: BTreeMap<String, usize>,
+    /// How many tokens are each string, by the string as it reads.
+    strings: BTreeMap<String, usize>,
+    /// The text of each comment, without the signs that open and close it.
+    comments: Vec<String>,
+}
+
+/// The keywords after which SQLite reads `MATCH` as a name, as it does after `(`, `,`, `.` and a
+/// comparison sign: it is the operator only after a value, and a clause of `REFERENCES` after
+/// the table referred to. After `NOT` and `IN` it may be either, and it is left the keyword.
+/// `tests/fuzz/sqlite_engine.rs` asks SQLite of each.
+pub const BEFORE_MATCH_AS_A_NAME: [&str; 20] = [
+    "ALL", "AND", "AS", "BETWEEN", "BY", "CASE", "DISTINCT", "ELSE", "EXISTS", "FROM", "HAVING", "JOIN", "ON", "OR",
+    "REFERENCES", "SELECT", "TABLE", "THEN", "WHEN", "WHERE",
+];
+
+/// The tokens of `src` for the parser, once every one of them is on the list, with what the
+/// reading of a name in double quotes asks of the text ([`quoted_strings`]).
 ///
 /// The list is of what SQLite and the parser are known to cut alike: names and keywords, whole
 /// numbers and numbers with one point, strings in single quotes, the comparison signs, `-`, `*`,
 /// parentheses, `.`, `,` and `;`. A token of any other kind is refused before the parser sees it,
 /// which is where `||`, `+`, `/`, `%`, a parameter, a blob and a number with an exponent stop.
-fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
+///
+/// Three spellings are SQLite's own, and the parser gets the one it reads the same way: `==`,
+/// which is `=`; and `VIRTUAL` and `MATCH` where SQLite's grammar has no place for the keyword
+/// and so takes the word for a name, which goes to the parser in quotes. `VIRTUAL` is a keyword
+/// only after `CREATE`, and `MATCH` after a value ([`BEFORE_MATCH_AS_A_NAME`]).
+fn guard(src: &str) -> Result<Cut> {
     // SQLite ends the statement at a NUL.
     if src.contains('\0') {
         return Err(unsupported("a NUL character, where SQLite ends the text"));
@@ -367,19 +579,31 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
     if tokens.len() != written.len() {
         return Err(unsupported("internal: the text does not cut into the same tokens twice"));
     }
+    let mut quoted: BTreeMap<String, usize> = BTreeMap::new();
+    let mut strings: BTreeMap<String, usize> = BTreeMap::new();
+    let mut comments: Vec<String> = Vec::new();
+    // The tokens the parser gets under another spelling, by their place.
+    let mut respelled: Vec<(usize, Token)> = Vec::new();
     // The token before this one, and the one before it that is not blank or a comment.
     let mut last: Option<&Token> = None;
     let mut before: Option<&Token> = None;
-    for (t, w) in tokens.iter().zip(&written) {
+    let unquoted = |t: Option<&Token>, words: &[&str]| match t {
+        Some(Token::Word(w)) => w.quote_style.is_none() && words.iter().any(|k| w.value.eq_ignore_ascii_case(k)),
+        _ => false,
+    };
+    for (at, (t, w)) in tokens.iter().zip(&written).enumerate() {
         let token = &t.token;
         match token {
             Token::Whitespace(Whitespace::Space | Whitespace::Newline | Whitespace::Tab) => {}
-            Token::Whitespace(Whitespace::SingleLineComment { prefix, .. }) if prefix == "--" => {}
+            Token::Whitespace(Whitespace::SingleLineComment { prefix, comment }) if prefix == "--" => {
+                comments.push(comment.clone());
+            }
             // SQLite ends a comment at the first `*/`; the parser may count the `/*` inside one.
             Token::Whitespace(Whitespace::MultiLineComment(text)) => {
                 if text.contains("/*") {
                     return Err(unsupported("a comment inside a comment"));
                 }
+                comments.push(text.clone());
             }
             Token::Word(word) => {
                 // The parser reads `1e` and `1x` as a number and its alias.
@@ -388,14 +612,41 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
                 }
                 let known = match word.quote_style {
                     None => ordinary(&word.value),
-                    Some('"' | '`' | '[') => quotable(&word.value),
+                    // One that is no name the dialect reads may be a string ([`quoted_strings`]).
+                    Some('"') => quotable(&word.value) || string_in_quotes(&word.value),
+                    Some('`' | '[') => quotable(&word.value),
                     Some(_) => false,
                 };
                 if !known {
-                    return Err(unsupported(format!(
-                        "the name {token}: the SQLite dialect reads a name of ASCII letters, digits and `_` that \
-                         does not begin with a digit, and in quotes one with blanks and the signs `-()%/` as well"
-                    )));
+                    return Err(unsupported(not_a_name(token)));
+                }
+                if word.quote_style == Some('"') {
+                    *quoted.entry(word.value.clone()).or_default() += 1;
+                }
+                let a_name = match word.quote_style {
+                    None if word.value.eq_ignore_ascii_case("VIRTUAL") => !unquoted(before, &["CREATE"]),
+                    None if word.value.eq_ignore_ascii_case("MATCH") => {
+                        unquoted(before, &BEFORE_MATCH_AS_A_NAME)
+                            || matches!(
+                                before,
+                                Some(
+                                    Token::LParen
+                                        | Token::Comma
+                                        | Token::Period
+                                        | Token::Eq
+                                        | Token::DoubleEq
+                                        | Token::Neq
+                                        | Token::Lt
+                                        | Token::Gt
+                                        | Token::LtEq
+                                        | Token::GtEq
+                                )
+                            )
+                    }
+                    _ => false,
+                };
+                if a_name {
+                    respelled.push((at, Token::make_word(&word.value, Some('`'))));
                 }
             }
             Token::Number(text, long) => {
@@ -422,16 +673,16 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
                 if !as_sqlite {
                     return Err(unsupported(format!("the string {token}, which holds an escape SQLite does not have")));
                 }
+                *strings.entry(read.clone()).or_default() += 1;
                 let follows = match before {
                     None => true,
-                    Some(Token::Word(word)) => {
-                        word.quote_style.is_none() && BEFORE_A_STRING.iter().any(|k| word.value.eq_ignore_ascii_case(k))
-                    }
+                    Some(Token::Word(_)) => unquoted(before, &BEFORE_A_STRING),
                     Some(
                         Token::LParen
                         | Token::Comma
                         | Token::SemiColon
                         | Token::Eq
+                        | Token::DoubleEq
                         | Token::Neq
                         | Token::Lt
                         | Token::Gt
@@ -450,6 +701,8 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
                     }));
                 }
             }
+            // SQLite's other spelling of `=`.
+            Token::DoubleEq => respelled.push((at, Token::Eq)),
             Token::Comma
             | Token::SemiColon
             | Token::Period
@@ -471,7 +724,19 @@ fn guard(src: &str) -> Result<Vec<TokenWithSpan>> {
             before = Some(token);
         }
     }
-    Ok(tokens)
+    let mut tokens = tokens;
+    for (at, token) in respelled {
+        tokens[at].token = token;
+    }
+    Ok(Cut { tokens, quoted, strings, comments })
+}
+
+/// Why `token`, a name, is not one the dialect reads.
+fn not_a_name(token: &Token) -> String {
+    format!(
+        "the name {token}: the SQLite dialect reads a name of ASCII letters, digits and `_` that does not begin \
+         with a digit, and in quotes one with blanks and the signs `-()%/` as well"
+    )
 }
 
 /// Why a token the list does not hold is not read, for the ones SQLite gives a meaning the plan
@@ -482,7 +747,6 @@ fn not_read(token: &Token) -> &'static str {
         Token::Plus | Token::Div | Token::Mod => {
             "arithmetic is not read yet: SQLite's is NULL on a zero divisor and a float past 64 bits"
         }
-        Token::DoubleEq => "not read yet in the SQLite dialect; write `=`",
         Token::Placeholder(_) | Token::AtSign | Token::Colon => "a parameter is not read in the SQLite dialect",
         Token::DoubleQuotedString(_) => "a string in double quotes is a name to SQLite where a column has it",
         _ => "not a token the SQLite dialect reads",
@@ -525,6 +789,10 @@ impl Table {
 #[derive(Default)]
 struct Created {
     tables: BTreeMap<String, Table>,
+    /// The names of the indexes, which are no table's: SQLite has one name for either.
+    indexes: BTreeSet<String>,
+    /// The tables a `FOREIGN KEY` read so far points at columns of that were no key of theirs.
+    keyless: BTreeSet<String>,
 }
 
 /// `CREATE TABLE` as the catalog reads it, in PostgreSQL's spelling: the table's name and its
@@ -547,6 +815,12 @@ fn create_table(table: &CreateTable, created: &mut Created) -> Result<Statement>
     let table_name = table_name.value;
     if created.tables.contains_key(&table_name) {
         return Err(unsupported(format!("CREATE TABLE {table_name}: the table is created twice")));
+    }
+    if created.indexes.contains(&table_name) {
+        return Err(unsupported(format!("CREATE TABLE {table_name}: an index of that name is there already")));
+    }
+    if table_name.starts_with(KEPT) {
+        return Err(unsupported(format!("CREATE TABLE {table_name}: {KEPT_FOR_SQLITE}")));
     }
     let refuse = |what: String| Err(unsupported(format!("CREATE TABLE {table_name}: {what}")));
     // Each column: its name, its kind, whether it says NOT NULL, whether its type is INTEGER alone.
@@ -724,7 +998,10 @@ fn create_table(table: &CreateTable, created: &mut Created) -> Result<Statement>
     for (columns, fk) in &foreign {
         match reference(&table_name, &own, columns, fk, created)? {
             Ok(carried) => parts.push(carried),
-            Err(why) => leave_out(&table_name, format!("FOREIGN KEY ({}), {why}", columns.join(", "))),
+            Err((why, keyless)) => {
+                leave_out(&table_name, format!("FOREIGN KEY ({}), {why}", columns.join(", ")));
+                created.keyless.extend(keyless);
+            }
         }
     }
     if checks > 0 {
@@ -755,15 +1032,111 @@ fn create_table(table: &CreateTable, created: &mut Created) -> Result<Statement>
     Ok(Statement::CreateTable(read.clone()))
 }
 
+/// `CREATE INDEX` as the catalog reads it, in PostgreSQL's spelling: an index over columns of a
+/// table created before it, each by its name. A `UNIQUE` one is a key of the table, to the
+/// provers and to a `FOREIGN KEY` of a later table, as SQLite has it.
+///
+/// Built from what is read, as [`create_table`] builds its statement: an index over part of the
+/// table (`WHERE`), over an expression or under a collation is refused. So is a name in double
+/// quotes that is no column, which SQLite takes for a string and makes an index over, a `UNIQUE`
+/// one a table of one row at most.
+fn create_index(index: &CreateIndex, created: &mut Created) -> Result<Statement> {
+    let one = |written: &ObjectName| match written.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] => {
+            let mut id = id.clone();
+            name(&mut id).map(|()| id.value)
+        }
+        _ => Err(unsupported(format!("CREATE INDEX: {written}, named with its database"))),
+    };
+    let Some(index_name) = &index.name else {
+        return Err(unsupported("CREATE INDEX with no name"));
+    };
+    let index_name = one(index_name)?;
+    let table_name = one(&index.table_name)?;
+    let refuse = |what: String| Err(unsupported(format!("CREATE INDEX {index_name}: {what}")));
+    if created.tables.contains_key(&index_name) || created.indexes.contains(&index_name) {
+        return refuse("a table or an index of that name is there already".to_string());
+    }
+    if index_name.starts_with(KEPT) {
+        return refuse(KEPT_FOR_SQLITE.to_string());
+    }
+    let Some(table) = created.tables.get_mut(&table_name) else {
+        return refuse(format!("{table_name} is no table created before it"));
+    };
+    let mut columns: Vec<String> = Vec::with_capacity(index.columns.len());
+    for IndexColumn { column, operator_class } in &index.columns {
+        let OrderByExpr {
+            expr: Expr::Identifier(id),
+            options: OrderByOptions { sort: None | Some(OrderBySort::Asc | OrderBySort::Desc), nulls_first: None },
+            with_fill: None,
+        } = column
+        else {
+            return refuse(format!("an index over {column}, which is not a column by its name"));
+        };
+        if operator_class.is_some() {
+            return refuse("an index with an operator class".to_string());
+        }
+        let mut id = id.clone();
+        name(&mut id)?;
+        if table.kind(&id.value).is_none() {
+            return refuse(format!(
+                "an index over {}, which is no column of {table_name}: in double quotes SQLite takes it for a string",
+                id.value
+            ));
+        }
+        if columns.contains(&id.value) {
+            return refuse(format!("an index over the column {} twice", id.value));
+        }
+        columns.push(id.value);
+    }
+    if columns.is_empty() {
+        return refuse("an index over no column".to_string());
+    }
+    // A `FOREIGN KEY` read before the index was read as one to no key, which the index may be.
+    if index.unique && created.keyless.contains(&table_name) {
+        return refuse(format!(
+            "a UNIQUE index on {table_name} after a FOREIGN KEY to columns of it that were no key: create the index \
+             before the table that refers to it"
+        ));
+    }
+    let list = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    let unique = if index.unique { "UNIQUE " } else { "" };
+    let text = format!("CREATE {unique}INDEX \"{index_name}\" ON \"{table_name}\" ({list})");
+    let read = crate::parse::sql(&PostgreSqlDialect {}, &text)
+        .map_err(|e| unsupported(format!("internal: the index as read does not parse: {e}")))?;
+    let [Statement::CreateIndex(read)] = read.as_slice() else {
+        return Err(unsupported("internal: the index as read is not one CREATE INDEX"));
+    };
+    // Whatever else the statement says: with the names and the columns read above put aside, it
+    // has to be the bare statement. `IF NOT EXISTS` says nothing of an index created once.
+    let mut rest = index.clone();
+    rest.name = read.name.clone();
+    rest.table_name = read.table_name.clone();
+    rest.columns = read.columns.clone();
+    rest.if_not_exists = false;
+    if rest != *read {
+        return refuse(
+            "the SQLite dialect reads a name, a table and its columns, and this states something more (WHERE, for one)"
+                .to_string(),
+        );
+    }
+    if index.unique {
+        table.keys.push(columns);
+    }
+    created.indexes.insert(index_name);
+    Ok(Statement::CreateIndex(read.clone()))
+}
+
 /// The `FOREIGN KEY` `fk` of `table` over its `columns`, in PostgreSQL's spelling, or why it is
-/// left out. `Err` of the function is a statement SQLite itself rejects.
+/// left out, with the table it points at where that is for want of a key there. `Err` of the
+/// function is a statement SQLite itself rejects.
 fn reference(
     table: &str,
     own: &Table,
     columns: &[String],
     fk: &ForeignKeyConstraint,
     created: &Created,
-) -> Result<std::result::Result<String, String>> {
+) -> Result<std::result::Result<String, (String, Option<String>)>> {
     let refuse = |what: String| Err(unsupported(format!("CREATE TABLE {table}: {what}")));
     let mut seen = BTreeSet::new();
     for c in columns {
@@ -784,7 +1157,7 @@ fn reference(
     } else if let Some(parent) = created.tables.get(&target.value) {
         parent
     } else {
-        return Ok(Err(format!("to {}, a table not created before it", target.value)));
+        return Ok(Err((format!("to {}, a table not created before it", target.value), None)));
     };
     let mut to: Vec<String> = Vec::with_capacity(fk.referred_columns.len());
     for id in &fk.referred_columns {
@@ -796,23 +1169,23 @@ fn reference(
     if to.is_empty() {
         match &parent.primary {
             Some(primary) => to = primary.clone(),
-            None => return Ok(Err(format!("to {}, which has no primary key", target.value))),
+            None => return Ok(Err((format!("to {}, which has no primary key", target.value), None))),
         }
     }
     if to.len() != columns.len() {
-        return Ok(Err(format!("to {} columns of {}", to.len(), target.value)));
+        return Ok(Err((format!("to {} columns of {}", to.len(), target.value), None)));
     }
     // SQLite takes a row of the child only where the columns named are a key of the parent, all
     // of one and no more.
     let same = |key: &Vec<String>| key.len() == to.len() && key.iter().all(|c| to.contains(c));
     if !parent.keys.iter().any(same) {
-        return Ok(Err(format!("to columns of {} that are not a key of it", target.value)));
+        return Ok(Err((format!("to columns of {} that are not a key of it", target.value), Some(target.value))));
     }
     for (c, p) in columns.iter().zip(&to) {
         // SQLite compares the two under the parent column's affinity: between two kinds that is
         // a conversion the plan does not have.
         if own.kind(c) != parent.kind(p) {
-            return Ok(Err(format!("between {c} and {p} of {}, columns of two kinds", target.value)));
+            return Ok(Err((format!("between {c} and {p} of {}, columns of two kinds", target.value), None)));
         }
     }
     let list = |names: &[String]| names.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
@@ -1260,10 +1633,16 @@ impl Admit<'_> {
         {
             return Err(unsupported("a clause of another dialect in SELECT (TOP, INTO, QUALIFY, ...)"));
         }
+        // A comma between two tables is a join to SQLite, of the rank of `JOIN` and grouped with it
+        // from the left: `a, b JOIN c ON ...` joins `c` to the rows of `a` and `b`, where
+        // PostgreSQL joins it to `b` alone.
         if from.len() > 1 {
-            return Err(unsupported(
-                "a comma between tables: not read yet in the SQLite dialect; write CROSS JOIN, or JOIN ... ON",
-            ));
+            let after = from.split_off(1);
+            for TableWithJoins { relation, joins } in after {
+                let join_operator = JoinOperator::CrossJoin(JoinConstraint::None);
+                from[0].joins.push(Join { relation, global: false, join_operator });
+                from[0].joins.extend(joins);
+            }
         }
         for TableWithJoins { relation, joins } in from.iter_mut() {
             self.factor(relation)?;
@@ -1500,6 +1879,12 @@ impl Admit<'_> {
             *e = float_literal(&text)?;
             return Ok(());
         }
+        if let Expr::Function(f) = e {
+            let named = |id: &Ident| id.quote_style.is_none() && id.value.eq_ignore_ascii_case("IIF");
+            if matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(id)] if named(id)) {
+                *e = iif(f)?;
+            }
+        }
         match e {
             Expr::Identifier(id) => name(id),
             Expr::CompoundIdentifier(parts) => match parts.as_mut_slice() {
@@ -1582,32 +1967,12 @@ impl Admit<'_> {
         }
     }
 
-    /// A call: one of the four aggregates over one argument, `COUNT(*)`, or `COALESCE` of two
-    /// values or more. SQLite has a function of its own under most other names, `MIN` and `MAX`
-    /// of several arguments among them, and none of them is read yet.
+    /// A call: one of the four aggregates over one argument, `COUNT(*)`, `COALESCE` of two
+    /// values or more, or `IFNULL`, which is `COALESCE` of two. SQLite has a function of its own
+    /// under most other names, `MIN` and `MAX` of several arguments among them, and none of them
+    /// is read yet.
     fn call(&self, f: &mut Function) -> Result<()> {
-        let Function { name, uses_odbc_syntax, parameters, args, within_group, filter, null_treatment, over } = f;
-        let function = match name.0.as_slice() {
-            [ObjectNamePart::Identifier(id)] if id.quote_style.is_none() => id.value.to_ascii_uppercase(),
-            _ => return Err(unsupported(format!("the function {name}"))),
-        };
-        if over.is_some() {
-            return Err(unsupported(format!("the window function {function} ... OVER")));
-        }
-        if *uses_odbc_syntax
-            || !matches!(parameters, FunctionArguments::None)
-            || !within_group.is_empty()
-            || filter.is_some()
-            || null_treatment.is_some()
-        {
-            return Err(unsupported(format!("{function} with FILTER, WITHIN GROUP or a clause of another dialect")));
-        }
-        let FunctionArguments::List(FunctionArgumentList { duplicate_treatment, args, clauses }) = args else {
-            return Err(unsupported(format!("{function} without a list of arguments")));
-        };
-        if !clauses.is_empty() {
-            return Err(unsupported(format!("{function} with a clause after its arguments")));
-        }
+        let (function, duplicate_treatment, args) = plain_call(f)?;
         let distinct = matches!(duplicate_treatment, Some(DuplicateTreatment::Distinct));
         let star = matches!(args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]);
         let plain = !star && duplicate_treatment.is_none();
@@ -1616,10 +1981,11 @@ impl Admit<'_> {
             "SUM" => !star && args.len() == 1 && (plain || distinct),
             "MIN" | "MAX" => plain && args.len() == 1,
             "COALESCE" => plain && args.len() >= 2,
+            "IFNULL" => plain && args.len() == 2,
             _ => {
                 return Err(unsupported(format!(
-                    "the function {function}: the SQLite dialect reads COUNT, SUM, MIN and MAX of one argument, and \
-                     COALESCE"
+                    "the function {function}: the SQLite dialect reads COUNT, SUM, MIN and MAX of one argument, \
+                     COALESCE, IFNULL and IIF"
                 )))
             }
         };
@@ -1637,8 +2003,69 @@ impl Admit<'_> {
                 _ => return Err(unsupported(format!("{function} with a named argument or `t.*`"))),
             }
         }
+        if function == "IFNULL" {
+            f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("COALESCE"))]);
+        }
         Ok(())
     }
+}
+
+/// The name of the call `f`, in upper case, with what stands before its arguments (`DISTINCT`,
+/// `ALL`) and the arguments, where it is a call of a function named by one word, over a list of
+/// arguments and with nothing after it.
+fn plain_call(f: &mut Function) -> Result<(String, &Option<DuplicateTreatment>, &mut Vec<FunctionArg>)> {
+    let Function { name, uses_odbc_syntax, parameters, args, within_group, filter, null_treatment, over } = f;
+    let function = match name.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] if id.quote_style.is_none() => id.value.to_ascii_uppercase(),
+        _ => return Err(unsupported(format!("the function {name}"))),
+    };
+    if over.is_some() {
+        return Err(unsupported(format!("the window function {function} ... OVER")));
+    }
+    if *uses_odbc_syntax
+        || !matches!(parameters, FunctionArguments::None)
+        || !within_group.is_empty()
+        || filter.is_some()
+        || null_treatment.is_some()
+    {
+        return Err(unsupported(format!("{function} with FILTER, WITHIN GROUP or a clause of another dialect")));
+    }
+    let FunctionArguments::List(FunctionArgumentList { duplicate_treatment, args, clauses }) = args else {
+        return Err(unsupported(format!("{function} without a list of arguments")));
+    };
+    if !clauses.is_empty() {
+        return Err(unsupported(format!("{function} with a clause after its arguments")));
+    }
+    Ok((function, duplicate_treatment, args))
+}
+
+/// `IIF` as the `CASE` it is to SQLite: `IIF(c, a, b)` is `CASE WHEN c THEN a ELSE b END`, with a
+/// `WHEN` for each further pair of a condition and a value, and with no `ELSE` where no value is
+/// left over.
+fn iif(f: &mut Function) -> Result<Expr> {
+    let (_, duplicate_treatment, args) = plain_call(f)?;
+    let mut values: Vec<Expr> = Vec::with_capacity(args.len());
+    for arg in std::mem::take(args) {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => values.push(x),
+            _ => return Err(unsupported("IIF with `*`, `t.*` or a named argument")),
+        }
+    }
+    if values.len() < 2 || duplicate_treatment.is_some() {
+        return Err(unsupported(format!(
+            "IIF over {} argument(s){}",
+            values.len(),
+            if duplicate_treatment.is_some() { " with DISTINCT or ALL" } else { "" }
+        )));
+    }
+    let else_result = if values.len() % 2 == 1 { values.pop().map(Box::new) } else { None };
+    let mut conditions = Vec::with_capacity(values.len() / 2);
+    let mut values = values.into_iter();
+    while let (Some(condition), Some(result)) = (values.next(), values.next()) {
+        conditions.push(CaseWhen { condition, result });
+    }
+    let (case_token, end_token) = (AttachedToken::empty(), AttachedToken::empty());
+    Ok(Expr::Case { case_token, end_token, operand: None, conditions, else_result })
 }
 
 /// What the rest of a query can call a select item.

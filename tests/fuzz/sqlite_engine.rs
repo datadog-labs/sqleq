@@ -797,6 +797,176 @@ fn sqlite_does_what_the_frontends_dialect_takes_it_to_do() {
     );
 }
 
+/// The spellings of SQLite's own that the frontend's dialect reads as what they say, asked of
+/// SQLite: `==`, `IIF`, `IFNULL`, a comma between tables, a name in double quotes that names
+/// nothing, `VIRTUAL` and `MATCH` as names, and an index.
+#[test]
+fn sqlite_reads_its_own_spellings_as_the_frontends_dialect_does() {
+    let lite = Lite::open();
+    let two = "CREATE TABLE s (id INTEGER PRIMARY KEY, name TEXT, team INTEGER, pay INTEGER, code TEXT); \
+               CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT)";
+    for (own, shared) in [
+        ("SELECT id FROM s WHERE pay == 1 AND name == 'a'", "SELECT id FROM s WHERE pay = 1 AND name = 'a'"),
+        ("SELECT IIF(pay > 1, 'a', 'b') FROM s", "SELECT CASE WHEN pay > 1 THEN 'a' ELSE 'b' END FROM s"),
+        ("SELECT iif(pay > 1, name) FROM s", "SELECT CASE WHEN pay > 1 THEN name END FROM s"),
+        (
+            "SELECT IIF(pay > 1, 'a', pay > 0, 'b', 'c') FROM s",
+            "SELECT CASE WHEN pay > 1 THEN 'a' WHEN pay > 0 THEN 'b' ELSE 'c' END FROM s",
+        ),
+        (
+            "SELECT IIF(pay > 1, 'a', pay > 0, 'b') FROM s",
+            "SELECT CASE WHEN pay > 1 THEN 'a' WHEN pay > 0 THEN 'b' END FROM s",
+        ),
+        ("SELECT IFNULL(name, 'x'), ifnull(pay, team) FROM s", "SELECT COALESCE(name, 'x'), COALESCE(pay, team) FROM s"),
+        // A comma is a join with no ON, grouped from the left with the joins beside it: the ON
+        // of a join after it reads the table before it.
+        ("SELECT a.id FROM s a, team t WHERE a.team = t.id", "SELECT a.id FROM s a CROSS JOIN team t WHERE a.team = t.id"),
+        (
+            "SELECT a.id, t.id FROM s a, s b JOIN team t ON a.team = t.id",
+            "SELECT a.id, t.id FROM s a CROSS JOIN s b JOIN team t ON a.team = t.id",
+        ),
+        (
+            "SELECT a.id, t.id FROM s a, s b LEFT JOIN team t ON a.team = t.id, team u",
+            "SELECT a.id, t.id FROM s a CROSS JOIN s b LEFT JOIN team t ON a.team = t.id CROSS JOIN team u",
+        ),
+        // A name in double quotes that names nothing is the string.
+        ("SELECT id FROM s WHERE name = \"a\" OR code IN (\"b\", \"C\")", "SELECT id FROM s WHERE name = 'a' OR code IN ('b', 'C')"),
+        ("SELECT \"zz\", id FROM s", "SELECT 'zz', id FROM s"),
+    ] {
+        lite.expect(own, shared, two, "NO-COUNTEREXAMPLE");
+    }
+    lite.refused("SELECT IIF(pay > 1) FROM s", "SELECT id FROM s", two, "ERROR:");
+    lite.refused("SELECT IFNULL(pay) FROM s", "SELECT id FROM s", two, "ERROR:");
+    lite.refused("SELECT IFNULL(pay, 1, 2) FROM s", "SELECT id FROM s", two, "ERROR:");
+
+    // What a name in double quotes names, it is, and no string: a column, an alias of the select
+    // list, a column of a derived table called by its item's text, with a comment in it, or by a
+    // name SQLite makes up. Each pair is the name against the thing it names, and then against
+    // the string. (A row id's name the engine does not compare, and the frontend does not read.)
+    for (name, named, string) in [
+        ("SELECT id FROM s WHERE name = \"code\"", "SELECT id FROM s WHERE name = code", "SELECT id FROM s WHERE name = 'code'"),
+        ("SELECT pay AS zz FROM s WHERE \"zz\" = 1", "SELECT pay FROM s WHERE pay = 1", "SELECT pay FROM s WHERE 'zz' = 1"),
+        (
+            "SELECT * FROM (SELECT COUNT(*) FROM s) WHERE \"COUNT(*)\" > 1",
+            "SELECT * FROM (SELECT COUNT(*) AS n FROM s) WHERE n > 1",
+            "SELECT * FROM (SELECT COUNT(*) AS n FROM s) WHERE 'COUNT(*)' > 1",
+        ),
+        (
+            "SELECT * FROM (SELECT COUNT(*) /* k */ FROM s) WHERE \"COUNT(*) /* k */\" > 1",
+            "SELECT * FROM (SELECT COUNT(*) AS n FROM s) WHERE n > 1",
+            "SELECT * FROM (SELECT COUNT(*) AS n FROM s) WHERE 'COUNT(*) /* k */' > 1",
+        ),
+        (
+            "SELECT * FROM (SELECT id, id FROM s) WHERE \"id:1\" = 1",
+            "SELECT id, id FROM s WHERE id = 1",
+            "SELECT id, id FROM s WHERE 'id:1' = 1",
+        ),
+        // A select item that is such a name is the string, and its column is called by the text.
+        (
+            "SELECT a.id FROM s a LEFT JOIN (SELECT \"zz\", id FROM team) d ON d.id = a.team WHERE \"zz\" IS NULL",
+            "SELECT a.id FROM s a LEFT JOIN (SELECT 'zz' AS z, id FROM team) d ON d.id = a.team WHERE d.z IS NULL",
+            "SELECT a.id FROM s a LEFT JOIN (SELECT 'zz' AS z, id FROM team) d ON d.id = a.team WHERE 'zz' IS NULL",
+        ),
+        (
+            "SELECT a.id FROM s a LEFT JOIN (SELECT (\"zz\"), id FROM team) d ON d.id = a.team WHERE \"ZZ\" IS NULL",
+            "SELECT a.id FROM s a LEFT JOIN (SELECT 'zz' AS z, id FROM team) d ON d.id = a.team WHERE d.z IS NULL",
+            "SELECT a.id FROM s a LEFT JOIN (SELECT 'zz' AS z, id FROM team) d ON d.id = a.team WHERE 'zz' IS NULL",
+        ),
+    ] {
+        lite.expect(name, named, two, "NO-COUNTEREXAMPLE");
+        lite.expect(name, string, two, "NOT-EQUIVALENT");
+    }
+    // After IN it is a table's name.
+    lite.refused("SELECT id FROM s WHERE pay IN \"zz\"", "SELECT id FROM s", two, "ERROR:no such table: zz");
+
+    // `VIRTUAL` and `MATCH` are names where the grammar has no place for the keyword: `MATCH`
+    // after each word the frontend reads it as a name after, and after each sign.
+    let words = "CREATE TABLE schools (id INTEGER PRIMARY KEY, Virtual TEXT); \
+                 CREATE TABLE IF NOT EXISTS Match (id INTEGER PRIMARY KEY, Match INTEGER, home INTEGER); \
+                 CREATE TABLE fan (id INTEGER PRIMARY KEY, m INTEGER REFERENCES Match (id))";
+    let after = [
+        ("ALL", "SELECT ALL Match FROM \"match\""),
+        ("AND", "SELECT id FROM \"match\" WHERE id = 1 AND Match = 2"),
+        ("AS", "SELECT id AS Match FROM \"match\""),
+        ("BETWEEN", "SELECT id FROM \"match\" WHERE id BETWEEN Match AND 3"),
+        ("BY", "SELECT COUNT(*) FROM \"match\" GROUP BY Match"),
+        ("CASE", "SELECT CASE Match WHEN 1 THEN 2 END FROM \"match\""),
+        ("DISTINCT", "SELECT DISTINCT Match FROM \"match\""),
+        ("ELSE", "SELECT CASE WHEN id = 1 THEN 2 ELSE Match END FROM \"match\""),
+        // In the tables above.
+        ("EXISTS", ""),
+        ("FROM", "SELECT id FROM Match"),
+        ("HAVING", "SELECT id FROM \"match\" GROUP BY id, \"match\" HAVING Match > 1"),
+        ("JOIN", "SELECT s.id FROM schools s JOIN Match ON \"match\".home = s.id"),
+        ("ON", "SELECT s.id FROM schools s JOIN \"match\" m ON Match = s.id"),
+        ("OR", "SELECT id FROM \"match\" WHERE id = 1 OR Match = 2"),
+        ("REFERENCES", ""),
+        ("SELECT", "SELECT Match FROM \"match\""),
+        ("TABLE", ""),
+        ("THEN", "SELECT CASE WHEN id = 1 THEN Match END FROM \"match\""),
+        ("WHEN", "SELECT CASE id WHEN Match THEN 1 END FROM \"match\""),
+        ("WHERE", "SELECT id FROM \"match\" WHERE Match = 1"),
+    ];
+    assert_eq!(after.map(|(word, _)| word), sqleq::sqlite::BEFORE_MATCH_AS_A_NAME);
+    let signs = [
+        "SELECT COUNT(Match) FROM \"match\"",
+        "SELECT id, Match FROM \"match\"",
+        "SELECT \"match\".Match FROM \"match\"",
+        "SELECT id FROM \"match\" WHERE id = Match",
+        "SELECT id FROM \"match\" WHERE id == Match",
+        "SELECT id FROM \"match\" WHERE id <> Match",
+        "SELECT id FROM \"match\" WHERE id != Match",
+        "SELECT id FROM \"match\" WHERE id < Match",
+        "SELECT id FROM \"match\" WHERE id > Match",
+        "SELECT id FROM \"match\" WHERE id <= Match",
+        "SELECT id FROM \"match\" WHERE id >= Match",
+        "SELECT Virtual, s.Virtual FROM schools s WHERE Virtual = 'a' AND NOT Virtual = 'b' GROUP BY Virtual ORDER BY Virtual",
+        "SELECT id Virtual FROM schools",
+    ];
+    for bare in after.iter().map(|(_, q)| *q).filter(|q| !q.is_empty()).chain(signs) {
+        let quoted = bare.replace("Match", "\"match\"").replace("Virtual", "\"virtual\"");
+        assert_ne!(bare, quoted);
+        lite.expect(bare, &quoted, words, "NO-COUNTEREXAMPLE");
+    }
+    // After a value it is the operator, which this SQLite has no function for.
+    let o = lite.label("SELECT id FROM schools WHERE Virtual MATCH 'x'", "SELECT id FROM schools", words);
+    assert_ne!(kind(&o), SAME, "{o}");
+
+    // A UNIQUE index is a key of its columns, which holds any number of NULLs, and a FOREIGN KEY
+    // may point at it, created before the index or after. An index that is not UNIQUE is no key.
+    let twice = ["SELECT a.id FROM t a JOIN t b ON a.n = b.n AND a.id <> b.id", "SELECT id FROM t WHERE 1 = 0"];
+    let nulls = ["SELECT a.id FROM t a JOIN t b ON a.n IS NULL AND b.n IS NULL AND a.id <> b.id", "SELECT id FROM t WHERE 1 = 0"];
+    let unique = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER); CREATE UNIQUE INDEX IF NOT EXISTS i ON t (n DESC)";
+    lite.expect(twice[0], twice[1], unique, "NO-COUNTEREXAMPLE");
+    lite.expect(nulls[0], nulls[1], unique, "NOT-EQUIVALENT");
+    lite.expect(twice[0], twice[1], &unique.replace("UNIQUE ", ""), "NOT-EQUIVALENT");
+    let orphan = ["SELECT id FROM c WHERE w IS NOT NULL AND NOT EXISTS (SELECT 1 FROM p WHERE p.w = c.w)", "SELECT id FROM c WHERE 1 = 0"];
+    let any = ["SELECT id FROM c WHERE w IS NOT NULL", "SELECT id FROM c WHERE 1 = 0"];
+    let (parent, index) = ("CREATE TABLE p (id INTEGER PRIMARY KEY, w TEXT)", "CREATE UNIQUE INDEX pw ON p (w)");
+    let child = "CREATE TABLE c (id INTEGER PRIMARY KEY, w TEXT REFERENCES p (w))";
+    for ddl in [format!("{parent}; {index}; {child}"), format!("{parent}; {child}; {index}")] {
+        lite.expect(orphan[0], orphan[1], &ddl, "NO-COUNTEREXAMPLE");
+        lite.expect(any[0], any[1], &ddl, "NOT-EQUIVALENT");
+    }
+    // In double quotes, what is no column of the table is a string, and a UNIQUE index over it
+    // leaves the table one row at most.
+    let one_row = ["SELECT a.id FROM t a JOIN t b ON a.id <> b.id", "SELECT id FROM t WHERE 1 = 0"];
+    lite.expect(one_row[0], one_row[1], &format!("{NULLABLE}; CREATE UNIQUE INDEX i ON t (\"zz\")"), "NO-COUNTEREXAMPLE");
+    lite.expect(one_row[0], one_row[1], NULLABLE, "NOT-EQUIVALENT");
+    // A table and an index have one name between them, and none begins with `sqlite_`.
+    let q = "SELECT id FROM t";
+    for (ddl, said) in [
+        (format!("{NULLABLE}; CREATE INDEX T ON t (a)"), "ERROR:ddl: there is already a table named"),
+        (format!("{NULLABLE}; CREATE INDEX i ON t (a); CREATE INDEX I ON t (id)"), "ERROR:ddl: index I already exists"),
+        (format!("{NULLABLE}; CREATE INDEX i ON t (a); CREATE TABLE I (b INTEGER)"), "ERROR:ddl: there is already an index named"),
+        (format!("{NULLABLE}; CREATE INDEX sqlite_i ON t (a)"), "ERROR:ddl: object name reserved for internal use"),
+        (format!("{NULLABLE}; CREATE TABLE SQLite_u (b INTEGER)"), "ERROR:ddl: object name reserved for internal use"),
+        (format!("{NULLABLE}; CREATE INDEX i ON u (a)"), "ERROR:ddl: no such table"),
+    ] {
+        lite.refused(q, q, &ddl, said);
+    }
+}
+
 /// The engine is the one version its verdicts are claims about, and says so.
 #[test]
 fn the_engine_says_which_sqlite_it_is() {
