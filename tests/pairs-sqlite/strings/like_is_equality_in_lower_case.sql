@@ -5,12 +5,14 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: SQLite's LIKE ignores the case of ASCII letters, where PostgreSQL's does not; not
---   read yet
--- argument: 'a%' and 'A%' match the same strings
+-- expect sqleq-solver: no-proof
+-- expect cvc5: proved
+-- origin: a LIKE with no wildcard is the equality of the value in lower case and the pattern in
+--   lower case. The solver knows nothing of LIKE; cvc5 reads the pattern and proves it
+-- argument: a pattern with no % and no _ matches the one string it spells, in any case of its
+--   ASCII letters
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -21,5 +23,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT id FROM staff WHERE name LIKE 'a%';
-SELECT id FROM staff WHERE name LIKE 'A%';
+SELECT id FROM staff WHERE name LIKE 'Ann';
+SELECT id FROM staff WHERE LOWER(name) = 'ann';

@@ -367,6 +367,28 @@ fn is_null_exactly_on_null_input(op: &str, operand: &[Type]) -> bool {
         // a value coerced into an opaque type, named after the type it is read at. A cast of a
         // non-NULL value is never NULL, as for `CAST` itself.
         || op.starts_with("q_cast_")
+        || is_sqlite_string_function(op)
+}
+
+/// SQLite's functions of strings, and its casts of a string to a number, as the frontend names
+/// them in a pair written in SQLite (`src/sqlite.rs`), but `q_lite_replace`, which returns its first argument where the second is
+/// the empty string, whatever the third is: each is NULL where an argument is and of no other arguments, as
+/// `tests/fuzz/sqlite_engine.rs` asks SQLite. `sqleq-cvc5` holds the same list
+/// (`strict_function`).
+fn is_sqlite_string_function(op: &str) -> bool {
+    matches!(
+        op,
+        "q_lite_lower"
+            | "q_lite_upper"
+            | "q_lite_length"
+            | "q_lite_instr"
+            | "q_lite_substr"
+            | "q_lite_trim"
+            | "q_lite_ltrim"
+            | "q_lite_rtrim"
+            | "q_lite_text_int"
+            | "q_lite_text_real"
+    )
 }
 
 /// The operators with a three-valued meaning of their own (see [`Translator::truth_call`]), at the

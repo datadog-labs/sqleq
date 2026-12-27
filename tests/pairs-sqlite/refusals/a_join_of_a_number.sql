@@ -8,8 +8,9 @@
 -- expect frontend: refuse:unsupported
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: no-plan
--- origin: SQLite's || joins the text of any two values; not read yet
--- argument: a string followed by 'x' is 'annx' only where it is 'ann'
+-- origin: SQLite's || joins the text of any two values, and of a number the text it writes the
+--   number as; not read yet
+-- argument: the text of an integer is '7' only where the integer is 7
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -20,5 +21,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT id FROM staff WHERE name || 'x' = 'annx';
-SELECT id FROM staff WHERE name = 'ann';
+SELECT id FROM staff WHERE pay || '' = '7';
+SELECT id FROM staff WHERE pay = 7;

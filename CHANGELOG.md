@@ -9,6 +9,25 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The SQLite dialect reads `LIKE`, `||` and the functions of strings** (#484). `x LIKE
+  'pattern'` ignores the case of the ASCII letters and has no escape: it is in the plan as the
+  `LIKE` that tells case apart, of SQLite's `LOWER` of the value and of the pattern in lower
+  case, so `'%al%'` and `'%Al%'` are one plan, `name LIKE 'ann'` and `LOWER(name) = 'ann'` are
+  proved equal by `sqleq-cvc5`, and `name = 'ann'` is another query. `LOWER`, `UPPER`, `LENGTH`,
+  `INSTR`, `REPLACE`, `TRIM`, `LTRIM` and `RTRIM` are functions under names of the dialect's
+  own, `||` of two strings is the provers' own, and so is `SUBSTR` (also spelled `SUBSTRING`)
+  where its start and length are written out and not negative; from the end, or for a length
+  that is computed, it is a function of the dialect's. `CAST(x AS INTEGER)` and `CAST(x AS
+  REAL)` of a string are the number the string begins with. `sqleq-solver` and `sqleq-cvc5` are
+  told that each of these but `REPLACE` is NULL where an argument is and of no other arguments
+  (`REPLACE(x, '', NULL)` is `x`). Refused by name: a number where a string is read (`pay ||
+  ''`, `LENGTH(pay)`, `pay LIKE '1%'`), which SQLite takes as the text it writes the number as;
+  `||` beside arithmetic outside parentheses, which SQLite ranks above `*`; a `LIKE` pattern that
+  is no string written out or holds a backslash, `ESCAPE`, `GLOB`, `REGEXP` and `MATCH`;
+  `SUBSTR` from or for a float or a string. `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of
+  each reading, and PostgreSQL of its `SUBSTRING` and `LIKE` over the same strings; see
+  `docs/SOUNDNESS.md`, "Strings in SQLite".
+
 - **The SQLite dialect reads arithmetic, `AVG`, casts between numbers, and a condition as the
   integer it is** (#484). `+`, `-`, `*`, `/` and `%` are in the plan under names of the dialect's
   own, functions to every prover: SQLite's `+` of two integers is a float past 64 bits, its `/`

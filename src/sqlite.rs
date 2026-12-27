@@ -74,6 +74,26 @@
 //! read the result by its value and compute with it is refused: a `/` or `%` of one, a `SUM` or
 //! `AVG` of one, arithmetic over a column, a `CASE` or a call that returns one.
 //!
+//! # Strings
+//!
+//! SQLite's functions of strings are in the plan under names of this dialect's own as well
+//! (`string_call`), each read where every argument that is to be a string is one:
+//!
+//! * `x LIKE 'pattern'` ignores the case of the ASCII letters and has no escape. It is the
+//!   `LIKE` that tells case apart, of SQLite's `LOWER` of the value and of the pattern written
+//!   in lower case, so patterns that differ in case alone are one plan.
+//! * `LOWER`, `UPPER`, `LENGTH`, `INSTR`, `REPLACE`, `TRIM`, `LTRIM` and `RTRIM` are functions
+//!   of their arguments; `||` of two strings is the provers' own.
+//! * `SUBSTR`, also spelled `SUBSTRING`, is the provers' own where its start and its length are
+//!   written out and neither is negative, where SQLite and PostgreSQL take the same characters,
+//!   and a function of this dialect's from or for any other whole number.
+//! * `CAST(x AS INTEGER)` and `CAST(x AS REAL)` of a string are the number it begins with, an
+//!   integer or a float as the cast says.
+//!
+//! Each but `REPLACE` is NULL where an argument is and of no other arguments, which
+//! `sqleq-solver` and `sqleq-cvc5` are told by name
+//! (`solver::translate::is_sqlite_string_function`).
+//!
 //! # What is not, and why
 //!
 //! * **A primary key may hold NULL.** SQLite enforces `NOT NULL` on a `PRIMARY KEY` column only
@@ -84,10 +104,16 @@
 //!   in the plan, so a comparison, a `CASE`, a `COALESCE` or a set operation over values of two
 //!   kinds is refused. An integer written out and held against a float is the one exception, where
 //!   the float of the integer is the integer.
-//! * **`||`, `LIKE`, a `CAST` to a string or to `NUMERIC`, every function not named above.**
-//!   SQLite's `LIKE` ignores the case of ASCII letters, and its `||` joins the text of any two
-//!   values. Each is refused until the plan can say it.
-//! * **Arithmetic over a string.** SQLite reads the number the string begins with.
+//! * **A number where a string is read.** `||`, `LIKE` and the functions of strings take a
+//!   number as the text SQLite writes it as, which is not in the plan.
+//! * **`||` beside arithmetic, outside parentheses.** SQLite ranks `||` above `*`, and the
+//!   parser beside it.
+//! * **A `LIKE` pattern that is no string written out, or one with a backslash, `ESCAPE`,
+//!   `GLOB`, `REGEXP` and `MATCH`.** A backslash is itself to SQLite and an escape to the `LIKE`
+//!   the provers read.
+//! * **A `CAST` to a string or to `NUMERIC`, every function not named above.**
+//! * **Arithmetic over a string.** SQLite reads the number the string begins with, an integer or
+//!   a float by what it spells, where a `CAST` says which.
 //! * **A sum of floats**, which is the order SQLite met the rows in: `SUM` and `AVG` of a float
 //!   column, and of what integer arithmetic computes, a float past 64 bits.
 //! * **A condition as an operand of a comparison, outside parentheses.** SQLite ranks `=`, `<>`,
@@ -590,9 +616,9 @@ fn quoted_strings(src: &str, cut: &Cut, statements: &mut [Statement]) -> Result<
 /// The keywords a string may follow: the ones a value follows. After a name, a number, a string
 /// or `)` a string is an alias to SQLite, and after `AS` as well. After `DEFAULT` it is the value
 /// a column takes where a row names none, which says nothing of the rows a table holds.
-const BEFORE_A_STRING: [&str; 17] = [
-    "ALL", "AND", "BETWEEN", "BY", "CASE", "DEFAULT", "DISTINCT", "ELSE", "HAVING", "IN", "NOT", "ON", "OR", "SELECT",
-    "THEN", "WHEN", "WHERE",
+const BEFORE_A_STRING: [&str; 18] = [
+    "ALL", "AND", "BETWEEN", "BY", "CASE", "DEFAULT", "DISTINCT", "ELSE", "HAVING", "IN", "LIKE", "NOT", "ON", "OR",
+    "SELECT", "THEN", "WHEN", "WHERE",
 ];
 
 /// The most digits a number may be written with: an integer of so many is one SQLite holds in
@@ -626,8 +652,8 @@ pub const BEFORE_MATCH_AS_A_NAME: [&str; 20] = [
 ///
 /// The list is of what SQLite and the parser are known to cut alike: names and keywords, whole
 /// numbers and numbers with one point, strings in single quotes, the comparison signs, `+`, `-`,
-/// `*`, `/`, `%`, parentheses, `.`, `,` and `;`. A token of any other kind is refused before the
-/// parser sees it, which is where `||`, a parameter, a blob and a number with an exponent stop.
+/// `*`, `/`, `%`, `||`, parentheses, `.`, `,` and `;`. A token of any other kind is refused before
+/// the parser sees it, which is where a parameter, a blob and a number with an exponent stop.
 ///
 /// Three spellings are SQLite's own, and the parser gets the one it reads the same way: `==`,
 /// which is `=`; and `VIRTUAL` and `MATCH` where SQLite's grammar has no place for the keyword
@@ -694,6 +720,13 @@ fn guard(src: &str) -> Result<Cut> {
                 }
                 if word.quote_style == Some('"') {
                     *quoted.entry(word.value.clone()).or_default() += 1;
+                }
+                // The parser reads `SUBSTR(x, 1 FOR 2)` as `SUBSTR(x, 1, 2)`, and SQLite does not.
+                if unquoted(Some(token), &["FOR"]) {
+                    return Err(unsupported(
+                        "FOR outside quotes: SQLite has it in no query (its SUBSTR takes a comma there), and reads it \
+                         as a name where one may stand",
+                    ));
                 }
                 // The parser reads `LIMIT ALL` as no limit at all.
                 if unquoted(Some(token), &["ALL"]) && unquoted(before, &["LIMIT"]) {
@@ -763,7 +796,8 @@ fn guard(src: &str) -> Result<Cut> {
                         | Token::Lt
                         | Token::Gt
                         | Token::LtEq
-                        | Token::GtEq,
+                        | Token::GtEq
+                        | Token::StringConcat,
                     ) => true,
                     Some(_) => false,
                 };
@@ -795,6 +829,7 @@ fn guard(src: &str) -> Result<Cut> {
             | Token::Mul
             | Token::Div
             | Token::Mod
+            | Token::StringConcat
             | Token::EOF => {}
             other => return Err(unsupported(format!("`{other}`: {}", not_read(other)))),
         }
@@ -982,7 +1017,6 @@ fn not_a_name(token: &Token) -> String {
 /// does not have yet.
 fn not_read(token: &Token) -> &'static str {
     match token {
-        Token::StringConcat => "`||` is not read yet: SQLite joins the text of any two values with it",
         Token::Placeholder(_) | Token::AtSign | Token::Colon => "a parameter is not read in the SQLite dialect",
         Token::DoubleQuotedString(_) => "a string in double quotes is a name to SQLite where a column has it",
         _ => "not a token the SQLite dialect reads",
@@ -992,9 +1026,8 @@ fn not_read(token: &Token) -> &'static str {
 /// Why a string is not read after the keyword `word`, which is not one of [`BEFORE_A_STRING`].
 fn after_a_keyword(word: &str) -> &'static str {
     match word.to_ascii_uppercase().as_str() {
-        "LIKE" | "GLOB" | "REGEXP" | "MATCH" | "ESCAPE" => {
-            "LIKE and its kin are not read yet in the SQLite dialect, where LIKE ignores the case of ASCII letters"
-        }
+        "ESCAPE" => "LIKE with ESCAPE is not read in the SQLite dialect",
+        "GLOB" | "REGEXP" | "MATCH" => "of LIKE and its kin the SQLite dialect reads LIKE alone",
         "AS" => "SQLite reads a name there, an alias",
         "IS" => "IS is read before NULL and NOT NULL only: of two values it is SQLite's equality that holds of two NULLs",
         _ => "the SQLite dialect reads no string there",
@@ -1440,8 +1473,8 @@ struct Admit<'a> {
     ahead: RefCell<Vec<String>>,
 }
 
-/// Whether `e` is a condition as it is written: a comparison, a test, or `AND`, `OR`, `NOT` over
-/// them. To SQLite it is a value as well, the integer 1 or 0, which is not read.
+/// Whether `e` is a condition as it is written: a comparison, a test, `LIKE`, or `AND`, `OR`,
+/// `NOT` over them. To SQLite it is a value as well, the integer 1 or 0.
 fn is_condition(e: &Expr) -> bool {
     use BinaryOperator::{And, Eq, Gt, GtEq, Lt, LtEq, NotEq, Or};
     match e {
@@ -1452,9 +1485,26 @@ fn is_condition(e: &Expr) -> bool {
         | Expr::IsNotNull(_)
         | Expr::Between { .. }
         | Expr::In { .. }
+        | Expr::Like { .. }
         | Expr::Exists { .. } => true,
         _ => false,
     }
+}
+
+/// Whether `e` is arithmetic as it is written, outside parentheses: `+`, `-`, `*`, `/`, `%` of two
+/// values, or the negative of one.
+fn is_arithmetic(e: &Expr) -> bool {
+    use BinaryOperator::{Divide, Minus, Modulo, Multiply, Plus};
+    match e {
+        Expr::BinaryOp { op, .. } => matches!(op, Plus | Minus | Multiply | Divide | Modulo),
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr } => number(expr).is_none(),
+        _ => false,
+    }
+}
+
+/// Whether `e` is `||` of two values as it is written, outside parentheses.
+fn is_joined(e: &Expr) -> bool {
+    matches!(e, Expr::BinaryOp { op: BinaryOperator::StringConcat, .. })
 }
 
 /// The expression under the parentheses around `e`.
@@ -1656,6 +1706,17 @@ fn number(e: &Expr) -> Option<&str> {
     match e {
         Expr::Value(v) => match &v.value {
             SqlValue::Number(text, false) => Some(text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The text of `e` where it is a string written out, in parentheses or not.
+fn string(e: &Expr) -> Option<&str> {
+    match unwrapped(e) {
+        Expr::Value(v) => match &v.value {
+            SqlValue::SingleQuotedString(text) => Some(text.as_str()),
             _ => None,
         },
         _ => None,
@@ -2183,7 +2244,72 @@ impl Admit<'_> {
             let marker = cast_marker(data_type)?;
             self.value(expr)?;
             let value = std::mem::replace(expr.as_mut(), Expr::Value(SqlValue::Null.into()));
-            *e = marked(marker, value);
+            *e = marked(marker, vec![value]);
+            return Ok(());
+        }
+        // `x LIKE 'pattern'`. SQLite matches without the case of ASCII letters, which is to match
+        // the two in lower case as PostgreSQL's `LIKE` does: so the plan holds SQLite's `LOWER`
+        // of the value and the pattern in lower case, and `'%al%'` and `'%Al%'` are one pattern.
+        if let Expr::Like { negated: _, any, expr, pattern, escape_char } = e {
+            if *any || escape_char.is_some() {
+                return Err(unsupported("LIKE with ESCAPE or ANY"));
+            }
+            self.operand(expr, "LIKE")?;
+            let Some(text) = string(pattern) else {
+                return Err(unsupported(
+                    "LIKE with a pattern that is not a string written out: the SQLite dialect reads the pattern it \
+                     can put in lower case",
+                ));
+            };
+            // The one sign SQLite and PostgreSQL read otherwise in a pattern.
+            if text.contains('\\') {
+                return Err(unsupported(
+                    "a backslash in a LIKE pattern: SQLite matches it as itself, and PostgreSQL's LIKE, as which the \
+                     plan states the match, reads an escape",
+                ));
+            }
+            let folded = SqlValue::SingleQuotedString(text.to_ascii_lowercase());
+            **pattern = Expr::Value(folded.into());
+            let value = std::mem::replace(expr.as_mut(), Expr::Value(SqlValue::Null.into()));
+            **expr = marked(LOWER_OF, vec![value]);
+            return Ok(());
+        }
+        // `SUBSTR(x, start)` and `SUBSTR(x, start, length)`, which SQLite spells `SUBSTRING` as well.
+        if let Expr::Substring { expr, substring_from, substring_for, special, shorthand: _ } = e {
+            let Some(from) = substring_from.as_mut().filter(|_| *special) else {
+                return Err(unsupported(
+                    "SUBSTRING with FROM or FOR, or with no position: SQLite has SUBSTR(x, start) and SUBSTR(x, \
+                     start, length)",
+                ));
+            };
+            self.value(expr)?;
+            self.value(from)?;
+            let taken = |x: &mut Expr| std::mem::replace(x, Expr::Value(SqlValue::Null.into()));
+            let mut args = vec![taken(expr), taken(from)];
+            if let Some(length) = substring_for {
+                self.value(length)?;
+                args.push(taken(length));
+            }
+            *e = marked(SUBSTR_OF, args);
+            return Ok(());
+        }
+        // `TRIM(x)`, of the blanks at both ends, and `TRIM(x, y)`, of the characters of `y`.
+        if let Expr::Trim { expr, trim_where, trim_what, trim_characters } = e {
+            if trim_where.is_some() || trim_what.is_some() {
+                return Err(unsupported("TRIM with BOTH, LEADING, TRAILING or FROM, which SQLite does not have"));
+            }
+            let taken = |x: &mut Expr| std::mem::replace(x, Expr::Value(SqlValue::Null.into()));
+            self.value(expr)?;
+            let mut args = vec![taken(expr)];
+            match trim_characters.as_deref_mut() {
+                None => {}
+                Some([characters]) => {
+                    self.value(characters)?;
+                    args.push(taken(characters));
+                }
+                Some(_) => return Err(unsupported("TRIM of more than two arguments, which SQLite does not have")),
+            }
+            *e = marked(TRIM_OF, args);
             return Ok(());
         }
         match e {
@@ -2207,18 +2333,34 @@ impl Admit<'_> {
             // The sign of a number written out, or the negative of a value.
             Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match number(expr) {
                 Some(_) => Ok(()),
+                None if is_joined(expr) => {
+                    Err(unsupported("the negative of `||` without parentheses, which SQLite and the parser may group in two ways"))
+                }
                 None => self.operand(expr, "-"),
             },
             // SQLite drops a `+` before a value, and with it the affinity of a column.
             Expr::UnaryOp { op, .. } => Err(unsupported(format!("the operator {op} before a value"))),
             Expr::BinaryOp { left, op, right } => {
-                use BinaryOperator::{And, Divide, Eq, Gt, GtEq, Lt, LtEq, Minus, Modulo, Multiply, NotEq, Or, Plus};
+                use BinaryOperator::{
+                    And, Divide, Eq, Gt, GtEq, Lt, LtEq, Minus, Modulo, Multiply, NotEq, Or, Plus, StringConcat,
+                };
+                // SQLite ranks `||` above `*`, and the parser beside it: `2 * 3 || 4` is
+                // `2 * (3 || 4)` to one and `(2 * 3) || 4` to the other. In parentheses either is
+                // one operand whoever groups the rest.
+                let (joins, computes) = (matches!(op, StringConcat), matches!(op, Plus | Minus | Multiply | Divide | Modulo));
+                if [&*left, &*right].into_iter().any(|x| (joins && is_arithmetic(x)) || (computes && is_joined(x))) {
+                    return Err(unsupported(
+                        "`||` beside arithmetic without parentheses: SQLite joins before it multiplies (`2 * 3 || 4` \
+                         is `2 * (3 || 4)` to it), and the parser may group the two otherwise; write one of them in \
+                         parentheses",
+                    ));
+                }
                 match op {
                     And | Or => {
                         self.condition(left)?;
                         self.condition(right)
                     }
-                    Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply | Divide | Modulo => {
+                    Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply | Divide | Modulo | StringConcat => {
                         let sign = op.to_string();
                         self.operand(left, &sign)?;
                         self.operand(right, &sign)
@@ -2260,9 +2402,7 @@ impl Admit<'_> {
             }
             Expr::Function(f) => self.call(f),
             Expr::Tuple(_) => Err(unsupported("a row of several values")),
-            Expr::Like { .. } | Expr::ILike { .. } => Err(unsupported(
-                "LIKE: not read yet in the SQLite dialect, where it ignores the case of ASCII letters",
-            )),
+            Expr::ILike { .. } => Err(unsupported("ILIKE, which SQLite does not have")),
             other => Err(unsupported(format!("the expression {other}: not a form the SQLite dialect reads"))),
         }
     }
@@ -2290,16 +2430,17 @@ impl Admit<'_> {
             Expr::Function(call)
         };
         Ok(Expr::Nested(Box::new(Expr::BinaryOp {
-            left: Box::new(marked(REAL_OF, of("SUM"))),
+            left: Box::new(marked(REAL_OF, vec![of("SUM")])),
             op: BinaryOperator::Divide,
             right: Box::new(of("COUNT")),
         })))
     }
 
     /// A call: one of the four aggregates over one argument, `COUNT(*)`, `COALESCE` of two
-    /// values or more, `IFNULL`, which is `COALESCE` of two, `NULLIF`, `ABS`, or `ROUND` to a
-    /// number of digits written out. SQLite has a function of its own under most other names,
-    /// `MIN` and `MAX` of several arguments among them, and none of them is read yet.
+    /// values or more, `IFNULL`, which is `COALESCE` of two, `NULLIF`, `ABS`, `ROUND` to a
+    /// number of digits written out, or a function of strings: `LOWER`, `UPPER`, `LENGTH`,
+    /// `INSTR`, `REPLACE`, `LTRIM` and `RTRIM`. SQLite has a function of its own under most other
+    /// names, `MIN` and `MAX` of several arguments among them, and none of them is read yet.
     fn call(&self, f: &mut Function) -> Result<()> {
         let (function, duplicate_treatment, args) = plain_call(f)?;
         let distinct = matches!(duplicate_treatment, Some(DuplicateTreatment::Distinct));
@@ -2323,10 +2464,16 @@ impl Admit<'_> {
                 };
                 plain && (args.len() == 1 || (args.len() == 2 && digits(&args[1])))
             }
+            "LOWER" | "UPPER" | "LENGTH" => plain && args.len() == 1,
+            "INSTR" => plain && args.len() == 2,
+            "REPLACE" => plain && args.len() == 3,
+            // With a second argument, of the characters to take off.
+            "LTRIM" | "RTRIM" => plain && (args.len() == 1 || args.len() == 2),
             _ => {
                 return Err(unsupported(format!(
                     "the function {function}: the SQLite dialect reads COUNT, SUM, AVG, MIN and MAX of one argument, \
-                     COALESCE, IFNULL, NULLIF, IIF, ABS and ROUND"
+                     COALESCE, IFNULL, NULLIF, IIF, ABS, ROUND, LOWER, UPPER, LENGTH, INSTR, REPLACE, SUBSTR, TRIM, \
+                     LTRIM and RTRIM"
                 )))
             }
         };
@@ -2344,8 +2491,19 @@ impl Admit<'_> {
                 _ => return Err(unsupported(format!("{function} with a named argument or `t.*`"))),
             }
         }
-        if function == "IFNULL" {
-            f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("COALESCE"))]);
+        let respelled = match function.as_str() {
+            "IFNULL" => Some("COALESCE"),
+            "LOWER" => Some(LOWER_OF),
+            "UPPER" => Some(UPPER_OF),
+            "LENGTH" => Some(LENGTH_OF),
+            "INSTR" => Some(INSTR_OF),
+            "REPLACE" => Some(REPLACE_OF),
+            "LTRIM" => Some(LTRIM_OF),
+            "RTRIM" => Some(RTRIM_OF),
+            _ => None,
+        };
+        if let Some(word) = respelled {
+            f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(word))]);
         }
         Ok(())
     }
@@ -2414,6 +2572,18 @@ fn iif(f: &mut Function) -> Result<Expr> {
 /// SQLite's, and is refused like any other the dialect does not read.
 const REAL_OF: &str = "lite_real";
 const INTEGER_OF: &str = "lite_integer";
+/// And for SQLite's functions of strings, each under a name PostgreSQL has no function of, so
+/// that the lowering reads none of them as PostgreSQL's: `LOWER` and `UPPER`, which map ASCII
+/// letters alone; `LENGTH`; `INSTR`; `REPLACE`; `SUBSTR`; and `TRIM`, `LTRIM` and `RTRIM`.
+const LOWER_OF: &str = "lite_lower";
+const UPPER_OF: &str = "lite_upper";
+const LENGTH_OF: &str = "lite_length";
+const INSTR_OF: &str = "lite_instr";
+const REPLACE_OF: &str = "lite_replace";
+const SUBSTR_OF: &str = "lite_substr";
+const TRIM_OF: &str = "lite_trim";
+const LTRIM_OF: &str = "lite_ltrim";
+const RTRIM_OF: &str = "lite_rtrim";
 
 /// The call that stands for a `CAST` to the type `ty`: [`REAL_OF`] or [`INTEGER_OF`]. SQLite
 /// converts by the affinity of the type's name, as it gives a column one ([`kind_of`]), and the
@@ -2432,15 +2602,15 @@ fn cast_marker(ty: &DataType) -> Result<&'static str> {
     }
 }
 
-/// The call of `function` over `value`.
-fn marked(function: &str, value: Expr) -> Expr {
+/// The call of `function` over `values`.
+fn marked(function: &str, values: Vec<Expr>) -> Expr {
     Expr::Function(Function {
         name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(function))]),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: None,
-            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(value))],
+            args: values.into_iter().map(|value| FunctionArg::Unnamed(FunctionArgExpr::Expr(value))).collect(),
             clauses: Vec::new(),
         }),
         filter: None,
@@ -2532,6 +2702,38 @@ const NUMBER: &str = "q_lite_number";
 
 /// The most digits SQLite's `ROUND` rounds to.
 const MOST_ROUNDED: i128 = 30;
+
+/// SQLite's functions of strings, in the plan's terms: each a function to every prover. `LOWER`
+/// and `UPPER` map the ASCII letters and leave every other character, where PostgreSQL's map by
+/// a locale; `LENGTH` counts characters, and `INSTR` gives the place of the first occurrence of a
+/// string in another, counted from 1, or 0; `TRIM`, `LTRIM` and `RTRIM` take off blanks, or the
+/// characters of their second argument, at both ends, the left or the right. Each of these is
+/// NULL where an argument is and nowhere else, which the provers are told
+/// (`is_sqlite_string_function` in each).
+///
+/// `REPLACE` puts a string for each occurrence of another. It is not told of: where that other
+/// is the empty string it returns the value, be the replacement NULL, so it is a function that
+/// may be NULL or not of any arguments, like the arithmetic above.
+const LOWER: &str = "q_lite_lower";
+const UPPER: &str = "q_lite_upper";
+const LENGTH: &str = "q_lite_length";
+const INSTR: &str = "q_lite_instr";
+const REPLACE: &str = "q_lite_replace";
+const TRIM: &str = "q_lite_trim";
+const LTRIM: &str = "q_lite_ltrim";
+const RTRIM: &str = "q_lite_rtrim";
+/// `CAST(s AS INTEGER)` and `CAST(s AS REAL)` of a string: the number the string begins with,
+/// past its blanks, an integer held to 64 bits or a float, and 0 where it begins with none. Each
+/// is a function of the string and NULL of a NULL alone. Arithmetic over a string reads the same
+/// number as an integer or as a float, by what the string spells, and stays refused
+/// ([`NUMBER`]).
+const TEXT_INT: &str = "q_lite_text_int";
+const TEXT_REAL: &str = "q_lite_text_real";
+/// `SUBSTR(x, start)` and `SUBSTR(x, start, length)` where a position is not written out, or is
+/// negative: SQLite counts a negative start from the end and takes a negative length to the
+/// left. Over positions written out that are not negative it is PostgreSQL's `SUBSTRING`, the
+/// provers' own.
+const SUBSTR: &str = "q_lite_substr";
 
 fn in_dialect() -> bool {
     matches!(crate::dialect::current(), crate::Dialect::Sqlite)
@@ -2743,6 +2945,7 @@ pub(crate) fn negation(v: &Value) -> Option<Value> {
 ///   number its float ([`real`]).
 /// * `CAST(x AS INTEGER)` ([`INTEGER_OF`]): [`INT`] of the number, and a whole number written
 ///   out is itself.
+/// * Either cast of a string: the number the string begins with ([`TEXT_REAL`], [`TEXT_INT`]).
 /// * `ABS(x)`: the provers' own of a whole number, where SQLite fails on the one integer whose
 ///   negative 64 bits do not hold, and a function of a float.
 /// * `ROUND(x)` and `ROUND(x, n)`: always a float. Of a whole number it is the float of it, and
@@ -2752,7 +2955,14 @@ pub(crate) fn call(name: &str, operand: &[Value]) -> Option<Value> {
         return None;
     }
     let (real_of, integer_of) = (REAL_OF.to_ascii_uppercase(), INTEGER_OF.to_ascii_uppercase());
+    if let Some(v) = string_call(name, operand) {
+        return Some(v);
+    }
+    let string = |x: &Value| crate::types::ty_of(x) == "VARCHAR";
     Some(match (name, operand) {
+        // The number a string begins with, as a float or as an integer.
+        (name, [x]) if name == real_of && string(x) => node(TEXT_REAL, vec![x.clone()], &float_type()),
+        (name, [x]) if name == integer_of && string(x) => node(TEXT_INT, vec![x.clone()], "INTEGER"),
         (name, [x]) if name == real_of => real(operand_of(x)),
         (name, [x]) if name == integer_of => match operand_of(x) {
             Number::Whole(v) if written(&v).is_some() => v,
@@ -2768,6 +2978,75 @@ pub(crate) fn call(name: &str, operand: &[Value]) -> Option<Value> {
                 whole @ Number::Whole(_) => real(whole),
                 Number::Float(v) => node(&format!("{ROUND}{digits}"), vec![v], &float_type()),
             }
+        }
+        _ => return None,
+    })
+}
+
+/// The string `v` writes out, where `v` is a string as the lowering writes one written out in the
+/// text ([`crate::types::string_literal`], which writes the string `null` in two halves).
+fn written_string(v: &Value) -> Option<String> {
+    let constant = |v: &Value| -> Option<String> {
+        let nullary = v.get("operand").and_then(Value::as_array).is_some_and(Vec::is_empty);
+        let text = v.get("operator").and_then(Value::as_str)?;
+        (nullary && crate::types::ty_of(v) == "VARCHAR" && !text.eq_ignore_ascii_case("null")).then(|| text.to_string())
+    };
+    match (v.get("operator").and_then(Value::as_str), v.get("operand").and_then(Value::as_array).map(Vec::as_slice)) {
+        (Some("||"), Some([head, tail])) => {
+            let text = format!("{}{}", constant(head)?, constant(tail)?);
+            text.eq_ignore_ascii_case("null").then_some(text)
+        }
+        _ => constant(v),
+    }
+}
+
+/// SQLite's `LOWER` or `UPPER` of `x`, under `name`. Of a string written out it is the string
+/// that writes out, and over a `LOWER` or an `UPPER` it is of what that one is of: each maps the
+/// ASCII letters alone, so the last one applied decides.
+fn cased(name: &str, x: &Value) -> Value {
+    if let Some(text) = written_string(x) {
+        let text = if name == LOWER { text.to_ascii_lowercase() } else { text.to_ascii_uppercase() };
+        return crate::types::string_literal(&text);
+    }
+    let inner = match (x.get("operator").and_then(Value::as_str), x.get("operand").and_then(Value::as_array)) {
+        (Some(LOWER | UPPER), Some(operand)) if operand.len() == 1 => &operand[0],
+        _ => x,
+    };
+    node(name, vec![inner.clone()], "VARCHAR")
+}
+
+/// A position or a length of `SUBSTR` as the plan types a whole number: the sum of integers,
+/// which the lowering types as PostgreSQL's `numeric`, is the integer.
+fn position(v: &Value) -> Value {
+    match crate::types::ty_of(v).as_str() {
+        "REAL" => crate::types::cast_to(v.clone(), "INTEGER"),
+        _ => v.clone(),
+    }
+}
+
+/// A call of one of SQLite's functions of strings, as the reader named it, in the plan's terms;
+/// `None` of any other call. Whether the arguments are strings is [`check_plan`]'s to decide.
+fn string_call(name: &str, operand: &[Value]) -> Option<Value> {
+    let named = |marker: &str| name.eq_ignore_ascii_case(marker);
+    let node = |operator: &str, ty: &str| node(operator, operand.to_vec(), ty);
+    Some(match operand {
+        [x] if named(LOWER_OF) => cased(LOWER, x),
+        [x] if named(UPPER_OF) => cased(UPPER, x),
+        [_] if named(LENGTH_OF) => node(LENGTH, "INTEGER"),
+        [_, _] if named(INSTR_OF) => node(INSTR, "INTEGER"),
+        [_, _, _] if named(REPLACE_OF) => node(REPLACE, "VARCHAR"),
+        [_] | [_, _] if named(TRIM_OF) => node(TRIM, "VARCHAR"),
+        [_] | [_, _] if named(LTRIM_OF) => node(LTRIM, "VARCHAR"),
+        [_] | [_, _] if named(RTRIM_OF) => node(RTRIM, "VARCHAR"),
+        [x, places @ ..] if named(SUBSTR_OF) && matches!(places.len(), 1 | 2) => {
+            let mut operand = vec![x.clone()];
+            operand.extend(places.iter().map(position));
+            // From a start written out and for a length written out, neither negative, SQLite
+            // takes the characters PostgreSQL's `SUBSTRING` does. `-0` is written with a sign, and
+            // is left to SQLite's own.
+            let signed = |place: &Value| place.get("operator").and_then(Value::as_str) == Some("-");
+            let as_postgres = places.iter().all(|place| !signed(place) && written(place).is_some_and(|n| n >= 0));
+            self::node(if as_postgres { "SUBSTRING" } else { SUBSTR }, operand, "VARCHAR")
         }
         _ => return None,
     })
@@ -3215,6 +3494,53 @@ impl Plan<'_> {
                     kind => refuse(format!("internal: ABS of {}", kind.name())),
                 },
                 (NUMBER, _) => refuse(STRING_AS_NUMBER),
+                // The number a string begins with: an integer, or a float.
+                (TEXT_INT, [x]) => self.string(x, env, "a CAST to INTEGER").map(|()| Of::Int),
+                (TEXT_REAL, [x]) => self.string(x, env, "a CAST to REAL").map(|()| Of::Float),
+                // `||` of two strings, which is how the lowering writes the string `null` as well.
+                ("||", [a, b]) => {
+                    self.string(a, env, "`||`")?;
+                    self.string(b, env, "`||`")?;
+                    Ok(Of::Text)
+                }
+                // SQLite's functions of strings, over strings.
+                (LOWER | UPPER | LENGTH, [_])
+                | (TRIM | LTRIM | RTRIM, [_] | [_, _])
+                | (INSTR, [_, _])
+                | (REPLACE, [_, _, _]) => {
+                    let name = operator.trim_start_matches("q_lite_").to_ascii_uppercase();
+                    operand.iter().try_for_each(|x| self.string(x, env, &name))?;
+                    Ok(if matches!(operator.as_str(), LENGTH | INSTR) { Of::Int } else { Of::Text })
+                }
+                // From a start and for a length written out, as PostgreSQL counts them too.
+                ("SUBSTRING", [x, places @ ..]) if matches!(places.len(), 1 | 2) => {
+                    self.string(x, env, "SUBSTR")?;
+                    let written = |place: &ir::Expr| {
+                        matches!(place, ir::Expr::Literal { value, ty: Type::Integer } if whole(value).is_some())
+                    };
+                    if !places.iter().all(written) {
+                        return refuse("internal: SUBSTRING from a place that is not written out");
+                    }
+                    Ok(Of::Text)
+                }
+                // From any other whole number: SQLite takes the integer of one, as its cast to an
+                // integer does, so a float past 64 bits is the end of them.
+                (SUBSTR, [x, places @ ..]) if matches!(places.len(), 1 | 2) => {
+                    self.string(x, env, "SUBSTR")?;
+                    for place in places {
+                        match self.value(place, env)? {
+                            Of::Int | Of::Whole | Of::Null => {}
+                            kind => {
+                                return refuse(format!(
+                                    "SUBSTR from or for {}: SQLite cuts a float to an integer and reads a string as \
+                                     the number it begins with, which is not read yet",
+                                    kind.name()
+                                ))
+                            }
+                        }
+                    }
+                    Ok(Of::Text)
+                }
                 ("q_cast_float8", [ir::Expr::Literal { ty: Type::Varchar, .. }]) => Ok(Of::Float),
                 (name, [x]) if name == "q_cast_double_precision" || name.starts_with("q_cast__") => {
                     let written = match x {
@@ -3279,6 +3605,18 @@ impl Plan<'_> {
         }
     }
 
+    /// Admit `x`, which `what` reads as a string: a string. Of a number SQLite reads the text it
+    /// writes the number as, which the plan does not say.
+    fn string(&self, x: &ir::Expr, env: &[Of], what: &str) -> Result<()> {
+        match self.value(x, env)? {
+            Of::Text | Of::Date | Of::Null => Ok(()),
+            kind => refuse(format!(
+                "{what} of {}: SQLite reads the text it writes a number as, which is not read yet",
+                kind.name()
+            )),
+        }
+    }
+
     /// Admit `x`, an operand of float arithmetic: a float.
     fn float(&self, x: &ir::Expr, env: &[Of]) -> Result<()> {
         match self.value(x, env)? {
@@ -3312,6 +3650,21 @@ impl Plan<'_> {
                     } else {
                         refuse(format!("internal: {operator} over {}", kind.name()))
                     }
+                }
+                // `LIKE` as the reader writes it: SQLite's `LOWER` of the value against a pattern
+                // written out in lower case, which PostgreSQL's `LIKE` matches as SQLite's does
+                // the two as they were written. A backslash is an escape to PostgreSQL's alone.
+                ("LIKE", [value, pattern]) => {
+                    let folded = |text: &str| !text.bytes().any(|b| b.is_ascii_uppercase());
+                    let lowered = match value {
+                        ir::Expr::Call { operator, .. } if operator == LOWER => true,
+                        written => text_written(written).is_some_and(|text| folded(&text)),
+                    };
+                    let matched = text_written(pattern).is_some_and(|text| folded(&text) && !text.contains('\\'));
+                    if !lowered || !matched {
+                        return refuse("internal: a LIKE that is not of a value and a pattern in lower case");
+                    }
+                    self.string(value, env, "LIKE")
                 }
                 (name, _) if CONDITIONS.contains(&name) => refuse(format!("internal: {name} over {} operands", operand.len())),
                 (name, _) if name.starts_with(IMPLICIT) || VALUES.contains(&name) => refuse(AS_CONDITION),
@@ -3359,11 +3712,30 @@ impl Plan<'_> {
 
 /// The operations of a plan that are conditions, and the ones this module reads that are values.
 const CONDITIONS: &[&str] =
-    &["AND", "OR", "NOT", "IS NULL", "IS NOT NULL", "=", "<>", "<", "<=", ">", ">=", "q_str_lt", "q_str_le"];
+    &["AND", "OR", "NOT", "IS NULL", "IS NOT NULL", "=", "<>", "<", "<=", ">", ">=", "q_str_lt", "q_str_le", "LIKE"];
 const VALUES: &[&str] = &[
     "CASE", "COALESCE", "NULLIF", "ABS", "-", "q_cast_float8", "q_cast_double_precision", ADD, SUB, MUL, DIV, MOD, NEG,
-    FLOAT_ADD, FLOAT_SUB, FLOAT_MUL, FLOAT_DIV, FLOAT_NEG, REAL, INT, EXACT, NUMBER,
+    FLOAT_ADD, FLOAT_SUB, FLOAT_MUL, FLOAT_DIV, FLOAT_NEG, REAL, INT, EXACT, NUMBER, "||", "SUBSTRING", LOWER, UPPER,
+    LENGTH, INSTR, REPLACE, TRIM, LTRIM, RTRIM, SUBSTR, TEXT_INT, TEXT_REAL,
 ];
+
+/// The string the expression `e` of a plan writes out ([`written_string`]).
+fn text_written(e: &ir::Expr) -> Option<String> {
+    let constant = |e: &ir::Expr| match e {
+        ir::Expr::Literal { value, ty: Type::Varchar } if !value.eq_ignore_ascii_case("null") => Some(value.clone()),
+        _ => None,
+    };
+    match e {
+        ir::Expr::Call { operator, operand, .. } if operator == "||" => match operand.as_slice() {
+            [head, tail] => {
+                let text = format!("{}{}", constant(head)?, constant(tail)?);
+                text.eq_ignore_ascii_case("null").then_some(text)
+            }
+            _ => None,
+        },
+        _ => constant(e),
+    }
+}
 
 /// Whether `name` is [`ROUND`] to a number of digits.
 fn rounds(name: &str) -> bool {
