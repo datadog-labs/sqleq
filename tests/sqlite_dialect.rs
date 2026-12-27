@@ -927,6 +927,121 @@ fn an_index_is_read_and_a_unique_one_is_a_key() {
     }
 }
 
+/// A column outside the `GROUP BY` is read where the keys make it one value in each group: SQLite
+/// returns it from some row of the group, and every row of the group has that value. The keys
+/// determine a column equal to one of them in every row the query groups, a column `WHERE` holds
+/// to a value written out, and every column of a table whose key they determine. The plan groups
+/// by such a column too, which makes no more groups, so it is the plan of the query that says so.
+#[test]
+fn a_column_outside_the_group_by_is_read_where_the_keys_determine_it() {
+    #[track_caller]
+    fn also_grouped_by(q: &str, more: &str) {
+        let (keys, having) = q.split_once(" HAVING ").map_or((q, String::new()), |(q, h)| (q, format!(" HAVING {h}")));
+        one_plan(q, &format!("{keys}, {more}{having}"));
+    }
+    // The row id of the column's own table, as PostgreSQL reads it.
+    also_grouped_by("SELECT id, name FROM staff GROUP BY id", "name");
+    // A column equal to a key in every row: by the ON of an inner join, and by WHERE.
+    also_grouped_by("SELECT t.title, COUNT(*) FROM staff s JOIN team t ON s.team = t.id GROUP BY s.team", "t.title");
+    also_grouped_by("SELECT t.title, COUNT(*) FROM staff s INNER JOIN team t ON t.id = s.team AND s.pay > 1 GROUP BY s.team", "t.title");
+    also_grouped_by(
+        "SELECT t.title, t.city, MAX(s.pay) FROM staff s, team t WHERE s.pay > 1 AND (s.team = t.id) GROUP BY s.team",
+        "t.title, t.city",
+    );
+    also_grouped_by(
+        "SELECT t.title FROM tag g LEFT JOIN staff s ON s.id = g.staff JOIN team t ON s.team = t.id GROUP BY s.team",
+        "t.title",
+    );
+    // Through two tables, and in HAVING.
+    also_grouped_by(
+        "SELECT t.title, s.name FROM tag g JOIN staff s ON s.id = g.staff JOIN team t ON s.team = t.id GROUP BY g.staff",
+        "t.title, s.name",
+    );
+    also_grouped_by("SELECT COUNT(*) FROM staff s JOIN team t ON s.team = t.id GROUP BY s.team HAVING t.title = 'a'", "t.title");
+    // A column WHERE holds to a value written out.
+    also_grouped_by("SELECT team, name FROM staff WHERE name = 'ann' GROUP BY team", "name");
+    also_grouped_by("SELECT team, pay, joined FROM staff WHERE 5 = pay AND joined = '2020-01-01' GROUP BY team", "pay, joined");
+    // A UNIQUE key that says no NOT NULL, where an equality leaves no NULL in it: `code`, and the
+    // two columns of `tag`.
+    also_grouped_by("SELECT code, name FROM staff WHERE code = 'abc' GROUP BY code", "name");
+    also_grouped_by("SELECT s.name, COUNT(*) FROM tag g JOIN staff s ON s.code = g.label GROUP BY g.label", "s.name");
+    // A column declared a date and a text column are two strings, equal where they are the same.
+    also_grouped_by("SELECT s.name, COUNT(*) FROM team t JOIN staff s ON s.code = t.founded GROUP BY t.founded", "s.name");
+    let seat = "CREATE TABLE seat (room INTEGER, n INTEGER, who TEXT, PRIMARY KEY (room, n));";
+    let q = "SELECT room, who FROM seat WHERE room = 1 AND n = 2 GROUP BY room";
+    one_plan_over(seat, q, &q.replace("BY room", "BY room, who"));
+    #[track_caller]
+    fn not_read_over(ddl: &str, q: &str) {
+        let (kind, why) = refusal_of(sqlite_over(ddl, q, q), q);
+        assert_eq!((kind, why.as_str()), ("unsupported", "column not functionally dependent on GROUP BY"), "{q}");
+    }
+    // One column of the key in no equality: the rows where it is NULL are one group.
+    not_read_over(seat, "SELECT room, who FROM seat WHERE room = 1 GROUP BY room, n");
+    for q in [
+        // Some row's value, where the rows of a group differ.
+        "SELECT team, name FROM staff GROUP BY team",
+        "SELECT b.name FROM staff a JOIN staff b ON a.team = b.team GROUP BY a.id",
+        // A UNIQUE key that may hold NULL: the rows with none in it are one group.
+        "SELECT code, name FROM staff GROUP BY code",
+        "SELECT staff, label, COUNT(*) FROM tag GROUP BY staff",
+        // An equality that does not hold of every row grouped: of an outer join's ON, under OR,
+        // under NOT. And one with a value written out in an ON, which the dialect leaves to WHERE.
+        "SELECT t.title FROM staff s LEFT JOIN team t ON s.team = t.id GROUP BY s.team",
+        "SELECT t.title FROM staff s, team t WHERE s.team = t.id OR s.pay = 1 GROUP BY s.team",
+        "SELECT t.title FROM staff s JOIN team t ON NOT s.team <> t.id GROUP BY s.team",
+        "SELECT t.title, COUNT(*) FROM staff s JOIN team t ON t.title = 'a' GROUP BY s.id",
+        // What is equal to more than one value, or is not read as an equality of two of one kind:
+        // a value of another kind, a float, a side that is computed, two inequalities.
+        "SELECT team, pay FROM staff WHERE pay = '5' GROUP BY team",
+        "SELECT team, name FROM staff WHERE name = 5 GROUP BY team",
+        "SELECT team, rate FROM staff WHERE rate = 2.5 GROUP BY team",
+        "SELECT team, pay FROM staff WHERE pay + 0 = 5 GROUP BY team",
+        "SELECT team, pay FROM staff WHERE pay = 2 + 3 GROUP BY team",
+        "SELECT team, pay FROM staff WHERE pay >= 5 AND pay <= 5 GROUP BY team",
+        // No GROUP BY, and a column no equality of WHERE reaches.
+        "SELECT name, COUNT(*) FROM staff",
+        "SELECT name, COUNT(*) FROM staff WHERE team = 1",
+        "SELECT t.title, COUNT(*) FROM staff s JOIN team t ON s.team = t.id",
+        "SELECT name, MAX(pay) FROM staff",
+        // No GROUP BY, and a column of a query in FROM or of a WITH query: over no row SQLite
+        // computes the expression behind it, and `7 AS x` is 7 where MIN(x) is NULL.
+        "SELECT x, COUNT(*) FROM (SELECT 7 AS x FROM staff) AS d WHERE x = 7",
+        "SELECT x, COUNT(*) FROM (SELECT name AS x FROM staff) AS d WHERE x = 'ann'",
+        "WITH d AS (SELECT COALESCE(pay, 7) AS x FROM staff) SELECT x, COUNT(*) FROM d WHERE x = 7",
+        "SELECT d.x, s.name, COUNT(*) FROM staff s, (SELECT 7 AS x FROM team) AS d WHERE d.x = 7 AND s.id = 1",
+    ] {
+        not_read_over(LITE_DDL, q);
+    }
+    // Under a GROUP BY there is no group of no row, and such a column is one value in each.
+    also_grouped_by("SELECT x, k, COUNT(*) FROM (SELECT 7 AS x, team AS k FROM staff) AS d WHERE x = 7 GROUP BY k", "x");
+    // With no GROUP BY the rows are one group, and none where there is no row: SQLite returns
+    // NULL for the column there. A column that is one value over the rows is read as its MIN.
+    for (q, least) in [
+        ("SELECT name, COUNT(*) FROM staff WHERE name = 'ann'", "SELECT MIN(name), COUNT(*) FROM staff WHERE name = 'ann'"),
+        ("SELECT name, pay, MAX(rate) FROM staff WHERE id = 7", "SELECT MIN(name), MIN(pay), MAX(rate) FROM staff WHERE id = 7"),
+        (
+            "SELECT t.title, s.rate, COUNT(*) FROM staff s JOIN team t ON s.team = t.id WHERE s.id = 7",
+            "SELECT MIN(t.title), MIN(s.rate), COUNT(*) FROM staff s JOIN team t ON s.team = t.id WHERE s.id = 7",
+        ),
+        (
+            "SELECT COUNT(*) FROM staff WHERE code = 'abc' HAVING name = 'ann'",
+            "SELECT COUNT(*) FROM staff WHERE code = 'abc' HAVING MIN(name) = 'ann'",
+        ),
+        // A column of a table beside one a query in FROM computes, which is not read.
+        (
+            "SELECT s.name, COUNT(*) FROM staff s, (SELECT 7 AS x FROM team) AS d WHERE d.x = 7 AND s.id = 1",
+            "SELECT MIN(s.name), COUNT(*) FROM staff s, (SELECT 7 AS x FROM team) AS d WHERE d.x = 7 AND s.id = 1",
+        ),
+    ] {
+        one_plan(q, least);
+    }
+    // A HAVING beside it needs an aggregate among the select items, as of any query with no
+    // GROUP BY: the column read as its MIN is none to SQLite, which rejects the query.
+    refused("SELECT name FROM staff WHERE name = 'ann' HAVING COUNT(*) >= 0", "no aggregate among its select items");
+    // And is no key: over no row the group is still there.
+    two_plans("SELECT name, COUNT(*) FROM staff WHERE name = 'ann'", "SELECT name, COUNT(*) FROM staff WHERE name = 'ann' GROUP BY name");
+}
+
 /// The first of a pair's two plans.
 #[track_caller]
 fn plan_of(q: &str, other: &str) -> Value {

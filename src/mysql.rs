@@ -207,7 +207,7 @@
 //! Under `ONLY_FULL_GROUP_BY` MySQL takes a column outside the `GROUP BY` keys where it reads it
 //! as one value in each group, off more than the primary key PostgreSQL reads: a `UNIQUE` key of
 //! `NOT NULL` columns, and an equality in `WHERE` or in the `ON` of an inner join. The lowering
-//! reads the part of that which holds of every row the query groups (`lower::mysql_determined`),
+//! reads the part of that which holds of every row the query groups (`lower::determined`),
 //! and a query resting on the rest is refused. A key that is an expression MySQL matches with a
 //! select item or an `ORDER BY` key that is the whole expression, and with no part of one
 //! (`SELECT (team + 1) * 2 … GROUP BY team + 1` is ERROR 1055), and so does the lowering
