@@ -4,13 +4,14 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- dialect: sqlite
--- truth: equivalent
+-- truth: not-equivalent
 -- expect frontend: refuse:unsupported
--- expect fuzz: no-counterexample
+-- expect fuzz: counterexample
 -- expect sqleq-solver: no-plan
--- origin: SQLite's / of a zero is NULL, where PostgreSQL raises an error; arithmetic is not
---   read yet
--- argument: pay / 0 is NULL whatever pay is
+-- origin: in arithmetic SQLite reads a string as the number it begins with, and as 0 where it
+--   begins with none; PostgreSQL rejects the text. Not read
+-- witness: staff = {(1, 'a', NULL, NULL, NULL, NULL)}: A returns the row, since 'a' + 0 is 0, and B
+--   does not
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -21,5 +22,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT id FROM staff WHERE pay / 0 IS NULL;
-SELECT id FROM staff;
+SELECT id FROM staff WHERE name + 0 = 0;
+SELECT id FROM staff WHERE name = '0';

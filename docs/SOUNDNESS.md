@@ -2071,9 +2071,9 @@ is refused:
 1. **Before the lowering, the text.** It is cut into tokens, and a token is read only if SQLite
    and the parser are known to cut it alike: names and keywords, whole numbers and numbers with
    one point, strings in single quotes, the comparison signs `=`, `==`, `<>`, `!=`, `<`, `<=`,
-   `>`, `>=`, `-` before a number, `*`, parentheses, `.`, `,` and `;`. A whole number has at most
-   18 digits, which 64 bits hold, and a number with a point at most 15, so that it is one float
-   however it is read. A string has no escape but `''`, and stands only where SQLite reads a
+   `>`, `>=`, the signs of arithmetic `+`, `-`, `*`, `/` and `%`, parentheses, `.`, `,` and `;`.
+   A whole number has at most 18 digits, which 64 bits hold, and a number with a point at most
+   15, so that it is one float however it is read. A string has no escape but `''`, and stands only where SQLite reads a
    value: after a name, a number, a string or `)` it is an alias to SQLite. A name outside quotes
    is ASCII letters, digits and `_`, and is none of SQLite's keywords, since SQLite may read the
    keyword where the parser read a name (`a ISNULL`); in double quotes, backticks or brackets it
@@ -2091,14 +2091,17 @@ is refused:
    `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`, `ORDER BY`, `LIMIT` with its counts written
    out ([below](#a-limit-in-sqlite)), subqueries under `IN` and `EXISTS` and as a value, the
    comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `IN`
-   over a list, `CASE` and `IIF`, `COALESCE` and `IFNULL`, and the aggregates `COUNT`, `SUM`,
-   `MIN` and `MAX` of one argument. A condition stands only where SQLite reads a condition, and
-   a value only where it reads a value: to SQLite each is also the other (a condition is the
-   integer 1 or 0, a number is true where it is not 0), which no plan says yet.
+   over a list, `CASE` and `IIF`, `COALESCE` and `IFNULL`, `NULLIF`, the aggregates `COUNT`,
+   `SUM`, `AVG`, `MIN` and `MAX` of one argument, and arithmetic with `CAST` to a float or an
+   integer, `ABS` and `ROUND` ([below](#arithmetic-in-sqlite)). To SQLite a condition is also a
+   value, the integer 1 or 0, and a number a condition, true where it is not 0: each is rewritten
+   into the `CASE` or the comparison with 0 it is.
 2. **After the lowering, the plan.** The plan the provers are about to read is walked with a kind
    for every column and every expression: an integer, a float, a string, a string of a column
-   declared a date, or NULL written out, which is of every kind. A column of a table has the kind
-   its type declares; a computed one, the kind of its expression. The plan is admitted only if
+   declared a date, or NULL written out, which is of every kind; and two kinds of number that
+   SQLite may hold either way, a whole number computed by integer arithmetic and the result of a
+   `CASE` over a float and an integer ([below](#arithmetic-in-sqlite)). A column of a table has
+   the kind its type declares; a computed one, the kind of its expression. The plan is admitted only if
    every operation in it is on the list and meets values of one kind: a comparison, the branches
    of a `CASE`, the arguments of `COALESCE`, the two sides of a set operation column by column,
    `IN` and its subquery. Two values of one class SQLite compares as PostgreSQL compares two of
@@ -2132,6 +2135,9 @@ refuses both.
 | a name of a table, a column, an alias or a `WITH` query | matched without regard to the case of ASCII letters, in `"…"`, `` `…` ``, `[…]` or no quotes | folded to lower case wherever it is written |
 | `1.5`, `-0.25` | a float | PostgreSQL's `float8` of the shortest text of that float, so `1.50` and `1.5` are one constant; never a `numeric`, which SQLite does not have |
 | an integer written out against a float | the two compared as numbers | the float of the integer, where it is exact (the second list) |
+| `a + b`, `a / b`, `CAST(a AS REAL)`, `AVG(a)`, `ROUND(x, 2)` | computed by SQLite's own rules: a float past 64 bits, NULL of a zero divisor, a float average | functions named as SQLite's own, which the provers read as functions and nothing more ([below](#arithmetic-in-sqlite)) |
+| a condition where a value stands (`SELECT a > 1`, `SUM(a > 1)`) | the integer 1 or 0, and NULL where it is unknown | `CASE WHEN a > 1 THEN 1 WHEN NOT a > 1 THEN 0 END` |
+| a number where a condition stands (`WHERE a`, `CASE WHEN a THEN …`) | true where it is not 0 | `a <> 0` |
 | `VARCHAR(n)`, `CHAR(n)` | no length is enforced, and none is padded to | a string of no length |
 | `SMALLINT`, `INT`, `TINYINT` | an integer of 64 bits | `bigint` |
 | `PRIMARY KEY` | unique, and `NOT NULL` only where the column says so or is the table's row id, a lone `INTEGER PRIMARY KEY`: any other primary key column holds NULL, any number of them | `PRIMARY KEY` where no column of it holds NULL, and `UNIQUE` elsewhere |
@@ -2295,6 +2301,73 @@ of two spellings of a statement by the program `EXPLAIN` lists for each.
 of the same text would prove. `tests/pairs-sqlite/refusals/a_limit_over_rows_that_tie.sql` is the pair
 of the two joins, with the rows that tell them apart.
 
+### Arithmetic in SQLite
+
+SQLite computes with integers of 64 bits and with floats, and an operation says by its operands
+which. None of its operations is the provers' own of the same sign: cvc5's `+` is of unbounded
+integers and its `/` is total. So each is in the plan under a name of this dialect's
+(`q_lite_…`), which `sqleq-solver`, `sqleq-cvc5` and QED read as a function they know nothing of
+but that it is one, and that may be NULL:
+
+| in the pair | to SQLite | in the plan |
+|---|---|---|
+| `a + b`, `a - b`, `a * b`, `-a`, of integers | the integer where 64 bits hold it; past them the float of the same operation over the floats of the operands | `q_lite_add_int`, `q_lite_sub_int`, `q_lite_mul_int`, `q_lite_neg_int`, the operands of `+` and `*` in one order |
+| `a / b`, `a % b`, of integers | the quotient cut towards zero; the remainder, with the sign of the dividend; NULL where `b` is 0 | `q_lite_div_int`, `q_lite_mod_int` |
+| the same signs with a float operand | the integer operand made a float, and the operation of two floats; `%` of the integers of the two, as a float | `q_lite_add_float` and its kin, over `q_lite_real` of the integer; an integer written out is the float written out, so `x * 100` and `x * 100.0` are one plan |
+| `CAST(a AS REAL)` (`FLOAT`, `DOUBLE`), `a * 1.0`, `a / 1.0` | the float of an integer, and a float itself | `q_lite_real(a)`; a float is left as it is |
+| `CAST(x AS INTEGER)` (`INT`, `BIGINT`) | a float cut towards zero and held to 64 bits | `q_lite_int(x)` |
+| `AVG(a)`, of integers | a float: their sum over their count | the plan of `CAST(SUM(a) AS REAL) / COUNT(a)` |
+| `ROUND(x)`, `ROUND(x, n)` with `n` written out | always a float: of an integer the float of it, of a float the nearest with `n` digits, of which SQLite reads 30 at most | `q_lite_real(a)`; `q_lite_round_n(x)` |
+| `ABS(x)` | the distance from zero | `ABS`, the provers' own |
+
+So `CAST(a AS REAL) / b`, `a * 1.0 / b` and `a / CAST(b AS REAL)` are one plan, and `a / b` is
+another: the first three divide, and the last cuts.
+
+**Past 64 bits.** The result of integer arithmetic is a whole number that SQLite holds as an
+integer or as a float. To a comparison the two are one number: SQLite compares an integer and a
+float exactly, and `-9223372036854775807 - 2`, the float -9223372036854775808.0, is equal to the
+least integer. To arithmetic they are two: the integer plus 1 is the next integer, and the float
+plus 1 is the float again. A prover that knew such a result only by its value could put one for
+the other. So the plan is held to this:
+
+* Such a result is read as a value by what treats the two alike: a comparison, a key of a
+  grouping or an order, `DISTINCT`, a `CASE`, `MIN` and `MAX`, a cast to a float or to an integer,
+  `ABS`.
+* Arithmetic over such a result reads the arithmetic that made it. `a + b - 1` is
+  `q_lite_sub_int(q_lite_exact(s, a, b), 1)`, where `s` spells `a + b`: a function of the
+  spelling and of the integers that went in, which are one value each. Two such terms are equal
+  to a prover only where the spellings are one and the integers equal, and SQLite then computes
+  one thing. `(a + b) + c` and `a + (b + c)` are two plans, and differ where `a + b` leaves 64
+  bits and `b + c` does not.
+* Refused: `/` and `%` of such a result (SQLite then divides two floats, and the quotient need
+  be no whole number, which the plan's type says it is); `SUM` and `AVG` of one (a sum of floats
+  is the order the rows were met in); and arithmetic over one read through a column, a `CASE` or
+  a call, where the arithmetic that made it is out of sight. A quotient of two integers leaves 64
+  bits by one divisor only, -1, and a quotient by any other number written out is an integer, as
+  a remainder always is.
+
+A `CASE` or a `COALESCE` over a float and an integer written out (`COALESCE(rate, 0)`) returns
+either as it is. It is read where it is compared or returned, and refused under arithmetic, which
+SQLite computes with the one it is.
+
+**What a proof does not use.** The functions have no meaning to a prover, so it proves nothing
+from `a + 0 = a`, from the grouping of `+`, or from `a - a = 0`; the second is false of SQLite
+past 64 bits, and the others cost proofs. What it does use is that one operation over equal
+operands is one result, with the operands of `+` and `*` in either order, and the rewritings of
+the table above.
+
+**What a proof does not speak of.** SQLite fails on `ABS` of the least integer and on a `SUM` of
+integers that leaves 64 bits, and no proof speaks of a database on which a query fails
+([below](#what-the-provers-are-told)). `AVG` does not fail there: past 64 bits it adds the
+integers as floats, in the order it meets them. The plan's average is the float of the integers'
+sum over their count, which is what SQLite returns wherever that sum is an integer of 64 bits,
+and a proof that reads an `AVG` is of those databases.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above, as comparisons SQLite makes
+itself over generated rows, since the fuzzer compares two floats to a tolerance and cannot tell
+the last bit of one. `tests/pairs-sqlite/arithmetic/` holds a pair for each reading, beside pairs
+that PostgreSQL's reading of the text would prove and SQLite tells apart.
+
 ### What is refused, by name
 
 Each of these is something SQLite accepts and means in its own way. The frontend names it in its
@@ -2305,12 +2378,17 @@ refusal, and a later change reads it once the plan can say what SQLite computes
 |---|---|---|
 | two kinds in one comparison, `CASE`, `COALESCE`, `IN` or set operation (`name = 1`, `pay = '1'`, `joined < '2020-01-01'`, `COALESCE(pay, 'none')`) | converted by the affinity of the columns, then compared by class: a number is below every string | an error, or the literal read as the column's type |
 | an integer column against a float (`pay = rate`, `pay = 1.5`) | compared as the two numbers, exactly | the integer as a float, which past 2^53 is another number |
-| `+`, `-`, `*`, `/`, `%` | NULL on a zero divisor; a float where two integers leave 64 bits; a string read as the number it begins with | errors, or other results |
+| arithmetic over a string (`name + 0`, `CAST(name AS INTEGER)`, `-name`) | the number the string begins with, and 0 where it begins with none | an error |
+| `/` or `%` of what integer arithmetic computes (`(a + b) / c`), `SUM` or `AVG` of it, arithmetic over it read through a column, a `CASE` or a call ([above](#arithmetic-in-sqlite)) | past 64 bits the result is a float, and the operation one of floats | an error past 64 bits |
+| arithmetic over a `CASE` or a `COALESCE` that returns a float or an integer written out (`COALESCE(rate, 0) * 2`) | computed with the one it is | with a float |
+| a condition as an operand of a comparison, of arithmetic, of `IS NULL`, `BETWEEN` or `IN`, outside parentheses (`a = b < c`) | `=`, `<>`, `IS` and `IN` rank below `<`: `a = (b < c)` | an error: its comparison signs rank alike and do not chain |
+| `+` before a value | the value, of whatever kind | of a number only |
 | `\|\|` | the text of any two values, joined | of strings only |
 | `LIKE`, `GLOB`, `REGEXP`, `MATCH` | `LIKE` ignores the case of ASCII letters | exact |
-| `CAST`, and every function but `COALESCE`, `IFNULL` and `IIF` | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
-| `SUM` of floats; `AVG` | the sum in the order the rows were met; always a float | a `numeric` average of integers |
-| a condition where a value is read (`SELECT a = 1`, `SUM(a > 0)`), a value where a condition is (`WHERE a`), `TRUE`, `FALSE` | the integers 1 and 0; true where not 0 | a boolean, or an error |
+| a `CAST` to a string or to `NUMERIC`; every function but `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `ABS` and `ROUND`; `ROUND` to a number of digits not written out | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
+| `SUM` and `AVG` of floats | the sum in the order the rows were met | the same, which is why PostgreSQL's are refused too |
+| `TRUE`, `FALSE` | the integers 1 and 0 | booleans |
+| a string where a condition stands (`WHERE name`) | true where the number it begins with is not 0 | an error |
 | `a IS b`, `a IS NOT b` other than of `NULL` | an equality that holds of two NULLs | of booleans only |
 | a subquery used as a value that may return several rows (one cut to a row by `LIMIT 1` is read) | the first of them | an error |
 | a `LIMIT` or `OFFSET` that is no whole number written out in digits (`LIMIT -1`, `LIMIT 2.0`, `LIMIT '2'`, `LIMIT 1 + 1`) | no bound where the count is negative, and no row skipped where the offset is; the number a whole float is, or a string reads as; an error once the query runs otherwise | an error, or another count |
@@ -2356,8 +2434,10 @@ counts, and `sqleq-cvc5` computes it where the keys hold a key of the rows and a
 strings.
 
 What is said above of errors holds here as well. SQLite fails on a `SUM` of integers that leaves
-64 bits, where the plan's integers are unbounded for every prover but `sqleq-cvc5`; a proof says
-the two sides return the same rows wherever both return any. Nor does the frontend check
+64 bits and on `ABS` of the least integer, where the plan's integers are unbounded for every
+prover but `sqleq-cvc5`; a proof says the two sides return the same rows wherever both return
+any. `sqleq-cvc5` holds the cells of a table to 64 bits and nothing else: what a function of this
+dialect returns is a number to it, which past 64 bits it is to SQLite too. Nor does the frontend check
 everything SQLite checks before it runs a query, and it refuses some of what SQLite takes (an `ON`
 that names a table to its right). A pair it reads and SQLite rejects can be proved, and returns
 rows on no database. The SQLite engine says `error` of it, so a run with the fuzz axis shows which

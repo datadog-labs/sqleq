@@ -1063,6 +1063,168 @@ fn sqlite_slices_as_the_frontends_dialect_reads_a_slice() {
     }
 }
 
+/// What the frontend's dialect reads of arithmetic, asked of SQLite. This engine compares two
+/// floats as numbers, to a tolerance, so each fact that is about the last bit of a float or
+/// about how a number is held is asked as a comparison SQLite makes itself: the rows of any
+/// instance for which the fact fails are counted, against a count of no rows.
+#[test]
+fn sqlite_computes_as_the_frontends_dialect_reads_arithmetic() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, x REAL, y REAL, s TEXT, d DATE)";
+    let none = "SELECT COUNT(*) FROM t WHERE id <> id";
+    // No row of any instance is one `failing` holds of; some row of some instance is.
+    let never = |failing: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {failing}"), none, ddl, SAME);
+    let sometimes = |holding: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {holding}"), none, ddl, DIFFER);
+
+    // Integer arithmetic past 64 bits is a float, and one no integer of 64 bits is next to but
+    // the least. A quotient leaves 64 bits by one divisor, and a remainder never.
+    sometimes("typeof(a + b) = 'real'");
+    sometimes("typeof(a - b) = 'real'");
+    sometimes("typeof(a * b) = 'real'");
+    sometimes("typeof(-a) = 'real'");
+    sometimes("typeof(a / b) = 'real'");
+    sometimes("typeof(a / -1) = 'real'");
+    never("typeof(a + b) = 'real' AND ABS(a + b) < 9223372036854775808.0");
+    never("typeof(a - b) = 'real' AND ABS(a - b) < 9223372036854775808.0");
+    never("typeof(a * b) = 'real' AND ABS(a * b) < 9223372036854775808.0");
+    never("typeof(a / b) = 'real' AND a / b <> 9223372036854775808.0");
+    never("typeof(a % b) = 'real'");
+    never("typeof(a / 2) = 'real' OR typeof(a / -2) = 'real' OR typeof(a / 1) = 'real' OR typeof(a / 1000000000000000000) = 'real'");
+    // The float past the low end is equal to the least integer, and arithmetic tells the two
+    // apart: the reason the plan reads arithmetic over a result by its spelling.
+    sometimes("a - 1 = a AND (a - 1) + 1 <> a + 1");
+    sometimes("(a + b) + id <> a + (b + id)");
+    sometimes("(a + 1) - 1 <> a");
+    // `+` and `*` give one result with their operands either way round, held one way.
+    never("a + b <> b + a OR typeof(a + b) <> typeof(b + a)");
+    never("a * b <> b * a OR typeof(a * b) <> typeof(b * a)");
+    never("x + y <> y + x OR x * y <> y * x");
+    // NULL of a NULL operand, of a zero divisor, and of nothing else.
+    never("(a + b IS NULL) <> (a IS NULL OR b IS NULL) OR (a - b IS NULL) <> (a IS NULL OR b IS NULL)");
+    never("(a * b IS NULL) <> (a IS NULL OR b IS NULL) OR (-a IS NULL) <> (a IS NULL)");
+    never("(a / b IS NULL) <> (a IS NULL OR b IS NULL OR b = 0) OR (a % b IS NULL) <> (a IS NULL OR b IS NULL OR b = 0)");
+    never("a / 0 IS NOT NULL OR a % 0 IS NOT NULL OR x / 0 IS NOT NULL OR x / 0.0 IS NOT NULL");
+
+    // Beside a float an integer is the float of it, on either side of each operator.
+    for op in ["+", "-", "*", "/"] {
+        never(&format!("a {op} x <> CAST(a AS REAL) {op} x OR (a {op} x IS NULL) <> (CAST(a AS REAL) {op} x IS NULL)"));
+        never(&format!("x {op} a <> x {op} CAST(a AS REAL) OR (x {op} a IS NULL) <> (x {op} CAST(a AS REAL) IS NULL)"));
+        never(&format!("typeof(a {op} x) NOT IN ('real', 'null')"));
+    }
+    never("x * 100 <> x * 100.0 OR x / 2 <> x / 2.0 OR x + 1 <> x + 1.0 OR 3 - x <> 3.0 - x");
+    // A float times 1.0 and over 1.0 is the float, and an integer times 1.0 the float of it.
+    never("x * 1.0 <> x OR 1.0 * x <> x OR x / 1.0 <> x");
+    never("a * 1.0 <> CAST(a AS REAL) OR 1.0 * a <> CAST(a AS REAL) OR a / 1.0 <> CAST(a AS REAL)");
+    never("typeof(a * 1.0) NOT IN ('real', 'null') OR typeof(CAST(a AS REAL)) NOT IN ('real', 'null')");
+    never("CAST(a + b AS REAL) <> (a + b) * 1.0");
+    // The remainder of a float is of the integers of the two, and a float.
+    never("x % a <> CAST(CAST(x AS INTEGER) % a AS REAL) OR a % x <> CAST(a % CAST(x AS INTEGER) AS REAL)");
+    never("x % y <> CAST(CAST(x AS INTEGER) % CAST(y AS INTEGER) AS REAL)");
+    never("typeof(x % a) NOT IN ('real', 'null') OR typeof(a % x) NOT IN ('real', 'null')");
+    never("(x % a IS NULL) <> (CAST(x AS INTEGER) % a IS NULL) OR (a % x IS NULL) <> (a % CAST(x AS INTEGER) IS NULL)");
+    never("-x <> 0.0 - x");
+
+    // A cast to INTEGER is one, ROUND is always a float, and of an integer the float of it; it
+    // reads no more than 30 digits and a negative count as none.
+    never("typeof(CAST(x AS INTEGER)) NOT IN ('integer', 'null') OR typeof(CAST(a + b AS INTEGER)) NOT IN ('integer', 'null')");
+    never("typeof(ROUND(x)) NOT IN ('real', 'null') OR typeof(ROUND(x, 2)) NOT IN ('real', 'null')");
+    never("typeof(ROUND(a)) NOT IN ('real', 'null') OR ROUND(a) <> CAST(a AS REAL) OR ROUND(a, 2) <> CAST(a AS REAL)");
+    never("ROUND(x, 31) <> ROUND(x, 30) OR ROUND(x, 0) <> ROUND(x) OR ROUND(x, -1) <> ROUND(x)");
+    never("ABS(a) <> CASE WHEN a < 0 THEN -a ELSE a END OR ABS(x) <> CASE WHEN x < 0 THEN -x ELSE x END");
+
+    // A condition is the integer 1 or 0, or NULL, and a number is a condition: true where it is
+    // not 0, an integer and a float alike.
+    let truth = |c: &str| format!("CASE WHEN {c} THEN 1 WHEN NOT ({c}) THEN 0 END");
+    for c in ["a > 1", "a = b", "a IS NULL", "s = 'a'", "a IN (1, 2)", "a BETWEEN 1 AND 2", "x > 1.5", "a > 1 AND b > 1", "NOT a > 1"] {
+        never(&format!("({c}) IS NOT {} OR typeof({c}) NOT IN ('integer', 'null')", truth(c)));
+    }
+    for (a, b) in [
+        ("SELECT id FROM t WHERE a", "SELECT id FROM t WHERE a <> 0"),
+        ("SELECT id FROM t WHERE x", "SELECT id FROM t WHERE x <> 0"),
+        ("SELECT id FROM t WHERE NOT a", "SELECT id FROM t WHERE NOT a <> 0"),
+        ("SELECT id FROM t WHERE x AND a", "SELECT id FROM t WHERE x <> 0 AND a <> 0"),
+        ("SELECT id FROM t WHERE x - 0.5", "SELECT id FROM t WHERE x - 0.5 <> 0"),
+        ("SELECT id, CASE WHEN a THEN 1 ELSE 2 END, IIF(x, 1, 2) FROM t", "SELECT id, CASE WHEN a <> 0 THEN 1 ELSE 2 END, IIF(x <> 0, 1, 2) FROM t"),
+        ("SELECT b, SUM(a > 1), COUNT(a > 1) FROM t GROUP BY b", "SELECT b, SUM(CASE WHEN a > 1 THEN 1 WHEN a <= 1 THEN 0 END), COUNT(a) FROM t GROUP BY b"),
+        ("SELECT id, NULLIF(a, 0), NULLIF(x, 0) FROM t", "SELECT id, CASE WHEN a = 0 THEN NULL ELSE a END, CASE WHEN x = 0 THEN NULL ELSE x END FROM t"),
+    ] {
+        lite.expect(a, b, ddl, SAME);
+    }
+    // SQLite ranks `=` below `<`, and `NOT` below both; a condition as an operand is read in
+    // parentheses only.
+    lite.expect("SELECT id FROM t WHERE a = b < 3", "SELECT id FROM t WHERE a = (b < 3)", ddl, SAME);
+    lite.expect("SELECT id FROM t WHERE a = b < 3", "SELECT id FROM t WHERE (a = b) < 3", ddl, DIFFER);
+    lite.expect("SELECT id FROM t WHERE NOT (a > 1) = 1", "SELECT id FROM t WHERE NOT ((a > 1) = 1)", ddl, SAME);
+
+    // An average of integers is the float of their sum over their count, of each group, and so
+    // is one of the distinct ones.
+    lite.expect("SELECT b, AVG(a) FROM t GROUP BY b", "SELECT b, CAST(SUM(a) AS REAL) / COUNT(a) FROM t GROUP BY b", ddl, SAME);
+    lite.expect("SELECT b, AVG(DISTINCT a) FROM t GROUP BY b", "SELECT b, CAST(SUM(DISTINCT a) AS REAL) / COUNT(DISTINCT a) FROM t GROUP BY b", ddl, SAME);
+    lite.expect("SELECT b, AVG(a) FROM t GROUP BY b", "SELECT b, SUM(a) / COUNT(a) FROM t GROUP BY b", ddl, DIFFER);
+    lite.expect(
+        "SELECT COUNT(*) FROM (SELECT AVG(a) AS m, CAST(SUM(a) AS REAL) / COUNT(a) AS n FROM t GROUP BY b) WHERE m <> n OR (m IS NULL) <> (n IS NULL)",
+        none,
+        ddl,
+        SAME,
+    );
+
+    // The values themselves, on one row.
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    let text = |sql: &str| -> String {
+        db.query_row(&format!("SELECT {sql}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                rusqlite::types::Value::Null => "NULL".to_string(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Real(r) => format!("{r:?}"),
+                rusqlite::types::Value::Text(t) => t,
+                rusqlite::types::Value::Blob(_) => "a blob".to_string(),
+            })
+        })
+        .unwrap_or_else(|e| format!("error: {e}"))
+    };
+    for (sql, want) in [
+        ("7 / 2", "3"),
+        ("-7 / 2", "-3"),
+        ("-7 % 2", "-1"),
+        ("7 % -2", "1"),
+        ("7 / 0", "NULL"),
+        ("7 % 0", "NULL"),
+        ("7.0 / 0", "NULL"),
+        ("7 / 2.0", "3.5"),
+        ("CAST(7 AS REAL) / 2", "3.5"),
+        ("7.5 % 2", "1.0"),
+        ("9223372036854775807 + 1", "9.223372036854776e18"),
+        ("typeof(9223372036854775807 + 1)", "real"),
+        ("-9223372036854775807 - 2 = -9223372036854775807 - 1", "1"),
+        ("(-9223372036854775807 - 2) + 1 = (-9223372036854775807 - 1) + 1", "0"),
+        ("(-9223372036854775807 - 1) / -1", "9.223372036854776e18"),
+        ("(-9223372036854775807 - 1) % -1", "0"),
+        ("CAST(9.9 AS INTEGER)", "9"),
+        ("CAST(-9.9 AS INTEGER)", "-9"),
+        ("CAST(1e30 AS INTEGER)", "9223372036854775807"),
+        ("ROUND(2.5)", "3.0"),
+        ("ROUND(-2.5)", "-3.0"),
+        ("ROUND(7)", "7.0"),
+        ("ROUND(2.345, 2)", "2.35"),
+        ("ABS(-7)", "7"),
+        ("ABS(-7.5)", "7.5"),
+        ("(3 > 2) + (2 > 3)", "1"),
+        ("typeof(3 > 2)", "integer"),
+        ("(NULL > 2) IS NULL", "1"),
+        ("AVG(a) FROM (SELECT 1 AS a UNION ALL SELECT 2)", "1.5"),
+        ("typeof(AVG(a)) FROM (SELECT 2 AS a UNION ALL SELECT 2)", "real"),
+    ] {
+        assert_eq!(text(sql), want, "{sql}");
+    }
+    // What SQLite fails on, where the plan's operation is defined: no proof says anything of a
+    // database on which a query fails.
+    for sql in ["ABS(-9223372036854775807 - 1)", "SUM(a) FROM (SELECT 9223372036854775807 AS a UNION ALL SELECT 1)"] {
+        assert!(text(sql).contains("integer overflow"), "{sql}: {}", text(sql));
+    }
+    // An average does not fail there: past 64 bits SQLite adds the integers as floats.
+    assert_eq!(text("AVG(a) FROM (SELECT 9223372036854775807 AS a UNION ALL SELECT 1)"), "4.611686018427388e18");
+}
+
 /// Which of two rows that tie a slice keeps is no matter of the query's meaning. SQLite keeps the
 /// one it reads first, and it reads the same join written the other way round in the other order:
 /// the two queries below are one to every reading of SQL, and return two rows. So the frontend's

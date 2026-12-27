@@ -8,7 +8,8 @@
 -- expect frontend: refuse:unsupported
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: no-plan
--- origin: SQLite's CAST converts by its own rules; not read yet
+-- origin: SQLite's CAST to TEXT writes a number out by its own rules; not read yet. A cast to
+--   REAL or to INTEGER is
 -- argument: the text of an integer is '7' only where the integer is 7
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);

@@ -8,9 +8,10 @@
 -- expect frontend: refuse:unsupported
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: no-plan
--- origin: to SQLite a comparison is the integer 1 or 0, or NULL; PostgreSQL has a boolean. Not
---   read yet
--- argument: the comparison is 1 where it holds, 0 where it does not, and NULL where pay is NULL
+-- origin: a sum that left 64 bits is a float, and SQLite then divides two floats: the quotient
+--   need be no whole number, and the plan types a quotient of integers as one. Not read; a
+--   quotient of two integers is
+-- argument: + is the same of its two operands in either order
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -21,5 +22,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT pay > 1 FROM staff;
-SELECT CASE WHEN pay > 1 THEN 1 WHEN pay <= 1 THEN 0 END FROM staff;
+SELECT (pay + team) / id FROM staff;
+SELECT (team + pay) / id FROM staff;

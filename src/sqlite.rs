@@ -40,15 +40,39 @@
 //! `GROUP BY`, `HAVING`, `DISTINCT`; `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` written as
 //! SQLite groups them; `IN` and `EXISTS`, and a subquery used as a value where it is an aggregate
 //! over all its rows; comparisons between two values of one kind, `AND`, `OR`, `NOT`,
-//! `IS [NOT] NULL`, `BETWEEN`, `IN` over a list, `CASE` and `COALESCE` over one kind; `COUNT`,
-//! `MIN`, `MAX`, and `SUM` of integers; `ORDER BY`, with a NULL first in an ascending order as
-//! SQLite has it; and `LIMIT n`, `LIMIT n OFFSET m` and `LIMIT m, n` with their counts written
-//! out (`slice`), which keep the rows that order puts first, where the order says which rows
-//! those are (`settled`).
+//! `IS [NOT] NULL`, `BETWEEN`, `IN` over a list, `CASE`, `COALESCE` and `NULLIF` over one kind;
+//! `COUNT`, `MIN`, `MAX`, and `SUM` and `AVG` of integers; `ORDER BY`, with a NULL first in an
+//! ascending order as SQLite has it; and `LIMIT n`, `LIMIT n OFFSET m` and `LIMIT m, n` with
+//! their counts written out (`slice`), which keep the rows that order puts first, where the
+//! order says which rows those are (`settled`).
 //!
 //! And SQLite's own spellings of these: `==`; `IIF`, a `CASE`; `IFNULL`, a `COALESCE` of two; a
 //! name in double quotes that names nothing, a string (`quoted_strings`); and `VIRTUAL` and
 //! `MATCH` where SQLite's grammar takes the word for a name (`guard`).
+//!
+//! # Numbers
+//!
+//! SQLite computes with integers of 64 bits and with floats, and what it computes is in the plan
+//! under names of this dialect's own (`arith`, `negation`, `call`), each a function to
+//! every prover and nothing more:
+//!
+//! * `+`, `-`, `*` and the negative of integers are the integer where 64 bits hold it, and past
+//!   them a float. `/` cuts towards zero, `%` takes the sign of the dividend, and both are NULL of
+//!   a zero divisor.
+//! * Beside a float an integer is made one, and the operation is of two floats. An integer
+//!   written out is the float written out, so `x * 100` and `x * 100.0` are one plan.
+//! * `CAST(x AS REAL)`, `x * 1.0` and `ROUND(x)` of an integer are the float of it, and
+//!   `CAST(x AS INTEGER)` the integer of a float. `AVG` of integers is the float of their sum over
+//!   their count. `ROUND` of a float is a function of its own for each number of digits.
+//! * A condition where a value stands is the integer 1 or 0, or NULL, and a number where a
+//!   condition stands is true where it is not 0 (`mysql::as_integer`, `mysql::as_condition`):
+//!   MySQL reads the two alike.
+//!
+//! A result of integer arithmetic is a whole number that SQLite holds as an integer or as a
+//! float (`Of::Whole`). To a comparison the two are one number; to arithmetic they are not, so
+//! arithmetic over such a result reads the arithmetic that made it (`member`), and what would
+//! read the result by its value and compute with it is refused: a `/` or `%` of one, a `SUM` or
+//! `AVG` of one, arithmetic over a column, a `CASE` or a call that returns one.
 //!
 //! # What is not, and why
 //!
@@ -60,11 +84,15 @@
 //!   in the plan, so a comparison, a `CASE`, a `COALESCE` or a set operation over values of two
 //!   kinds is refused. An integer written out and held against a float is the one exception, where
 //!   the float of the integer is the integer.
-//! * **Arithmetic, `||`, `LIKE`, `CAST`, every function not named above.** SQLite's `/` of a zero
-//!   is NULL, its `LIKE` ignores the case of ASCII letters, its `+` of two integers past 64 bits
-//!   is a float. Each is refused until the plan can say it.
-//! * **A condition read as a value, and a value as a condition.** To SQLite a condition is the
-//!   integer 1 or 0.
+//! * **`||`, `LIKE`, a `CAST` to a string or to `NUMERIC`, every function not named above.**
+//!   SQLite's `LIKE` ignores the case of ASCII letters, and its `||` joins the text of any two
+//!   values. Each is refused until the plan can say it.
+//! * **Arithmetic over a string.** SQLite reads the number the string begins with.
+//! * **A sum of floats**, which is the order SQLite met the rows in: `SUM` and `AVG` of a float
+//!   column, and of what integer arithmetic computes, a float past 64 bits.
+//! * **A condition as an operand of a comparison, outside parentheses.** SQLite ranks `=`, `<>`,
+//!   `IS` and `IN` below `<`, so `a = b < c` is `a = (b < c)` to it. `TRUE` and `FALSE`, the
+//!   integers 1 and 0, and `+` before a value are not read either.
 //! * **A subquery used as a value that may return several rows.** SQLite takes the first, where
 //!   PostgreSQL raises an error, so no proof says which. One cut to a row by `LIMIT 1` is read.
 //! * **A `LIMIT` or an `OFFSET` that is no whole number written out.** SQLite takes a negative
@@ -98,11 +126,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    visit_expressions, visit_expressions_mut, BinaryOperator, CaseWhen, ColumnDef, ColumnOption, ColumnOptionDef,
-    CreateIndex, CreateTable, Cte, DataType, Distinct, DuplicateTreatment, Expr, ForeignKeyConstraint, Function,
-    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, IndexColumn,
-    Join, JoinConstraint, JoinOperator, LimitClause, NullsDistinctOption, ObjectName, ObjectNamePart, Offset,
-    OffsetRows, OrderBy, OrderByExpr,
+    visit_expressions, visit_expressions_mut, BinaryOperator, CaseWhen, CastKind, ColumnDef, ColumnOption,
+    ColumnOptionDef, CreateIndex, CreateTable, Cte, DataType, Distinct, DuplicateTreatment, Expr,
+    ForeignKeyConstraint, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
+    GroupByExpr, Ident, InTarget, IndexColumn, Join, JoinConstraint, JoinOperator, LimitClause, NullsDistinctOption,
+    ObjectName, ObjectNamePart, Offset, OffsetRows, OrderBy, OrderByExpr,
     OrderByKind, OrderByOptions, OrderBySort, PrimaryKeyConstraint, Query, Select, SelectFlavor, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableConstraint,
     TableFactor, TableWithJoins, UnaryOperator, UniqueConstraint, Value as SqlValue, Visit, Visitor,
@@ -597,9 +625,9 @@ pub const BEFORE_MATCH_AS_A_NAME: [&str; 20] = [
 /// reading of a name in double quotes asks of the text ([`quoted_strings`]).
 ///
 /// The list is of what SQLite and the parser are known to cut alike: names and keywords, whole
-/// numbers and numbers with one point, strings in single quotes, the comparison signs, `-`, `*`,
-/// parentheses, `.`, `,` and `;`. A token of any other kind is refused before the parser sees it,
-/// which is where `||`, `+`, `/`, `%`, a parameter, a blob and a number with an exponent stop.
+/// numbers and numbers with one point, strings in single quotes, the comparison signs, `+`, `-`,
+/// `*`, `/`, `%`, parentheses, `.`, `,` and `;`. A token of any other kind is refused before the
+/// parser sees it, which is where `||`, a parameter, a blob and a number with an exponent stop.
 ///
 /// Three spellings are SQLite's own, and the parser gets the one it reads the same way: `==`,
 /// which is `=`; and `VIRTUAL` and `MATCH` where SQLite's grammar has no place for the keyword
@@ -763,7 +791,10 @@ fn guard(src: &str) -> Result<Cut> {
             | Token::LtEq
             | Token::GtEq
             | Token::Minus
+            | Token::Plus
             | Token::Mul
+            | Token::Div
+            | Token::Mod
             | Token::EOF => {}
             other => return Err(unsupported(format!("`{other}`: {}", not_read(other)))),
         }
@@ -952,9 +983,6 @@ fn not_a_name(token: &Token) -> String {
 fn not_read(token: &Token) -> &'static str {
     match token {
         Token::StringConcat => "`||` is not read yet: SQLite joins the text of any two values with it",
-        Token::Plus | Token::Div | Token::Mod => {
-            "arithmetic is not read yet: SQLite's is NULL on a zero divisor and a float past 64 bits"
-        }
         Token::Placeholder(_) | Token::AtSign | Token::Colon => "a parameter is not read in the SQLite dialect",
         Token::DoubleQuotedString(_) => "a string in double quotes is a name to SQLite where a column has it",
         _ => "not a token the SQLite dialect reads",
@@ -2076,40 +2104,53 @@ impl Admit<'_> {
         }
     }
 
-    /// Admit `e`, which stands where SQLite reads a value.
+    /// Admit `e`, which stands where SQLite reads a value, and put the integer SQLite makes of a
+    /// condition in the place of one: 1 where it holds, 0 where it does not, and NULL where it
+    /// is neither ([`crate::mysql::as_integer`]).
     fn value(&self, e: &mut Expr) -> Result<()> {
         if let Expr::Nested(x) = e {
             return self.value(x);
         }
+        self.walk(e)?;
         if is_condition(e) {
-            return Err(unsupported(format!(
-                "the condition {e} where a value stands: to SQLite it is the integer 1 or 0, which is not read yet"
-            )));
+            *e = crate::mysql::as_integer(std::mem::replace(e, Expr::Value(SqlValue::Null.into())));
         }
-        self.walk(e)
+        Ok(())
     }
 
     /// Admit `e`, which stands where SQLite reads a condition: `WHERE`, `ON`, `HAVING`, `WHEN`,
-    /// and the operands of `AND`, `OR` and `NOT`.
+    /// and the operands of `AND`, `OR` and `NOT`. A value there is true where it is a number
+    /// other than 0, and is written so ([`crate::mysql::as_condition`]); the audit of the plan
+    /// refuses the test of a string, which SQLite reads as the number it begins with.
     fn condition(&self, e: &mut Expr) -> Result<()> {
         if let Expr::Nested(x) = e {
             return self.condition(x);
         }
+        self.walk(e)?;
         if !is_condition(e) {
-            // A form that is read nowhere says so itself.
-            let written = e.to_string();
-            self.walk(e)?;
+            *e = crate::mysql::as_condition(std::mem::replace(e, Expr::Value(SqlValue::Null.into())));
+        }
+        Ok(())
+    }
+
+    /// Admit `e`, an operand of `operator`: a value, and a condition only in parentheses.
+    /// SQLite ranks `=`, `<>`, `IS` and `IN` below `<` and its kin, and the parser ranks them
+    /// alike, so `a = b < c` is `a = (b < c)` to one and `(a = b) < c` to the other. In
+    /// parentheses a condition is one operand whoever groups the rest.
+    fn operand(&self, e: &mut Expr, operator: &str) -> Result<()> {
+        if !matches!(e, Expr::Nested(_)) && is_condition(e) {
             return Err(unsupported(format!(
-                "the value {written} where a condition stands: to SQLite a number is one, true where it is not 0, \
-                 which is not read yet"
+                "the condition {e} as an operand of {operator} without parentheses: SQLite may group it otherwise \
+                 than the parser (`a = b < c` is `a = (b < c)` to it); write it in parentheses"
             )));
         }
-        self.walk(e)
+        self.value(e)
     }
 
     /// Admit `e` and what is under it, each part where SQLite reads it, as a value or as a
-    /// condition. A value is never a condition here, in parentheses or not, so the order in which
-    /// SQLite and the parser group two comparisons, which differs (`a = b < c`), is never asked.
+    /// condition. A condition is an operand of a comparison, of arithmetic or of a test only in
+    /// parentheses ([`Admit::operand`]), so the order in which SQLite and the parser group two
+    /// comparisons, which differs, is never asked.
     fn walk(&self, e: &mut Expr) -> Result<()> {
         // A number with a point, with its sign: a float, which is no `numeric` of PostgreSQL's.
         let float = match &*e {
@@ -2124,10 +2165,26 @@ impl Admit<'_> {
             return Ok(());
         }
         if let Expr::Function(f) = e {
-            let named = |id: &Ident| id.quote_style.is_none() && id.value.eq_ignore_ascii_case("IIF");
-            if matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(id)] if named(id)) {
+            let named = |word: &str| {
+                matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(id)]
+                    if id.quote_style.is_none() && id.value.eq_ignore_ascii_case(word))
+            };
+            if named("IIF") {
                 *e = iif(f)?;
+            } else if named("AVG") {
+                *e = self.average(f)?;
+                return Ok(());
             }
+        }
+        if let Expr::Cast { kind, expr, data_type, format } = e {
+            if !matches!(kind, CastKind::Cast) || format.is_some() {
+                return Err(unsupported("a conversion that is not CAST(value AS type)"));
+            }
+            let marker = cast_marker(data_type)?;
+            self.value(expr)?;
+            let value = std::mem::replace(expr.as_mut(), Expr::Value(SqlValue::Null.into()));
+            *e = marked(marker, value);
+            return Ok(());
         }
         match e {
             Expr::Identifier(id) => name(id),
@@ -2147,38 +2204,40 @@ impl Admit<'_> {
             },
             Expr::Nested(x) => self.value(x),
             Expr::UnaryOp { op: UnaryOperator::Not, expr } => self.condition(expr),
-            // The sign of a number written out. Of anything else it is arithmetic.
+            // The sign of a number written out, or the negative of a value.
             Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match number(expr) {
                 Some(_) => Ok(()),
-                None => Err(unsupported(format!("`-` before {expr}: arithmetic is not read yet in the SQLite dialect"))),
+                None => self.operand(expr, "-"),
             },
-            Expr::UnaryOp { op, .. } => Err(unsupported(format!("the operator {op}"))),
+            // SQLite drops a `+` before a value, and with it the affinity of a column.
+            Expr::UnaryOp { op, .. } => Err(unsupported(format!("the operator {op} before a value"))),
             Expr::BinaryOp { left, op, right } => {
-                use BinaryOperator::{And, Eq, Gt, GtEq, Lt, LtEq, NotEq, Or};
+                use BinaryOperator::{And, Divide, Eq, Gt, GtEq, Lt, LtEq, Minus, Modulo, Multiply, NotEq, Or, Plus};
                 match op {
                     And | Or => {
                         self.condition(left)?;
                         self.condition(right)
                     }
-                    Eq | NotEq | Lt | LtEq | Gt | GtEq => {
-                        self.value(left)?;
-                        self.value(right)
+                    Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply | Divide | Modulo => {
+                        let sign = op.to_string();
+                        self.operand(left, &sign)?;
+                        self.operand(right, &sign)
                     }
                     _ => Err(unsupported(format!("the operator {op}: not read yet in the SQLite dialect"))),
                 }
             }
-            Expr::IsNull(x) | Expr::IsNotNull(x) => self.value(x),
+            Expr::IsNull(x) | Expr::IsNotNull(x) => self.operand(x, "IS NULL"),
             Expr::Between { expr, negated: _, low, high } => {
-                self.value(expr)?;
-                self.value(low)?;
-                self.value(high)
+                self.operand(expr, "BETWEEN")?;
+                self.operand(low, "BETWEEN")?;
+                self.operand(high, "BETWEEN")
             }
             Expr::In { expr, target: InTarget::List(list), negated: _, global: false } if !list.is_empty() => {
-                self.value(expr)?;
+                self.operand(expr, "IN")?;
                 list.iter_mut().try_for_each(|x| self.value(x))
             }
             Expr::In { expr, target: InTarget::Subquery(q), negated: _, global: false } => {
-                self.value(expr)?;
+                self.operand(expr, "IN")?;
                 self.query(q, false)
             }
             Expr::Exists { subquery, negated: _ } => self.query(subquery, false),
@@ -2201,9 +2260,6 @@ impl Admit<'_> {
             }
             Expr::Function(f) => self.call(f),
             Expr::Tuple(_) => Err(unsupported("a row of several values")),
-            Expr::Cast { .. } => Err(unsupported(
-                "CAST: not read yet in the SQLite dialect, where it converts by SQLite's own rules",
-            )),
             Expr::Like { .. } | Expr::ILike { .. } => Err(unsupported(
                 "LIKE: not read yet in the SQLite dialect, where it ignores the case of ASCII letters",
             )),
@@ -2211,10 +2267,39 @@ impl Admit<'_> {
         }
     }
 
+    /// `AVG(x)` as SQLite computes it of integers: the float of their sum over the float of
+    /// their count, `CAST(SUM(x) AS REAL) / COUNT(x)`, which is NULL where no row has a value.
+    /// SQLite adds the integers exactly while their sum is one of 64 bits, and past that keeps
+    /// the sum to more digits than a float holds, so the average is the same float in whatever
+    /// order the rows come (`tests/fuzz/sqlite_engine.rs` asks it). Of floats it adds in the
+    /// order of the rows, and the audit of the plan refuses the `SUM` this writes.
+    fn average(&self, f: &mut Function) -> Result<Expr> {
+        let (_, duplicate_treatment, args) = plain_call(f)?;
+        let distinct = matches!(duplicate_treatment, Some(DuplicateTreatment::Distinct));
+        let count = args.len();
+        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(x))] = args.as_mut_slice() else {
+            return Err(unsupported(format!("AVG over {count} argument(s), `*` or a named argument")));
+        };
+        if duplicate_treatment.is_some() && !distinct {
+            return Err(unsupported("AVG with ALL"));
+        }
+        self.value(x)?;
+        let of = |word: &str| {
+            let mut call = f.clone();
+            call.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(word))]);
+            Expr::Function(call)
+        };
+        Ok(Expr::Nested(Box::new(Expr::BinaryOp {
+            left: Box::new(marked(REAL_OF, of("SUM"))),
+            op: BinaryOperator::Divide,
+            right: Box::new(of("COUNT")),
+        })))
+    }
+
     /// A call: one of the four aggregates over one argument, `COUNT(*)`, `COALESCE` of two
-    /// values or more, or `IFNULL`, which is `COALESCE` of two. SQLite has a function of its own
-    /// under most other names, `MIN` and `MAX` of several arguments among them, and none of them
-    /// is read yet.
+    /// values or more, `IFNULL`, which is `COALESCE` of two, `NULLIF`, `ABS`, or `ROUND` to a
+    /// number of digits written out. SQLite has a function of its own under most other names,
+    /// `MIN` and `MAX` of several arguments among them, and none of them is read yet.
     fn call(&self, f: &mut Function) -> Result<()> {
         let (function, duplicate_treatment, args) = plain_call(f)?;
         let distinct = matches!(duplicate_treatment, Some(DuplicateTreatment::Distinct));
@@ -2225,11 +2310,23 @@ impl Admit<'_> {
             "SUM" => !star && args.len() == 1 && (plain || distinct),
             "MIN" | "MAX" => plain && args.len() == 1,
             "COALESCE" => plain && args.len() >= 2,
-            "IFNULL" => plain && args.len() == 2,
+            "IFNULL" | "NULLIF" => plain && args.len() == 2,
+            "ABS" => plain && args.len() == 1,
+            // To so many digits after the point, written out: SQLite takes a negative count
+            // for none and reads any other value as a number.
+            "ROUND" => {
+                let digits = |arg: &FunctionArg| match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => number(x).is_some_and(|text| {
+                        text.len() <= 2 && text.bytes().all(|b| b.is_ascii_digit())
+                    }),
+                    _ => false,
+                };
+                plain && (args.len() == 1 || (args.len() == 2 && digits(&args[1])))
+            }
             _ => {
                 return Err(unsupported(format!(
-                    "the function {function}: the SQLite dialect reads COUNT, SUM, MIN and MAX of one argument, \
-                     COALESCE, IFNULL and IIF"
+                    "the function {function}: the SQLite dialect reads COUNT, SUM, AVG, MIN and MAX of one argument, \
+                     COALESCE, IFNULL, NULLIF, IIF, ABS and ROUND"
                 )))
             }
         };
@@ -2312,6 +2409,47 @@ fn iif(f: &mut Function) -> Result<Expr> {
     Ok(Expr::Case { case_token, end_token, operand: None, conditions, else_result })
 }
 
+/// The names of the calls the reader writes for a `CAST`, which the lowering reads back
+/// ([`call`]): a function of one of these names in the text of a pair is no function of
+/// SQLite's, and is refused like any other the dialect does not read.
+const REAL_OF: &str = "lite_real";
+const INTEGER_OF: &str = "lite_integer";
+
+/// The call that stands for a `CAST` to the type `ty`: [`REAL_OF`] or [`INTEGER_OF`]. SQLite
+/// converts by the affinity of the type's name, as it gives a column one ([`kind_of`]), and the
+/// dialect reads the names of [`COLUMN_TYPES`] that make a float or an integer. A cast to `TEXT`
+/// writes a number out, and one to `NUMERIC` keeps an integer and makes one of a whole float.
+fn cast_marker(ty: &DataType) -> Result<&'static str> {
+    let text = ty.to_string().to_ascii_uppercase();
+    let listed = COLUMN_TYPES.iter().any(|(t, _)| *t == text);
+    match kind_of(&text).filter(|_| listed) {
+        Some(Kind::Real) => Ok(REAL_OF),
+        Some(Kind::Integer) => Ok(INTEGER_OF),
+        _ => Err(unsupported(format!(
+            "CAST to {ty}: the SQLite dialect reads a cast to REAL, FLOAT or DOUBLE and to INTEGER, INT or BIGINT; \
+             to a string SQLite writes the number out, which is not read yet"
+        ))),
+    }
+}
+
+/// The call of `function` over `value`.
+fn marked(function: &str, value: Expr) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(function))]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(value))],
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    })
+}
+
 /// What the rest of a query can call a select item.
 enum Named {
     /// A column, which both readings name after itself.
@@ -2357,11 +2495,295 @@ fn aggregates(e: &Expr) -> bool {
     }
 }
 
+/// The plan's names for SQLite's arithmetic. Each is a function of its own name, which every
+/// prover reads as a function and nothing more: it may be NULL where its operands are not, as
+/// SQLite's `/` and `%` are of a zero divisor and its `-` of two infinite floats.
+///
+/// Over two integers ([`ADD`], [`SUB`], [`MUL`], [`DIV`], [`MOD`], [`NEG`]): the result is the
+/// integer where 64 bits hold it, and past them the float of the same operation over the floats of
+/// the operands. `/` cuts the quotient towards zero and `%` takes the sign of the dividend. Where
+/// one operand is a float ([`FLOAT_ADD`] and its kin), the other is made one first ([`REAL`]),
+/// and `%` takes the integer of each ([`INT`]).
+const ADD: &str = "q_lite_add_int";
+const SUB: &str = "q_lite_sub_int";
+const MUL: &str = "q_lite_mul_int";
+const DIV: &str = "q_lite_div_int";
+const MOD: &str = "q_lite_mod_int";
+const NEG: &str = "q_lite_neg_int";
+const FLOAT_ADD: &str = "q_lite_add_float";
+const FLOAT_SUB: &str = "q_lite_sub_float";
+const FLOAT_MUL: &str = "q_lite_mul_float";
+const FLOAT_DIV: &str = "q_lite_div_float";
+const FLOAT_NEG: &str = "q_lite_neg_float";
+/// The float of a whole number: `CAST(n AS REAL)`, and what SQLite makes of an integer beside a
+/// float in arithmetic. The nearest float, as PostgreSQL's conversion is.
+const REAL: &str = "q_lite_real";
+/// The integer of a number: `CAST(x AS INTEGER)`, which cuts a float towards zero and stops at
+/// the ends of 64 bits.
+const INT: &str = "q_lite_int";
+/// `ROUND` of a float, with the number of digits after the point in the name.
+const ROUND: &str = "q_lite_round_";
+/// A whole number as SQLite holds it, an integer or a float, read off the arithmetic that
+/// computes it: see [`member`].
+const EXACT: &str = "q_lite_exact";
+/// The number SQLite reads a string as where it does arithmetic on one: not read, and refused by
+/// the audit of the plan.
+const NUMBER: &str = "q_lite_number";
+
+/// The most digits SQLite's `ROUND` rounds to.
+const MOST_ROUNDED: i128 = 30;
+
+fn in_dialect() -> bool {
+    matches!(crate::dialect::current(), crate::Dialect::Sqlite)
+}
+
+fn node(operator: &str, operand: Vec<Value>, ty: &str) -> Value {
+    json!({ "operator": operator, "operand": operand, "type": ty })
+}
+
+/// The type of a float in a plan under construction: PostgreSQL's `float8`, opaque to the
+/// provers, whose `=` calls `-0.0` and `0.0` equal ([`crate::equality`]).
+fn float_type() -> String {
+    crate::types::opaque_of_class("float")
+}
+
+/// A lowered operand of arithmetic, by the type the plan gives it.
+enum Number {
+    /// An integer, or the result of arithmetic over integers.
+    Whole(Value),
+    Float(Value),
+}
+
+fn operand_of(v: &Value) -> Number {
+    let ty = crate::types::ty_of(v);
+    match ty.as_str() {
+        "INTEGER" => Number::Whole(v.clone()),
+        // The sum of integers, which the lowering types as PostgreSQL's `numeric`.
+        "REAL" => Number::Whole(crate::types::cast_to(v.clone(), "INTEGER")),
+        _ if crate::types::coarse_class(&ty) == Some("float") => Number::Float(v.clone()),
+        // A string, which SQLite reads as the number it begins with.
+        _ => Number::Whole(node(NUMBER, vec![v.clone()], "INTEGER")),
+    }
+}
+
+/// The whole number `v` writes out, with its sign, where `v` is a number as the lowering writes
+/// one written out in the text.
+fn written(v: &Value) -> Option<i128> {
+    let digits = |v: &Value| -> Option<i128> {
+        let nullary = v.get("operand").and_then(Value::as_array).is_some_and(Vec::is_empty);
+        let text = v.get("operator").and_then(Value::as_str)?;
+        (nullary && crate::types::ty_of(v) == "INTEGER").then(|| whole(text)).flatten().map(i128::from)
+    };
+    match (v.get("operator").and_then(Value::as_str), v.get("operand").and_then(Value::as_array).map(Vec::as_slice)) {
+        (Some("-"), Some([x])) => digits(x).map(|n| -n),
+        _ => digits(v),
+    }
+}
+
+/// The float `value` written out, as the lowering writes the float literal [`float_literal`]
+/// makes of the same number.
+fn float_constant(value: f64) -> Value {
+    let value = if value == 0.0 { 0.0 } else { value };
+    node("q_cast_float8", vec![node(&format!("{value:?}"), Vec::new(), "VARCHAR")], &float_type())
+}
+
+/// The float of `n`: itself where it is one, the float written out where `n` is a whole number
+/// written out that a float holds exactly (so that `x * 100` and `x * 100.0` are one plan over a
+/// float `x`), and [`REAL`] of any other whole number.
+fn real(n: Number) -> Value {
+    match n {
+        Number::Float(v) => v,
+        Number::Whole(v) => match written(&v) {
+            Some(n) if n.unsigned_abs() <= u128::from(EXACT_IN_A_FLOAT) => float_constant(n as f64),
+            _ => node(REAL, vec![v], &float_type()),
+        },
+    }
+}
+
+/// Whether `v` is computed by integer arithmetic that SQLite may leave a float: `+`, `-`, `*`,
+/// the negative, and `/` over operands that are none, by a divisor that may be -1 (the one
+/// quotient of two integers that 64 bits do not hold is `-9223372036854775808 / -1`).
+fn computed(v: &Value) -> bool {
+    let operands = v.get("operand").and_then(Value::as_array);
+    let exact = |x: &Value| x.get("operator").and_then(Value::as_str) == Some(EXACT);
+    match v.get("operator").and_then(Value::as_str) {
+        Some(ADD | SUB | MUL | NEG) => true,
+        Some(DIV) => operands.is_some_and(|operands| {
+            !operands.iter().any(exact) && operands.get(1).and_then(written).is_none_or(|divisor| divisor == -1)
+        }),
+        _ => false,
+    }
+}
+
+/// `v`, an operand of integer arithmetic, as that arithmetic reads it.
+///
+/// The result of integer arithmetic is a whole number that SQLite holds as an integer or, past
+/// 64 bits, as a float, and `=` calls the two equal where they are one number: `-9223372036854775807
+/// - 2` is the float `-9223372036854775808.0`, equal to the integer. Arithmetic tells them apart
+/// (the integer plus 1 is exact, and the float plus 1 is the float again), so the plan must not
+/// read such a result by its value, where a prover may put another value `=` calls equal in its
+/// place. It is read through [`EXACT`] instead: a function of the arithmetic's spelling and of
+/// the values that go into it, which are integers and so one value each. A prover equates two
+/// such terms only where the spellings are one and the inputs equal, and SQLite then computes one
+/// thing. The audit of the plan holds each input to be an integer, and refuses arithmetic over
+/// such a result read any other way, through a column or a `CASE`.
+fn member(v: Value) -> Value {
+    if !computed(&v) {
+        return v;
+    }
+    let mut inputs = Vec::new();
+    let spelling = spelled(&v, &mut inputs);
+    let mut operand = vec![node(&spelling.to_string(), Vec::new(), "VARCHAR")];
+    operand.extend(inputs);
+    node(EXACT, operand, "INTEGER")
+}
+
+/// The spelling of the arithmetic `v`, with each value that goes into it replaced by
+/// `{"input": k}` and pushed onto `inputs`.
+fn spelled(v: &Value, inputs: &mut Vec<Value>) -> Value {
+    let operator = v.get("operator").and_then(Value::as_str);
+    let operands = v.get("operand").and_then(Value::as_array).map(Vec::as_slice);
+    match (operator, operands) {
+        (Some(operator), Some(operands)) if computed(v) => {
+            let operand: Vec<Value> = operands.iter().map(|x| spelled(x, inputs)).collect();
+            json!({ "operator": operator, "operand": operand })
+        }
+        (Some(EXACT), Some([text, rest @ ..])) => {
+            let mut operand = vec![text.get("operator").cloned().unwrap_or(Value::Null)];
+            operand.extend(rest.iter().map(|x| spelled(x, inputs)));
+            json!({ "operator": EXACT, "operand": operand })
+        }
+        _ => {
+            inputs.push(v.clone());
+            json!({ "input": inputs.len() - 1 })
+        }
+    }
+}
+
+/// The two operands of `op` in one order where `op` gives one result in either: SQLite's `+` and
+/// `*` do, of integers and of floats, past 64 bits as well.
+fn in_order(op: &str, a: Value, b: Value) -> Vec<Value> {
+    let (first, second) = (a.to_string(), b.to_string());
+    if matches!(op, "+" | "*") && second < first {
+        vec![b, a]
+    } else {
+        vec![a, b]
+    }
+}
+
+/// SQLite's `+`, `-`, `*`, `/` and `%` of `l` and `r`, in the plan's terms ([`ADD`] and its
+/// kin); `None` of any other operator, and in the other dialects. Whether SQLite computes each
+/// as the plan says over the operands at hand is [`check_plan`]'s to decide.
+pub(crate) fn arith(op: &str, l: &Value, r: &Value) -> Option<Value> {
+    if !in_dialect() || !matches!(op, "+" | "-" | "*" | "/" | "%") {
+        return None;
+    }
+    Some(match (operand_of(l), operand_of(r)) {
+        (Number::Whole(a), Number::Whole(b)) => {
+            let name = match op {
+                "+" => ADD,
+                "-" => SUB,
+                "*" => MUL,
+                "/" => DIV,
+                _ => MOD,
+            };
+            node(name, in_order(op, member(a), member(b)), "INTEGER")
+        }
+        // The integer of each operand, and the float of the remainder.
+        (a, b) if op == "%" => {
+            let int = |n: Number| match n {
+                Number::Whole(v) => v,
+                Number::Float(v) => node(INT, vec![v], "INTEGER"),
+            };
+            node(REAL, vec![node(MOD, vec![int(a), int(b)], "INTEGER")], &float_type())
+        }
+        (a, b) => {
+            let (a, b) = (real(a), real(b));
+            // A float times or over 1.0 is the float, to the last bit and the sign of a zero.
+            let one = float_constant(1.0);
+            match op {
+                "*" if b == one => return Some(a),
+                "*" if a == one => return Some(b),
+                "/" if b == one => return Some(a),
+                _ => {}
+            }
+            let name = match op {
+                "+" => FLOAT_ADD,
+                "-" => FLOAT_SUB,
+                "*" => FLOAT_MUL,
+                _ => FLOAT_DIV,
+            };
+            node(name, in_order(op, a, b), &float_type())
+        }
+    })
+}
+
+/// The negative of `v` as SQLite computes it ([`NEG`], [`FLOAT_NEG`]); `None` in the other
+/// dialects, and of a whole number written out, whose sign the lowering writes itself.
+pub(crate) fn negation(v: &Value) -> Option<Value> {
+    if !in_dialect() {
+        return None;
+    }
+    // The negative of a negative number written out is the number.
+    if let Some(n) = written(v) {
+        let inner = v.get("operand").and_then(Value::as_array).and_then(|operand| operand.first());
+        return inner.filter(|_| n < 0).cloned();
+    }
+    Some(match operand_of(v) {
+        Number::Whole(v) => node(NEG, vec![member(v)], "INTEGER"),
+        Number::Float(v) => node(FLOAT_NEG, vec![v], &float_type()),
+    })
+}
+
+/// A call the reader admitted that SQLite computes by rules of its own, in the plan's terms;
+/// `None` of any other call, and in the other dialects. `operand` is the call's arguments,
+/// lowered.
+///
+/// * `CAST(x AS REAL)`, as the reader wrote it ([`REAL_OF`]): a float is itself, and a whole
+///   number its float ([`real`]).
+/// * `CAST(x AS INTEGER)` ([`INTEGER_OF`]): [`INT`] of the number, and a whole number written
+///   out is itself.
+/// * `ABS(x)`: the provers' own of a whole number, where SQLite fails on the one integer whose
+///   negative 64 bits do not hold, and a function of a float.
+/// * `ROUND(x)` and `ROUND(x, n)`: always a float. Of a whole number it is the float of it, and
+///   of a float [`ROUND`], with the digits in its name.
+pub(crate) fn call(name: &str, operand: &[Value]) -> Option<Value> {
+    if !in_dialect() {
+        return None;
+    }
+    let (real_of, integer_of) = (REAL_OF.to_ascii_uppercase(), INTEGER_OF.to_ascii_uppercase());
+    Some(match (name, operand) {
+        (name, [x]) if name == real_of => real(operand_of(x)),
+        (name, [x]) if name == integer_of => match operand_of(x) {
+            Number::Whole(v) if written(&v).is_some() => v,
+            Number::Whole(v) | Number::Float(v) => node(INT, vec![v], "INTEGER"),
+        },
+        ("ABS", [x]) => match operand_of(x) {
+            Number::Whole(v) => node("ABS", vec![v], "INTEGER"),
+            Number::Float(v) => node("ABS", vec![v], &float_type()),
+        },
+        ("ROUND", [x]) | ("ROUND", [x, _]) => {
+            let digits = operand.get(1).and_then(written).map_or(0, |n| n.clamp(0, MOST_ROUNDED));
+            match operand_of(x) {
+                whole @ Number::Whole(_) => real(whole),
+                Number::Float(v) => node(&format!("{ROUND}{digits}"), vec![v], &float_type()),
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// The kind of the values an expression of a plan returns, where it is of one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Of {
     Int,
+    /// A whole number computed by arithmetic over integers: an integer, or, where the integers
+    /// left 64 bits, a float. An integer to the plan.
+    Whole,
     Float,
+    /// A number the plan types a float and SQLite may hold as an integer: a `CASE` or a
+    /// `COALESCE` over floats and an integer written out returns the integer as it is.
+    Mixed,
     Text,
     /// A string of a column declared a date, or of a value computed from such columns alone: it
     /// does not read as a number, and SQLite holds a string that does against it as the number.
@@ -2384,18 +2806,24 @@ impl Of {
     fn name(self) -> &'static str {
         match self {
             Of::Int => "an integer",
+            Of::Whole => "a whole number that may be a float past 64 bits",
             Of::Float => "a float",
+            Of::Mixed => "a number that may be an integer or a float",
             Of::Text => "a string",
             Of::Date => "a string of a column declared a date",
             Of::Null => "NULL",
         }
     }
 
-    /// The one kind `self` and `other` are of, if they are of one: a NULL is of any.
+    /// The one kind `self` and `other` are of, if they are of one: a NULL is of any, an integer
+    /// beside the result of integer arithmetic is a whole number, which SQLite compares with it
+    /// as the two numbers, and a float beside a number that may be one is such a number.
     fn with(self, other: Of) -> Option<Of> {
         match (self, other) {
             (Of::Null, kind) | (kind, Of::Null) => Some(kind),
             (a, b) if a == b => Some(a),
+            (Of::Int, Of::Whole) | (Of::Whole, Of::Int) => Some(Of::Whole),
+            (Of::Float, Of::Mixed) | (Of::Mixed, Of::Float) => Some(Of::Mixed),
             _ => None,
         }
     }
@@ -2405,7 +2833,8 @@ impl Of {
     fn fits(self, ty: Type) -> bool {
         match self {
             Of::Int => matches!(ty, Type::Integer | Type::Real),
-            Of::Float => ty == Type::Varbinary,
+            Of::Whole => ty == Type::Integer,
+            Of::Float | Of::Mixed => ty == Type::Varbinary,
             Of::Text | Of::Date => ty == Type::Varchar,
             Of::Null => true,
         }
@@ -2425,6 +2854,18 @@ const INTEGER_AS_FLOAT: &str = "an integer held against a float, other than one 
 
 const TWO_NUMBERS: &str = "a value converted to the type of the value it is held against, as PostgreSQL converts an \
                            integer beside a float: SQLite compares the two numbers as they are";
+
+const WHOLE_READ: &str = "arithmetic over a whole number that may be a float past 64 bits, read through a column, a \
+                          CASE or a call: SQLite adds, subtracts and divides the float where it is one, and the \
+                          plan does not say which it is";
+const QUOTIENT_OF_WHOLE: &str = "`/` or `%` of a number computed by integer arithmetic: past 64 bits that number is a \
+                                 float, and SQLite then divides floats";
+const MIXED_READ: &str = "arithmetic over a number that may be an integer or a float, a CASE or a COALESCE over both: \
+                          SQLite computes with the one it is";
+const STRING_AS_NUMBER: &str = "arithmetic over a string: SQLite reads the number the string begins with, which is not \
+                                read yet";
+const SUM_OF_WHOLE: &str = "SUM or AVG of whole numbers that may be floats past 64 bits: SQLite adds floats in the \
+                            order it meets the rows";
 
 /// The largest whole number below which every one is a float exactly: 2^53.
 const EXACT_IN_A_FLOAT: u64 = 1 << 53;
@@ -2712,9 +3153,70 @@ impl Plan<'_> {
                     }
                     Ok(found)
                 }
+                // `NULLIF(a, b)` is `a`, or NULL where the two are equal.
+                ("NULLIF", [a, b]) => {
+                    let (x, y) = (self.value(a, env)?, self.value(b, env)?);
+                    match x.with(y) {
+                        Some(_) => Ok(x),
+                        None => refuse(across("a NULLIF compares", x, y)),
+                    }
+                }
                 ("-", [ir::Expr::Literal { value, ty: Type::Integer }]) if whole(value).is_some() => Ok(Of::Int),
+                // Integer arithmetic: of integers, and of what such arithmetic computes where
+                // it is read as SQLite holds it ([`member`]).
+                (ADD | SUB | MUL, [a, b]) => {
+                    self.whole(a, env, true)?;
+                    self.whole(b, env, true)?;
+                    Ok(Of::Whole)
+                }
+                (NEG, [x]) => self.whole(x, env, true).map(|()| Of::Whole),
+                // A remainder is an integer, and so is a quotient by a number written out that
+                // is not -1.
+                (DIV | MOD, [a, b]) => {
+                    self.whole(a, env, false)?;
+                    self.whole(b, env, false)?;
+                    let kept = match b {
+                        ir::Expr::Literal { value, ty: Type::Integer } => whole(value).is_some(),
+                        ir::Expr::Call { operator, operand, .. } if operator == "-" => match operand.as_slice() {
+                            [ir::Expr::Literal { value, ty: Type::Integer }] => whole(value).is_some_and(|n| n != 1),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    Ok(if operator == MOD || kept { Of::Int } else { Of::Whole })
+                }
+                // The float of a whole number is one float, whichever way SQLite holds the number.
+                (REAL, [x]) => match self.value(x, env)? {
+                    Of::Int | Of::Whole => Ok(Of::Float),
+                    Of::Null => Ok(Of::Null),
+                    kind => refuse(format!("internal: the float of {}", kind.name())),
+                },
+                // And the integer of a number one integer.
+                (INT, [x]) => match self.value(x, env)? {
+                    Of::Int | Of::Whole | Of::Float | Of::Mixed => Ok(Of::Int),
+                    Of::Null => Ok(Of::Null),
+                    kind => refuse(format!("internal: the integer of {}", kind.name())),
+                },
+                (FLOAT_ADD | FLOAT_SUB | FLOAT_MUL | FLOAT_DIV, [a, b]) => {
+                    self.float(a, env)?;
+                    self.float(b, env)?;
+                    Ok(Of::Float)
+                }
+                (FLOAT_NEG, [x]) => self.float(x, env).map(|()| Of::Float),
+                // `ROUND` makes a float of an integer first, so it rounds one number one way.
+                (name, [x]) if rounds(name) => match self.value(x, env)? {
+                    Of::Float | Of::Mixed => Ok(Of::Float),
+                    Of::Null => Ok(Of::Null),
+                    kind => refuse(format!("internal: ROUND of {}", kind.name())),
+                },
+                // The distance from zero of a number, however SQLite holds it.
+                ("ABS", [x]) => match self.value(x, env)? {
+                    kind @ (Of::Int | Of::Whole | Of::Float | Of::Mixed | Of::Null) => Ok(kind),
+                    kind => refuse(format!("internal: ABS of {}", kind.name())),
+                },
+                (NUMBER, _) => refuse(STRING_AS_NUMBER),
                 ("q_cast_float8", [ir::Expr::Literal { ty: Type::Varchar, .. }]) => Ok(Of::Float),
-                ("q_cast_double_precision", [x]) => {
+                (name, [x]) if name == "q_cast_double_precision" || name.starts_with("q_cast__") => {
                     let written = match x {
                         ir::Expr::Literal { value, ty: Type::Integer } => whole(value),
                         ir::Expr::Call { operator, operand, .. } if operator == "-" => match operand.as_slice() {
@@ -2723,8 +3225,11 @@ impl Plan<'_> {
                         },
                         _ => None,
                     };
+                    // The integer to SQLite, which compares it with a float as the two numbers
+                    // and returns it from a `CASE` as it is.
                     match written {
-                        Some(n) if n <= EXACT_IN_A_FLOAT => Ok(Of::Float),
+                        Some(n) if n <= EXACT_IN_A_FLOAT => Ok(Of::Mixed),
+                        _ if name.starts_with("q_cast__") => refuse(TWO_NUMBERS),
                         _ => refuse(INTEGER_AS_FLOAT),
                     }
                 }
@@ -2750,6 +3255,36 @@ impl Plan<'_> {
                 ("IN" | "EXISTS", _) => refuse(AS_VALUE),
                 (name, _) => refuse(format!("the subquery operation {name}, which is not one the dialect reads")),
             },
+        }
+    }
+
+    /// Admit `x`, an operand of integer arithmetic: an integer, or, where `computed` allows,
+    /// what integer arithmetic computes of integers, read as SQLite holds it ([`member`]).
+    fn whole(&self, x: &ir::Expr, env: &[Of], computed: bool) -> Result<()> {
+        if let ir::Expr::Call { operator, operand, .. } = x {
+            if operator == EXACT {
+                let [ir::Expr::Literal { ty: Type::Varchar, .. }, inputs @ ..] = operand.as_slice() else {
+                    return refuse("internal: arithmetic read off no spelling");
+                };
+                if !computed {
+                    return refuse(QUOTIENT_OF_WHOLE);
+                }
+                return inputs.iter().try_for_each(|input| self.whole(input, env, false));
+            }
+        }
+        match self.value(x, env)? {
+            Of::Int | Of::Null => Ok(()),
+            Of::Whole => refuse(WHOLE_READ),
+            kind => refuse(format!("internal: integer arithmetic over {}", kind.name())),
+        }
+    }
+
+    /// Admit `x`, an operand of float arithmetic: a float.
+    fn float(&self, x: &ir::Expr, env: &[Of]) -> Result<()> {
+        match self.value(x, env)? {
+            Of::Float | Of::Null => Ok(()),
+            Of::Mixed => refuse(MIXED_READ),
+            kind => refuse(format!("internal: float arithmetic over {}", kind.name())),
         }
     }
 
@@ -2810,7 +3345,12 @@ impl Plan<'_> {
             // is the sum in the order SQLite met them.
             ("SUM", [x]) => match self.value(x, env)? {
                 kind @ (Of::Int | Of::Null) => Ok(kind),
-                kind => refuse(format!("SUM of {}: the dialect reads the sum of integers", kind.name())),
+                Of::Whole => refuse(SUM_OF_WHOLE),
+                kind => refuse(format!(
+                    "SUM or AVG of {}: the dialect reads the sum of integers, and SQLite adds floats in the order it \
+                     meets the rows",
+                    kind.name()
+                )),
             },
             (name, _) => refuse(format!("the aggregate {name} over {} argument(s)", f.operand.len())),
         }
@@ -2820,7 +3360,15 @@ impl Plan<'_> {
 /// The operations of a plan that are conditions, and the ones this module reads that are values.
 const CONDITIONS: &[&str] =
     &["AND", "OR", "NOT", "IS NULL", "IS NOT NULL", "=", "<>", "<", "<=", ">", ">=", "q_str_lt", "q_str_le"];
-const VALUES: &[&str] = &["CASE", "COALESCE", "-", "q_cast_float8", "q_cast_double_precision"];
+const VALUES: &[&str] = &[
+    "CASE", "COALESCE", "NULLIF", "ABS", "-", "q_cast_float8", "q_cast_double_precision", ADD, SUB, MUL, DIV, MOD, NEG,
+    FLOAT_ADD, FLOAT_SUB, FLOAT_MUL, FLOAT_DIV, FLOAT_NEG, REAL, INT, EXACT, NUMBER,
+];
+
+/// Whether `name` is [`ROUND`] to a number of digits.
+fn rounds(name: &str) -> bool {
+    name.strip_prefix(ROUND).is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The whole number `text` spells in digits alone.
 fn whole(text: &str) -> Option<u64> {
@@ -2837,6 +3385,43 @@ fn across(what: &str, a: Of, b: Of) -> String {
     )
 }
 
+/// The whole number `v` converts to a float, where `v` is the conversion the lowering puts on an
+/// integer written out that stands beside a float, and a float holds the number exactly.
+fn converted(v: &Value) -> Option<i128> {
+    let name = v.get("operator").and_then(Value::as_str)?;
+    let [x] = v.get("operand").and_then(Value::as_array)?.as_slice() else { return None };
+    let conversion = name == "q_cast_double_precision" || name.starts_with("q_cast__");
+    (conversion && crate::types::ty_of(v) == "VARBINARY")
+        .then(|| written(x))
+        .flatten()
+        .filter(|n| n.unsigned_abs() <= u128::from(EXACT_IN_A_FLOAT))
+}
+
+/// Write each integer written out that a comparison holds against a float as the float it is
+/// there: SQLite compares the two numbers, and the float of the integer is that number. The
+/// lowering names the conversion after what the integer stands beside, so `x > 2` over a
+/// column and over a quotient were two functions of 2, and neither the constant `2.0` is.
+/// Outside a comparison the conversion is left as it is: a `CASE` returns the integer.
+fn compared_floats(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            let comparison =
+                matches!(m.get("operator").and_then(Value::as_str), Some("=" | "<>" | "<" | "<=" | ">" | ">="));
+            if let (true, Some(Value::Array(operands))) = (comparison, m.get_mut("operand")) {
+                for x in operands.iter_mut() {
+                    if let Some(n) = converted(x) {
+                        *x = float_constant(n as f64);
+                        crate::types::rename_emitted_types(x);
+                    }
+                }
+            }
+            m.values_mut().for_each(compared_floats);
+        }
+        Value::Array(a) => a.iter_mut().for_each(compared_floats),
+        _ => {}
+    }
+}
+
 /// Refuse the plan `input` where it holds an operation SQLite does not compute as the plan says,
 /// over typed rows; then mark it as lowered under this dialect.
 ///
@@ -2846,6 +3431,7 @@ fn across(what: &str, a: Of, b: Of) -> String {
 /// two of one type: integers and floats as numbers, strings byte by byte, which is the order of
 /// their code points.
 pub(crate) fn check_plan(input: &mut Value) -> Result<()> {
+    compared_floats(input);
     let plan =
         ir::Input::parse(input).map_err(|e| unsupported(format!("internal: the plan does not read back: {e}")))?;
     let check = Plan { schemas: &plan.schemas, declared: DECLARED.with(|d| d.borrow().clone()) };

@@ -502,7 +502,7 @@ an alarm against a proof of the pair.
   something that can pin a column ([the rule below](#soundness-rules-a-false-positive-is-a-bug)
   on the server's mistake): 17 sorts such a level without the pinned column, so its list is not
   the query's. The rows of such a pair are still compared.
-- On SQLite, a pair the frontend's SQLite dialect does not read, which for now is most of what
+- On SQLite, a pair the frontend's SQLite dialect does not read, which for now is much of what
   the engine runs ([#484](https://github.com/datadog-labs/sqleq/issues/484)): the frontend then
   names no column a query sorts by, and the finding is read off the text. Where a query ends in
   an `ORDER BY`, such a pair with no counterexample is `NO-COUNTEREXAMPLE-UNORDERED`, with

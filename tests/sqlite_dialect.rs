@@ -225,7 +225,7 @@ const SHARED: &[[(&str, &str); 2]] = &[
         ),
         (
             "SELECT id FROM team WHERE budget > 3 AND budget <> - 1",
-            r#"SELECT "id" FROM "team" WHERE "budget" > 3 AND "budget" <> - 1"#,
+            r#"SELECT "id" FROM "team" WHERE "budget" > float8 '3.0' AND "budget" <> float8 '-1.0'"#,
         ),
     ],
 ];
@@ -255,7 +255,7 @@ fn the_dialect_does_not_outlive_its_lowering() {
     let before = postgres(pg_a, pg_b).unwrap();
     read("SELECT id FROM staff");
     assert_eq!(postgres(pg_a, pg_b).unwrap(), before);
-    refused("SELECT ABS(id) AS h FROM staff", "the function ABS");
+    refused("SELECT LENGTH(name) AS h FROM staff", "the function LENGTH");
     assert_eq!(postgres(pg_a, pg_b).unwrap(), before);
     // To PostgreSQL the untyped literal '1' takes the type of what it meets; had the SQLite reading
     // stayed entered, this would be a conversion, and refused.
@@ -289,9 +289,9 @@ fn an_order_puts_nulls_where_sqlite_does() {
     let columns = |side: usize| found.sorted[side].as_ref().map(|keys| keys.columns.clone());
     assert_eq!((columns(0), columns(1)), (Some(vec![1, 0]), Some(vec![1, 0])));
     // A pair the dialect does not read is still told what its text says.
-    let unread = format!("{LITE_DDL}\nSELECT pay + 1 FROM staff ORDER BY 1;\nSELECT pay + 1 FROM staff;\n");
+    let unread = format!("{LITE_DDL}\nSELECT pay & 1 FROM staff ORDER BY 1;\nSELECT pay & 1 FROM staff;\n");
     assert_eq!(pair_orderings(&unread, Dialect::Sqlite).map(|f| f.order), Some(Order::Unordered(Unordered::OneSide)));
-    let unread = format!("{LITE_DDL}\nSELECT pay + 1 FROM staff ORDER BY 1;\nSELECT 1 + pay FROM staff ORDER BY 1 DESC;\n");
+    let unread = format!("{LITE_DDL}\nSELECT pay & 1 FROM staff ORDER BY 1;\nSELECT 1 & pay FROM staff ORDER BY 1 DESC;\n");
     assert_eq!(pair_orderings(&unread, Dialect::Sqlite).map(|f| f.order), Some(Order::Unordered(Unordered::NotCompared)));
 }
 
@@ -573,9 +573,7 @@ fn a_spelling_of_sqlites_own_is_read_as_what_it_says() {
         ("SELECT IIF(pay > 1, 1, 2) OVER () FROM staff", "the window function IIF"),
         ("SELECT \"iif\"(pay > 1, 1, 2) FROM staff", "the function \"iif\""),
         // What a `CASE` is refused for.
-        ("SELECT IIF(pay, 1, 2) FROM staff", "the value pay where a condition stands"),
-        ("SELECT IIF(pay > 1, pay > 2, 1) FROM staff", "where a value stands"),
-        ("SELECT id FROM staff WHERE IIF(pay > 1, pay > 2, pay > 3)", "where a value stands"),
+        ("SELECT IIF(name, 1, 2) FROM staff", "a conversion of an integer to VARCHAR"),
         ("SELECT IIF(pay > 1, 1, 'b') FROM staff", "a conversion of an integer to VARCHAR"),
         ("SELECT IFNULL(pay) FROM staff", "IFNULL over 1 argument(s)"),
         ("SELECT IFNULL(pay, 1, 2) FROM staff", "IFNULL over 3 argument(s)"),
@@ -821,7 +819,7 @@ fn a_limit_keeps_the_rows_sqlite_keeps() {
         refused(&format!("SELECT id FROM staff LIMIT {count}, 2"), "LIMIT or OFFSET of anything but a whole number");
     }
     refused("SELECT id FROM staff LIMIT '2'", "a string after LIMIT");
-    refused("SELECT id FROM staff LIMIT 1 + 1", "arithmetic is not read yet");
+    refused("SELECT id FROM staff LIMIT 1 + 1", "LIMIT or OFFSET of anything but a whole number written out");
     // What SQLite does not have, and the parser reads all the same.
     refused("SELECT id FROM staff LIMIT ALL", "LIMIT ALL, which SQLite does not have");
     refused("SELECT id FROM staff LIMIT all OFFSET 1", "LIMIT ALL, which SQLite does not have");
@@ -1027,22 +1025,311 @@ fn a_slice_of_groups_is_sorted_by_an_aggregate_it_does_not_return() {
     refused("SELECT team FROM staff GROUP BY team ORDER BY COUNT(*), name LIMIT 1", "ORDER BY key is not an output column");
 }
 
+/// An expression of a plan written out: a column as `c` and its place, a constant as its text, and
+/// an operation as its name over its operands.
+fn written(e: &Value) -> String {
+    if let Some(column) = e.get("column") {
+        return format!("c{column}");
+    }
+    let name = e["operator"].as_str().unwrap_or("?");
+    let operand: Vec<String> = e["operand"].as_array().map(|all| all.iter().map(written).collect()).unwrap_or_default();
+    if operand.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}({})", operand.join(", "))
+    }
+}
+
+/// The select items of `SELECT {items} FROM staff`, each as the plan writes it. The columns of
+/// `staff` are `id`, `name`, `team`, `pay`, `rate`, `joined` and `code`, from `c0` on.
+#[track_caller]
+fn items(items: &str) -> Vec<String> {
+    let q = format!("SELECT {items} FROM staff");
+    let plan = plan_of(&q, &q);
+    plan["project"]["target"].as_array().unwrap_or_else(|| panic!("{q}: no select list in {plan}")).iter().map(written).collect()
+}
+
+/// The two queries lower, and to two plans.
+#[track_caller]
+fn two_plans(a: &str, b: &str) {
+    let plan = sqlite(a, b).unwrap_or_else(|e| panic!("{a}\n{b}\n  refused: {e}"));
+    assert_ne!(queries(&plan)[0], queries(&plan)[1], "{a}\n  is\n{b}");
+}
+
+/// To SQLite a condition is a value, the integer 1 or 0 and NULL where it is unknown, and a
+/// number is a condition, true where it is not 0. The plan says each as the `CASE` and the
+/// comparison it is.
+#[test]
+fn a_condition_is_an_integer_and_a_number_a_condition() {
+    let truth = |c: &str| format!("CASE WHEN {c} THEN 1 WHEN NOT {c} THEN 0 END");
+    one_plan("SELECT pay > 1 FROM staff", &format!("SELECT {} FROM staff", truth("pay > 1")));
+    one_plan("SELECT pay IS NULL, name IN ('a', 'b') FROM staff", &format!("SELECT {}, {} FROM staff", truth("pay IS NULL"), truth("name IN ('a', 'b')")));
+    one_plan("SELECT COUNT(pay > 1), SUM(pay > 1) FROM staff", &format!("SELECT COUNT({c}), SUM({c}) FROM staff", c = truth("pay > 1")));
+    one_plan("SELECT id FROM staff ORDER BY pay > 1, id", &format!("SELECT id FROM staff ORDER BY {}, id", truth("pay > 1")));
+    one_plan(
+        "SELECT id FROM staff WHERE (pay > 1) = (team > 2)",
+        &format!("SELECT id FROM staff WHERE {} = {}", truth("pay > 1"), truth("team > 2")),
+    );
+    one_plan(
+        "SELECT CASE pay > 1 WHEN 1 THEN 'a' ELSE 'b' END FROM staff",
+        &format!("SELECT CASE {} WHEN 1 THEN 'a' ELSE 'b' END FROM staff", truth("pay > 1")),
+    );
+    one_plan("SELECT IIF(pay > 1, pay > 2, 1) FROM staff", &format!("SELECT CASE WHEN pay > 1 THEN {} ELSE 1 END FROM staff", truth("pay > 2")));
+    // An unknown condition is NULL, which a sum passes over and a `CASE` with an `ELSE` does not.
+    two_plans("SELECT SUM(pay > 1) FROM staff", "SELECT SUM(CASE WHEN pay > 1 THEN 1 ELSE 0 END) FROM staff");
+
+    // A number where a condition stands: an integer, a float, a subquery, NULL.
+    one_plan("SELECT id FROM staff WHERE pay", "SELECT id FROM staff WHERE pay <> 0");
+    one_plan("SELECT id FROM staff WHERE NOT pay", "SELECT id FROM staff WHERE NOT pay <> 0");
+    one_plan("SELECT id FROM staff WHERE pay AND team OR rate", "SELECT id FROM staff WHERE pay <> 0 AND team <> 0 OR rate <> 0.0");
+    one_plan("SELECT id FROM staff WHERE pay - team", "SELECT id FROM staff WHERE pay - team <> 0");
+    one_plan("SELECT id FROM staff WHERE NULL", "SELECT id FROM staff WHERE NULL <> 0");
+    one_plan(
+        "SELECT id FROM staff WHERE (SELECT COUNT(*) FROM team)",
+        "SELECT id FROM staff WHERE (SELECT COUNT(*) FROM team) <> 0",
+    );
+    one_plan("SELECT CASE WHEN pay THEN 1 ELSE 2 END, IIF(pay, 1, 2) FROM staff", "SELECT CASE WHEN pay <> 0 THEN 1 ELSE 2 END, IIF(pay <> 0, 1, 2) FROM staff");
+    one_plan(
+        "SELECT team FROM staff GROUP BY team HAVING COUNT(*) - 1",
+        "SELECT team FROM staff GROUP BY team HAVING COUNT(*) - 1 <> 0",
+    );
+    // A condition between the two: a value, and then a condition again.
+    one_plan("SELECT id FROM staff WHERE (pay > 1) + (team > 1)", &format!("SELECT id FROM staff WHERE {} + {} <> 0", truth("pay > 1"), truth("team > 1")));
+
+    // A string is the number it begins with, which is not read.
+    refused("SELECT id FROM staff WHERE name", "a conversion of an integer to VARCHAR");
+    refused("SELECT id FROM staff WHERE joined", "a conversion of an integer to VARCHAR");
+    refused("SELECT CASE WHEN name THEN 1 END FROM staff", "a conversion of an integer to VARCHAR");
+    refused("SELECT id FROM staff WHERE TRUE", "TRUE or FALSE: to SQLite the integers 1 and 0");
+    // SQLite ranks `=`, `<>`, `IS` and `IN` below `<`, so `a = b < c` is `a = (b < c)` to it, and
+    // another parser may group it otherwise: a condition is an operand only in parentheses.
+    for (q, condition, operator) in [
+        ("SELECT id FROM staff WHERE pay = team < 3", "team < 3", "="),
+        ("SELECT id FROM staff WHERE pay > 1 = 1", "pay > 1", "="),
+        ("SELECT id FROM staff WHERE pay < 1 < 1", "pay < 1", "<"),
+        ("SELECT id FROM staff WHERE pay IS NULL = 1", "pay IS NULL", "="),
+        ("SELECT id FROM staff WHERE pay IN (1, 2) = 1", "pay IN (1, 2)", "="),
+        ("SELECT id FROM staff WHERE pay BETWEEN 1 AND 2 = 1", "pay BETWEEN 1 AND 2", "="),
+        ("SELECT id FROM staff WHERE pay = 1 IS NULL", "pay = 1", "IS NULL"),
+        ("SELECT pay > 1 + 1 > 2 FROM staff", "pay > 1 + 1", ">"),
+        ("SELECT id FROM staff WHERE EXISTS (SELECT 1 FROM team) = 1", "EXISTS (SELECT 1 FROM team)", "="),
+    ] {
+        refused(q, &format!("the condition {condition} as an operand of {operator} without parentheses"));
+    }
+    read("SELECT id FROM staff WHERE (pay IS NULL) = 1 AND (pay = team) < 3 AND -(pay > 1) = -1");
+}
+
+/// SQLite's arithmetic over integers is its own: the integer where 64 bits hold it and a float
+/// past them, and NULL of a zero divisor. The plan names each operation as SQLite's, a function
+/// to every prover, with the operands of `+` and `*` in one order.
+#[test]
+fn integer_arithmetic_is_named_as_sqlites_own() {
+    assert_eq!(
+        items("pay + team, team + pay, pay - team, pay * 2, 2 * pay, pay / team, pay % team, -pay"),
+        [
+            "q_lite_add_int(c2, c3)",
+            "q_lite_add_int(c2, c3)",
+            "q_lite_sub_int(c3, c2)",
+            "q_lite_mul_int(c3, 2)",
+            "q_lite_mul_int(c3, 2)",
+            "q_lite_div_int(c3, c2)",
+            "q_lite_mod_int(c3, c2)",
+            "q_lite_neg_int(c3)",
+        ]
+    );
+    // A number written out keeps its sign, and the negative of a negative one is the number.
+    assert_eq!(items("-3, - -3, -(-3), pay - -1"), ["-(3)", "3", "3", "q_lite_sub_int(c3, -(1))"]);
+    two_plans("SELECT pay - team FROM staff", "SELECT team - pay FROM staff");
+    two_plans("SELECT pay / team FROM staff", "SELECT team / pay FROM staff");
+
+    // Past 64 bits a result is a float, which `=` calls equal to an integer and arithmetic tells
+    // from it. So arithmetic over a result reads the arithmetic that made it, by its spelling and
+    // its integers, and never the result as a value another could stand for.
+    let nested = items("pay + team - 1, (pay + team) * (pay - team), -(-pay)");
+    assert!(nested[0].starts_with("q_lite_sub_int(q_lite_exact({"), "{}", nested[0]);
+    assert!(nested[0].ends_with(", c2, c3), 1)"), "{}", nested[0]);
+    assert_eq!(nested[1].matches("q_lite_exact(").count(), 2, "{}", nested[1]);
+    assert!(nested[2].starts_with("q_lite_neg_int(q_lite_exact({"), "{}", nested[2]);
+    // `+` is not grouped anew: `(a + b) + c` and `a + (b + c)` differ where one of them leaves 64
+    // bits on the way.
+    two_plans("SELECT (pay + team) + id FROM staff", "SELECT pay + (team + id) FROM staff");
+    one_plan("SELECT pay + team + id FROM staff", "SELECT id + (team + pay) FROM staff");
+    two_plans("SELECT pay + 0 FROM staff", "SELECT pay FROM staff");
+    two_plans("SELECT pay * 2 FROM staff", "SELECT pay + pay FROM staff");
+
+    // What the plan cannot say of a result that may be a float.
+    for (q, said) in [
+        // SQLite divides two floats there, and the quotient is no whole number.
+        ("SELECT (pay + team) / 2 FROM staff", "`/` or `%` of a number computed by integer arithmetic"),
+        ("SELECT COUNT(*) * 100 / COUNT(pay) FROM staff", "`/` or `%` of a number computed by integer arithmetic"),
+        ("SELECT pay % (team - 1) FROM staff", "`/` or `%` of a number computed by integer arithmetic"),
+        ("SELECT -pay / 2 FROM staff", "`/` or `%` of a number computed by integer arithmetic"),
+        ("SELECT pay / team / 2 FROM staff", "`/` or `%` of a number computed by integer arithmetic"),
+        ("SELECT pay / -1 / 2 FROM staff", "`/` or `%` of a number computed by integer arithmetic"),
+        // It adds floats in the order it meets the rows.
+        ("SELECT SUM(pay / team) FROM staff", "SUM or AVG of whole numbers that may be floats past 64 bits"),
+        ("SELECT SUM(pay / -1) FROM staff", "SUM or AVG of whole numbers that may be floats past 64 bits"),
+        ("SELECT SUM(pay + team) FROM staff", "SUM or AVG of whole numbers that may be floats past 64 bits"),
+        ("SELECT AVG(pay * 2) FROM staff", "SUM or AVG of whole numbers that may be floats past 64 bits"),
+        // And arithmetic that reads a result through a column, a CASE or a call no longer has
+        // the arithmetic that made it.
+        ("SELECT d.n + 1 FROM (SELECT pay + team AS n FROM staff) d", "arithmetic over a whole number that may be a float past 64 bits"),
+        ("SELECT COALESCE(pay + team, 0) + 1 FROM staff", "arithmetic over a whole number that may be a float past 64 bits"),
+        ("SELECT (pay + team) * 2 FROM staff GROUP BY pay + team", "arithmetic over a whole number that may be a float past 64 bits"),
+        ("SELECT ABS(pay - team) + 1 FROM staff", "arithmetic over a whole number that may be a float past 64 bits"),
+        // A string is the number it begins with.
+        ("SELECT pay + name FROM staff", "arithmetic over a string"),
+        ("SELECT -name FROM staff", "arithmetic over a string"),
+        ("SELECT pay * joined FROM staff", "arithmetic over a string"),
+        ("SELECT +pay FROM staff", "the operator + before a value"),
+    ] {
+        refused(q, said);
+    }
+    // A result is read as a value by everything else: a comparison, a key, a CASE, a float of it.
+    read("SELECT pay + team, CASE WHEN pay - team > 0 THEN pay * team END FROM staff WHERE pay * 2 > team + 1 ORDER BY pay - team, id");
+    read("SELECT pay + team, COUNT(*), MAX(pay * 2) FROM staff GROUP BY pay + team HAVING MIN(pay - team) < 0");
+    read("SELECT d.n, CAST(d.n AS REAL), ABS(d.n) FROM (SELECT pay + team AS n FROM staff) d WHERE d.n > 1");
+    // A remainder is an integer, and so is a quotient by a number written out that is not -1,
+    // the one divisor that takes an integer out of 64 bits.
+    read("SELECT SUM(pay / 2), SUM(pay % team), SUM(ABS(pay)), SUM(CAST(rate AS INTEGER)) FROM staff");
+    read("SELECT pay / 2 / 3, pay / -2 + 1, pay % 2 * 3 FROM staff");
+    assert_eq!(items("pay / 2 / 3"), ["q_lite_div_int(q_lite_div_int(c3, 2), 3)"]);
+}
+
+/// Beside a float SQLite makes an integer the float of it and computes in floats: `/` then
+/// divides, where between two integers it cuts. `CAST(x AS REAL)` and `x * 1.0` are that float.
+#[test]
+fn a_float_beside_an_integer_makes_the_integer_one() {
+    assert_eq!(
+        items("rate + 1, 1 + rate, rate - pay, pay - rate, rate * 100, rate / 2, pay / rate, -rate"),
+        [
+            "q_lite_add_float(c4, q_cast_float8(1.0))",
+            "q_lite_add_float(c4, q_cast_float8(1.0))",
+            "q_lite_sub_float(c4, q_lite_real(c3))",
+            "q_lite_sub_float(q_lite_real(c3), c4)",
+            "q_lite_mul_float(c4, q_cast_float8(100.0))",
+            "q_lite_div_float(c4, q_cast_float8(2.0))",
+            "q_lite_div_float(q_lite_real(c3), c4)",
+            "q_lite_neg_float(c4)",
+        ]
+    );
+    // The remainder is of the integers of the two, and a float.
+    assert_eq!(items("rate % 2, pay % rate"), ["q_lite_real(q_lite_mod_int(q_lite_int(c4), 2))", "q_lite_real(q_lite_mod_int(c3, q_lite_int(c4)))"]);
+    assert_eq!(
+        items("CAST(pay AS REAL), pay * 1.0, 1.0 * pay, pay / 1.0, CAST(pay AS FLOAT), CAST(pay AS DOUBLE), CAST(pay AS DOUBLE PRECISION), CAST(rate AS REAL)"),
+        ["q_lite_real(c3)", "q_lite_real(c3)", "q_lite_real(c3)", "q_lite_real(c3)", "q_lite_real(c3)", "q_lite_real(c3)", "q_lite_real(c3)", "c4"]
+    );
+    // The ways to write a quotient that is not cut.
+    let quotient = "SELECT CAST(pay AS REAL) / team FROM staff";
+    for same in ["pay * 1.0 / team", "1.0 * pay / team", "pay / CAST(team AS REAL)", "pay / (team * 1.0)", "CAST(pay AS REAL) / CAST(team AS REAL)"] {
+        one_plan(&format!("SELECT {same} FROM staff"), quotient);
+    }
+    two_plans("SELECT pay / team FROM staff", quotient);
+    two_plans("SELECT CAST(pay / team AS REAL) FROM staff", quotient);
+    let percent = "SELECT CAST(pay AS REAL) * 100 / team FROM staff";
+    one_plan("SELECT pay * 100.0 / team FROM staff", percent);
+    one_plan("SELECT 100.0 * pay / team FROM staff", percent);
+    // Floats round, so the order of the operations is part of the result.
+    two_plans("SELECT pay * 100.0 / team FROM staff", "SELECT pay / CAST(team AS REAL) * 100 FROM staff");
+    two_plans("SELECT rate + 1 + 2 FROM staff", "SELECT rate + 3 FROM staff");
+
+    // A number written out beside a float is the float of it, in a comparison as in arithmetic.
+    one_plan("SELECT id FROM staff WHERE rate > 2 AND rate / 2 >= 1", "SELECT id FROM staff WHERE rate > 2.0 AND rate / 2.0 >= 1.0");
+    one_plan("SELECT id FROM staff WHERE CAST(pay AS REAL) / team > 1", "SELECT id FROM staff WHERE pay * 1.0 / team > 1.0");
+    one_plan("SELECT id FROM staff WHERE rate IN (1, 2) OR rate BETWEEN 3 AND 4", "SELECT id FROM staff WHERE rate IN (1.0, 2.0) OR rate BETWEEN 3.0 AND 4.0");
+    // An integer that is none written out is compared with a float as the number it is, which the
+    // plan does not say.
+    refused("SELECT id FROM staff WHERE rate > pay", "an integer held against a float");
+    refused("SELECT id FROM staff WHERE pay > (SELECT AVG(pay) FROM staff)", "SQLite compares the two numbers as they are");
+    refused("SELECT id FROM staff WHERE pay / 2 > 1.5", "SQLite compares the two numbers as they are");
+    refused("SELECT id FROM staff WHERE rate * 2 > 9007199254740993", "SQLite compares the two numbers as they are");
+    // A CASE or a COALESCE over a float and an integer written out returns either, as it is.
+    read("SELECT COALESCE(rate, 0), CASE WHEN pay > 1 THEN rate ELSE 0 END, NULLIF(rate, 0) FROM staff");
+    refused("SELECT COALESCE(rate, 0) * 2 FROM staff", "arithmetic over a number that may be an integer or a float");
+    refused("SELECT CASE WHEN pay > 1 THEN rate ELSE 0 END / 2 FROM staff", "arithmetic over a number that may be an integer or a float");
+    // A sum of floats is the order SQLite met the rows in.
+    refused("SELECT SUM(rate) FROM staff", "SUM adds in floating point");
+    refused("SELECT AVG(rate) FROM staff", "SUM adds in floating point");
+    refused("SELECT SUM(pay * 1.5) FROM staff", "SUM adds in floating point");
+}
+
+/// `AVG` of integers is a float: the float of their sum over their count. `CAST(x AS INTEGER)`
+/// cuts a float, `ROUND` is always a float, and `ABS` is the provers' own.
+#[test]
+fn an_average_a_cast_and_a_rounding_are_what_sqlite_computes() {
+    let average = "SELECT CAST(SUM(pay) AS REAL) / COUNT(pay) FROM staff";
+    one_plan("SELECT AVG(pay) FROM staff", average);
+    one_plan("SELECT avg(pay) FROM staff", average);
+    one_plan("SELECT SUM(pay) * 1.0 / COUNT(pay) FROM staff", average);
+    two_plans("SELECT SUM(pay) / COUNT(pay) FROM staff", average);
+    two_plans("SELECT CAST(SUM(pay) AS REAL) / COUNT(*) FROM staff", average);
+    one_plan("SELECT AVG(DISTINCT pay) FROM staff", "SELECT CAST(SUM(DISTINCT pay) AS REAL) / COUNT(DISTINCT pay) FROM staff");
+    one_plan(
+        "SELECT team, AVG(pay > 1) FROM staff GROUP BY team HAVING AVG(pay) > 2",
+        "SELECT team, CAST(SUM(pay > 1) AS REAL) / COUNT(pay > 1) FROM staff GROUP BY team HAVING CAST(SUM(pay) AS REAL) / COUNT(pay) > 2.0",
+    );
+    for (q, said) in [
+        ("SELECT AVG(pay, 1) FROM staff", "AVG over 2 argument(s)"),
+        ("SELECT AVG(*) FROM staff", "AVG over 1 argument(s), `*`"),
+        ("SELECT AVG(ALL pay) FROM staff", "AVG with ALL"),
+        ("SELECT AVG(pay) FILTER (WHERE pay > 1) FROM staff", "AVG with FILTER"),
+        ("SELECT AVG(pay) OVER () FROM staff", "the window function AVG"),
+        ("SELECT AVG(name) FROM staff", "SUM or AVG of a string"),
+        ("SELECT TOTAL(pay) FROM staff", "the function TOTAL"),
+    ] {
+        refused(q, said);
+    }
+
+    assert_eq!(
+        items("CAST(rate AS INTEGER), CAST(pay AS INT), CAST(pay + team AS BIGINT), CAST(7 AS INTEGER), CAST(-7 AS REAL)"),
+        ["q_lite_int(c4)", "q_lite_int(c3)", "q_lite_int(q_lite_add_int(c2, c3))", "7", "q_cast_float8(-7.0)"]
+    );
+    for (q, said) in [
+        ("SELECT CAST(pay AS TEXT) FROM staff", "CAST to TEXT"),
+        ("SELECT CAST(pay AS NUMERIC) FROM staff", "CAST to NUMERIC"),
+        ("SELECT CAST(pay AS DECIMAL(10, 2)) FROM staff", "CAST to DECIMAL(10,2)"),
+        ("SELECT CAST(pay AS INTEGER(4)) FROM staff", "CAST to INTEGER(4)"),
+        ("SELECT CAST(name AS INTEGER) FROM staff", "arithmetic over a string"),
+        ("SELECT CAST(joined AS REAL) FROM staff", "arithmetic over a string"),
+        // The names the reader gives a cast are no functions of SQLite's.
+        ("SELECT lite_real(pay) FROM staff", "the function LITE_REAL"),
+        ("SELECT \"lite_integer\"(pay) FROM staff", "the function \"lite_integer\""),
+    ] {
+        refused(q, said);
+    }
+
+    // `ROUND` of an integer is the float of it; of a float it is a function of its own for each
+    // number of digits, of which SQLite reads at most 30.
+    assert_eq!(
+        items("ROUND(pay), ROUND(pay, 2), ROUND(rate), ROUND(rate, 0), ROUND(rate, 2), ROUND(rate, 31), ROUND(pay / 2), ROUND(CAST(pay AS REAL) / team, 1)"),
+        [
+            "q_lite_real(c3)",
+            "q_lite_real(c3)",
+            "q_lite_round_0(c4)",
+            "q_lite_round_0(c4)",
+            "q_lite_round_2(c4)",
+            "q_lite_round_30(c4)",
+            "q_lite_real(q_lite_div_int(c3, 2))",
+            "q_lite_round_1(q_lite_div_float(q_lite_real(c3), q_lite_real(c2)))",
+        ]
+    );
+    for digits in ["-1", "pay", "2.0", "'2'", "NULL", "100"] {
+        refused(&format!("SELECT ROUND(rate, {digits}) FROM staff"), "ROUND over 2 argument(s)");
+    }
+    refused("SELECT ROUND(name) FROM staff", "arithmetic over a string");
+    refused("SELECT ROUND(rate, 1, 2) FROM staff", "ROUND over 3 argument(s)");
+
+    assert_eq!(items("ABS(pay), ABS(rate), ABS(pay - team), NULLIF(pay, 0)"), ["ABS(c3)", "ABS(c4)", "ABS(q_lite_sub_int(c3, c2))", "NULLIF(c3, 0)"]);
+    refused("SELECT ABS(name) FROM staff", "arithmetic over a string");
+    refused("SELECT NULLIF(pay, 'a') FROM staff", "NULLIF of a value of type INTEGER against one of type VARCHAR");
+    refused("SELECT NULLIF(pay) FROM staff", "NULLIF over 1 argument(s)");
+}
+
 /// What SQLite computes otherwise than the plan's operator of the same name, or by rules the plan
 /// does not state: each is refused by name, before or after the lowering.
 #[test]
 fn what_sqlite_means_otherwise_is_refused() {
-    // To SQLite a condition is the integer 1 or 0, and a number a condition.
-    refused("SELECT pay > 1 FROM staff", "the condition pay > 1 where a value stands");
-    refused("SELECT id FROM staff WHERE (pay > 1) = (pay > 2)", "where a value stands");
-    refused("SELECT id FROM staff WHERE pay", "the value pay where a condition stands");
-    refused("SELECT id FROM staff WHERE NOT pay", "where a condition stands");
-    refused("SELECT id FROM staff WHERE NULL", "where a condition stands");
-    refused("SELECT id FROM staff WHERE (SELECT COUNT(*) FROM team)", "where a condition stands");
-    refused("SELECT COUNT(pay > 1) FROM staff", "where a value stands");
-    refused("SELECT CASE WHEN pay THEN 1 ELSE 2 END FROM staff", "where a condition stands");
-    refused("SELECT CASE pay > 1 WHEN 1 THEN 1 ELSE 2 END FROM staff", "where a value stands");
     refused("SELECT id FROM staff WHERE TRUE", "TRUE or FALSE: to SQLite the integers 1 and 0");
-    refused("SELECT id FROM staff ORDER BY pay > 1", "where a value stands");
     // A subquery used as a value that may return several rows: SQLite takes the first.
     refused("SELECT id FROM team WHERE id = (SELECT team FROM staff)", "a subquery used as a value that may return several rows");
     refused("SELECT (SELECT MAX(pay) FROM staff GROUP BY team) FROM team", "may return several rows");
@@ -1121,11 +1408,9 @@ fn what_sqlite_means_otherwise_is_refused() {
     refused("SELECT DISTINCT ON (team) team FROM staff", "DISTINCT ON");
     // Functions and operators.
     for (q, said) in [
-        ("SELECT AVG(pay) FROM staff", "the function AVG"),
         ("SELECT TOTAL(pay) FROM staff", "the function TOTAL"),
         ("SELECT GROUP_CONCAT(name) FROM staff", "the function GROUP_CONCAT"),
         ("SELECT IF(pay > 1, 1, 2) FROM staff", "the function IF"),
-        ("SELECT NULLIF(pay, 0) FROM staff", "the function NULLIF"),
         ("SELECT LENGTH(name) FROM staff", "the function LENGTH"),
         ("SELECT STRFTIME('%Y', joined) FROM staff", "the function STRFTIME"),
         ("SELECT MIN(pay, 1) FROM staff", "MIN over 2 argument(s)"),
@@ -1135,13 +1420,11 @@ fn what_sqlite_means_otherwise_is_refused() {
         ("SELECT COUNT(*) FILTER (WHERE pay > 1) FROM staff", "COUNT with FILTER"),
         ("SELECT COUNT(*) OVER () FROM staff", "the window function COUNT"),
         ("SELECT \"count\"(*) FROM staff", "the function \"count\""),
-        ("SELECT CAST(pay AS TEXT) FROM staff", "CAST: not read yet"),
+        ("SELECT CAST(pay AS TEXT) FROM staff", "CAST to TEXT"),
+        ("SELECT +pay FROM staff", "the operator + before a value"),
         ("SELECT id FROM staff WHERE name LIKE name", "LIKE: not read yet"),
         ("SELECT id FROM staff WHERE name GLOB name", "the operator GLOB: not read yet"),
         ("SELECT id FROM staff WHERE (pay, team) = (1, 2)", "a row of several values"),
-        ("SELECT -pay FROM staff", "`-` before pay: arithmetic is not read yet"),
-        ("SELECT pay - 1 FROM staff", "the operator -: not read yet"),
-        ("SELECT pay * 2 FROM staff", "the operator *: not read yet"),
         ("SELECT id FROM staff WHERE pay IS team", "the operator IS: not read yet"),
         ("SELECT id FROM staff WHERE pay IS NOT DISTINCT FROM team", "not a form the SQLite dialect reads"),
         ("SELECT id FROM staff WHERE pay IN ()", "not a form the SQLite dialect reads"),
@@ -1162,9 +1445,6 @@ fn what_sqlite_means_otherwise_is_refused() {
 fn a_token_sqlite_reads_otherwise_is_refused() {
     for (q, said) in [
         ("SELECT name || 'x' FROM staff", "`||` is not read yet"),
-        ("SELECT pay + 1 FROM staff", "arithmetic is not read yet"),
-        ("SELECT pay / 2 FROM staff", "arithmetic is not read yet"),
-        ("SELECT pay % 2 FROM staff", "arithmetic is not read yet"),
         ("SELECT id FROM staff WHERE pay = ?", "a parameter is not read"),
         ("SELECT id FROM staff WHERE pay = ?1", "a parameter is not read"),
         ("SELECT id FROM staff WHERE pay = :p", "a parameter is not read"),

@@ -9,6 +9,25 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The SQLite dialect reads arithmetic, `AVG`, casts between numbers, and a condition as the
+  integer it is** (#484). `+`, `-`, `*`, `/` and `%` are in the plan under names of the dialect's
+  own, functions to every prover: SQLite's `+` of two integers is a float past 64 bits, its `/`
+  and `%` are NULL of a zero divisor, and beside a float an integer is made one. `CAST(a AS
+  REAL) / b`, `a * 1.0 / b` and `a / CAST(b AS REAL)` are one plan, and `a / b`, which cuts, is
+  another. `AVG` of integers is the float of their sum over their count, `CAST(x AS INTEGER)`
+  the integer of a float, `ROUND` always a float, and `ABS` the provers' own. A condition where
+  a value stands (`SELECT a > 1`, `SUM(a > 1)`) is the `CASE` that returns 1, 0 or NULL, and a
+  number where a condition stands (`WHERE a`) the comparison with 0. Past 64 bits a result is a
+  float that `=` calls equal to an integer and arithmetic tells from it, so arithmetic over a
+  result reads the arithmetic that made it, and what would compute with the result as a value
+  is refused: a `/` or `%` of one, a `SUM` or `AVG` of one, arithmetic over a column or a `CASE`
+  that returns one. Refused as before: arithmetic over a string, `SUM` and `AVG` of floats, an
+  integer column against a float, a `CAST` to a string, `TRUE` and `FALSE`; and a condition as
+  an operand outside parentheses, since SQLite ranks `=` below `<`. An integer written out and
+  compared with a float is now the float written out, so `rate > 2` and `rate > 2.0` are one
+  plan. `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each reading; see
+  `docs/SOUNDNESS.md`, "Arithmetic in SQLite".
+
 - **The SQLite dialect reads `LIMIT`** (#484). `LIMIT n`, `LIMIT n OFFSET m` and SQLite's
   `LIMIT m, n` (the count last) are read wherever a query is, with counts written out in digits,
   and become the slice every dialect has, each key carrying SQLite's placement of NULLs: first

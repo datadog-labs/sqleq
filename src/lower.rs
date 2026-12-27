@@ -5202,6 +5202,9 @@ impl AggCtx<'_> {
                 if let Some(v) = crate::mysql::round_call(&name, &args, &operand) {
                     return v;
                 }
+                if let Some(v) = crate::sqlite::call(&name, &operand) {
+                    return Ok(v);
+                }
                 let ret = crate::equality::call_type(&name, &operand, fn_ret(self.fns, &name, &bare));
                 let operand = if crate::equality::returns_an_argument(&name) {
                     coerce_select_args(&name, operand, &ret)?
@@ -6198,6 +6201,10 @@ fn unary(op: &UnaryOperator, inner: Value) -> Result<Value> {
     match op {
         UnaryOperator::Plus => Ok(inner),
         UnaryOperator::Minus => {
+            // SQLite's negative, a float past 64 bits.
+            if let Some(v) = crate::sqlite::negation(&inner) {
+                return Ok(v);
+            }
             let ty = ty_of(&inner);
             Ok(json!({ "operator": "-", "operand": [inner], "type": ty }))
         }
@@ -6283,6 +6290,10 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
             }
             if let Some(v) = crate::mysql::round_call(&name, &args, &operand) {
                 return v;
+            }
+            // SQLite's conversions between numbers, its `ABS` and its `ROUND`.
+            if let Some(v) = crate::sqlite::call(&name, &operand) {
+                return Ok(v);
             }
             let ret = crate::equality::call_type(&name, &operand, fn_ret(fns, &name, &bare));
             let operand = if crate::equality::returns_an_argument(&name) {

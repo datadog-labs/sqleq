@@ -5,11 +5,13 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: SQLite's + of two integers past 64 bits is a float; arithmetic is not read yet
--- argument: + is the same of its two operands in either order
+-- expect sqleq-solver: proved-literal
+-- origin: the ways SQLite text writes a quotient that is not cut: a cast of either operand to
+--   REAL, and a product with 1.0, which is the float of an integer to the last bit
+-- argument: each makes pay the float of it before the division, and SQLite makes team one beside
+--   it
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -20,5 +22,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT pay + 1 FROM staff;
-SELECT 1 + pay FROM staff;
+SELECT CAST(pay AS REAL) / team FROM staff;
+SELECT pay * 1.0 / team FROM staff;

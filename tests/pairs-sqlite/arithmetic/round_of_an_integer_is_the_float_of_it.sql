@@ -4,13 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- dialect: sqlite
--- truth: not-equivalent
--- expect frontend: refuse:unsupported
--- expect fuzz: counterexample
--- expect sqleq-solver: no-plan
--- origin: SQLite's AVG is a float, and its / of two integers an integer; neither is read yet
--- witness: staff = {(1, NULL, NULL, 1, NULL, NULL), (2, NULL, NULL, 2, NULL, NULL)}: A returns
---   1.5, B returns 1
+-- truth: equivalent
+-- expect frontend: emit-reflexive
+-- expect fuzz: no-counterexample
+-- expect sqleq-solver: proved-literal
+-- origin: SQLite's ROUND is always a float: of an integer the float of it, whatever the digits
+--   asked for
+-- argument: a whole number has no digits after the point to round
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -21,5 +21,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT AVG(pay) FROM staff;
-SELECT SUM(pay) / COUNT(pay) FROM staff;
+SELECT ROUND(pay, 2) FROM staff;
+SELECT CAST(pay AS REAL) FROM staff;
