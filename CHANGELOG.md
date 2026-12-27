@@ -498,7 +498,7 @@ the command line, the IR or the library's API.
 
 - **`sqleq-fuzz` says when an error is the engine's refusal of a query** (#472). A pair whose second
   query names a column the schema has not, and a pair the fuzzer failed on, were both an `ERROR`,
-  and both a `crash` in `bench/suite`. On the PostgreSQL and the MySQL engine the first now has a
+  and both a `crash` in `bench/suite`. On the PostgreSQL, MySQL and SQLite engines the first now has a
   line of its own, `engine refused: <the engine's message>`, which `sqleq-check` keeps in the record
   (`f_raw.engine_refused`), and the library has `fuzz::pg::Timing::engine_refused`. The verdict is
   an `ERROR` as before, with the refusal as its message. `bench/suite` files such a pair under a

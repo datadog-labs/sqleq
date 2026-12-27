@@ -418,13 +418,15 @@ impl Worker {
             Worker::Lite(session) => {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
+                let mut engine_refused = false;
                 let v = guarded(|| {
                     let o = lite::test_pair_sqlite_sorted(session, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
+                    engine_refused = o.timing.engine_refused;
                     o.verdict
                 });
-                (v, caveat, trials, false)
+                (v, caveat, trials, engine_refused)
             }
         }
     }
@@ -670,6 +672,7 @@ fn report(v: &Verdict, engine: &str, caveat: Option<&str>, engine_refused: bool,
         // On one line, whatever the name of a table has in it.
         println!("caveat: {}", c.replace(['\r', '\n'], " "));
     }
+    // The last line of the report, where `sqleq-check` looks for it: an error has no `order:` line.
     if let (Verdict::Error(e), true) = (v, engine_refused) {
         println!("engine refused: {e}");
     }

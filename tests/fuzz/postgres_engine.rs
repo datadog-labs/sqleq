@@ -1826,6 +1826,9 @@ fn a_level_postgres_17_sorts_wrongly_is_not_read_for_its_order() {
 const REFUSALS: &str = "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT, d DATE, ts TIMESTAMPTZ);
 CREATE FUNCTION explains() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'EXPLAIN TRUNCATE t'; RETURN 1; END $$";
 
+/// A default that calls a function nothing declares, which the fuzzer drops.
+const DROPPED_DEFAULT: &str = "CREATE TABLE t (id TEXT DEFAULT gen_id(), a INT)";
+
 /// Each pair's error, and whether the engine is said to refuse one of its statements.
 #[track_caller]
 fn assert_errors(ddl: &str, refused: bool, pairs: &[(&str, &str, &str)]) {
@@ -1882,6 +1885,7 @@ fn a_statement_postgres_will_not_plan_is_refused() {
     assert_errors("CREATE TABLE t (id INT CHECK (false), a INT)", true, &[
         ("INSERT INTO t (id) VALUES ($1) RETURNING a", "INSERT INTO t (id) SELECT * FROM unnest($1::int[]) RETURNING nope", "column \"nope\" does not exist"),
     ]);
+    assert_errors(DROPPED_DEFAULT, true, &[(good, "SELECT nope FROM t", "column \"nope\" does not exist")]);
 }
 
 #[test]
@@ -1896,6 +1900,8 @@ fn any_other_error_is_no_refusal() {
         ("SELECT s.id FROM (SELECT id, current_date FROM t) s WHERE s.current_date > '2000-01-01'", "SELECT id FROM t", "column s.current_date does not exist"),
         // The type an application declares for `$1` settles which `date_trunc` it is.
         ("SELECT id FROM t WHERE ts > date_trunc('day', $1) - interval '7 days'", "SELECT id FROM t", "is not unique"),
+        // Nor is a missing function a refusal beside a `$1`, whose type may settle which function it is.
+        ("SELECT f(a) FROM t WHERE a = $1", "SELECT id FROM t WHERE a = $1", "function f(integer) does not exist"),
         // The application may make the setting or the role, or read the day of a date first.
         ("SELECT id FROM t WHERE b = current_setting('app.tenant')", "SELECT id FROM t", "unrecognized configuration parameter"),
         ("SELECT id FROM t WHERE 'app_admin'::regrole IS NOT NULL", "SELECT id FROM t", "role \"app_admin\" does not exist"),
@@ -1914,6 +1920,11 @@ fn any_other_error_is_no_refusal() {
     // A type nothing declares is read as `text`, which may be all that is wrong with the statement.
     let undeclared = "CREATE TABLE t (id INT, n uint4)";
     assert_errors(undeclared, false, &[("SELECT n + 1 FROM t", "SELECT n + 1 FROM t", "operator does not exist")]);
+    // The table's default says the application has the function, which the fuzzer has not.
+    assert_errors(DROPPED_DEFAULT, false, &[
+        ("SELECT gen_id() FROM t", "SELECT a FROM t", "function gen_id() does not exist"),
+        ("SELECT gen_id(a) FROM t", "SELECT a FROM t", "function gen_id(integer) does not exist"),
+    ]);
     // Postgres refuses the DDL, for the table the queries miss too.
     let broken = "CREATE TABLE t (id INT); CREATE INDEX i ON zz (id)";
     assert_errors(broken, false, &[("SELECT t.id FROM zz, t", "SELECT t.id FROM zz, t", "ddl: relation \"zz\" does not exist")]);

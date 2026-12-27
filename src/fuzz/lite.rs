@@ -2600,7 +2600,11 @@ fn run_loaded(
         match db.takes(&side.body) {
             Ok(columns) => *width = columns,
             Err(Raised { end: End::Denied(denied), .. }) => return denied.verdict(),
-            Err(e) => return Verdict::Error(e.msg),
+            Err(e) => {
+                // SQLite's refusal of the statement, unless it ran out of time to compile it.
+                timing.engine_refused = e.end == End::Error;
+                return Verdict::Error(e.msg);
+            }
         }
     }
 

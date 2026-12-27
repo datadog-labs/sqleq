@@ -2204,12 +2204,16 @@ pub fn test_pair_pg_sorted(
         },
         Err(e) => Verdict::Error(e),
     };
+    // Where a default was dropped for the function it calls, the application has functions the DDL does
+    // not declare, and one that is missing here may be the application's.
+    let may_be_the_applications = |error: &str| timing.dropped_defaults > 0 && error.starts_with("function ");
     // A type read as `text` may be all that is wrong with a statement on these tables.
     if matches!(verdict, Verdict::Error(_)) && timing.stand_ins == 0 {
         for (side, errors) in [a, b].into_iter().zip(&errors) {
             // A refused statement raises the same error in the trials. One that only `EXPLAIN` raises
             // (it takes no `TRUNCATE`) is no refusal.
-            if let Some(error) = refusal(&mut db, side).filter(|error| errors.contains(error)) {
+            let refused = refusal(&mut db, side).filter(|e| errors.contains(e) && !may_be_the_applications(e));
+            if let Some(error) = refused {
                 timing.engine_refused = true;
                 verdict = Verdict::Error(error);
                 break;
@@ -2222,8 +2226,9 @@ pub fn test_pair_pg_sorted(
 }
 
 /// `probe_out` is set to the refusal the rejection probe started from, if the probe reads the pair.
-/// `errors` takes the errors each statement raised, in Postgres's words: a verdict has the last
-/// trial's alone, which may be the other statement's, on rows it cannot take.
+/// `errors` takes the errors each statement raised, in Postgres's words, on every trial whose error a
+/// verdict may report. The verdict reports one alone, which may be the other statement's, on rows it
+/// cannot take.
 #[allow(clippy::too_many_arguments)]
 fn run_pair(
     db: &mut Db,

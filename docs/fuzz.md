@@ -338,7 +338,8 @@ runs far more of SQLite than the frontend reads: it needs no plan.
   `NONDET-SKIP`. `changes()`, `sqlite_version()` and the others that read the connection or the
   library are `NOT-COMPARABLE`, and so are the JSON, full-text and R-tree functions, which no
   pair has been checked against. This build of SQLite has no mathematical functions (`sqrt`,
-  `pow`, `ceil`), so a side that calls one is an `ERROR`, SQLite's own.
+  `pow`, `ceil`), so a side that calls one is an `ERROR`, SQLite's own, with an `engine refused: …`
+  line, though a SQLite built with them takes it.
 - **The clock is not read.** SQLite gives no way to hold it. A side that reads it
   (`CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `date('now')`, a date function with no
   time value, which means now, and one whose time value is `'subsec'` or `'subsecond'`, which
@@ -909,17 +910,24 @@ caveat goes into its record (`f_raw.caveat`), is the note of a verdict with no c
 its report names each `no-counterexample` that compared the pair over an empty table; the order
 goes into `f_raw.order`.
 
-With the Postgres or the MySQL engine, `row` and `file` end with an `engine refused: …` line when
+With the Postgres, MySQL or SQLite engine, `row` and `file` end with an `engine refused: …` line when
 the `ERROR` is the engine's refusal of one of the two statements as written (a column that is not
-there, a cast it has not), and not an error of a trial. The line has the engine's message, which
-`sqleq-check` keeps in `f_raw.engine_refused`. On Postgres the line is there only where Postgres,
-asked to plan the statement as written, gives a message it raised in a trial (its first line). Some
-of its refusals are left out, because the statement may be fine in the application's own database: a
-setting, role or collation that is not there, a date out of range (`'25/12/2023'`, where the
-application reads the day first), an ambiguous call, any in a pair with a stood-in type, and beside
-a `$n`, all but a syntax error and a missing column, table or schema. Nor is there a line where only
-the second statement is refused and it never runs, because the first raises in every trial, or where
-the file has a `declare … function` line, since the fuzzer does not make that function.
+there, a cast it has not), and not an error of a trial. The line repeats the message of the `ERROR`,
+and `sqleq-check` keeps it in `f_raw.engine_refused`. A file with a `declare … function` line gets
+none, since the fuzzer does not make that function.
+
+On Postgres the line is there only where the statement raised the error in a trial (the message's
+first line is compared), and raises it again when Postgres is asked to plan the statement as written.
+So a refusal of the second statement is not seen where that statement never runs, because the first
+raises in every trial. Some refusals are left out, because the statement may be fine in the
+application's own database:
+
+- a setting, role or collation that is not there;
+- a date out of range (`'25/12/2023'`, where the application reads the day first);
+- an ambiguous call;
+- a missing function, in a pair with a dropped default;
+- any error, in a pair with a stood-in type;
+- beside a `$n`, any error but a syntax error or a missing column, table or schema.
 
 `csv` mode takes each name in `names.txt` to the corpus row its digits number (`pairNNNN` is row
 `NNNN`), prints a `name: LABEL Tms` line per row as it finishes (with `(ok=K/N)` after the label when
