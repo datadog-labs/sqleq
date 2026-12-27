@@ -8,10 +8,10 @@
 -- expect frontend: refuse:unsupported
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: no-plan
--- origin: STRFTIME('%Y', x) > 2010 compares a string with a number, and to SQLite every string
---   is greater than every number: the comparison holds wherever the year is not NULL. PostgreSQL
---   would compare the two numbers; comparisons of two kinds are not read yet
--- argument: a string sorts after a number, so the condition is true of every year and NULL of none
+-- origin: a member of an IN list is held against the value before IN without the affinity of a
+--   column, and the plan's IN does not say which members were columns. So no comparison of two
+--   kinds is read in a pair with a list of values that are not written out
+-- argument: '1' is the number 1 beside pay, and team IN (pay, 2) compares integers
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -23,5 +23,5 @@ CREATE TABLE staff (
   joined DATE,
   seen DATETIME
 );
-SELECT id FROM staff WHERE STRFTIME('%Y', joined) > 2010;
-SELECT id FROM staff WHERE STRFTIME('%Y', joined) IS NOT NULL;
+SELECT id FROM staff WHERE pay = '1' AND team IN (pay, 2);
+SELECT id FROM staff WHERE pay = 1 AND (team = pay OR team = 2);

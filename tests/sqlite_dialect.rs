@@ -476,54 +476,215 @@ fn a_number_with_a_point_is_the_float_it_spells() {
     refused(&q("1234567890123456.5"), "a number with a point of at most 15");
     refused("SELECT id FROM staff WHERE pay = 1234567890123456789", "a whole number of at most 18 digits");
     read("SELECT id FROM staff WHERE pay = -123456789012345678");
-    // A float beside an integer column, and an integer column beside a float one: SQLite compares
-    // the two numbers as they are, and the plan would make the integer a float.
-    refused("SELECT id FROM staff WHERE pay = 1.0", "SQLite compares the two numbers as they are");
+    // An integer column beside a float one: SQLite compares the two numbers as they are, and the
+    // plan would make the integer a float. A float written out is read, as the whole number the
+    // integer is held against (`a_comparison_converts_by_the_affinity_of_a_column`).
     refused("SELECT id FROM staff WHERE pay < rate", "an integer held against a float");
     refused("SELECT id FROM staff WHERE pay = (SELECT MAX(budget) FROM team)", "SQLite compares the two numbers as they are");
     // A sum of floats is the order SQLite read the rows in.
     refused("SELECT SUM(rate) FROM staff", "SUM adds in floating point");
 }
 
-/// SQLite compares two values of two kinds by the affinity of their columns and by their class. No
-/// plan says that, so every operation over two kinds is refused: a string is a string here, and
-/// never the number PostgreSQL would read it as.
+/// The condition of `SELECT id FROM staff WHERE {condition}`, as the plan writes it. The columns of
+/// `staff` are `id`, `name`, `team`, `pay`, `rate`, `joined` and `code`, from `c0` on.
+#[track_caller]
+fn condition(condition: &str) -> String {
+    let q = format!("SELECT id FROM staff WHERE {condition}");
+    let plan = read(&q);
+    let filter = &queries(&plan)[0]["project"]["source"]["filter"]["condition"];
+    assert!(!filter.is_null(), "{q}: no condition in {plan}");
+    written(filter)
+}
+
+/// The two conditions, each over `staff`, lower to one plan.
+#[track_caller]
+fn one_condition(a: &str, b: &str) {
+    one_plan(&format!("SELECT id FROM staff WHERE {a}"), &format!("SELECT id FROM staff WHERE {b}"));
+}
+
+/// SQLite converts one side of a comparison of two kinds before it compares, by the affinity of
+/// the other: a number written out and held against a column of strings is its text, and a string
+/// held against a column of numbers is the number it spells. Each lowers to the plan of the
+/// comparison of one kind that says the same.
 #[test]
-fn two_kinds_do_not_meet() {
+fn a_comparison_converts_by_the_affinity_of_a_column() {
+    // A column of strings and a number written out: the text SQLite writes the number as.
+    one_condition("name = 1", "name = '1'");
+    one_condition("name <> 007", "name <> '7'");
+    one_condition("name < -1", "name < '-1'");
+    one_condition("1 = name", "'1' = name");
+    one_condition("code >= 7", "code >= '7'");
+    one_condition("name = 1.5", "name = '1.5'");
+    one_condition("name >= 2.50", "name >= '2.5'");
+    one_condition("name = 100.0", "name = '100.0'");
+    // A column of numbers and a string written out: the number the string spells, between blanks
+    // and under a sign.
+    one_condition("pay = '1'", "pay = 1");
+    one_condition("pay = ' 7 '", "pay = 7");
+    one_condition("pay = '+7'", "pay = 7");
+    one_condition("pay = '-7'", "pay = -7");
+    one_condition("pay = '2.0'", "pay = 2");
+    one_condition("rate = '1.5'", "rate = 1.5");
+    one_condition("rate < '1'", "rate < 1.0");
+    one_condition("rate >= ' 10.50'", "rate >= 10.5");
+    // An integer and a number with a fraction, written out as a string or as it is: SQLite
+    // compares the two numbers, so the integer is held against the whole number next to it.
+    one_condition("pay > '2.5'", "pay > 2");
+    one_condition("pay >= '2.5'", "pay > 2");
+    one_condition("pay < '2.5'", "pay < 3");
+    one_condition("pay <= '-2.5'", "pay < -2");
+    one_condition("'2.5' < pay", "pay > 2");
+    one_condition("pay > 2.5", "pay > 2");
+    one_condition("pay = 2.0", "pay = 2");
+    // No integer equals one: `x <> x` holds in no row, and is NULL where `x` is.
+    one_condition("pay = '1.5'", "pay <> pay");
+    one_condition("pay <> '1.5'", "pay = pay");
+    one_condition("pay = 2.5", "pay <> pay");
+    // `IN` over a list, `BETWEEN` and the `CASE` of a value compare as `=` and `<=` do.
+    one_condition("pay IN (1, '2')", "pay IN (1, 2)");
+    one_condition("name IN (1, 'b')", "name IN ('1', 'b')");
+    one_condition("pay BETWEEN '1' AND 2", "pay BETWEEN 1 AND 2");
+    one_condition("CASE name WHEN 1 THEN pay ELSE 0 END = 1", "CASE name WHEN '1' THEN pay ELSE 0 END = 1");
+    one_condition("CASE pay WHEN '1' THEN name END = 'a'", "CASE pay WHEN 1 THEN name END = 'a'");
+    // The comparison is a value like any other, and a condition wherever one stands.
+    one_plan("SELECT pay = '1', COUNT(CASE WHEN name = 1 THEN 1 END) FROM staff GROUP BY pay HAVING pay > '5'",
+             "SELECT pay = 1, COUNT(CASE WHEN name = '1' THEN 1 END) FROM staff GROUP BY pay HAVING pay > 5");
+    one_plan("SELECT s.id FROM staff s JOIN team t ON s.team = t.id AND t.budget > '0.5'",
+             "SELECT s.id FROM staff s JOIN team t ON s.team = t.id AND t.budget > 0.5");
+}
+
+/// A number is below every string to SQLite. Where neither side is converted, or the string
+/// spells no number, the comparison is of a number and a string in every row: it holds wherever
+/// neither side is NULL, or nowhere, which the plan says as `x = x` or as `x <> x`.
+#[test]
+fn a_number_is_below_every_string() {
+    // A string that spells no number stays one beside a column of numbers.
+    one_condition("pay = 'abc'", "pay <> pay");
+    one_condition("pay <> 'abc'", "pay = pay");
+    one_condition("pay < 'abc'", "pay = pay");
+    one_condition("pay > ''", "pay <> pay");
+    one_condition("pay = '0x10'", "pay <> pay");
+    one_condition("rate >= '1,5'", "rate <> rate");
+    // A value that is computed has no affinity to convert the other side by.
+    one_condition("SUBSTR(name, 1, 4) = 2014", "SUBSTR(name, 1, 4) <> SUBSTR(name, 1, 4)");
+    one_condition("STRFTIME('%Y', joined) > 2010", "STRFTIME('%Y', joined) = STRFTIME('%Y', joined)");
+    one_condition("pay + 0 = '1'", "pay + 0 <> pay + 0");
+    one_condition("LENGTH(name) = code || ''", "LENGTH(name) <> LENGTH(name) OR code || '' <> code || ''");
+    one_condition("LENGTH(name) < code || ''", "LENGTH(name) = LENGTH(name) AND code || '' = code || ''");
+    // A column declared a date holds a string that spells no number: it is above every number,
+    // and a string that spells a number is one beside it.
+    one_condition("joined = 2020", "joined <> joined");
+    one_condition("joined > 2020", "joined = joined");
+    one_condition("joined > pay", "pay = pay AND joined = joined");
+    one_condition("joined >= '2020'", "joined = joined");
+    one_condition("joined < '2020'", "joined <> joined");
+    one_condition("joined > '1e3'", "joined = joined");
+    one_condition("joined BETWEEN '2020' AND '2021'", "joined = joined AND joined <> joined");
+}
+
+/// A string of a date column spells no number, so `=` of it and a string is of the two strings
+/// whatever SQLite converts. An order is of the two strings where the date is computed, or the
+/// string is written out and spells no number either.
+#[test]
+fn a_date_and_a_string_are_two_strings() {
+    assert_eq!(condition("joined = '2020-01-01'"), "=(c5, 2020-01-01)");
+    assert_eq!(condition("joined = '2020'"), "=(c5, 2020)");
+    assert_eq!(condition("joined < '2020-01-01'"), "q_str_lt(c5, 2020-01-01)");
+    assert_eq!(condition("joined >= '2019-06-01 00:00:00'"), "q_str_le(2019-06-01 00:00:00, c5)");
+    assert_eq!(
+        condition("joined BETWEEN '2020-01-01' AND '2020-12-31'"),
+        "AND(q_str_le(2020-01-01, c5), q_str_le(c5, 2020-12-31))"
+    );
+    assert_eq!(condition("joined = name OR joined <> code"), "OR(=(c5, c1), <>(c5, c6))");
+    assert_eq!(condition("joined = STRFTIME('%Y', joined)"), "=(c5, q_lite_strftime(%Y, c5))");
+    assert_eq!(condition("COALESCE(joined, joined) < name"), "q_str_lt(COALESCE(c5, c5), c1)");
+    read("SELECT s.id FROM staff s JOIN team t ON s.joined = t.city WHERE s.joined < t.founded OR s.joined = t.founded");
+    read("SELECT COALESCE(joined, joined) FROM staff WHERE joined IN (SELECT founded FROM team)");
+    // An order of a date column and a string that is read or computed: where the string spells a
+    // number SQLite sorts it below every date, and the rows say where that is.
+    for q in ["joined < name", "joined < SUBSTR(name, 1, 4)", "joined >= STRFTIME('%Y', joined)"] {
+        refused(&format!("SELECT id FROM staff WHERE {q}"), "an order of a string of a column declared a date and a string");
+    }
+}
+
+/// What the rows decide is refused, and so is what the plan does not tell: a string that is a
+/// number in one row and none in the next, a number whose text the plan cannot write, and a value
+/// whose affinity the plan has lost.
+#[test]
+fn a_comparison_of_two_kinds_the_rows_decide_is_refused() {
+    let refused = |condition: &str, fragment: &str| refused(&format!("SELECT id FROM staff WHERE {condition}"), fragment);
+    refused("'1' = 1", "both written out");
+    // A column of numbers and a string that is not written out.
+    for q in ["name > pay", "pay = code", "pay = name || ''", "rate = SUBSTR(name, 1, 2)", "name = rate"] {
+        refused(q, "a column of numbers and a string that is not written out");
+    }
+    // A column of strings and a number that is computed, or one SQLite writes in other digits.
+    for q in ["name = pay + 1", "name = LENGTH(code)", "pay + 0 < name", "name = 0.000986", "name = 0.1234567890123"] {
+        refused(q, "SQLite compares the text it writes the number as");
+    }
+    // A string that spells a number the dialect does not read.
+    for q in ["pay = '1e3'", "pay = '1234567890123456789'", "rate = '0.1234567890123456'", "pay = '9007199254740993.5'"] {
+        refused(q, "spells a number with an exponent or in more digits");
+    }
+    // A `CAST` has the affinity of its type, a column of a set operation that of either side, and
+    // `MIN` or `MAX` may stand for the first row of a sorted column.
     for q in [
-        "SELECT id FROM staff WHERE '1' = 1",
-        "SELECT id FROM staff WHERE pay = '1'",
-        "SELECT id FROM staff WHERE name = 1",
-        "SELECT id FROM staff WHERE name > pay",
-        "SELECT id FROM staff WHERE pay IN (1, '2')",
-        "SELECT id FROM staff WHERE pay BETWEEN '1' AND 2",
+        "CAST(name AS INTEGER) = '1'",
+        "CAST(pay AS REAL) = '1'",
+        "pay = (SELECT MAX(name) FROM staff)",
+        "(SELECT MAX(founded) FROM team) < '2020'",
+        "id IN (SELECT u.id FROM (SELECT pay AS id FROM staff UNION SELECT team FROM staff) AS u WHERE u.id = '1')",
+    ] {
+        refused(q, "SQLite converts by the affinity of each side");
+    }
+    self::refused("SELECT MAX(pay) FROM staff GROUP BY team HAVING MAX(pay) > '5'", "SQLite converts by the affinity of each side");
+    // Where the reader drops what tells a column from a value, no comparison of two kinds in the
+    // pair is read.
+    refused("pay = '1' AND name IN (code, 'x')", "in a pair with an IN list of values that are not written out");
+    refused("rate * 1.0 = '5'", "in a pair with a CAST of a number written out or of a float, or a float times 1.0");
+    refused("name = CAST(5 AS INTEGER)", "in a pair with a CAST of a number written out or of a float, or a float times 1.0");
+    // A cast of a float to REAL is the float in the plan, and a column of a derived table that
+    // computes its value has no affinity where the cast has one.
+    for q in [
+        "SELECT s.id FROM (SELECT id, rate + rate AS twice FROM staff) AS s WHERE CAST(s.twice AS REAL) = '2.5'",
+        "SELECT s.id FROM (SELECT id, 2.5 AS part FROM staff) AS s WHERE CAST(s.part AS REAL) = '2.5'",
+        "SELECT id FROM staff WHERE CAST(rate AS REAL) = '2.5'",
+        "SELECT id FROM staff WHERE CAST(rate AS REAL) > 1.5 AND name = 5",
+    ] {
+        self::refused(q, "in a pair with a CAST of a number written out or of a float, or a float times 1.0");
+    }
+    read("SELECT s.id FROM (SELECT id, rate + rate AS twice FROM staff) AS s WHERE CAST(s.twice AS REAL) = 2.5");
+    refused("name = 1 AND pay", "in a pair with a value read as a condition");
+    read("SELECT id FROM staff WHERE name IN (code, 'x') AND rate * 1.0 > 5 AND pay");
+    // Two numbers that are not one kind: SQLite compares them as they are, an integer past 2^53
+    // too, where the plan would make the integer a float.
+    refused("pay < rate", "an integer held against a float");
+    refused("pay = (SELECT MAX(budget) FROM team)", "SQLite compares the two numbers as they are");
+    refused("pay > (SELECT AVG(pay) FROM staff)", "SQLite compares the two numbers as they are");
+}
+
+/// Outside a comparison two kinds do not meet: a `CASE`, a `COALESCE`, a `NULLIF`, an `IN` over a
+/// subquery and a set operation hold values of one kind, or are refused.
+#[test]
+fn two_kinds_do_not_meet_outside_a_comparison() {
+    for q in [
         "SELECT id FROM staff WHERE COALESCE(pay, '0') = 0",
         "SELECT CASE WHEN pay > 1 THEN pay ELSE 'none' END FROM staff",
         "SELECT COALESCE(name, 1) FROM staff",
         "SELECT id FROM staff WHERE pay IN (SELECT name FROM staff)",
-        "SELECT id FROM staff WHERE pay = (SELECT MAX(name) FROM staff)",
-        "SELECT id FROM staff WHERE CASE name WHEN 1 THEN pay ELSE 0 END = 1",
     ] {
         refused(q, "a conversion of an integer to VARCHAR");
     }
+    refused("SELECT id FROM staff WHERE NULLIF(pay, '1') = 1", "NULLIF of a value of type INTEGER against one of type VARCHAR");
     refused("SELECT pay FROM staff UNION SELECT name FROM staff", "set operation over columns of type INTEGER and VARCHAR");
     refused("SELECT pay FROM staff UNION SELECT '1' FROM staff", "set operation over columns of type INTEGER and VARCHAR");
-    refused("SELECT id FROM team WHERE budget = '1.5'", "an integer held against a float");
-    // A column declared a date has the affinity NUMERIC: a string that reads as a number is held
-    // against it as the number. It is compared with its like, and with nothing else.
-    read("SELECT s.id FROM staff s JOIN team t ON s.team = t.id WHERE s.joined < t.founded OR s.joined = t.founded");
-    read("SELECT COALESCE(joined, joined) FROM staff WHERE joined IN (SELECT founded FROM team)");
     for q in [
-        "SELECT id FROM staff WHERE joined = '2020-01-01'",
-        "SELECT id FROM staff WHERE joined = name",
-        "SELECT id FROM staff WHERE joined BETWEEN '2020' AND '2021'",
         "SELECT COALESCE(joined, 'never') FROM staff",
         "SELECT joined FROM staff UNION SELECT name FROM staff",
         "SELECT id FROM staff WHERE name IN (SELECT founded FROM team)",
     ] {
         refused(q, "a string of a column declared a date");
     }
-    refused("SELECT id FROM staff WHERE joined = 2020", "a conversion of an integer to VARCHAR");
     // NULL written out is of every kind.
     read("SELECT COALESCE(pay, NULL), CASE WHEN pay > 1 THEN name END FROM staff WHERE joined = NULL OR pay IN (1, NULL)");
     read("SELECT NULL, name FROM staff UNION SELECT name, NULL FROM staff");
@@ -573,7 +734,7 @@ fn a_spelling_of_sqlites_own_is_read_as_what_it_says() {
         ("SELECT IIF(pay > 1, 1, 2) OVER () FROM staff", "the window function IIF"),
         ("SELECT \"iif\"(pay > 1, 1, 2) FROM staff", "the function \"iif\""),
         // What a `CASE` is refused for.
-        ("SELECT IIF(name, 1, 2) FROM staff", "a conversion of an integer to VARCHAR"),
+        ("SELECT IIF(name, 1, 2) FROM staff", "a value read as a condition"),
         ("SELECT IIF(pay > 1, 1, 'b') FROM staff", "a conversion of an integer to VARCHAR"),
         ("SELECT IFNULL(pay) FROM staff", "IFNULL over 1 argument(s)"),
         ("SELECT IFNULL(pay, 1, 2) FROM staff", "IFNULL over 3 argument(s)"),
@@ -1097,9 +1258,9 @@ fn a_condition_is_an_integer_and_a_number_a_condition() {
     one_plan("SELECT id FROM staff WHERE (pay > 1) + (team > 1)", &format!("SELECT id FROM staff WHERE {} + {} <> 0", truth("pay > 1"), truth("team > 1")));
 
     // A string is the number it begins with, which is not read.
-    refused("SELECT id FROM staff WHERE name", "a conversion of an integer to VARCHAR");
-    refused("SELECT id FROM staff WHERE joined", "a conversion of an integer to VARCHAR");
-    refused("SELECT CASE WHEN name THEN 1 END FROM staff", "a conversion of an integer to VARCHAR");
+    refused("SELECT id FROM staff WHERE name", "a value read as a condition");
+    refused("SELECT id FROM staff WHERE joined", "a value read as a condition");
+    refused("SELECT CASE WHEN name THEN 1 END FROM staff", "a value read as a condition");
     refused("SELECT id FROM staff WHERE TRUE", "TRUE or FALSE: to SQLite the integers 1 and 0");
     // SQLite ranks `=`, `<>`, `IS` and `IN` below `<`, so `a = b < c` is `a = (b < c)` to it, and
     // another parser may group it otherwise: a condition is an operand only in parentheses.
@@ -1237,11 +1398,12 @@ fn a_float_beside_an_integer_makes_the_integer_one() {
     one_plan("SELECT id FROM staff WHERE rate > 2 AND rate / 2 >= 1", "SELECT id FROM staff WHERE rate > 2.0 AND rate / 2.0 >= 1.0");
     one_plan("SELECT id FROM staff WHERE CAST(pay AS REAL) / team > 1", "SELECT id FROM staff WHERE pay * 1.0 / team > 1.0");
     one_plan("SELECT id FROM staff WHERE rate IN (1, 2) OR rate BETWEEN 3 AND 4", "SELECT id FROM staff WHERE rate IN (1.0, 2.0) OR rate BETWEEN 3.0 AND 4.0");
-    // An integer that is none written out is compared with a float as the number it is, which the
-    // plan does not say.
+    // An integer that is none written out is compared with a float as the number it is: with one
+    // written out as with the whole number next to it, and with any other the plan does not say.
+    one_plan("SELECT id FROM staff WHERE pay / 2 > 1.5", "SELECT id FROM staff WHERE pay / 2 > 1");
+    one_plan("SELECT id FROM staff WHERE pay * team <= 10.0", "SELECT id FROM staff WHERE pay * team <= 10");
     refused("SELECT id FROM staff WHERE rate > pay", "an integer held against a float");
     refused("SELECT id FROM staff WHERE pay > (SELECT AVG(pay) FROM staff)", "SQLite compares the two numbers as they are");
-    refused("SELECT id FROM staff WHERE pay / 2 > 1.5", "SQLite compares the two numbers as they are");
     refused("SELECT id FROM staff WHERE rate * 2 > 9007199254740993", "SQLite compares the two numbers as they are");
     // A CASE or a COALESCE over a float and an integer written out returns either, as it is.
     read("SELECT COALESCE(rate, 0), CASE WHEN pay > 1 THEN rate ELSE 0 END, NULLIF(rate, 0) FROM staff");
@@ -1481,7 +1643,7 @@ fn a_function_of_strings_is_named_as_sqlites_own() {
         ("SELECT LENGTH(name) + name FROM staff", "arithmetic over a string"),
         ("SELECT pay * (name || '1') FROM staff", "arithmetic over a string"),
         // A string of a column declared a date is of a kind of its own; what is cut from one is not.
-        ("SELECT id FROM staff WHERE SUBSTR(joined, 1, 4) = joined", "a comparison holds a string and a string of a column declared a date"),
+        ("SELECT COALESCE(SUBSTR(joined, 1, 4), joined) FROM staff", "a COALESCE returns a string and a string of a column declared a date"),
         // The forms SQLite does not have, or has under other arguments.
         ("SELECT SUBSTRING(name FROM 2 FOR 3) FROM staff", "FOR outside quotes: SQLite has it in no query"),
         ("SELECT SUBSTR(name) FROM staff", "SUBSTRING with FROM or FOR, or with no position"),
@@ -1626,9 +1788,8 @@ fn a_date_function_is_a_function_of_its_strings() {
         // `ABS` of a string is a float, whatever the string spells.
         ("SELECT ABS(STRFTIME('%Y', joined)) FROM staff", "arithmetic over a string"),
         ("SELECT ROUND(STRFTIME('%Y', joined)) FROM staff", "arithmetic over a string"),
-        // Against a number SQLite compares a string as a string, which sorts after every number.
-        ("SELECT id FROM staff WHERE STRFTIME('%Y', joined) > 2010", "a conversion of an integer to VARCHAR"),
-        ("SELECT id FROM staff WHERE DATE(joined) = joined", "a comparison holds a string and a string of a column declared a date"),
+        // What a date function returns is a string, and not one of a column declared a date.
+        ("SELECT COALESCE(DATE(joined), joined) FROM staff", "a COALESCE returns a string and a string of a column declared a date"),
         // The forms and the functions that are not read.
         ("SELECT STRFTIME(DISTINCT '%Y', joined) FROM staff", "STRFTIME over 2 argument(s) with DISTINCT or ALL"),
         ("SELECT UNIXEPOCH(joined) FROM staff", "the function UNIXEPOCH"),

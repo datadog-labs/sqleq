@@ -1601,6 +1601,208 @@ fn sqlite_reads_dates_as_the_frontends_dialect_does() {
     assert!(text("DATE '2014-03-05'").starts_with("error:"), "{}", text("DATE '2014-03-05'"));
 }
 
+/// What the frontend's dialect makes of a comparison of two kinds, asked of SQLite over typed
+/// rows: the comparison of one kind it writes in its place, and why it refuses the rest.
+#[test]
+fn sqlite_compares_two_kinds_as_the_frontends_dialect_does() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, f REAL, s TEXT, u TEXT, d DATE, ts DATETIME)";
+    let none = "SELECT COUNT(*) FROM t WHERE id <> id";
+    let never = |failing: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {failing}"), none, ddl, SAME);
+    let sometimes = |holding: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {holding}"), none, ddl, DIFFER);
+    // The comparison `read` is the comparison `written`, NULL where it is and in no other row.
+    let is = |read: &str, written: &str| never(&format!("({read}) IS NOT ({written})"));
+
+    // A column of strings and a number written out: the text SQLite writes the number as.
+    is("s = 1", "s = '1'");
+    is("s <> 007", "s <> '7'");
+    is("s < -1", "s < '-1'");
+    is("1 = s", "'1' = s");
+    is("s = 1.5", "s = '1.5'");
+    is("s >= 2.50", "s >= '2.5'");
+    is("s = 100.0", "s = '100.0'");
+    sometimes("s = 1");
+    sometimes("s = 1.5");
+    // A column of numbers and a string written out: the number the string spells.
+    is("i = '1'", "i = 1");
+    is("i = ' 7 '", "i = 7");
+    is("i = '+7'", "i = 7");
+    is("i = '-7'", "i = -7");
+    is("i = '2.0'", "i = 2");
+    is("f = '1.5'", "f = 1.5");
+    is("f < '1'", "f < 1.0");
+    is("f >= ' 10.50'", "f >= 10.5");
+    sometimes("i = '1'");
+    sometimes("f = '1.5'");
+    // An integer and a number with a fraction: the whole number next to it, and never equal.
+    is("i > '2.5'", "i > 2");
+    is("i >= '2.5'", "i > 2");
+    is("i < '2.5'", "i < 3");
+    is("i <= '-2.5'", "i < -2");
+    is("i > 2.5", "i > 2");
+    is("i = 2.0", "i = 2");
+    is("i = '1.5'", "i <> i");
+    is("i <> '1.5'", "i = i");
+    is("i = 2.5", "i <> i");
+    // `IN` over a list, `BETWEEN` and the `CASE` of a value compare as `=` and `<=` do.
+    is("i IN (1, '2')", "i = 1 OR i = 2");
+    is("s IN (1, 'b')", "s = '1' OR s = 'b'");
+    is("i BETWEEN '1' AND 2", "i >= 1 AND i <= 2");
+    is("CASE s WHEN 1 THEN 1 ELSE 0 END", "CASE WHEN s = '1' THEN 1 ELSE 0 END");
+    is("CASE i WHEN '1' THEN 1 ELSE 0 END", "CASE WHEN i = 1 THEN 1 ELSE 0 END");
+
+    // A string that spells no number stays one beside a column of numbers, above every number.
+    is("i = 'abc'", "i <> i");
+    is("i <> 'abc'", "i = i");
+    is("i < 'abc'", "i = i");
+    is("i > ''", "i <> i");
+    is("i = '0x10'", "i <> i");
+    is("f >= '1,5'", "f <> f");
+    // A value that is computed has no affinity to convert the other side by.
+    is("SUBSTR(s, 1, 4) = 2014", "SUBSTR(s, 1, 4) <> SUBSTR(s, 1, 4)");
+    is("STRFTIME('%Y', d) > 2010", "STRFTIME('%Y', d) = STRFTIME('%Y', d)");
+    is("i + 0 = '1'", "i + 0 <> i + 0");
+    is("LENGTH(s) = u || ''", "LENGTH(s) <> LENGTH(s) OR u || '' <> u || ''");
+    is("LENGTH(s) < u || ''", "LENGTH(s) = LENGTH(s) AND u || '' = u || ''");
+    // A column declared a date holds a string that spells no number: it is above every number,
+    // and a string that spells one is a number beside it.
+    is("d = 2020", "d <> d");
+    is("d > 2020", "d = d");
+    is("d > i", "i = i AND d = d");
+    is("ts >= '2020'", "ts = ts");
+    is("d < '2020'", "d <> d");
+    is("d > '1e3'", "d = d");
+    is("d BETWEEN '2020' AND '2021'", "d = d AND d <> d");
+    // `=` of a date column and a string is of the two strings, and so is an order where the date
+    // is computed or the string is written out and spells no number. `x || ''` is the string `x`
+    // with no affinity, which SQLite converts nothing by.
+    is("d = s", "d || '' = s || ''");
+    is("d <> '2020'", "d || '' <> '2020'");
+    is("d = '2020-01-01'", "d || '' = '2020-01-01'");
+    is("d < '2020-01-01'", "d || '' < '2020-01-01'");
+    is("ts >= '2019-06-01 00:00:00'", "ts || '' >= '2019-06-01 00:00:00'");
+    is("COALESCE(d, d) < s", "d || '' < s || ''");
+    is("d = STRFTIME('%Y', d)", "d || '' = STRFTIME('%Y', d)");
+    sometimes("d = '2020-01-01'");
+
+    // What the dialect refuses, since the rows decide it. A column of numbers and a string that
+    // is read: the number it spells in one row, a string in the next.
+    sometimes("i = 7 AND s = '7' AND i = s");
+    sometimes("i = 7 AND s = '7.0' AND i = s");
+    sometimes("i = 7 AND s = 'abc' AND i < s");
+    // A column of strings and a number that is computed: the text SQLite writes the number as.
+    sometimes("i = 7 AND s = '7' AND i + 0 = s");
+    never("i + 0 = s || ''");
+    // An order of a date column and a string that is read.
+    sometimes("s = '7' AND (d < s) IS NOT (d || '' < s || '')");
+    // What the plan does not tell a column from. A product has no affinity and a `CAST` has that
+    // of its type, where the reader holds the operand itself; a member of an `IN` list has none,
+    // where the column it is has one; a string as a condition is the number it begins with; and
+    // the first row of a sorted column has the affinity of the column, where `MAX` has none.
+    sometimes("f = 1.5 AND (f * 1.0 = '1.5') IS NOT (f = '1.5')");
+    sometimes("s = '05' AND (s = CAST(5 AS INTEGER)) IS NOT (s = 5)");
+    sometimes("i = 1 AND ('1' IN (i)) IS NOT ('1' = i)");
+    sometimes("s = 'abc' AND s <> 0 AND NOT s");
+    lite.expect(
+        "SELECT COUNT(*) FROM t WHERE '5' = (SELECT x.i FROM t AS x WHERE x.i <= 5 ORDER BY x.i DESC LIMIT 1)",
+        "SELECT COUNT(*) FROM t WHERE '5' = (SELECT MAX(x.i) FROM t AS x WHERE x.i <= 5)",
+        ddl,
+        DIFFER,
+    );
+    // A column of a derived table has the affinity of what it is there, none of a value that
+    // is computed or written out, and a cast of it to REAL has that of a float.
+    lite.expect(
+        "SELECT COUNT(*) FROM (SELECT 2.5 AS g FROM t) AS x WHERE CAST(x.g AS REAL) = '2.5'",
+        "SELECT COUNT(*) FROM (SELECT 2.5 AS g FROM t) AS x WHERE x.g = '2.5'",
+        ddl,
+        DIFFER,
+    );
+    lite.expect(
+        "SELECT COUNT(*) FROM (SELECT f AS g FROM t) AS x WHERE CAST(x.g AS REAL) = '2.5'",
+        "SELECT COUNT(*) FROM (SELECT f AS g FROM t) AS x WHERE x.g = '2.5'",
+        ddl,
+        SAME,
+    );
+
+    // The values themselves, on one row.
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    db.execute_batch(
+        "CREATE TABLE n (i INTEGER, f REAL, s TEXT, d DATE); INSERT INTO n VALUES (7, 1.5, '7', '2020-01-01')",
+    )
+    .expect("one row");
+    let text = |sql: &str| -> String {
+        db.query_row(&format!("SELECT {sql} FROM n"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                rusqlite::types::Value::Null => "NULL".to_string(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Real(r) => format!("{r:?}"),
+                rusqlite::types::Value::Text(t) => format!("'{t}'"),
+                rusqlite::types::Value::Blob(_) => "a blob".to_string(),
+            })
+        })
+        .unwrap_or_else(|e| format!("error: {e}"))
+    };
+    for (sql, want) in [
+        // A string is a number where the whole of it spells one, between blanks: a sign, digits
+        // with a point or none, an exponent or none.
+        ("i = '7'", "1"),
+        ("i = ' 7 '", "1"),
+        ("i = '\t7\n'", "1"),
+        ("i = '+7'", "1"),
+        ("i = '7.0'", "1"),
+        ("i = '7.'", "1"),
+        ("i = '7e0'", "1"),
+        ("i = '0.7E1'", "1"),
+        ("i = '7x'", "0"),
+        ("i = '0x7'", "0"),
+        ("i = '7 7'", "0"),
+        ("i = '7,0'", "0"),
+        ("i = ''", "0"),
+        ("i < '7x'", "1"),
+        ("i < ''", "1"),
+        ("f = '1.5'", "1"),
+        ("f = '1.50'", "1"),
+        ("f = ' +1.5'", "1"),
+        ("f = '15e-1'", "1"),
+        ("f = '.15e1'", "1"),
+        ("f < '1.5x'", "1"),
+        // A number is its text beside a column of strings: an integer its digits, and a float
+        // with a point.
+        ("s = 7", "1"),
+        ("s = 07", "1"),
+        ("s = 7.0", "0"),
+        ("s < 7.5", "1"),
+        ("s > 6", "1"),
+        ("s > 10", "1"),
+        // With no column on either side nothing is converted, and a number is below a string.
+        ("'7' = 7", "0"),
+        ("'7' > 7", "1"),
+        ("s || '' = 7", "0"),
+        ("i + 0 = '7'", "0"),
+        ("i + 0 < '7'", "1"),
+        // A date is a string that spells no number, above every number.
+        ("d > 9999", "1"),
+        ("d = 2020", "0"),
+        ("d < '9999'", "0"),
+        ("d > '9999'", "1"),
+        ("d < '9999-'", "1"),
+        ("d = '2020-01-01'", "1"),
+        // The text SQLite 3.55 writes a float as: its shortest spelling where that is short, and
+        // 17 digits for some floats below 0.001 that are written in three.
+        ("CAST(1.5 AS TEXT)", "'1.5'"),
+        ("CAST(2.50 AS TEXT)", "'2.5'"),
+        ("CAST(100.0 AS TEXT)", "'100.0'"),
+        ("CAST(0.001 AS TEXT)", "'0.001'"),
+        ("CAST(123456789.125 AS TEXT)", "'123456789.125'"),
+        ("CAST(999999999999.0 AS TEXT)", "'999999999999.0'"),
+        ("CAST(0.000986 AS TEXT)", "'0.0009859999999999999'"),
+        ("CAST(0.38572929238135 AS TEXT)", "'0.38572929238135001'"),
+        ("'0.000986' = 0.000986 || ''", "0"),
+    ] {
+        assert_eq!(text(sql), want, "{sql}");
+    }
+}
+
 /// Which of two rows that tie a slice keeps is no matter of the query's meaning. SQLite keeps the
 /// one it reads first, and it reads the same join written the other way round in the other order:
 /// the two queries below are one to every reading of SQL, and return two rows. So the frontend's

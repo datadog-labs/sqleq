@@ -2055,7 +2055,9 @@ database a proof is about.
 
 A column declared a date has `NUMERIC` affinity: SQLite stores `'2020'` there as the integer 2020,
 and holds a string that reads as a number against the column as the number. A typed row holds no
-such string, and the column is of a kind of its own, compared only with its like.
+such string, and the column is of a kind of its own: a string to every function, and to a
+comparison what that affinity makes of the other side
+([below](#two-kinds-in-one-comparison)).
 
 What the restriction leaves out is real: SQLite accepts the row `('abc')` into an `INTEGER`
 column, and two queries proved equivalent here can differ on a database that holds it. The proof
@@ -2102,28 +2104,31 @@ is refused:
    SQLite may hold either way, a whole number computed by integer arithmetic and the result of a
    `CASE` over a float and an integer ([below](#arithmetic-in-sqlite)). A column of a table has
    the kind its type declares; a computed one, the kind of its expression. The plan is admitted only if
-   every operation in it is on the list and meets values of one kind: a comparison, the branches
-   of a `CASE`, the arguments of `COALESCE`, the two sides of a set operation column by column,
-   `IN` and its subquery. Two values of one class SQLite compares as PostgreSQL compares two of
-   one type: integers and floats as numbers, strings byte by byte, which is the order of their
-   code points. Two of different kinds it compares by the affinity of the columns they came from
-   and the class of each (`text_col = 1` compares two strings, `'1' = 1` is false, every number
-   sorts below every string), and none of that is in a plan. `SUM` is read of integers, `MIN`,
+   every operation in it is on the list and meets values of one kind: the branches of a `CASE`,
+   the arguments of `COALESCE`, the two sides of a set operation column by column, `IN` and its
+   subquery. Two values of one class SQLite compares as PostgreSQL compares two of one type:
+   integers and floats as numbers, strings byte by byte, which is the order of their code points.
+   Two of different kinds it compares by the affinity of the columns they came from and the class
+   of each (`text_col = 1` compares two strings, `'1' = 1` is false, every number sorts below
+   every string). A comparison of two kinds is read where the kinds and the affinities say what
+   that comes to, and the walk writes it into the plan in place of the comparison the lowering
+   made ([below](#two-kinds-in-one-comparison)); every other is refused. `SUM` is read of integers, `MIN`,
    `MAX` and `COUNT` of any kind, and a subquery used as a value only where it returns one row at
    most whatever the tables hold: an aggregate over all the rows of its source, or a query cut
    to a row by `LIMIT 1`.
 
-   One meeting of two kinds is read. An integer written out and held against a float (`rate = 1`,
-   `rate > -3`) is the float of that integer, where it is at most 2^53 and so a float exactly:
-   SQLite compares the two numbers, and the two numbers are then the two floats. An integer
-   *column* against a float is refused, because past 2^53 the float of an integer is another
+   An integer written out and held against a float (`rate = 1`, `rate > -3`) is the float of
+   that integer, where it is at most 2^53 and so a float exactly: SQLite compares the two
+   numbers, and the two numbers are then the two floats. An integer *column* against a float
+   that is not written out is refused, because past 2^53 the float of an integer is another
    number.
 
 The second list reads the plan the lowering made, so it is also what keeps a conversion PostgreSQL
 would make out of a SQLite proof. Where the lowering would convert a value for the comparison it
 stands in (`pay = '1'` read as the integer 1, an integer beside a float), it writes the conversion
-under a name of this dialect's own (`q_lite_conv_…`) or of the type it converts to, and the walk
-refuses both.
+under a name of this dialect's own (`q_lite_conv_…`) or of the type it converts to. The walk takes
+the conversion off a comparison and reads the two operands as SQLite does, and refuses one it
+finds anywhere else.
 
 ### What SQLite reads otherwise, and the plan states
 
@@ -2135,6 +2140,8 @@ refuses both.
 | a name of a table, a column, an alias or a `WITH` query | matched without regard to the case of ASCII letters, in `"…"`, `` `…` ``, `[…]` or no quotes | folded to lower case wherever it is written |
 | `1.5`, `-0.25` | a float | PostgreSQL's `float8` of the shortest text of that float, so `1.50` and `1.5` are one constant; never a `numeric`, which SQLite does not have |
 | an integer written out against a float | the two compared as numbers | the float of the integer, where it is exact (the second list) |
+| `name = 1`, `pay = '7'`, `pay > 2.5`, over a column of strings and columns of integers | one side converted by the affinity of the other, then the two compared | the comparison of two values of one kind: `name = '1'`, `pay = 7`, `pay > 2` ([below](#two-kinds-in-one-comparison)) |
+| `pay < 'abc'`, `STRFTIME('%Y', joined) > 2010`, `joined >= '2020'` over a column declared a date | a number and a string: the number is below the string | `x = x`, true wherever `x` is not NULL, or `x <> x`, true nowhere |
 | `a + b`, `a / b`, `CAST(a AS REAL)`, `AVG(a)`, `ROUND(x, 2)` | computed by SQLite's own rules: a float past 64 bits, NULL of a zero divisor, a float average | functions named as SQLite's own, which the provers read as functions and nothing more ([below](#arithmetic-in-sqlite)) |
 | a condition where a value stands (`SELECT a > 1`, `SUM(a > 1)`) | the integer 1 or 0, and NULL where it is unknown | `CASE WHEN a > 1 THEN 1 WHEN NOT a > 1 THEN 0 END` |
 | a number where a condition stands (`WHERE a`, `CASE WHEN a THEN …`) | true where it is not 0 | `a <> 0` |
@@ -2453,8 +2460,8 @@ pair that turns on a date function's being NULL of a NULL stays unproved.
 
 **A string, and a number to arithmetic alone.** `STRFTIME('%Y', x)` is the string `'2014'`, equal
 to `'2014'` and to no number: against a number SQLite compares a string as a string, which sorts
-after every number, so `STRFTIME('%Y', x) > 2010` holds of every year there is. Such a comparison
-is of two kinds, and [refused](#what-is-refused-by-name). Arithmetic converts a string to the
+after every number, so `STRFTIME('%Y', x) > 2010` holds of every year there is, and is read as
+that ([below](#two-kinds-in-one-comparison)). Arithmetic converts a string to the
 number it begins with, an integer or a float by what the string spells. Under the nine formats of
 the table every result spells an integer, the one `CAST(… AS INTEGER)` reads of the string, so
 `STRFTIME('%Y', a) - STRFTIME('%Y', b)` is one plan with the difference of the two casts. Two
@@ -2485,6 +2492,85 @@ number there.
 `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above over generated rows, and
 `tests/pairs-sqlite/dates/` holds a pair for each reading.
 
+### Two kinds in one comparison
+
+SQLite compares a number with a string, and first decides what each side is. It converts by
+**affinity** (<https://sqlite.org/datatype3.html>, 4.2): a column has the affinity of its declared
+type, a `CAST` that of the type it names, and every other value, computed or written out, has
+none.
+
+* Where one side has the affinity of a number (a column of integers, of floats or of dates) and
+  the other does not, a string on the other side becomes the number it spells, where the whole of
+  it spells one.
+* Where one side has the affinity of a string (a column of strings) and the other has none, a
+  number on the other side becomes the text SQLite writes it as.
+* Otherwise nothing is converted.
+
+Then every number is below every string, two numbers compare as numbers, an integer with a float
+exactly, and two strings byte by byte.
+
+In a typed row a column's values are of one kind, so the kinds of the two sides and their
+affinities say what the comparison comes to, and the plan holds that in place of the comparison
+the lowering wrote:
+
+| in the pair | to SQLite | in the plan |
+|---|---|---|
+| a column of strings against a number written out: `name = 1`, `name < 2.5` | the number as text, `'1'` and `'2.5'` | the comparison of two strings, `name = '1'` |
+| a column of numbers against a string written out that spells a number: `pay = ' 7 '`, `rate < '1.5'` | the number the string spells | the comparison of two numbers, `pay = 7` |
+| an integer against a float written out, or a string that spells one: `pay > 2.5`, `pay > '2.5'`, `pay = '2.5'` | the two numbers, compared exactly | the integer against the whole number next to the float, `pay > 2`; an `=` that holds of no row |
+| a number and a string that both stay what they are: a column of numbers against a string that spells no number (`pay < 'abc'`), two values of no affinity (`SUBSTR(name, 1, 4) = 2014`, `STRFTIME('%Y', joined) > 2010`, `pay + 0 = '1'`) | the number below the string, in every row | `x = x` of each side that may be NULL, true wherever none is, where the comparison holds of a number and a string; `x <> x`, true nowhere, where it does not |
+| a column declared a date against a number, or a string that spells one: `joined > 2020`, `joined >= '2020'`, `joined BETWEEN '2020' AND '2021'` | the date of a typed row spells no number: a string, above the number | the same `x = x` or `x <> x` |
+| a date and a string under `=` or `<>`, and under an order where the date is computed or the string is written out and spells no number: `joined = '2020-01-01'`, `joined < '2020-06-01'`, `joined = name` | the two strings, whatever SQLite converts: the date spells no number, and equals no string that does | the comparison of two strings the lowering wrote |
+
+`a BETWEEN x AND y` is `a >= x AND a <= y` to SQLite, `CASE a WHEN x` is `a = x`, and
+`a IN (x, y)` is `a = x OR a = y` with no affinity taken from `x` or `y`. Each is read as those
+comparisons, an `IN` list where every member is written out.
+
+**What a string spells.** To SQLite a string is a number where the whole of it, between blanks,
+is a sign or none, digits with one point among them or none, and an exponent or none. `'0x10'`,
+`''`, `'1 2'` and `'1,5'` spell no number and stay strings. The dialect reads the number of a
+string as it reads a number written out: an integer in at most 18 digits, a number with a point in
+at most 15, which is one float however it is read. A string that spells a number with an exponent
+or in more digits is a number to SQLite all the same, so a comparison of it with a column of
+numbers is refused, and with a column declared a date it is read, since any number is below a
+date.
+
+**What a number is written as.** An integer is its digits (`007` is `'7'`). SQLite 3.55 writes a
+float in 17 digits and shortens them to the shortest spelling that reads back as the float only
+where the sixteenth digit comes out clean, which it does not for every float: `0.000986` is
+written `0.0009859999999999999`. The dialect reads the text of a float written out from 0.001 up
+to 10^15 whose shortest spelling has at most 12 digits (`1.5`, `100.0`, `0.25`), where SQLite
+writes that spelling, and refuses the comparison of any other float with a column of strings.
+
+**What is refused**, since the rows decide it or the plan does not tell:
+
+* a column of numbers against a string that is read or computed (`pay = name`,
+  `rate = SUBSTR(name, 1, 2)`): the number the string spells in one row, a string in the next;
+* a column of strings against a number that is computed (`name = pay + 1`), which SQLite compares
+  as the text it writes the number as;
+* an order of a date column and a string that is read or computed (`joined < name`), which sorts
+  below every date in the rows where it spells a number;
+* an integer against a float that is not written out (`pay < rate`,
+  `pay > (SELECT AVG(pay) FROM staff)`): SQLite compares the two numbers exactly, and the plan
+  has no comparison of an integer with a float;
+* two values written out (`'1' = 1`);
+* a comparison of two kinds over a `CAST`, a column of a set operation, `MIN` or `MAX`. A `CAST`
+  has the affinity of its type and a column of a set operation that of either side, which the
+  walk does not follow, and the lowering writes the first row of a sorted column, which has the
+  affinity of the column, as its `MIN` or `MAX`, which has none;
+* every comparison of two kinds in a pair where the reader itself has dropped what tells a column
+  from a value: a float times `1.0` or over `1.0` read as the float, a `CAST` of a number written
+  out read as the number, a `CAST` of a float to a float read as the float (which may be a column
+  of a derived table that computes it, with no affinity where the `CAST` has one), a value read
+  as a condition, and an `IN` list with a member that is not written out, which SQLite holds
+  against the value before `IN` without the affinity a column would have.
+
+Outside a comparison two kinds do not meet: a `CASE`, a `COALESCE`, a `NULLIF`, an `IN` over a
+subquery and a set operation over values of two kinds stay refused.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above over generated rows, and
+`tests/pairs-sqlite/kinds/` holds a pair for each reading.
+
 ### What is refused, by name
 
 Each of these is something SQLite accepts and means in its own way. The frontend names it in its
@@ -2493,8 +2579,8 @@ refusal, and a later change reads it once the plan can say what SQLite computes
 
 | in the pair | to SQLite | to PostgreSQL |
 |---|---|---|
-| two kinds in one comparison, `CASE`, `COALESCE`, `IN` or set operation (`name = 1`, `pay = '1'`, `joined < '2020-01-01'`, `STRFTIME('%Y', joined) > 2010`, `COALESCE(pay, 'none')`) | converted by the affinity of the columns, then compared by class: a number is below every string | an error, or the literal read as the column's type |
-| an integer column against a float (`pay = rate`, `pay = 1.5`) | compared as the two numbers, exactly | the integer as a float, which past 2^53 is another number |
+| two kinds in one `CASE`, `COALESCE`, `NULLIF`, `IN` over a subquery or set operation (`COALESCE(pay, 'none')`), and in a comparison the rows decide or the plan does not tell ([above](#two-kinds-in-one-comparison): `pay = name`, `name = pay + 1`, `joined < name`, `'1' = 1`, `CAST(pay AS REAL) = '1'`) | converted by the affinity of the columns, then compared by class: a number is below every string | an error, or the literal read as the column's type |
+| an integer against a float that is not written out (`pay = rate`, `pay > (SELECT AVG(pay) FROM staff)`) | compared as the two numbers, exactly | the integer as a float, which past 2^53 is another number |
 | arithmetic over a string (`name + 0`, `-name`, `SUBSTR(joined, 1, 4) + 1`, `STRFTIME('%J', joined) + 0`, `STRFTIME('%s', joined) + 0`, `ABS(STRFTIME('%Y', joined))`); a cast of one to a number is read ([above](#strings-in-sqlite)), and so is a `STRFTIME` that writes digits alone ([above](#dates-in-sqlite)) | the number the string begins with, an integer or a float by what it spells, and 0 where it begins with none; `ABS` and `ROUND` make a float of any string | an error |
 | `/` or `%` of what integer arithmetic computes (`(a + b) / c`), `SUM` or `AVG` of it, arithmetic over it read through a column, a `CASE` or a call ([above](#arithmetic-in-sqlite)) | past 64 bits the result is a float, and the operation one of floats | an error past 64 bits |
 | arithmetic over a `CASE` or a `COALESCE` that returns a float or an integer written out (`COALESCE(rate, 0) * 2`) | computed with the one it is | with a float |
@@ -2553,6 +2639,9 @@ this dialect, and its casts of a string to a number, are NULL where an argument 
 other arguments ([above](#strings-in-sqlite)). `q_lite_replace` is not among them, and neither
 is any name of its arithmetic, which is NULL of a zero divisor, or of its date functions, which
 are NULL of a string that is no date.
+
+A comparison of two kinds is in the plan as the comparison of one kind SQLite makes of it, under
+the names every plan has: no prover is told of affinity, and none reads a conversion.
 
 An order between two strings (`<`, `MIN`, `MAX`, a key of a slice) is in the plan under the name
 it has for PostgreSQL, an order the provers know nothing of but that it is one. SQLite's is the

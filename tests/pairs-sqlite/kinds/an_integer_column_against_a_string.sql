@@ -5,12 +5,13 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: a column declared DATE and a string column are compared under the affinity of each,
---   which the plan does not say
--- argument: = holds the same of its two operands in either order
+-- expect sqleq-solver: proved-literal
+-- expect cvc5: proved-literal
+-- origin: an integer column gives the string beside it the affinity INTEGER, so SQLite compares
+--   two numbers where the string spells one: the plan holds the number
+-- argument: under the column's affinity ' 10 ' is the number 10
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -19,7 +20,8 @@ CREATE TABLE staff (
   team INTEGER,
   pay INTEGER,
   rate REAL,
-  joined DATE
+  joined DATE,
+  seen DATETIME
 );
-SELECT id FROM staff WHERE joined = name;
-SELECT id FROM staff WHERE name = joined;
+SELECT id FROM staff WHERE pay = ' 10 ';
+SELECT id FROM staff WHERE pay = 10;

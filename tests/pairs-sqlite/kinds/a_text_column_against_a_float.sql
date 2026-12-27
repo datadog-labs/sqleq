@@ -5,12 +5,13 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: an integer column gives the string beside it the affinity INTEGER, so SQLite compares
---   two numbers where the string reads as one; not read yet
--- argument: under the column's affinity '10' is the number 10
+-- expect sqleq-solver: proved-literal
+-- expect cvc5: proved-literal
+-- origin: a string column gives the float beside it the affinity TEXT: SQLite compares the text
+--   it writes the float as, its shortest spelling with a point
+-- argument: 1.5 is the string '1.5' and 2.50 the string '2.5' beside name
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -19,7 +20,8 @@ CREATE TABLE staff (
   team INTEGER,
   pay INTEGER,
   rate REAL,
-  joined DATE
+  joined DATE,
+  seen DATETIME
 );
-SELECT id FROM staff WHERE pay = '10';
-SELECT id FROM staff WHERE pay = 10;
+SELECT id FROM staff WHERE name = 1.5 OR name < 2.50;
+SELECT id FROM staff WHERE name = '1.5' OR name < '2.5';

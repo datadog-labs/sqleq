@@ -9,6 +9,33 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The SQLite dialect reads a comparison of two kinds, by affinity** (#484). SQLite converts
+  one side of a comparison by the affinity of the other before it compares: a column has the
+  affinity of its declared type, and a value that is computed or written out has none. Over
+  typed rows the kinds and the affinities of the two sides say what that comes to, and the plan
+  holds it in place of the comparison PostgreSQL would make. `name = 1` over a column of strings
+  is `name = '1'`; `pay = ' 7 '` over a column of integers is `pay = 7`; `pay > 2.5` and
+  `pay > '2.5'` are `pay > 2`, and `pay = '2.5'` holds of no row. Where one side stays a number
+  and the other a string the comparison is true wherever neither is NULL, or nowhere, since a
+  number is below every string: `pay < 'abc'`; `SUBSTR(name, 1, 4) = 2014` and
+  `STRFTIME('%Y', x) > 2010`, where neither side is a column; and a column declared a date
+  against a number or a string that spells one (`joined >= '2020'`). A date column against a
+  string that spells no number is the comparison of two strings (`joined = '2020-01-01'`,
+  `joined BETWEEN '2020-01-01' AND '2020-12-31'`). `BETWEEN`, `IN` over a list of values written
+  out and the `CASE` of a value are read as the comparisons they are. Refused by name: what the
+  rows decide (a column of numbers against a string that is read or computed, a column of
+  strings against a number that is computed, an order of a date column and such a string); a
+  string that spells a number with an exponent or in more digits than a number written out has;
+  a float below 0.001 or of more than 12 digits against a column of strings, since SQLite 3.55
+  writes `0.000986` as `0.0009859999999999999`; an integer against a float that is not written
+  out; two values written out (`'1' = 1`); and a comparison of two kinds where the plan does not
+  tell a column from a value, which is over a `CAST`, `MIN`, `MAX` or a column of a set
+  operation, and anywhere in a pair with a float times `1.0`, a `CAST` of a number written out
+  or of a float to REAL, a value read as a condition or an `IN` list of values that are not
+  written out. Outside a
+  comparison two kinds do not meet, as before. `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0
+  of each reading; see `docs/SOUNDNESS.md`, "Two kinds in one comparison".
+
 - **The SQLite dialect reads the date and time functions** (#484). `STRFTIME`, `DATE`, `TIME`,
   `DATETIME` and `JULIANDAY` are functions of their arguments, which are strings: a time value,
   the modifiers after it and, of `STRFTIME`, the format before it. Each returns a string, and
@@ -25,11 +52,9 @@ the command line, the IR or the library's API.
   a date function, a date function with no time value, `CURRENT_DATE`, `CURRENT_TIME`,
   `CURRENT_TIMESTAMP`), a number as a time value, which is a day of the Julian calendar to
   SQLite, and `UNIXEPOCH` and `TIMEDIFF`. A query may still compute one of those words and a
-  column may hold it: a proof is of the two queries run at one moment on one machine. A
-  comparison of a year with a number (`STRFTIME('%Y', x) > 2010`, true of every year to SQLite,
-  where a string sorts after every number) stays refused with the other comparisons across two
-  kinds. `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each reading; see
-  `docs/SOUNDNESS.md`, "Dates in SQLite".
+  column may hold it: a proof is of the two queries run at one moment on one machine.
+  `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each reading; see `docs/SOUNDNESS.md`,
+  "Dates in SQLite".
 
 - **The SQLite dialect reads `LIKE`, `||` and the functions of strings** (#484). `x LIKE
   'pattern'` ignores the case of the ASCII letters and has no escape: it is in the plan as the
