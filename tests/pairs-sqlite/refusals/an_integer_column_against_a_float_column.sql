@@ -8,10 +8,10 @@
 -- expect frontend: refuse:unsupported
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: no-plan
--- origin: a column declared DATE has the affinity NUMERIC: SQLite holds a string that reads as
---   a number against it as the number. Not read yet
--- argument: '2020-01-01' does not read as a number, so the three comparisons are of strings,
---   and = is >= and <=
+-- origin: SQLite compares an integer and a float as the two numbers they are, where PostgreSQL
+--   makes the integer a float, which past 2^53 is another number; read only against a float
+--   written out
+-- argument: < holds of its operands what > holds of them in the other order
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -20,7 +20,8 @@ CREATE TABLE staff (
   team INTEGER,
   pay INTEGER,
   rate REAL,
-  joined DATE
+  joined DATE,
+  seen DATETIME
 );
-SELECT id FROM staff WHERE joined = '2020-01-01';
-SELECT id FROM staff WHERE joined >= '2020-01-01' AND joined <= '2020-01-01';
+SELECT id FROM staff WHERE pay < rate;
+SELECT id FROM staff WHERE rate > pay;

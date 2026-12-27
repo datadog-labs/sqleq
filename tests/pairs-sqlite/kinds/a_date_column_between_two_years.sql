@@ -5,12 +5,14 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: a string column gives the number beside it the affinity TEXT, so SQLite compares two
---   strings; not read yet
--- argument: under the column's affinity 1 is the string '1'
+-- expect sqleq-solver: proved
+-- expect cvc5: proved
+-- origin: a year written as a string is a number beside a column declared a date, and the date
+--   a string, above every number: to SQLite no date is between two years. PostgreSQL, and a
+--   string column, compare strings there
+-- argument: joined >= '2020' is true of every date and joined <= '2021' of none
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -19,7 +21,8 @@ CREATE TABLE staff (
   team INTEGER,
   pay INTEGER,
   rate REAL,
-  joined DATE
+  joined DATE,
+  seen DATETIME
 );
-SELECT id FROM staff WHERE name = 1;
-SELECT id FROM staff WHERE name = '1';
+SELECT id FROM staff WHERE joined BETWEEN '2020' AND '2021';
+SELECT id FROM staff WHERE id <> id;

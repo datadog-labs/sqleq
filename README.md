@@ -244,18 +244,18 @@ them, where MySQL computes something else than PostgreSQL does under the same sp
 judges such a pair on a MySQL server, never on Postgres.
 
 Or **in SQLite** (`--dialect sqlite`, `-- dialect: sqlite`), read as SQLite 3.55.0 reads it with
-foreign keys enforced. SQLite stores a value of any class in any column, so a proof there is
-about **typed rows**: databases whose values are of the kind their column declares, or NULL. That
-reader is newer and narrower still. It lowers joins, subqueries, set operations, grouping, a
-`LIMIT` whose `ORDER BY` leaves no tie, comparisons between two values of one kind, and
-arithmetic, `AVG`, casts between numbers and the functions of strings and of dates under names
-of SQLite's own (its `/` is NULL of a zero divisor, its `+` a float past 64 bits, its `LIKE`
-ignores the case of ASCII letters, its `STRFTIME` returns a string), states what a plan can
-state (a `NULL` sorts first, names in any case and any quotes, a primary key that holds NULL, a
-condition as the integer 1 or 0), and refuses the rest by name: a number where a string is
-read, a `CAST` to a string, a sum of floats, the clock (`'now'`, `CURRENT_DATE`), a `LIMIT` a
-tie can change and every comparison across two kinds, where SQLite converts by rules of its
-own.
+foreign keys enforced. SQLite stores a value of any class in any column, so a proof there is about
+**typed rows**: databases whose values are of the kind their column declares, or NULL. That reader
+is newer and narrower still. It lowers joins, subqueries, set operations, grouping, a `LIMIT`
+whose `ORDER BY` leaves no tie, comparisons between two values of one kind and, where a column's
+affinity settles what SQLite makes of them, of two (`name = 1`, `pay = '7'`, `joined >=
+'2020-01-01'`), and arithmetic, `AVG`, casts between numbers and the functions of strings and of
+dates under names of SQLite's own (its `/` is NULL of a zero divisor, its `+` a float past 64
+bits, its `LIKE` ignores the case of ASCII letters, its `STRFTIME` returns a string), states what
+a plan can state (a `NULL` sorts first, names in any case and any quotes, a primary key that holds
+NULL, a condition as the integer 1 or 0), and refuses the rest by name: a number where a string is
+read, a `CAST` to a string, a sum of floats, the clock (`'now'`, `CURRENT_DATE`), a `LIMIT` a tie
+can change and a comparison of two kinds that the rows decide (`pay = name`).
 [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md#a-pair-written-in-sqlite) has the list, and `sqleq-fuzz`
 judges such a pair on the SQLite it compiles in.
 

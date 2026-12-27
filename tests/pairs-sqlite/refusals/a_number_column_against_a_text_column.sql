@@ -8,9 +8,10 @@
 -- expect frontend: refuse:unsupported
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: no-plan
--- origin: SQLite compares an integer and a float as the two numbers they are, where PostgreSQL
---   makes the integer a float; read only of an integer written out
--- argument: 1.0 and 1 are one number
+-- origin: a column of numbers gives the string column beside it its affinity: SQLite compares
+--   the number the string spells in the rows where it spells one, and a number with a string in
+--   the others. The rows decide, and the plan does not say
+-- argument: = holds the same of its two operands in either order
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -19,7 +20,8 @@ CREATE TABLE staff (
   team INTEGER,
   pay INTEGER,
   rate REAL,
-  joined DATE
+  joined DATE,
+  seen DATETIME
 );
-SELECT id FROM staff WHERE pay = 1.0;
-SELECT id FROM staff WHERE pay = 1;
+SELECT id FROM staff WHERE pay = name;
+SELECT id FROM staff WHERE name = pay;

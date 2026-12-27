@@ -28,8 +28,9 @@
 //! by the same table, so a counterexample it finds is a database the proof is about.
 //!
 //! A column declared a date has `NUMERIC` affinity: SQLite compares it with a string that reads as
-//! a number as with the number. So such a column is of a kind of its own here (`Of::Date`), and
-//! is compared only with its like.
+//! a number as with the number. So such a column is of a kind of its own here (`Of::Date`): a
+//! string like any other to a function, and to a comparison what its affinity makes of the other
+//! side.
 //!
 //! # What is read
 //!
@@ -39,8 +40,9 @@
 //! a comma between them; derived tables with an alias and non-recursive `WITH`; `WHERE`,
 //! `GROUP BY`, `HAVING`, `DISTINCT`; `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` written as
 //! SQLite groups them; `IN` and `EXISTS`, and a subquery used as a value where it is an aggregate
-//! over all its rows; comparisons between two values of one kind, `AND`, `OR`, `NOT`,
-//! `IS [NOT] NULL`, `BETWEEN`, `IN` over a list, `CASE`, `COALESCE` and `NULLIF` over one kind;
+//! over all its rows; comparisons between two values of one kind, and of two where the kinds and
+//! the affinities say what SQLite makes of them (below); `AND`, `OR`, `NOT`, `IS [NOT] NULL`,
+//! `BETWEEN`, `IN` over a list, `CASE`, `COALESCE` and `NULLIF` over one kind;
 //! `COUNT`, `MIN`, `MAX`, and `SUM` and `AVG` of integers; `ORDER BY`, with a NULL first in an
 //! ascending order as SQLite has it; and `LIMIT n`, `LIMIT n OFFSET m` and `LIMIT m, n` with
 //! their counts written out (`slice`), which keep the rows that order puts first, where the
@@ -120,16 +122,62 @@
 //! a column may hold it, and a proof says of the two queries only what holds at one moment on one
 //! machine.
 //!
+//! # Two kinds in one comparison
+//!
+//! SQLite converts before it compares, by affinity: a column has the affinity of its declared
+//! type, and a value that is computed or written out has none. Where one side is a column of
+//! numbers or of dates and the other is not, a string on the other side is read as the number it
+//! spells, where the whole of it spells one. Where one side is a column of strings and the other
+//! has no affinity, a number there is written out as text. Then every number is below every
+//! string, two numbers compare as numbers and two strings byte by byte.
+//!
+//! Over typed rows the two kinds and the two affinities say what that comes to (`settle`), and
+//! the plan holds it in place of the comparison the lowering wrote, which is PostgreSQL's
+//! (`check_plan`):
+//!
+//! * a comparison of two values of one kind, where the side SQLite converts is written out:
+//!   `text_col = 1` is `text_col = '1'`, `int_col = ' 7 '` is `int_col = 7`, `int_col > '2.5'`
+//!   and `int_col > 2.5` are `int_col > 2`, and `int_col = '2.5'` holds in no row;
+//! * what holds wherever neither side is NULL, or nowhere, written `x = x` or `x <> x`, where one
+//!   side stays a number and the other a string: `SUBSTR(text_col, 1, 4) = 2014` and
+//!   `STRFTIME('%Y', date_col) > 2010`, where neither side is a column; `int_col < 'abc'`; a date
+//!   column against any number, and against a string that spells one (`date_col >= '2020'`);
+//! * the comparison of two strings the lowering wrote, of a date and a string: a string of a date
+//!   column spells no number, so `=` and `<>` are of the two strings whatever SQLite converts, and
+//!   so is an order where the date is computed or the string is written out and spells no number.
+//!
+//! `BETWEEN`, `IN` over a list of values written out and the `CASE` of a value compare as `<=`
+//! and `=` do, and are read as the comparisons they are.
+//!
+//! What the rows decide is refused: a column of numbers against a string that is read or
+//! computed, a number in one row and a string in the next; a column of strings against a number
+//! that is computed, whose text the plan cannot write; an order of a date column and such a
+//! string. So is what the dialect does not read exactly: a string that spells a number with an
+//! exponent or in more digits than a number written out may have (`reads_as`); a float against a
+//! column of strings that is below 0.001 or written in more than `TEXT_DIGITS` digits, since
+//! SQLite 3.55 writes 17 digits of some such floats (`float_text`); and an integer against a
+//! float that is not written out, which SQLite compares as the two numbers they are.
+//!
+//! The plan does not say everywhere whether a value is a column. A `CAST`, a column of a set
+//! operation and `MIN` or `MAX` (which may stand for the first row of a sorted column) have an
+//! affinity the audit does not follow (`Affinity::Unknown`), and a comparison of two kinds over
+//! one is refused. Where the reader itself drops what tells a column from a value (a float times
+//! `1.0` read as the float, a `CAST` of a number written out read as the number and one of a
+//! float to REAL read as the float, a value read as a condition, an `IN` list with a member that
+//! is not written out), every comparison of two kinds in the pair is refused (`unsettle`). The
+//! float under such a `CAST` may be a column with no affinity, one of a derived table that
+//! computes its value, where the `CAST` has the affinity of a float.
+//!
 //! # What is not, and why
 //!
 //! * **A primary key may hold NULL.** SQLite enforces `NOT NULL` on a `PRIMARY KEY` column only
 //!   where it says so, or where the column is the table's `INTEGER PRIMARY KEY`, its row id. Any
 //!   other primary key reaches the catalog as `UNIQUE`.
-//! * **Two kinds in one comparison.** SQLite converts by the affinity of the columns (`text_col =
-//!   1` compares strings, `'1' = 1` is false, a number sorts below every string). None of that is
-//!   in the plan, so a comparison, a `CASE`, a `COALESCE` or a set operation over values of two
-//!   kinds is refused. An integer written out and held against a float is the one exception, where
-//!   the float of the integer is the integer.
+//! * **Two kinds outside a comparison, and in one the rows decide.** A `CASE`, a `COALESCE`, a
+//!   `NULLIF`, an `IN` over a subquery or a set operation over values of two kinds returns or
+//!   compares either, as it is, which the plan does not say. A comparison of two kinds is read
+//!   where the kinds and the affinities settle it (above), and refused where the rows do, where
+//!   both sides are written out (`'1' = 1`), and where the plan has lost which side is a column.
 //! * **A number where a string is read.** `||`, `LIKE` and the functions of strings take a
 //!   number as the text SQLite writes it as, which is not in the plan.
 //! * **`||` beside arithmetic, outside parentheses.** SQLite ranks `||` above `*`, and the
@@ -345,6 +393,34 @@ thread_local! {
     /// Whether the two queries of the pair [`read`] last read on this thread are one statement
     /// spelled twice ([`one_statement`]).
     static ONE_STATEMENT: Cell<bool> = const { Cell::new(false) };
+    /// Why the audit settles no comparison across kinds in the pair [`read`] last read on this
+    /// thread ([`settle`]), where there is a reason: something in the pair whose plan does not
+    /// say what SQLite converts there ([`unsettle`]).
+    static UNSETTLED: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// An `IN` list with a member that is not a value written out. SQLite holds each member against
+/// the value before `IN` without the affinity a column has (`a IN (x)` is `a = +x` to it), and
+/// the plan writes `a = x` for both.
+const LISTED: &str = "an IN list of values that are not written out: SQLite holds a member of a list against the \
+                      value before IN without the affinity of a column, and the plan does not say which comparisons \
+                      are of a list";
+/// A value where a condition is read, which the reader writes as the value against 0
+/// (`mysql::as_condition`): true of a number, and of a string SQLite reads the number it begins
+/// with.
+const AS_A_CONDITION: &str = "a value read as a condition: of a string SQLite reads the number it begins with, and \
+                              the plan holds the value against 0";
+/// A `CAST` the plan holds the operand of in its place, or a float times or over 1.0: a `CAST`
+/// has the affinity of the type it names whatever it is of, and a product has none, where the
+/// operand left in the plan may be a number written out or a column.
+const OPERAND_ALONE: &str = "a CAST of a number written out or of a float, or a float times 1.0: the plan holds the \
+                             number itself there, where SQLite gives a CAST the affinity of its type and a product \
+                             none";
+
+/// Keep `why` as the reason no comparison across kinds of this pair is settled, unless there is
+/// one already.
+fn unsettle(why: &'static str) {
+    UNSETTLED.with(|reason| reason.set(reason.get().or(Some(why))));
 }
 
 /// Run `f` with [`slices_kept`] true: the lowering of a pair with each `LIMIT` where it is
@@ -439,6 +515,7 @@ pub(crate) fn read(src: &str) -> Result<Vec<Statement>> {
     DECLARED.with(|d| d.borrow_mut().clear());
     LEFT_OUT.with(|l| l.borrow_mut().clear());
     ONE_STATEMENT.with(|one| one.set(false));
+    UNSETTLED.with(|reason| reason.set(None));
     let mut cut = guard(src)?;
     ONE_STATEMENT.with(|one| one.set(one_statement(&cut.tokens)));
     let mut parser = Parser::new(&SQLiteDialect {})
@@ -658,6 +735,8 @@ const BEFORE_A_STRING: [&str; 18] = [
 /// 64 bits, and a number with a point of so many is the same float however it is read.
 const INTEGER_DIGITS: usize = 18;
 const FLOAT_DIGITS: usize = 15;
+/// The most digits of a float written out whose text is read ([`float_text`]).
+const TEXT_DIGITS: usize = 12;
 
 /// What [`guard`] cut a text into.
 struct Cut {
@@ -2222,6 +2301,10 @@ impl Admit<'_> {
         }
         self.walk(e)?;
         if !is_condition(e) {
+            // Against 0 a number written out is what it is to SQLite; a string is not.
+            if number(unwrapped(e)).is_none() {
+                unsettle(AS_A_CONDITION);
+            }
             *e = crate::mysql::as_condition(std::mem::replace(e, Expr::Value(SqlValue::Null.into())));
         }
         Ok(())
@@ -2409,6 +2492,15 @@ impl Admit<'_> {
             }
             Expr::In { expr, target: InTarget::List(list), negated: _, global: false } if !list.is_empty() => {
                 self.operand(expr, "IN")?;
+                // A member that may be a column, which has no affinity in a list.
+                let written = |x: &Expr| match unwrapped(x) {
+                    Expr::Value(_) => true,
+                    Expr::UnaryOp { op: UnaryOperator::Minus, expr } => number(expr).is_some(),
+                    _ => false,
+                };
+                if !list.iter().all(written) {
+                    unsettle(LISTED);
+                }
                 list.iter_mut().try_for_each(|x| self.value(x))
             }
             Expr::In { expr, target: InTarget::Subquery(q), negated: _, global: false } => {
@@ -3062,11 +3154,18 @@ pub(crate) fn arith(op: &str, l: &Value, r: &Value) -> Option<Value> {
             let (a, b) = (real(a), real(b));
             // A float times or over 1.0 is the float, to the last bit and the sign of a zero.
             let one = float_constant(1.0);
-            match op {
-                "*" if b == one => return Some(a),
-                "*" if a == one => return Some(b),
-                "/" if b == one => return Some(a),
-                _ => {}
+            let kept = match op {
+                "*" if b == one => Some(a.clone()),
+                "*" if a == one => Some(b.clone()),
+                "/" if b == one => Some(a.clone()),
+                _ => None,
+            };
+            if let Some(kept) = kept {
+                // The product has no affinity, and what is left may be a column, which has one.
+                if kept.get("column").is_some() || kept.get("query").is_some() {
+                    unsettle(OPERAND_ALONE);
+                }
+                return Some(kept);
             }
             let name = match op {
                 "+" => FLOAT_ADD,
@@ -3122,9 +3221,20 @@ pub(crate) fn call(name: &str, operand: &[Value]) -> Option<Value> {
         // The number a string begins with, as a float or as an integer.
         (name, [x]) if name == real_of && string(x) => node(TEXT_REAL, vec![x.clone()], &float_type()),
         (name, [x]) if name == integer_of && string(x) => node(TEXT_INT, vec![x.clone()], "INTEGER"),
-        (name, [x]) if name == real_of => real(operand_of(x)),
+        // The cast has the affinity of a float, and of a float the plan holds the float in its
+        // place. A column there may have no affinity: one of a derived table that computes it.
+        (name, [x]) if name == real_of => {
+            let cast = real(operand_of(x));
+            if cast.get("operator").and_then(Value::as_str) != Some(REAL) {
+                unsettle(OPERAND_ALONE);
+            }
+            cast
+        }
         (name, [x]) if name == integer_of => match operand_of(x) {
-            Number::Whole(v) if written(&v).is_some() => v,
+            Number::Whole(v) if written(&v).is_some() => {
+                unsettle(OPERAND_ALONE);
+                v
+            }
             Number::Whole(v) | Number::Float(v) => node(INT, vec![v], "INTEGER"),
         },
         ("ABS", [x]) => match operand_of(x) {
@@ -3296,6 +3406,256 @@ impl Of {
     }
 }
 
+/// Whether SQLite converts a value before it compares it. It gives the affinity of one operand to
+/// the other, and a column has one where a computed value has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Affinity {
+    /// A column of a table, or a column a query returns as it read it: the affinity of the type
+    /// the column is declared with.
+    Column,
+    /// A value that is computed or written out: none.
+    None,
+    /// Not followed: a `CAST`, which has the affinity of the type it names, and a column of a set
+    /// operation, which has that of either side.
+    Unknown,
+}
+
+/// What an expression of a plan holds, and how SQLite treats it in a comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    kind: Of,
+    affinity: Affinity,
+}
+
+impl Held {
+    /// A value of `kind` that is computed.
+    fn computed(kind: Of) -> Held {
+        Held { kind, affinity: Affinity::None }
+    }
+}
+
+/// One of the six comparisons, of a left operand with a right one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rel {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Rel {
+    /// The comparison the operation `operator` of a plan makes of its two operands, in their
+    /// order.
+    fn of(operator: &str) -> Option<Rel> {
+        Some(match operator {
+            "=" => Rel::Eq,
+            "<>" => Rel::Ne,
+            "<" | "q_str_lt" => Rel::Lt,
+            "<=" | "q_str_le" => Rel::Le,
+            ">" => Rel::Gt,
+            ">=" => Rel::Ge,
+            _ => return None,
+        })
+    }
+
+    /// The same comparison with the operands in the other order.
+    fn turned(self) -> Rel {
+        match self {
+            Rel::Eq | Rel::Ne => self,
+            Rel::Lt => Rel::Gt,
+            Rel::Le => Rel::Ge,
+            Rel::Gt => Rel::Lt,
+            Rel::Ge => Rel::Le,
+        }
+    }
+
+    /// What `number rel string` is to SQLite, which sorts every number below every string.
+    fn of_a_number_and_a_string(self) -> bool {
+        matches!(self, Rel::Ne | Rel::Lt | Rel::Le)
+    }
+}
+
+/// One side of a comparison the audit writes in place of one across kinds.
+#[derive(Clone, Debug, PartialEq)]
+enum Side {
+    /// The operand the plan has there, without the conversion the lowering put on it.
+    Operand,
+    Integer(i64),
+    Float(f64),
+    Text(String),
+}
+
+/// What the audit makes of a comparison ([`Plan::comparison`]).
+#[derive(Clone, Debug, PartialEq)]
+enum Settled {
+    /// The comparison as the plan has it: SQLite makes it of the two values as they are.
+    Kept,
+    /// The comparison SQLite makes once it has converted one side: of two strings, or of two
+    /// numbers.
+    Compare { rel: Rel, strings: bool, left: Side, right: Side },
+    /// True wherever no operand is NULL, or false there, since one side is a number and the
+    /// other a string whatever the rows hold. `left` and `right` say which operands may be NULL:
+    /// a value written out is not.
+    Fixed { holds: bool, left: bool, right: bool },
+}
+
+impl Settled {
+    /// The same answer for the comparison with its operands in the other order.
+    fn turned(self) -> Settled {
+        match self {
+            Settled::Kept => Settled::Kept,
+            Settled::Compare { rel, strings, left, right } => {
+                Settled::Compare { rel: rel.turned(), strings, left: right, right: left }
+            }
+            Settled::Fixed { holds, left, right } => Settled::Fixed { holds, left: right, right: left },
+        }
+    }
+}
+
+/// What SQLite makes of a string it gives the affinity of a number, as it does to a string held
+/// against a column of numbers or of dates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reads {
+    /// The integer the string spells.
+    Integer(i64),
+    /// The float it spells with a point.
+    Float(f64),
+    /// The string: it spells no number.
+    Text,
+    /// A number in a spelling the dialect does not read: with an exponent, or with more digits
+    /// than [`INTEGER_DIGITS`] or [`FLOAT_DIGITS`].
+    Unsure,
+}
+
+/// What `text` is once SQLite has given it the affinity of a number. A string is a number to it
+/// where the whole of it, between blanks, is a sign, digits with a point among them or none, and
+/// an exponent or none; `'0x10'`, `''` and `'1e'` are strings.
+fn reads_as(text: &str) -> Reads {
+    const BLANKS: [char; 6] = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
+    let inner = text.trim_matches(BLANKS);
+    let negative = inner.starts_with('-');
+    let unsigned = inner.strip_prefix(['+', '-']).unwrap_or(inner);
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], Some(&unsigned[at + 1..])),
+        None => (unsigned, None),
+    };
+    let (before, after) = match mantissa.split_once('.') {
+        Some((before, after)) => (before, Some(after)),
+        None => (mantissa, None),
+    };
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    let count = before.len() + after.map_or(0, str::len);
+    let raised = |exponent: &str| {
+        let power = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        !power.is_empty() && digits(power)
+    };
+    if !(digits(before) && after.is_none_or(digits) && count > 0 && exponent.is_none_or(raised)) {
+        return Reads::Text;
+    }
+    let sign = if negative { "-" } else { "" };
+    match (after, exponent) {
+        (None, None) if count <= INTEGER_DIGITS => match format!("{sign}{before}").parse() {
+            Ok(n) => Reads::Integer(n),
+            Err(_) => Reads::Unsure,
+        },
+        (Some(_), None) if count <= FLOAT_DIGITS => match format!("{sign}{mantissa}").parse::<f64>() {
+            Ok(value) if value.is_finite() => Reads::Float(value),
+            _ => Reads::Unsure,
+        },
+        _ => Reads::Unsure,
+    }
+}
+
+/// `v rel c` for a whole number `v` and the float `c`, which SQLite compares as the two numbers:
+/// a comparison of `v` with an integer, or one that never holds. `None` past the whole numbers a
+/// float holds exactly.
+fn whole_against(rel: Rel, c: f64) -> Option<Settled> {
+    if c.is_nan() || c.abs() > EXACT_IN_A_FLOAT as f64 {
+        return None;
+    }
+    let with = |rel: Rel, n: f64| Settled::Compare { rel, strings: false, left: Side::Operand, right: Side::Integer(n as i64) };
+    Some(if c.fract() == 0.0 {
+        with(rel, c)
+    } else {
+        match rel {
+            Rel::Eq => Settled::Fixed { holds: false, left: true, right: false },
+            Rel::Ne => Settled::Fixed { holds: true, left: true, right: false },
+            Rel::Lt | Rel::Le => with(Rel::Lt, c.ceil()),
+            Rel::Gt | Rel::Ge => with(Rel::Gt, c.floor()),
+        }
+    })
+}
+
+/// The operand under a conversion the lowering puts on one side of a comparison so that the two
+/// are of one type to PostgreSQL: of a number to a string, and of anything to a float.
+fn unconverted(e: &ir::Expr) -> Option<&ir::Expr> {
+    match e {
+        ir::Expr::Cast { ty: Type::Varchar, operand } => Some(operand),
+        ir::Expr::Call { operator, operand, .. } if operator == "q_cast_double_precision" || operator.starts_with("q_cast__") => {
+            match operand.as_slice() {
+                [x] => Some(x),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// [`unconverted`], of a plan as the lowering wrote it.
+fn unconverted_value(v: &Value) -> &Value {
+    let conversion = match v.get("operator").and_then(Value::as_str) {
+        Some("CAST") => crate::types::ty_of(v) == "VARCHAR",
+        Some(name) => name == "q_cast_double_precision" || name.starts_with("q_cast__"),
+        None => false,
+    };
+    match v.get("operand").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([x]) if conversion => x,
+        _ => v,
+    }
+}
+
+/// The integer `e` writes out, with its sign.
+fn integer_written(e: &ir::Expr) -> Option<i64> {
+    let digits = |e: &ir::Expr| match e {
+        ir::Expr::Literal { value, ty: Type::Integer } if value.len() <= INTEGER_DIGITS => {
+            whole(value).and_then(|n| i64::try_from(n).ok())
+        }
+        _ => None,
+    };
+    match e {
+        ir::Expr::Call { operator, operand, .. } if operator == "-" => match operand.as_slice() {
+            [x] => digits(x).map(|n| -n),
+            _ => None,
+        },
+        _ => digits(e),
+    }
+}
+
+/// The float `e` writes out ([`float_constant`]).
+fn float_written(e: &ir::Expr) -> Option<f64> {
+    match e {
+        ir::Expr::Call { operator, operand, .. } if operator == "q_cast_float8" => match operand.as_slice() {
+            [ir::Expr::Literal { value, ty: Type::Varchar }] => value.parse().ok().filter(|c: &f64| c.is_finite()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The text SQLite writes the float `c` as where it holds it against a column of strings, with a
+/// point (`1.0`, `0.5`): the shortest spelling that reads back as `c`, where SQLite finds that
+/// one. It writes 17 digits and shortens them only where the sixteenth is clean, which it is for
+/// a number of [`TEXT_DIGITS`] digits from 0.001 up to 10^15 and is not for every one below
+/// (`0.000986` is `'0.0009859999999999999'` to it), so that is what is read.
+fn float_text(c: f64) -> Option<String> {
+    let text = format!("{c:?}");
+    let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_digit).skip_while(|b| *b == b'0').collect();
+    let digits = digits.iter().rposition(|b| *b != b'0').map_or(0, |last| last + 1);
+    ((1e-3..1e15).contains(&c.abs()) && digits <= TEXT_DIGITS).then_some(text)
+}
+
 fn refuse<T>(what: impl std::fmt::Display) -> Result<T> {
     Err(unsupported(format!("in the SQLite dialect, {what}")))
 }
@@ -3459,13 +3819,15 @@ fn settled(source: &Relation, limit: Option<&ir::Expr>, keys: &[ir::SortKey], sc
 struct Plan<'a> {
     schemas: &'a [ir::Schema],
     declared: BTreeMap<String, Vec<Kind>>,
+    /// What the audit made of each comparison it met, by the number [`number_comparisons`] gave it.
+    settled: RefCell<BTreeMap<u64, Settled>>,
 }
 
 impl Plan<'_> {
     /// The kinds of the columns `r` returns. `outer` holds the kinds of the columns of the
     /// queries around, which an expression of `r` numbers before `r`'s own.
-    fn relation(&self, r: &Relation, outer: &[Of]) -> Result<Vec<Of>> {
-        let within = |own: &[Of]| -> Vec<Of> { outer.iter().chain(own).copied().collect() };
+    fn relation(&self, r: &Relation, outer: &[Held]) -> Result<Vec<Held>> {
+        let within = |own: &[Held]| -> Vec<Held> { outer.iter().chain(own).copied().collect() };
         match r {
             Relation::Scan(i) => {
                 let Some(schema) = self.schemas.get(*i) else { return refuse("internal: a scan of no table") };
@@ -3477,7 +3839,7 @@ impl Plan<'_> {
                 if !typed {
                     return refuse(format!("internal: the table {} is not typed as it is declared", schema.name));
                 }
-                Ok(kinds)
+                Ok(kinds.into_iter().map(|kind| Held { kind, affinity: Affinity::Column }).collect())
             }
             Relation::Distinct(source) => self.relation(source, outer),
             Relation::Filter { source, condition } => {
@@ -3487,7 +3849,7 @@ impl Plan<'_> {
             }
             Relation::Project { source, target } => {
                 let env = within(&self.relation(source, outer)?);
-                target.iter().map(|e| self.value(e, &env)).collect()
+                target.iter().map(|e| self.held(e, &env)).collect()
             }
             Relation::Join { left, right, kind, condition } => {
                 if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
@@ -3500,9 +3862,13 @@ impl Plan<'_> {
             }
             Relation::Group { source, keys, function } => {
                 let env = within(&self.relation(source, outer)?);
-                let mut own = keys.iter().map(|e| self.value(e, &env)).collect::<Result<Vec<Of>>>()?;
+                let mut own = keys.iter().map(|e| self.held(e, &env)).collect::<Result<Vec<Held>>>()?;
                 for f in function {
-                    own.push(self.aggregate(f, &env)?);
+                    let kind = self.aggregate(f, &env)?;
+                    // An aggregate has no affinity, and `MIN` or `MAX` may stand for the first row
+                    // of a sorted column, which has the column's (`lower::first_row_as_extremum`).
+                    let extremum = matches!(f.operator.as_str(), "MIN" | "MAX");
+                    own.push(Held { kind, affinity: if extremum { Affinity::Unknown } else { Affinity::None } });
                 }
                 Ok(own)
             }
@@ -3529,17 +3895,20 @@ impl Plan<'_> {
                 Ok(own)
             }
             Relation::Values { schema, content } => {
-                let mut own = vec![Of::Null; schema.len()];
+                let mut own = vec![Held::computed(Of::Null); schema.len()];
                 for row in content {
                     if row.len() != own.len() {
                         return refuse("internal: a row of another width than its relation");
                     }
-                    for (kind, e) in own.iter_mut().zip(row) {
-                        let found = self.value(e, outer)?;
-                        *kind = match kind.with(found) {
+                    for (held, e) in own.iter_mut().zip(row) {
+                        let found = self.held(e, outer)?;
+                        held.kind = match held.kind.with(found.kind) {
                             Some(kind) => kind,
-                            None => return refuse(across("two rows of values hold", *kind, found)),
+                            None => return refuse(across("two rows of values hold", held.kind, found.kind)),
                         };
+                        if found.affinity != Affinity::None {
+                            held.affinity = Affinity::Unknown;
+                        }
                     }
                 }
                 Ok(own)
@@ -3549,11 +3918,12 @@ impl Plan<'_> {
                 if a.len() != b.len() {
                     return refuse("internal: a set operation over two widths");
                 }
+                // The affinity of a column of a set operation is that of either side.
                 a.into_iter()
                     .zip(b)
-                    .map(|(x, y)| match x.with(y) {
-                        Some(kind) => Ok(kind),
-                        None => refuse(across("the two sides of a set operation hold", x, y)),
+                    .map(|(x, y)| match x.kind.with(y.kind) {
+                        Some(kind) => Ok(Held { kind, affinity: Affinity::Unknown }),
+                        None => refuse(across("the two sides of a set operation hold", x.kind, y.kind)),
                     })
                     .collect()
             }
@@ -3562,13 +3932,9 @@ impl Plan<'_> {
     }
 
     /// The kind of the value `e`, over columns of the kinds `env`.
-    fn value(&self, e: &ir::Expr, env: &[Of]) -> Result<Of> {
+    fn value(&self, e: &ir::Expr, env: &[Held]) -> Result<Of> {
         match e {
-            ir::Expr::Column { index, ty } => match env.get(*index as usize) {
-                Some(kind) if kind.fits(*ty) => Ok(*kind),
-                Some(kind) => refuse(format!("internal: a column of {} typed {}", kind.name(), ty.name())),
-                None => refuse("internal: a column of no relation in reach"),
-            },
+            ir::Expr::Column { .. } => self.held(e, env).map(|held| held.kind),
             ir::Expr::Literal { value, .. } if value == "NULL" => Ok(Of::Null),
             ir::Expr::Literal { value, ty: Type::Integer | Type::Real } if whole(value).is_some() => Ok(Of::Int),
             ir::Expr::Literal { ty: Type::Varchar, .. } => Ok(Of::Text),
@@ -3580,7 +3946,7 @@ impl Plan<'_> {
                 (Of::Int, Type::Real | Type::Integer) => Ok(Of::Int),
                 (kind, _) => refuse(format!("a conversion of {} to {}", kind.name(), ty.name())),
             },
-            ir::Expr::Call { operator, operand, .. } => match (operator.as_str(), operand.as_slice()) {
+            ir::Expr::Call { operator, operand, .. } => match (numbered(operator).1, operand.as_slice()) {
                 // `[when, then, …, else]`.
                 ("CASE", [.., _]) if operand.len() % 2 == 1 => {
                     let mut found = Of::Null;
@@ -3761,24 +4127,100 @@ impl Plan<'_> {
                 (name, _) if name.starts_with("q_cast__") => refuse(TWO_NUMBERS),
                 (name, _) => refuse(format!("the operation {name}, which is not one the dialect reads")),
             },
-            ir::Expr::Subquery { operator, operand, query, .. } => match (operator.as_str(), operand.as_slice()) {
-                ("$SCALAR_QUERY", []) => {
-                    let own = self.relation(query, env)?;
-                    let [kind] = own.as_slice() else { return refuse("a subquery used as a value that returns several columns") };
-                    if !one_row(query) {
-                        return refuse(SEVERAL_ROWS);
-                    }
-                    Ok(*kind)
-                }
+            ir::Expr::Subquery { operator, operand, .. } => match (operator.as_str(), operand.as_slice()) {
+                ("$SCALAR_QUERY", []) => self.held(e, env).map(|held| held.kind),
                 ("IN" | "EXISTS", _) => refuse(AS_VALUE),
                 (name, _) => refuse(format!("the subquery operation {name}, which is not one the dialect reads")),
             },
         }
     }
 
+    /// What `e` holds, and the affinity SQLite gives it in a comparison: a column's, that of the
+    /// column a subquery read as a value returns, and none for a value that is computed.
+    fn held(&self, e: &ir::Expr, env: &[Held]) -> Result<Held> {
+        match e {
+            ir::Expr::Column { index, ty } => match env.get(*index as usize) {
+                Some(held) if held.kind.fits(*ty) => Ok(*held),
+                Some(held) => refuse(format!("internal: a column of {} typed {}", held.kind.name(), ty.name())),
+                None => refuse("internal: a column of no relation in reach"),
+            },
+            ir::Expr::Subquery { operator, operand, query, .. } if operator == "$SCALAR_QUERY" && operand.is_empty() => {
+                let own = self.relation(query, env)?;
+                let [held] = own.as_slice() else { return refuse("a subquery used as a value that returns several columns") };
+                if !one_row(query) {
+                    return refuse(SEVERAL_ROWS);
+                }
+                Ok(*held)
+            }
+            _ => {
+                let kind = self.value(e, env)?;
+                // A `CAST` has the affinity of the type it names; under the same names stands
+                // the float SQLite makes of an integer beside one, which has none.
+                let cast = matches!(e, ir::Expr::Call { operator, .. }
+                    if matches!(operator.as_str(), REAL | INT | TEXT_INT | TEXT_REAL));
+                Ok(Held { kind, affinity: if cast { Affinity::Unknown } else { Affinity::None } })
+            }
+        }
+    }
+
+    /// What to make of the comparison `operator` of `a` with `b`. Of two values of one kind it is
+    /// kept: SQLite compares them as PostgreSQL does two of one type, integers and floats as
+    /// numbers and strings byte by byte. Of two kinds it is what SQLite makes of it once it has
+    /// converted one side by the affinity of the other ([`settle`]), read off the two operands
+    /// without the conversion the lowering put on one of them, which is PostgreSQL's.
+    fn comparison(&self, operator: &str, a: &ir::Expr, b: &ir::Expr, env: &[Held]) -> Result<Settled> {
+        let Some(rel) = Rel::of(operator) else { return refuse(format!("internal: the comparison {operator}")) };
+        if unconverted(a).is_some() || unconverted(b).is_some() {
+            let (p, q) = (unconverted(a).unwrap_or(a), unconverted(b).unwrap_or(b));
+            let (x, y) = (self.held(p, env)?, self.held(q, env)?);
+            if x.kind.with(y.kind).is_none() {
+                match settle(rel, p, x, q, y)? {
+                    Some(Settled::Kept) => return refuse("internal: a comparison kept under a conversion"),
+                    Some(settled) => return Ok(settled),
+                    // The conversion is refused below, as what it is.
+                    None => {}
+                }
+            }
+        }
+        let (x, y) = (self.held(a, env)?, self.held(b, env)?);
+        let kind = match x.kind.with(y.kind) {
+            Some(kind) => kind,
+            None => match settle(rel, a, x, b, y)? {
+                // A string of a date column and a string, compared as two strings.
+                Some(Settled::Kept) => Of::Text,
+                Some(settled) => return Ok(settled),
+                None => return refuse(across("a comparison holds", x.kind, y.kind)),
+            },
+        };
+        // An order of strings is spelled by its own name, and of numbers by the sign.
+        let strings = matches!(kind, Of::Text | Of::Date);
+        let read = match operator {
+            "=" | "<>" => true,
+            "q_str_lt" | "q_str_le" => strings || kind == Of::Null,
+            _ => !strings,
+        };
+        if read {
+            Ok(Settled::Kept)
+        } else {
+            refuse(format!("internal: {operator} over {}", kind.name()))
+        }
+    }
+
+    /// Keep what the audit made of the comparison numbered `number`.
+    fn note(&self, number: u64, settled: Settled) -> Result<()> {
+        let mut all = self.settled.borrow_mut();
+        match all.get(&number) {
+            Some(before) if *before != settled => refuse("internal: a comparison read in two ways"),
+            _ => {
+                all.insert(number, settled);
+                Ok(())
+            }
+        }
+    }
+
     /// Admit `x`, an operand of integer arithmetic: an integer, or, where `computed` allows,
     /// what integer arithmetic computes of integers, read as SQLite holds it ([`member`]).
-    fn whole(&self, x: &ir::Expr, env: &[Of], computed: bool) -> Result<()> {
+    fn whole(&self, x: &ir::Expr, env: &[Held], computed: bool) -> Result<()> {
         if let ir::Expr::Call { operator, operand, .. } = x {
             if operator == EXACT {
                 let [ir::Expr::Literal { ty: Type::Varchar, .. }, inputs @ ..] = operand.as_slice() else {
@@ -3799,7 +4241,7 @@ impl Plan<'_> {
 
     /// Admit `x`, which `what` reads as a string: a string. Of a number SQLite reads the text it
     /// writes the number as, which the plan does not say.
-    fn string(&self, x: &ir::Expr, env: &[Of], what: &str) -> Result<()> {
+    fn string(&self, x: &ir::Expr, env: &[Held], what: &str) -> Result<()> {
         match self.value(x, env)? {
             Of::Text | Of::Date | Of::Null => Ok(()),
             kind => refuse(format!(
@@ -3810,7 +4252,7 @@ impl Plan<'_> {
     }
 
     /// Admit `x`, an operand of float arithmetic: a float.
-    fn float(&self, x: &ir::Expr, env: &[Of]) -> Result<()> {
+    fn float(&self, x: &ir::Expr, env: &[Held]) -> Result<()> {
         match self.value(x, env)? {
             Of::Float | Of::Null => Ok(()),
             Of::Mixed => refuse(MIXED_READ),
@@ -3819,28 +4261,20 @@ impl Plan<'_> {
     }
 
     /// Admit the condition `e`, over columns of the kinds `env`.
-    fn condition(&self, e: &ir::Expr, env: &[Of]) -> Result<()> {
+    fn condition(&self, e: &ir::Expr, env: &[Held]) -> Result<()> {
         match e {
             // What the lowering writes for a join with no condition.
             ir::Expr::Literal { value, ty: Type::Boolean } if value != "NULL" => Ok(()),
-            ir::Expr::Call { operator, operand, .. } => match (operator.as_str(), operand.as_slice()) {
+            ir::Expr::Call { operator, operand, .. } => match (numbered(operator).1, operand.as_slice()) {
                 ("AND" | "OR", [_, ..]) => operand.iter().try_for_each(|x| self.condition(x, env)),
                 ("NOT", [x]) => self.condition(x, env),
                 ("IS NULL" | "IS NOT NULL", [x]) => self.value(x, env).map(|_| ()),
-                ("=" | "<>" | "<" | "<=" | ">" | ">=" | "q_str_lt" | "q_str_le", [a, b]) => {
-                    let (x, y) = (self.value(a, env)?, self.value(b, env)?);
-                    let Some(kind) = x.with(y) else { return refuse(across("a comparison holds", x, y)) };
-                    // An order of strings is spelled by its own name, and of numbers by the sign.
-                    let strings = matches!(kind, Of::Text | Of::Date);
-                    let read = match operator.as_str() {
-                        "=" | "<>" => true,
-                        "q_str_lt" | "q_str_le" => strings || kind == Of::Null,
-                        _ => !strings,
-                    };
-                    if read {
-                        Ok(())
-                    } else {
-                        refuse(format!("internal: {operator} over {}", kind.name()))
+                (name @ ("=" | "<>" | "<" | "<=" | ">" | ">=" | "q_str_lt" | "q_str_le"), [a, b]) => {
+                    let settled = self.comparison(name, a, b, env)?;
+                    match numbered(operator).0 {
+                        Some(number) => self.note(number, settled),
+                        None if settled == Settled::Kept => Ok(()),
+                        None => refuse("internal: a comparison of two kinds that has no number"),
                     }
                 }
                 // `LIKE` as the reader writes it: SQLite's `LOWER` of the value against a pattern
@@ -3867,9 +4301,9 @@ impl Plan<'_> {
                     let kind = self.value(x, env)?;
                     let own = self.relation(query, env)?;
                     let [found] = own.as_slice() else { return refuse("IN over a subquery of several columns") };
-                    match kind.with(*found) {
+                    match kind.with(found.kind) {
                         Some(_) => Ok(()),
-                        None => refuse(across("IN holds", kind, *found)),
+                        None => refuse(across("IN holds", kind, found.kind)),
                     }
                 }
                 ("EXISTS", []) => self.relation(query, env).map(|_| ()),
@@ -3881,7 +4315,7 @@ impl Plan<'_> {
     }
 
     /// The kind of what the aggregate `f` returns, over columns of the kinds `env`.
-    fn aggregate(&self, f: &AggCall, env: &[Of]) -> Result<Of> {
+    fn aggregate(&self, f: &AggCall, env: &[Held]) -> Result<Of> {
         match (f.operator.as_str(), f.operand.as_slice()) {
             ("COUNT", []) => Ok(Of::Int),
             ("COUNT", [x]) => self.value(x, env).map(|_| Of::Int),
@@ -3949,6 +4383,279 @@ fn across(what: &str, a: Of, b: Of) -> String {
     )
 }
 
+/// Whether `e` is a value written out, which is never NULL: a number or a string.
+fn written_out(e: &ir::Expr) -> bool {
+    integer_written(e).is_some() || float_written(e).is_some() || text_written(e).is_some()
+}
+
+/// What SQLite makes of `p rel q`, two operands of kinds that do not go together, each as it is
+/// under the conversion the lowering put on it. `None` where this has no answer and the plan's
+/// own conversion is what there is to refuse.
+///
+/// SQLite converts before it compares, by affinity: a column has the affinity of its declared
+/// type, a value that is computed or written out has none. Where one operand is a column of
+/// numbers or of dates and the other has the affinity of a string or none, it reads the other
+/// as a number where that is a string spelling one. Where one is a column of strings and the
+/// other has no affinity, it writes the other out as text where that is a number. Nothing else
+/// is converted. Then every number is below every string, two numbers compare as numbers and
+/// two strings byte by byte.
+///
+/// Over typed rows that is one of three things, by the kinds and the affinities alone:
+///
+/// * a comparison of two values of one kind, where the converted side is written out: `text = 1`
+///   is `text = '1'`, `number = '1'` is `number = 1`, and an integer against a float written out
+///   is the integer against a whole number (`n > 2.5` is `n > 2`);
+/// * true, or false, wherever no operand is NULL, where one side stays a number and the other
+///   a string: `SUBSTR(text, 1, 4) = 2014` never holds, a date is above every number, and
+///   `number < 'abc'` always holds;
+/// * the comparison of two strings the plan has, of a date and a string: a string of a date
+///   column spells no number, so `=` and `<>` are of the two strings whatever SQLite converts,
+///   and an order is where the other side is written out and spells none either.
+///
+/// What depends on the rows is refused: a column of numbers against a string that is read or
+/// computed, which is a number in one row and a string in the next; a column of strings against
+/// a number that is computed, whose text the plan cannot write; an order of a date column and
+/// such a string.
+fn settle(rel: Rel, p: &ir::Expr, x: Held, q: &ir::Expr, y: Held) -> Result<Option<Settled>> {
+    let rank = |kind: Of| match kind {
+        Of::Int | Of::Whole => 0,
+        Of::Float | Of::Mixed => 1,
+        Of::Date => 2,
+        Of::Text => 3,
+        Of::Null => 4,
+    };
+    if rank(x.kind) > rank(y.kind) {
+        return Ok(settle(rel.turned(), q, y, p, x)?.map(Settled::turned));
+    }
+    let what = format!("a comparison of {} and {}", x.kind.name(), y.kind.name());
+    if let Some(why) = UNSETTLED.with(Cell::get) {
+        return refuse(format!("{what}, in a pair with {why}"));
+    }
+    let fixed = |holds: bool| {
+        let (left, right) = (!written_out(p), !written_out(q));
+        if left || right {
+            Ok(Some(Settled::Fixed { holds, left, right }))
+        } else {
+            refuse(format!("{what}, both written out"))
+        }
+    };
+    let compare = |rel: Rel, strings: bool, left: Side, right: Side| Ok(Some(Settled::Compare { rel, strings, left, right }));
+    let unread = || {
+        refuse(format!(
+            "{what}, the string one that spells a number with an exponent or in more digits than the dialect reads a \
+             number in"
+        ))
+    };
+    let not_followed = || {
+        refuse(format!(
+            "{what}, one of them a CAST, a MIN or a MAX, or a column of a set operation: SQLite converts by the \
+             affinity of each side, which the dialect does not follow there"
+        ))
+    };
+    match (x.kind, y.kind) {
+        // Two numbers, which SQLite compares as they are: an integer with a float written out.
+        (Of::Int | Of::Whole, Of::Float | Of::Mixed) => Ok(float_written(q).and_then(|c| whole_against(rel, c))),
+        // A number and a string that spells none: whichever side SQLite converts stays what it is.
+        (Of::Int | Of::Whole | Of::Float | Of::Mixed, Of::Date) => fixed(rel.of_a_number_and_a_string()),
+        (Of::Int | Of::Whole | Of::Float | Of::Mixed, Of::Text) => match (text_written(q), x.affinity, y.affinity) {
+            // A column of numbers and a string written out: the number the string spells, and a
+            // string that spells none stays one.
+            (Some(text), Affinity::Column, _) => match (reads_as(&text), x.kind) {
+                (Reads::Text, _) => fixed(rel.of_a_number_and_a_string()),
+                (Reads::Integer(n), Of::Int) => compare(rel, false, Side::Operand, Side::Integer(n)),
+                (Reads::Float(c), Of::Int) => match whole_against(rel, c) {
+                    Some(settled) => Ok(Some(settled)),
+                    None => unread(),
+                },
+                (Reads::Integer(n), Of::Float) if n.unsigned_abs() <= EXACT_IN_A_FLOAT => {
+                    compare(rel, false, Side::Operand, Side::Float(n as f64))
+                }
+                (Reads::Float(c), Of::Float) => compare(rel, false, Side::Operand, Side::Float(c)),
+                _ => unread(),
+            },
+            // A number that is computed and a string written out: neither is converted.
+            (Some(_), Affinity::None, _) => fixed(rel.of_a_number_and_a_string()),
+            // A number written out and a column of strings: the text SQLite writes the number as.
+            (None, Affinity::None, Affinity::Column) => {
+                match integer_written(p).map(|n| n.to_string()).or_else(|| float_written(p).and_then(float_text)) {
+                    Some(text) => compare(rel, true, Side::Text(text), Side::Operand),
+                    None => refuse(format!(
+                        "{what}, a column of strings and a number that is not written out, or is written in more \
+                         digits than the dialect reads a number in: SQLite compares the text it writes the number \
+                         as, which is not read yet"
+                    )),
+                }
+            }
+            // Two values that are computed: neither is converted.
+            (None, Affinity::None, Affinity::None) => fixed(rel.of_a_number_and_a_string()),
+            (None, Affinity::Column, Affinity::Column | Affinity::None) => refuse(format!(
+                "{what}, a column of numbers and a string that is not written out: SQLite compares the number the \
+                 string spells in the rows where it spells one, which the plan does not say"
+            )),
+            _ => not_followed(),
+        },
+        (Of::Date, Of::Text) => {
+            // No number on either side whatever SQLite converts: a date that is computed has no
+            // affinity to give, and a string that spells a number equals no date as a string
+            // either.
+            if x.affinity == Affinity::None || matches!(rel, Rel::Eq | Rel::Ne) {
+                return Ok(Some(Settled::Kept));
+            }
+            match (text_written(q).map(|text| reads_as(&text)), x.affinity) {
+                (Some(Reads::Text), _) => Ok(Some(Settled::Kept)),
+                // The string is a number to a date column, and below every date.
+                (Some(_), Affinity::Column) => fixed(rel.turned().of_a_number_and_a_string()),
+                (Some(_), _) => not_followed(),
+                (None, _) => refuse(format!(
+                    "an order of {} and a string that is not written out: SQLite sorts the string below every date \
+                     in the rows where it spells a number, which the plan does not say",
+                    x.kind.name()
+                )),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The name [`number_comparisons`] gives a comparison: this, its number, `_`, and the name it had.
+const NUMBERED: &str = "q_lite_compare_";
+
+/// The comparisons of a plan.
+const COMPARISONS: [&str; 8] = ["=", "<>", "<", "<=", ">", ">=", "q_str_lt", "q_str_le"];
+
+/// The number and the name of a comparison [`number_comparisons`] renamed, or no number and `operator`.
+fn numbered(operator: &str) -> (Option<u64>, &str) {
+    let split = || {
+        let (number, name) = operator.strip_prefix(NUMBERED)?.split_once('_')?;
+        Some((Some(number.parse().ok()?), name))
+    };
+    split().unwrap_or((None, operator))
+}
+
+/// Give every comparison of the plan `v` a number, in its name: the audit reads a plan and
+/// changes none, so it says by that number what to make of each ([`write_settled`]).
+fn number_comparisons(v: &mut Value, next: &mut u64) {
+    match v {
+        Value::Object(m) => {
+            let two = m.get("operand").and_then(Value::as_array).is_some_and(|operand| operand.len() == 2);
+            if let (true, Some(Value::String(name))) = (two, m.get_mut("operator")) {
+                if COMPARISONS.contains(&name.as_str()) {
+                    *name = format!("{NUMBERED}{next}_{name}");
+                    *next += 1;
+                }
+            }
+            m.values_mut().for_each(|x| number_comparisons(x, next));
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| number_comparisons(x, next)),
+        _ => {}
+    }
+}
+
+/// The integer `n` as the lowering writes one written out.
+fn integer_constant(n: i64) -> Value {
+    let digits = node(&n.unsigned_abs().to_string(), Vec::new(), "INTEGER");
+    if n < 0 {
+        node("-", vec![digits], "INTEGER")
+    } else {
+        digits
+    }
+}
+
+/// The comparison of `a` with `b` as the audit settled it, where it did not keep it. `name` is
+/// the name the lowering gave it.
+fn rebuilt(name: &str, a: &Value, b: &Value, settled: &Settled) -> Option<Value> {
+    let bare = |v: &Value| unconverted_value(v).clone();
+    let boolean = |operator: &str, operand: Vec<Value>| node(operator, operand, "BOOLEAN");
+    match settled {
+        Settled::Kept => None,
+        Settled::Compare { rel, strings, left, right } => {
+            let side = |side: &Side, v: &Value| match side {
+                Side::Operand => bare(v),
+                Side::Integer(n) => integer_constant(*n),
+                Side::Float(c) => {
+                    let mut constant = float_constant(*c);
+                    crate::types::rename_emitted_types(&mut constant);
+                    constant
+                }
+                Side::Text(text) => node(text, Vec::new(), "VARCHAR"),
+            };
+            let (l, r) = (side(left, a), side(right, b));
+            // The lowering writes an order of strings the lesser first, so one that is now of
+            // numbers has lost which side was written first: the operand is, as in `x > 2`.
+            let turn = !*strings && name.starts_with("q_str_") && *left != Side::Operand && *right == Side::Operand;
+            let (rel, l, r) = if turn { (rel.turned(), r, l) } else { (*rel, l, r) };
+            // As the lowering spells each: an order of strings by its own name, the lesser first.
+            Some(match (rel, strings) {
+                (Rel::Eq, _) => boolean("=", vec![l, r]),
+                (Rel::Ne, _) => boolean("<>", vec![l, r]),
+                (Rel::Lt, true) => boolean("q_str_lt", vec![l, r]),
+                (Rel::Le, true) => boolean("q_str_le", vec![l, r]),
+                (Rel::Gt, true) => boolean("q_str_lt", vec![r, l]),
+                (Rel::Ge, true) => boolean("q_str_le", vec![r, l]),
+                (Rel::Lt, false) => boolean("<", vec![l, r]),
+                (Rel::Le, false) => boolean("<=", vec![l, r]),
+                (Rel::Gt, false) => boolean(">", vec![l, r]),
+                (Rel::Ge, false) => boolean(">=", vec![l, r]),
+            })
+        }
+        // `x = x` is true where `x` is not NULL and NULL where it is, as the comparison was;
+        // `x <> x` is false there.
+        Settled::Fixed { holds, left, right } => {
+            let test = if *holds { "=" } else { "<>" };
+            let mut terms: Vec<Value> = [(left, a), (right, b)]
+                .into_iter()
+                .filter(|(tested, _)| **tested)
+                .map(|(_, v)| boolean(test, vec![bare(v), bare(v)]))
+                .collect();
+            Some(match terms.len() {
+                1 => terms.remove(0),
+                _ => boolean(if *holds { "AND" } else { "OR" }, terms),
+            })
+        }
+    }
+}
+
+/// Write every comparison of the plan `v` as the audit settled it, under the name it had.
+fn write_settled(v: &mut Value, settled: &BTreeMap<u64, Settled>) -> Result<()> {
+    let written = match v {
+        Value::Object(m) => {
+            m.values_mut().try_for_each(|x| write_settled(x, settled))?;
+            let found = match (m.get("operator").and_then(Value::as_str), m.get("operand").and_then(Value::as_array)) {
+                (Some(operator), Some(operand)) => match (numbered(operator), operand.as_slice()) {
+                    ((Some(number), name), [a, b]) => Some((name.to_string(), rebuilt_by(settled, number, name, a, b)?)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match found {
+                Some((_, Some(written))) => Some(written),
+                Some((name, None)) => {
+                    m.insert("operator".to_string(), json!(name));
+                    None
+                }
+                None => None,
+            }
+        }
+        Value::Array(a) => {
+            a.iter_mut().try_for_each(|x| write_settled(x, settled))?;
+            None
+        }
+        _ => None,
+    };
+    if let Some(written) = written {
+        *v = written;
+    }
+    Ok(())
+}
+
+/// [`rebuilt`] for the comparison numbered `number`.
+fn rebuilt_by(settled: &BTreeMap<u64, Settled>, number: u64, name: &str, a: &Value, b: &Value) -> Result<Option<Value>> {
+    match settled.get(&number) {
+        Some(settled) => Ok(rebuilt(name, a, b, settled)),
+        None => refuse("internal: a comparison the audit did not reach"),
+    }
+}
+
 /// The whole number `v` converts to a float, where `v` is the conversion the lowering puts on an
 /// integer written out that stands beside a float, and a float holds the number exactly.
 fn converted(v: &Value) -> Option<i128> {
@@ -3994,16 +4701,40 @@ fn compared_floats(v: &mut Value) {
 /// operands are of one kind, since SQLite compares two values of one class as PostgreSQL compares
 /// two of one type: integers and floats as numbers, strings byte by byte, which is the order of
 /// their code points.
+///
+/// A comparison of two kinds is the one thing the walk changes. The lowering wrote it as
+/// PostgreSQL converts it; the walk says what SQLite makes of it ([`settle`]), by the number
+/// each comparison is given first, and that is written in its place. The plan is then walked
+/// once more, as any plan is: with no numbers, so a comparison of two kinds left in it is
+/// refused.
 pub(crate) fn check_plan(input: &mut Value) -> Result<()> {
     compared_floats(input);
-    let plan =
-        ir::Input::parse(input).map_err(|e| unsupported(format!("internal: the plan does not read back: {e}")))?;
-    let check = Plan { schemas: &plan.schemas, declared: DECLARED.with(|d| d.borrow().clone()) };
-    for q in &plan.queries {
-        check.relation(q, &[])?;
+    if let Some(queries) = input.get_mut("queries") {
+        number_comparisons(queries, &mut 0);
+    }
+    let settled = audit(input)?;
+    if let Some(queries) = input.get_mut("queries") {
+        write_settled(queries, &settled)?;
+    }
+    // What the audit wrote in place of a comparison is read as any plan is: with no number on
+    // a comparison, one of two kinds that is not kept is refused.
+    if settled.values().any(|settled| *settled != Settled::Kept) {
+        audit(input)?;
     }
     input["dialect"] = json!(crate::Dialect::Sqlite.name());
     Ok(())
+}
+
+/// The audit of the plan `input`: what it made of each comparison [`number_comparisons`] numbered.
+fn audit(input: &Value) -> Result<BTreeMap<u64, Settled>> {
+    let plan =
+        ir::Input::parse(input).map_err(|e| unsupported(format!("internal: the plan does not read back: {e}")))?;
+    let check =
+        Plan { schemas: &plan.schemas, declared: DECLARED.with(|d| d.borrow().clone()), settled: RefCell::new(BTreeMap::new()) };
+    for q in &plan.queries {
+        check.relation(q, &[])?;
+    }
+    Ok(check.settled.into_inner())
 }
 
 #[cfg(test)]
