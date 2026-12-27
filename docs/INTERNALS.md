@@ -25,6 +25,7 @@ See [DESIGN.md](DESIGN.md) for why the frontend refuses what it cannot lower.
 | `src/{catalog,scope,types,casts,lower,error}.rs` | catalog, de-Bruijn scope, type mapping/coercion, cast rules, lowering, errors |
 | `src/{normalize,dml}.rs` | equivalence-preserving rewrites; `DELETE`, `UPDATE` and `INSERT` pairs reduced to queries computing their effect |
 | `src/{dialect,mysql}.rs` | the dialect a pair is written in, in force for one lowering; and the MySQL reader ([SOUNDNESS.md](SOUNDNESS.md#a-pair-written-in-mysql)): the text checked token by token and parsed with sqlparser's MySQL grammar, the tree admitted construct by construct before the lowering, and the plan checked operator by operator after it |
+| `src/sqlite.rs` | the SQLite reader ([SOUNDNESS.md](SOUNDNESS.md#a-pair-written-in-sqlite)), on the pattern of the MySQL one: the text checked token by token and parsed with sqlparser's SQLite grammar, each table rewritten as the catalog reads what SQLite holds its rows to, the tree admitted construct by construct, and the plan walked with a kind for every column (an integer, a float, a string, a string of a column declared a date), refused where an operation meets two |
 | `src/{infer,pgddl}.rs` | type inference (the `--infer`/`--infer-seeded` modes) and the raw-Postgres-DDL reader |
 | `src/split.rs` | SQL text cut into statements where Postgres cuts it, on sqlparser's tokens; raw DDL is read through it, and `sqleq-check` decides a refused pair's triviality with it |
 | `src/params.rs` | `$N` handling and the misalignment check ([SOUNDNESS.md](SOUNDNESS.md)) |
@@ -44,9 +45,11 @@ See [DESIGN.md](DESIGN.md) for why the frontend refuses what it cannot lower.
 | `tests/refusal_kinds.rs` | a refusal's kind against what Postgres makes of the input: `schema` where it rejects it, `unsupported` where it accepts it |
 | `tests/resolution.rs` | name resolution, metamorphically: seed queries and mutants that change what a name resolves to must not meet, and mutants that keep it must still lower |
 | `tests/mysql_dialect.rs` | a pair written in MySQL: the shared subset lowers to the plan PostgreSQL's spelling of it lowers to, what MySQL reads otherwise is stated or refused by name, and the dialect does not outlive its lowering |
+| `tests/sqlite_dialect.rs` | a pair written in SQLite: the shared subset lowers to the plan PostgreSQL's spelling of it lowers to over the tables SQLite's are read as, what SQLite reads otherwise is stated or refused by name, and the dialect does not outlive its lowering |
 | `tests/doc_links.rs` | every relative link in every Markdown file resolves |
 | `tests/pairs/` | pinned pairs: known truth, each axis's last answer, run by `sqleq-check --expect pinned` ([README](../tests/pairs/README.md)) |
 | `tests/pairs-mysql/` | the same for pairs written in MySQL, with truths about MySQL 8.4 ([README](../tests/pairs-mysql/README.md)) |
+| `tests/pairs-sqlite/` | the same for pairs written in SQLite, with truths about SQLite 3.55.0 over typed rows ([README](../tests/pairs-sqlite/README.md)) |
 
 Unit tests sit beside the code they test, in each module's `#[cfg(test)]` block — those for the
 `DELETE`/`UPDATE`/`INSERT` reductions are in `src/dml.rs`.

@@ -129,6 +129,8 @@ use crate::fuzz::literals;
 use crate::fuzz::pair::{order_broken, order_witness, small_size, Config, Verdict, SMALL_STREAM};
 use crate::fuzz::pg::{Outcome, Timing};
 use crate::fuzz::schema::{Column, Schema, Table, VType};
+// One rule for both: the rows this engine draws are the rows a proof in the dialect is about.
+use crate::sqlite::{kind_of, Kind};
 
 /// The SQLite this engine's verdicts are claims about: the one `libsqlite3-sys` compiles in.
 pub const VERSION: &str = "3.55.0";
@@ -336,18 +338,6 @@ fn ql(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// What a typed row holds in a column: see the module's "Typed rows".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Integer,
-    Real,
-    Text,
-    /// A string that does not read as a number, in a column declared `DATE`.
-    Date,
-    /// The same, in a column declared `DATETIME` or `TIMESTAMP`.
-    DateTime,
-}
-
 impl Kind {
     /// The domain the shared generator draws from, and the family [`limits`] compares within.
     fn vt(self) -> VType {
@@ -369,31 +359,6 @@ impl Kind {
                 | (Kind::Real, Cell::Real(_))
                 | (Kind::Text | Kind::Date | Kind::DateTime, Cell::Text(_))
         )
-    }
-}
-
-/// The kind of a column from the type it is declared with, by SQLite's own rules for a column's
-/// affinity, in their order (<https://sqlite.org/datatype3.html>, 3.1): `INT` anywhere in the
-/// name makes an integer column, then `CHAR`, `CLOB` or `TEXT` a string one, then `REAL`, `FLOA`
-/// or `DOUB` a float one. What is left has `NUMERIC` affinity or none, and is a kind only where
-/// its first word is `DATE`, `DATETIME` or `TIMESTAMP`. `None` for any other type, and for none.
-fn kind_of(declared: &str) -> Option<Kind> {
-    let t = declared.to_ascii_uppercase();
-    if t.contains("INT") {
-        Some(Kind::Integer)
-    } else if t.contains("CHAR") || t.contains("CLOB") || t.contains("TEXT") {
-        Some(Kind::Text)
-    } else if t.contains("BLOB") || t.trim().is_empty() {
-        None
-    } else if t.contains("REAL") || t.contains("FLOA") || t.contains("DOUB") {
-        Some(Kind::Real)
-    } else {
-        let word: String = t.trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        match word.as_str() {
-            "DATE" => Some(Kind::Date),
-            "DATETIME" | "TIMESTAMP" => Some(Kind::DateTime),
-            _ => None,
-        }
     }
 }
 
@@ -1140,13 +1105,6 @@ fn top_cut(q: &Query, toks: &[Tok]) -> Option<TopCut> {
     let is_limit = matches!(&word.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("limit"));
     let is_count = matches!(&count.token, Token::Number(n, _) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     (counted && q.fetch.is_none() && is_limit && is_count).then_some(TopCut { at: word.start, ordered })
-}
-
-/// Whether `sql`, a side this engine reads, ends in an `ORDER BY`: `false` for one it does not
-/// read. For the caller's word on a pair whose two lists nothing here compares
-/// (`NO-COUNTEREXAMPLE-UNORDERED`).
-pub fn ends_in_order_by(sql: &str) -> bool {
-    read_query(sql).is_ok_and(|side| matches!(&side.stmt, Statement::Query(q) if q.order_by.is_some()))
 }
 
 /// The DDL as the statements this engine may run: see the module's "Only what is read is run".
@@ -3430,8 +3388,6 @@ mod tests {
         }
         assert_eq!(read_query("SELECT a FROM t ; ").map(|side| side.body).ok().as_deref(), Some("SELECT a FROM t"));
         assert_eq!(read_query("SELECT \"RowId\" FROM t").ok().and_then(|side| side.rowid).as_deref(), Some("rowid"));
-        assert!(ends_in_order_by("SELECT a FROM t ORDER BY a") && ends_in_order_by("SELECT a FROM t UNION SELECT b FROM u ORDER BY 1;"));
-        assert!(!ends_in_order_by("SELECT a FROM (SELECT a FROM t ORDER BY a) q") && !ends_in_order_by("SELECT"));
     }
 
     #[test]

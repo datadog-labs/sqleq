@@ -22,9 +22,8 @@
 //! query to sort by, see `sqleq::pair_orderings`; the same rows in an order the other query's
 //! `ORDER BY` never gives are `NOT-EQUIVALENT-ORDER`, and a pair with no counterexample whose two
 //! queries the frontend does not show ordered alike is `NO-COUNTEREXAMPLE-UNORDERED`; `ignore`
-//! compares the rows alone and says `NO-COUNTEREXAMPLE`, as before #474; a SQLite pair's two
-//! lists are not compared yet, so one that ends in an `ORDER BY` is never plain
-//! `NO-COUNTEREXAMPLE` under `compare`, see [`orderings_of`]). Any
+//! compares the rows alone and says `NO-COUNTEREXAMPLE`, as before #474; see [`orderings_of`]).
+//! Any
 //! verdict exits 0; an input that cannot be read, a missing argument, or an engine this build has
 //! not got, exits 1; no mode, an unknown one, an unknown engine, or an unknown `--order`, prints the
 //! usage and exits 2. A
@@ -53,24 +52,15 @@ const ENGINES: [&str; 4] = ["postgres", "duckdb", "mysql", "sqlite"];
 /// How an unknown engine's error names them.
 const ENGINES_LISTED: &str = "postgres, duckdb, mysql or sqlite";
 
-/// The SQL the pairs an engine is given are written in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Written {
-    /// A dialect the frontend reads: the engine's own SQL for PostgreSQL and MySQL, and
-    /// PostgreSQL's for DuckDB, which runs PostgreSQL pairs as far as it reads them.
-    In(sqleq::Dialect),
-    /// SQLite's, which the frontend does not read (#484): the engine is the only reader of the
-    /// pair, and nothing is found of the columns its queries sort by.
-    Sqlite,
-}
-
-/// What the pairs of `engine` are written in. `None` for a name that is none of [`ENGINES`]: an
-/// engine's name is not read as PostgreSQL's because no line here names it.
-fn written_for(engine: &str) -> Option<Written> {
+/// The dialect the pairs of `engine` are written in: the engine's own SQL for PostgreSQL, MySQL
+/// and SQLite, and PostgreSQL's for DuckDB, which runs PostgreSQL pairs as far as it reads them.
+/// `None` for a name that is none of [`ENGINES`]: an engine's name is not read as PostgreSQL's
+/// because no line here names it.
+fn written_for(engine: &str) -> Option<sqleq::Dialect> {
     match engine {
-        "postgres" | "duckdb" => Some(Written::In(sqleq::Dialect::Postgres)),
-        "mysql" => Some(Written::In(sqleq::Dialect::MySql)),
-        "sqlite" => Some(Written::Sqlite),
+        "postgres" | "duckdb" => Some(sqleq::Dialect::Postgres),
+        "mysql" => Some(sqleq::Dialect::MySql),
+        "sqlite" => Some(sqleq::Dialect::Sqlite),
         _ => None,
     }
 }
@@ -95,8 +85,7 @@ options:
                  MySQL 8.4 server $SQLEQ_MYSQL_URL names, which reads the pair as MySQL does
                  and compares SELECT pairs only; or sqlite (a build with the `sqlite`
                  feature), the SQLite 3.55.0 compiled into it, which reads the pair as SQLite
-                 does, compares SELECT pairs only, on rows of the kinds their columns declare,
-                 and does not compare the order of the rows
+                 does and compares SELECT pairs only, on rows of the kinds their columns declare
   --order O      compare (default): where a query ends in an ORDER BY, the order of the rows is
                  compared too. The same rows in an order the other query's ORDER BY never gives
                  are NOT-EQUIVALENT-ORDER; no counterexample, where the frontend does not show
@@ -233,27 +222,24 @@ enum Text<'a> {
 /// `ORDER BY`, and where `ordered` is off (`--order ignore`). Read before the pair is run, since
 /// the engine compares the two lists by those columns.
 ///
-/// The pair is read as the engine's dialect reads it: MySQL's for the MySQL engine, PostgreSQL's
-/// for PostgreSQL and DuckDB. A panic in the frontend is a defect in it and no finding about the
-/// pair.
+/// The pair is read as the engine's dialect reads it: MySQL's for the MySQL engine, SQLite's for
+/// the SQLite engine, PostgreSQL's for PostgreSQL and DuckDB. A panic in the frontend is a defect
+/// in it and no finding about the pair.
 ///
-/// The frontend does not read SQLite, so of a SQLite pair (`sides`, its two queries) the finding
-/// is the engine's own, and it is only whether each query ends in an `ORDER BY`: where one does
-/// the two orders are not shown the same, the two lists are compared by no column, and no
-/// counterexample is `NO-COUNTEREXAMPLE-UNORDERED`, the word every part of sqleq puts on such a
-/// pair (#474).
-fn orderings_of(text: &Text, sides: [&str; 2], engine: &str, ordered: bool) -> Option<sqleq::Orderings> {
+/// A pair the frontend does not read in its dialect, which is most of what SQLite runs, has the
+/// finding its text gives (`sqleq::pair_orderings`): one query that ends in an `ORDER BY` and one
+/// that does not, or two orders not compared. The two lists are then compared by no column, and
+/// no counterexample is `NO-COUNTEREXAMPLE-UNORDERED`, the word every part of sqleq puts on such
+/// a pair (#474).
+fn orderings_of(text: &Text, engine: &str, ordered: bool) -> Option<sqleq::Orderings> {
     if !ordered {
         return None;
     }
-    let dialect = match written_for(engine)? {
-        Written::In(dialect) => dialect,
-        Written::Sqlite => return sqlite_orderings(sides),
-    };
+    let dialect = written_for(engine)?;
     let found = || match (text, dialect) {
         (Text::File(src), _) => sqleq::pair_orderings(src, dialect),
-        // MySQL's reader takes the DDL where the pair is.
-        (Text::Row(_, a, b, ddl), sqleq::Dialect::MySql) => {
+        // MySQL's reader, and SQLite's, takes the DDL where the pair is.
+        (Text::Row(_, a, b, ddl), sqleq::Dialect::MySql | sqleq::Dialect::Sqlite) => {
             let end = |s: &str| s.trim().trim_end_matches(';').to_string();
             sqleq::pair_orderings(&format!("{};\n{};\n{};", end(ddl), end(a), end(b)), dialect)
         }
@@ -267,24 +253,6 @@ fn orderings_of(text: &Text, sides: [&str; 2], engine: &str, ordered: bool) -> O
         }
     };
     catch_unwind(AssertUnwindSafe(found)).unwrap_or(None)
-}
-
-/// [`orderings_of`], of a SQLite pair.
-#[cfg(feature = "sqlite")]
-fn sqlite_orderings(sides: [&str; 2]) -> Option<sqleq::Orderings> {
-    let ends = || sides.map(lite::ends_in_order_by);
-    let why = match catch_unwind(AssertUnwindSafe(ends)).ok()? {
-        [false, false] => return None,
-        [true, true] => sqleq::Unordered::NotCompared,
-        _ => sqleq::Unordered::OneSide,
-    };
-    Some(sqleq::Orderings { order: sqleq::Order::Unordered(why), sorted: [None, None], added: 0 })
-}
-
-/// A build with no SQLite engine runs no SQLite pair ([`Runner::start`]).
-#[cfg(not(feature = "sqlite"))]
-fn sqlite_orderings(_: [&str; 2]) -> Option<sqleq::Orderings> {
-    None
 }
 
 /// The finding a verdict is reported with: the frontend's, for the two verdicts the order of the
@@ -397,7 +365,7 @@ impl Worker {
     /// The pair's verdict, what it rests on beyond the DDL as written ([`pg::Timing::caveat`]), and
     /// how many trials it was given ([`pg::Timing::trials`]). `sort` is the returned columns each
     /// query sorts by, for the two lists to be compared by ([`orderings_of`]); the DuckDB engine
-    /// compares the rows alone, and the SQLite engine is handed no columns.
+    /// compares the rows alone.
     fn test(
         &mut self,
         a: &str,
@@ -519,7 +487,7 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
             let started = std::time::Instant::now();
             let (label, partial, caveat, trials, order) = match row.and_then(|r| corpus.get(r).map(|pair| (r, pair))) {
                 Some((r, (a, b, ddl))) => {
-                    let found = orderings_of(&Text::Row(r, a, b, ddl), [a, b], &engine, ordered);
+                    let found = orderings_of(&Text::Row(r, a, b, ddl), &engine, ordered);
                     let sort = found.as_ref().map_or(&UNSORTED, |found| &found.sorted);
                     let (v, caveat, trials) = worker.test(a, b, ddl, cfg, sort);
                     if worker.lost() {
@@ -639,9 +607,9 @@ fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result
     // strings, `"…"` is a string and `#` starts a comment. One for SQLite where SQLite's does:
     // nothing escapes in a string, and `[…]` and `` `…` `` are names.
     let cut = match written_for(engine) {
-        Some(Written::In(sqleq::Dialect::MySql)) => split_statements_mysql(&cleaned),
-        Some(Written::In(sqleq::Dialect::Postgres)) => split_statements(&cleaned),
-        Some(Written::Sqlite) => split_statements_sqlite(&cleaned),
+        Some(sqleq::Dialect::MySql) => split_statements_mysql(&cleaned),
+        Some(sqleq::Dialect::Postgres) => split_statements(&cleaned),
+        Some(sqleq::Dialect::Sqlite) => split_statements_sqlite(&cleaned),
         None => Err(format!("{engine} is not an engine: one of {}", ENGINES.join(", "))),
     };
     let stmts = cut.map_err(|e| format!("cannot cut {path} into statements: {e}"))?;
@@ -668,7 +636,7 @@ fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result
 /// for what it finds about the order of the two lists ([`orderings_of`]).
 fn test_one(a: &str, b: &str, ddl: &str, cfg: Config, engine: &str, text: &Text, ordered: bool) -> Result<(), String> {
     let runner = Runner::start(engine, 1)?;
-    let found = orderings_of(text, [a, b], engine, ordered);
+    let found = orderings_of(text, engine, ordered);
     let sort = found.as_ref().map_or(&UNSORTED, |found| &found.sorted);
     let (v, caveat, _) = runner.worker(0)?.test(a, b, ddl, cfg, sort);
     report(&v, &runner.engine(), caveat.as_deref(), order_of(&v, &found));
@@ -709,7 +677,7 @@ fn report(v: &Verdict, engine: &str, caveat: Option<&str>, order: Option<sqleq::
 
 #[cfg(test)]
 mod tests {
-    use super::{default_out, guarded, written_for, Written, ENGINES, ENGINES_LISTED};
+    use super::{default_out, guarded, written_for, ENGINES, ENGINES_LISTED};
     use sqleq::fuzz::Verdict;
 
     /// A panic inside one pair's test is that pair's `ERROR` verdict. It used to unwind through the
@@ -733,9 +701,9 @@ mod tests {
             assert!(written_for(engine).is_some(), "{engine}");
             assert!(ENGINES_LISTED.contains(engine), "{engine}");
         }
-        assert_eq!(written_for("mysql"), Some(Written::In(sqleq::Dialect::MySql)));
-        assert_eq!(written_for("duckdb"), Some(Written::In(sqleq::Dialect::Postgres)));
-        assert_eq!(written_for("sqlite"), Some(Written::Sqlite));
+        assert_eq!(written_for("mysql"), Some(sqleq::Dialect::MySql));
+        assert_eq!(written_for("duckdb"), Some(sqleq::Dialect::Postgres));
+        assert_eq!(written_for("sqlite"), Some(sqleq::Dialect::Sqlite));
         assert_eq!(written_for("oracle"), None);
     }
 

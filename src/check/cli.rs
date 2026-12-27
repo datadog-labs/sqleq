@@ -50,6 +50,8 @@ pub enum Dialect {
     Postgres,
     /// MySQL 8.4 under its default sql_mode, strings compared by identity (utf8mb4_0900_bin).
     Mysql,
+    /// SQLite 3.55.0 with foreign keys enforced, over rows of the kinds their columns declare.
+    Sqlite,
 }
 
 impl Dialect {
@@ -58,6 +60,7 @@ impl Dialect {
         match self {
             Dialect::Postgres => crate::Dialect::Postgres,
             Dialect::Mysql => crate::Dialect::MySql,
+            Dialect::Sqlite => crate::Dialect::Sqlite,
         }
     }
 }
@@ -154,14 +157,16 @@ pub struct Args {
 
     /// The SQL every pair file is written in unless its own `-- dialect:` header names one
     /// (default: postgres). A pair read as MySQL is lowered by MySQL's rules and fuzzed on a MySQL
-    /// server (SQLEQ_MYSQL_URL); the Lean axis and the JVM fork read PostgreSQL only, and answer
+    /// server (SQLEQ_MYSQL_URL); one read as SQLite by SQLite's, over rows of the kinds their
+    /// columns declare, and fuzzed on the SQLite 3.55.0 compiled into a sqleq-fuzz built with the
+    /// `sqlite` feature. The Lean axis and the JVM fork read PostgreSQL only, and answer
     /// `unsupported`. Not with --expect pinned, where a pin's file names its own dialect, nor with
-    /// --corpus, whose rows have no MySQL reading.
+    /// --corpus, whose rows are read as PostgreSQL only.
     #[arg(long, value_enum)]
     pub dialect: Option<Dialect>,
 
     /// Read a pair file whose `-- dialect:` header names a dialect there is no reading of
-    /// (sqlite, spark, calcite, cockroach, tsql, standard) as this one. Without it such a pair is passed
+    /// (spark, calcite, cockroach, tsql, standard) as this one. Without it such a pair is passed
     /// over, with a note. The answers are then about the text as this dialect reads it, which is
     /// not what its author wrote it for. Not with --expect pinned or --corpus.
     #[arg(long, value_enum, value_name = "DIALECT")]

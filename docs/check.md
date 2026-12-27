@@ -88,15 +88,32 @@ first statement) is a setup error, exit 2, in every mode: read as a comment it w
 to be lowered and judged as PostgreSQL.
 
 A benchmark suite can hold pairs in dialects `sqleq-check` has no reading of. A case whose header
-says `-- dialect:` `sqlite`, `spark`, `calcite`, `cockroach`, `tsql` or `standard` is **passed over**: it is
+says `-- dialect:` `spark`, `calcite`, `cockroach`, `tsql` or `standard` is **passed over**: it is
 not run, it has no record in the output, and one `note:` line on stderr counts such cases by
-dialect. `--other-dialects-as postgres` (or `mysql`) reads them as that dialect instead; the
-answers are then about the text as PostgreSQL reads it, which is a choice of the run and not a
-fact about the pair. Any other name is a setup error, as is such a case under `--expect pinned`.
+dialect. `--other-dialects-as postgres` (or `mysql`, or `sqlite`) reads them as that dialect
+instead; the answers are then about the text as that dialect reads it, which is a choice of the
+run and not a fact about the pair. Any other name is a setup error, as is such a case under
+`--expect pinned`.
 
-A `.json` plan is read in the dialect it names. A corpus row has no MySQL form, so `--corpus`
-refuses `--dialect mysql`. A case's record in `--json` and `--jsonl` says `"dialect": "mysql"`, and
-says nothing for PostgreSQL.
+A `.json` plan is read in the dialect it names. A corpus row has no MySQL or SQLite form, so
+`--corpus` refuses `--dialect mysql` and `--dialect sqlite`. A case's record in `--json` and
+`--jsonl` says `"dialect": "mysql"` or `"dialect": "sqlite"`, and says nothing for PostgreSQL.
+
+### A pair written in SQLite
+
+A `.sql` case whose leading comment has `-- dialect: sqlite`, or any `.sql` case of a run given
+`--dialect sqlite` that has no such line, is read as **SQLite 3.55.0** reads it, with foreign keys
+enforced, over rows of the kinds their columns declare
+([SOUNDNESS.md](SOUNDNESS.md#a-pair-written-in-sqlite) says what those rows are, what of SQLite
+the frontend reads, and that it refuses the rest). The axes are asked as for a MySQL case:
+
+| axis | a SQLite case |
+|---|---|
+| frontend | run with `--dialect sqlite`; the plan it writes says `"dialect": "sqlite"` |
+| `sqleq-solver`, `cvc5` | read the plan and repeat its dialect in their answer; a proof whose answer names another dialect than the case is an `error` |
+| `qed` | reads the plan as it is written, and does not know the field: nothing in a SQLite plan carries a name whose PostgreSQL meaning differs over typed rows |
+| `fuzz` | run with `--engine sqlite`, on the SQLite compiled into a `sqleq-fuzz` built with the `sqlite` feature ([fuzz.md](fuzz.md#the-sqlite-engine)); no server is needed. A `sqleq-fuzz` built without the feature answers `error`, and so does an answer that names another engine |
+| `lean`, `sqlsolver-jvm` | not asked: both answer `unsupported` |
 
 ## Usage
 
@@ -166,8 +183,8 @@ sqleq-check --keep ./work rewrites/
 | `--corpus FILE` | Run the rows of a corpus CSV instead of PATHs — see [Corpus runs](#corpus-runs). |
 | `--only FILE` | Run only the cases named in FILE, one per line. |
 | `--catalog C` | `declared` (default), `inferred` or `inferred-seeded`: the catalog every case is lowered against unless its own `-- catalog:` header names one. |
-| `--dialect D` | `postgres` (default) or `mysql`: the SQL every `.sql` case is written in unless its own `-- dialect:` header names one — see [A pair written in MySQL](#a-pair-written-in-mysql). Refused with `--expect pinned`, where a pin names its dialect in the file, and (`mysql`) with `--corpus`. |
-| `--other-dialects-as D` | Read a case whose `-- dialect:` header names `sqlite`, `spark`, `calcite`, `cockroach`, `tsql` or `standard` as `postgres` or `mysql`. Without it such a case is passed over with a note. Refused with `--expect pinned` and `--corpus`. |
+| `--dialect D` | `postgres` (default), `mysql` or `sqlite`: the SQL every `.sql` case is written in unless its own `-- dialect:` header names one — see [A pair written in MySQL](#a-pair-written-in-mysql) and [in SQLite](#a-pair-written-in-sqlite). Refused with `--expect pinned`, where a pin names its dialect in the file, and (`mysql`, `sqlite`) with `--corpus`. |
+| `--other-dialects-as D` | Read a case whose `-- dialect:` header names `spark`, `calcite`, `cockroach`, `tsql` or `standard` as `postgres`, `mysql` or `sqlite`. Without it such a case is passed over with a note. Refused with `--expect pinned` and `--corpus`. |
 | `--jsonl FILE` / `--resume` | Write each case to FILE as one JSON line once its last axis has answered, starting FILE afresh; with `--resume`, keep FILE, skip the cases it already holds, and append the rest. |
 
 ## Status taxonomy
@@ -678,8 +695,11 @@ Two things a pin depends on, though neither is particular to this policy:
 * **The dialect header.** A case that says `-- dialect: mysql` is a claim about MySQL, and its pins
   are answers about MySQL ([above](#a-pair-written-in-mysql)): those pairs are under
   [`tests/pairs-mysql`](../tests/pairs-mysql/README.md), and their `fuzz` pins need the MySQL
-  engine. `--expect pinned` refuses `--dialect` (exit 2), since a flag would restate the truth of
-  every pair that has no header.
+  engine. One that says `-- dialect: sqlite` is a claim about SQLite over typed rows
+  ([above](#a-pair-written-in-sqlite)): those are under
+  [`tests/pairs-sqlite`](../tests/pairs-sqlite/README.md), and their `fuzz` pins need a
+  `sqleq-fuzz` built with the `sqlite` feature. `--expect pinned` refuses `--dialect` (exit 2),
+  since a flag would restate the truth of every pair that has no header.
 
 A binary in this repository's `target/` that is older than its sources gets a warning, and stops
 `--bless` outright: pins blessed against a stale build record an older tree's answers. `--bless`

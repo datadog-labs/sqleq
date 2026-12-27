@@ -119,7 +119,7 @@ pub fn pair_orderings(row: &Row) -> Option<crate::Orderings> {
         }
     }
     crate::text_order(&src_of(row))
-        .unwrap_or_else(|| crate::order::of_texts(&row.a, &row.b, false))
+        .unwrap_or_else(|| crate::order::of_texts(&row.a, &row.b, crate::Dialect::Postgres))
         .map(crate::Orderings::unread)
 }
 

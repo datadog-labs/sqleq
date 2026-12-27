@@ -48,7 +48,8 @@
 //! a database under them, and a query may compute over it a value Postgres has not got (a sum
 //! past its integer's range, say). The harness therefore calls a `sat` answer a `model`, not a
 //! `counterexample`. What a row of a table holds is not left to these readings. A model with a
-//! character the engine's text does not hold (U+0000 in PostgreSQL, a surrogate anywhere), or
+//! character the engine's text does not hold (U+0000 in PostgreSQL and in the SQLite dialect, a
+//! surrogate anywhere), or
 //! with a value its column's declared type does not (`19/4` in a `NUMERIC(2,0)`, a fourth
 //! character in a `VARCHAR(3)`, 32768 in a `SMALLINT`: the plan's `limits`), is asked for again
 //! with every row held to them (see `solve`): no answer there is a proof, since every database
@@ -1823,10 +1824,12 @@ impl Encoder {
     /// The strings the engine's text holds, as a regular expression: every character of cvc5's
     /// alphabet (U+0000 to U+2FFFF) but the surrogates U+D800 to U+DFFF, which are no characters,
     /// and in PostgreSQL but U+0000, which its text cannot hold (`chr(0)` is an error, and so is
-    /// the byte in a literal). MySQL's `utf8mb4` holds U+0000.
+    /// the byte in a literal). MySQL's `utf8mb4` holds U+0000. SQLite's text can, and no row of
+    /// the SQLite dialect does: a string there is one with no U+0000 in it (`crate::sqlite`,
+    /// "Typed rows"), since SQLite's own functions do not agree on where such a string ends.
     ///   `(re.* (re.union (re.range "\u{1}" "\u{d7ff}") (re.range "\u{e000}" "\u{2ffff}")))`
     fn alphabet(&mut self) -> R<Term> {
-        let first = self.dialect.pick(ByDialect { postgres: "\\u{1}", mysql: "\\u{0}" });
+        let first = self.dialect.pick(ByDialect { postgres: "\\u{1}", mysql: "\\u{0}", sqlite: "\\u{1}" });
         let mut ranges = Vec::with_capacity(2);
         for (lo, hi) in [(first, "\\u{d7ff}"), ("\\u{e000}", "\\u{2ffff}")] {
             let (lo, hi) = (self.tm.mk_string(lo, true), self.tm.mk_string(hi, true));
@@ -1837,7 +1840,7 @@ impl Encoder {
     }
 
     /// Whether the string `s` has a character the engine's text does not hold, said of one row's
-    /// value: `(str.contains s "\u{0}")` in PostgreSQL, or a surrogate somewhere in it,
+    /// value: `(str.contains s "\u{0}")` in PostgreSQL and SQLite, or a surrogate somewhere in it,
     ///   `(str.in_re s (re.++ re.all (re.range "\u{d800}" "\u{dfff}") re.all))`.
     /// The same strings as those outside [`Self::alphabet`]; cvc5 decides this spelling of them
     /// about a row constant where it runs out of time on the other, and the other about the rows
@@ -1848,7 +1851,7 @@ impl Encoder {
         let all = self.tm.mk_regexp_all();
         let around = self.tm.mk_term(Kind::RegexpConcat, &[all.clone(), surrogate, all])?;
         let mut any = vec![self.tm.mk_term(Kind::StringInRegexp, &[s.clone(), around])?];
-        if self.dialect.pick(ByDialect { postgres: true, mysql: false }) {
+        if self.dialect.pick(ByDialect { postgres: true, mysql: false, sqlite: true }) {
             let nul = self.tm.mk_string("\\u{0}", true);
             any.push(self.tm.mk_term(Kind::StringContains, &[s, nul])?);
         }
@@ -1974,7 +1977,7 @@ impl Encoder {
     /// `NaN`, above every number, so its precision is asserted only where [`Held::numbers`] says
     /// to, and `unsat` under that is no proof ([`solve`]).
     fn assert_limits(&mut self, schemas: &[Schema]) -> R<()> {
-        let precise = self.held.numbers || self.dialect.pick(ByDialect { postgres: false, mysql: true });
+        let precise = self.held.numbers || self.dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true });
         for (i, s) in schemas.iter().enumerate() {
             let Some((name, t)) = self.tables[i].clone() else { continue };
             let limited: Vec<(usize, Limit)> =
@@ -3529,7 +3532,7 @@ impl Encoder {
                 // Held to its scale already: the number is past its precision, which a PostgreSQL
                 // column is not held to with the rest.
                 let numeric = matches!(limit, Limit::Numeric { .. });
-                let precision_apart = self.dialect.pick(ByDialect { postgres: true, mysql: false });
+                let precision_apart = self.dialect.pick(ByDialect { postgres: true, mysql: false, sqlite: false });
                 let hold = if self.held.limits && numeric && precision_apart { Hold::Numbers } else { Hold::Limits };
                 self.unheld.get_or_insert((hold, what));
             }
@@ -4214,13 +4217,13 @@ fn typed_symbol(op: &str, operand: &[Expr], ty: Type) -> String {
 
 /// The engine a dialect's pairs run on, as a message names it.
 fn engine_name(dialect: crate::Dialect) -> &'static str {
-    dialect.pick(ByDialect { postgres: "PostgreSQL", mysql: "MySQL" })
+    dialect.pick(ByDialect { postgres: "PostgreSQL", mysql: "MySQL", sqlite: "SQLite" })
 }
 
 /// Whether the engine's text holds the character `c`: no surrogate, which is no character, and in
-/// PostgreSQL no U+0000. See [`Encoder::alphabet`].
+/// PostgreSQL and in a row of the SQLite dialect no U+0000. See [`Encoder::alphabet`].
 fn held(c: u32, dialect: crate::Dialect) -> bool {
-    char::from_u32(c).is_some() && (c != 0 || dialect.pick(ByDialect { postgres: false, mysql: true }))
+    char::from_u32(c).is_some() && (c != 0 || dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: false }))
 }
 
 /// The characters of a string constant as cvc5 prints it: between two quotes, a quote written
@@ -4323,11 +4326,13 @@ mod tests {
         assert_eq!(chars("\"a\"b\""), None);
     }
 
-    /// PostgreSQL's text holds no U+0000, MySQL's does, and neither holds a surrogate.
+    /// PostgreSQL's text holds no U+0000 and neither does a row of the SQLite dialect, MySQL's
+    /// does, and none holds a surrogate.
     #[test]
     fn the_engines_text_holds_no_surrogate_and_postgres_no_u0000() {
-        use crate::Dialect::{MySql, Postgres};
-        assert!(!held(0, Postgres) && held(0, MySql));
+        use crate::Dialect::{MySql, Postgres, Sqlite};
+        assert!(!held(0, Postgres) && held(0, MySql) && !held(0, Sqlite));
+        assert!(held(1, Sqlite) && !held(0xDC00, Sqlite));
         assert!(held(1, Postgres) && held(0xD7FF, Postgres) && held(0xE000, MySql) && held(0x2FFFF, Postgres));
         assert!(!held(0xD800, Postgres) && !held(0xDFFF, MySql));
     }

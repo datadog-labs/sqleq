@@ -286,8 +286,10 @@ Postgres raises an error, `LIKE` does not tell `a` from `A`, a NULL sorts first,
 the number `1` or `0`, `"x"` is the string `'x'` where no column is called `x`, a column of
 strings is compared with a number as text (`s = 1` holds for `'1'` and not for `'01'`), and a
 query may return a column it does not group by. `tests/fuzz/sqlite_engine.rs` runs such pairs on
-both engines. It is the `sqlite` feature, off by default. `sqleq-check` does not run it yet: the
-frontend reads no SQLite ([#484](https://github.com/datadog-labs/sqleq/issues/484)).
+both engines. It is the `sqlite` feature, off by default. `sqleq-check` runs it on a pair written
+in SQLite ([check.md](check.md#a-pair-written-in-sqlite)), and the frontend's SQLite dialect is a
+claim about the same database ([SOUNDNESS.md](SOUNDNESS.md#a-pair-written-in-sqlite)). The engine
+runs far more of SQLite than the frontend reads: it needs no plan.
 
 - **The engine is compiled in.** SQLite's own source, at 3.55.0, is built with the crate (the
   `rusqlite` crate's `bundled` source) and linked into `sqleq-fuzz`. There is no server to start
@@ -433,8 +435,9 @@ frontend reads no SQLite ([#484](https://github.com/datadog-labs/sqleq/issues/48
   pair two minutes; the verdict is then of the trials that were run, and its `partial` line
   says so.
 
-What it does not do yet. The two lists of a pair that ends in an `ORDER BY` are not compared
-([below](#the-order-of-the-rows)). sqlparser's SQLite dialect does not parse `CROSS JOIN … ON`,
+What it does not do yet. The two lists of a pair that ends in an `ORDER BY` are compared only
+where the frontend's SQLite dialect reads the pair ([below](#the-order-of-the-rows)). sqlparser's
+SQLite dialect does not parse `CROSS JOIN … ON`,
 so a pair that uses one is `NOT-COMPARABLE`. And one choice nothing here finds: where a `DISTINCT`, a
 `GROUP BY` or a `UNION` meets the integer `1` and the float `1.0` in one column it keeps the one
 it met first, and a query that tells the two apart afterwards (`typeof`, `/`, `||`) returns what
@@ -446,8 +449,8 @@ turns an integer into a float.
 
 A query that ends in an `ORDER BY` returns a list. The tester compares two results as bags
 first: it sorts both before it compares them, and a difference there is a `NOT-EQUIVALENT`,
-whatever the pair's order. Where the bags agree, the PostgreSQL and the MySQL engine go on to the
-two lists; the SQLite engine will, once the frontend reads SQLite.
+whatever the pair's order. Where the bags agree, the PostgreSQL, the MySQL and the SQLite engine
+go on to the two lists.
 
 **What a query sorts by.** Before it runs a pair, `sqleq-fuzz` asks the frontend's library
 (`sqleq::pair_orderings`; [SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)) for two
@@ -499,11 +502,13 @@ an alarm against a proof of the pair.
   something that can pin a column ([the rule below](#soundness-rules-a-false-positive-is-a-bug)
   on the server's mistake): 17 sorts such a level without the pinned column, so its list is not
   the query's. The rows of such a pair are still compared.
-- On SQLite, for now, every pair: the frontend reads no SQLite
-  ([#484](https://github.com/datadog-labs/sqleq/issues/484)), so it names no column a query
-  sorts by. The engine's own finding is whether each query ends in an `ORDER BY`. Where one
-  does, a pair with no counterexample is `NO-COUNTEREXAMPLE-UNORDERED`, with `one-side` where
-  the other does not and `not-compared` where both do.
+- On SQLite, a pair the frontend's SQLite dialect does not read, which for now is most of what
+  the engine runs ([#484](https://github.com/datadog-labs/sqleq/issues/484)): the frontend then
+  names no column a query sorts by, and the finding is read off the text. Where a query ends in
+  an `ORDER BY`, such a pair with no counterexample is `NO-COUNTEREXAMPLE-UNORDERED`, with
+  `one-side` where the other does not and `not-compared` where both do. On a pair the dialect
+  reads, the lists are compared under SQLite's `=`, a float to the tolerance its rows are
+  compared to, and no column after the first float.
 - On MySQL the lists are compared from the texts the server sent, with no further question to
   it, so only on a trial whose two results are the same texts, or the same but for the last
   digits of a `FLOAT` or `DOUBLE`. An integer, a decimal, a date, a time and a string are read

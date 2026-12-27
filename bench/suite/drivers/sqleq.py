@@ -10,7 +10,8 @@
 
 An item is `{"case", "path", "dialect", "as"}`: the case file in the suite, the dialect its
 header names, and the dialect sqleq reads it as. A pair in a dialect sqleq-check has no reading
-of (calcite, standard, cockroach, spark) is read as `as` says, with `--other-dialects-as`.
+of (calcite, standard, cockroach, spark) is read as `as` says, with `--other-dialects-as`. One in
+PostgreSQL, MySQL or SQLite is read by its own header.
 
 **One sqleq-check a pair**, on a copy of the case file in a directory of the pair's own, with
 the options ../../verieql-comparison/run_sqleq.sh gives it:
@@ -84,7 +85,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rows   # noqa: E402
 
 AXES = ("sqleq-solver", "qed", "cvc5", "cvc5-bounded", "fuzz")
-READ = ("postgres", "mysql")   # the dialects sqleq-check reads by a file's own header
+READ = ("postgres", "mysql", "sqlite")   # the dialects sqleq-check reads by a file's own header
 MOST_ROWS = 10000              # of a counterexample written as statements
 
 
@@ -307,11 +308,31 @@ def text_literal(chars, mysql):
     return "'" + chars.replace("'", "''") + "'"
 
 
-def model_value(v, ty, mysql):
+# What SQLite reads as a number in a column declared a date, and stores as one: such a value is
+# no row the SQLite dialect speaks of (docs/SOUNDNESS.md, "Typed rows").
+_SQLITE_NUMBER = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+SQLITE_DATE = {"DATE", "DATETIME", "TIMESTAMP"}
+
+
+def model_value(v, ty, mysql, sqlite=False):
     """One value of a cvc5 model as SQL, by its column's type."""
     if v is None:
         return "NULL"
     ty = ty.upper()
+    if sqlite:
+        # A plan in the SQLite dialect has integers and strings, and a column declared a date
+        # holds a string. A float is of a type sqleq-cvc5 gives no value of.
+        base = ty.split("(")[0].strip()
+        quoted = len(v) >= 2 and v[0] == v[-1] == "'"
+        if "INT" in base and re.fullmatch(r"-?\d+", v):
+            return v
+        if (base in TEXT or base in ("NVARCHAR", "CLOB")) and quoted:
+            return text_literal(v[1:-1], False)
+        if base in SQLITE_DATE and quoted:
+            if _SQLITE_NUMBER.fullmatch(v[1:-1].strip()):
+                raise NoStatements(f"the string {v[:40]} of a column declared {ty}, which SQLite stores as a number")
+            return text_literal(v[1:-1], False)
+        raise NoStatements(f"the value {v[:40]} of a column of the type {ty}")
     if ty in INTEGER and re.fullmatch(r"-?\d+", v):
         return v
     if ty in BOOLEAN and v in ("true", "false"):
@@ -340,7 +361,7 @@ def bare(name):
     return name.lower()
 
 
-def model_cex(model, tables, mysql):
+def model_cex(model, tables, mysql, sqlite=False):
     """A cvc5 model, {"tables": [{"name", "rows": [[[value, ...], multiplicity], ...]}]}, as INSERTs."""
     out = []
     for t in model.get("tables") or []:
@@ -350,7 +371,7 @@ def model_cex(model, tables, mysql):
         for values, times in t["rows"]:
             if len(values) != len(types):
                 raise NoStatements(f"{len(values)} values for the {len(types)} columns of {t['name']}")
-            row = ", ".join(model_value(v, ty, mysql) for v, ty in zip(values, types))
+            row = ", ".join(model_value(v, ty, mysql, sqlite) for v, ty in zip(values, types))
             if len(out) + int(times) > MOST_ROWS:
                 raise NoStatements(f"more than {MOST_ROWS} rows")
             out += [f"INSERT INTO {spelled} VALUES ({row})"] * int(times)
@@ -447,7 +468,7 @@ def counterexample(axis, r, item):
             # The driver's reason (`model_inexact`); one older than that field had a single reason.
             why = raw.get("model_inexact") or "it values a symbol that is no table"
             raise NoStatements(f"sqleq-cvc5 does not call the model exact: {why}")
-        return {"cex": model_cex(model, tables, mysql), "model": model}
+        return {"cex": model_cex(model, tables, mysql, item.get("as") == "sqlite"), "model": model}
     except NoStatements as e:
         return {"cex": None, "model": model, "no_cex": str(e)}
 

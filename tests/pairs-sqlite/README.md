@@ -1,0 +1,59 @@
+# Pinned pairs, written in SQLite
+
+Each `.sql` file here is a pair headed `-- dialect: sqlite`, with a truth that is a claim about
+**SQLite 3.55.0** with foreign keys enforced, **over rows of the kinds their columns declare**, and
+with what every axis said about it when it was last reviewed. They are read and checked exactly as
+the pairs in [`tests/pairs`](../pairs/README.md) are, and that file says what a directive, a pinned
+word and a failure mean. This one says what is different here.
+
+[SOUNDNESS.md](../../docs/SOUNDNESS.md#a-pair-written-in-sqlite) states what typed rows are, what
+the frontend reads of SQLite and what it refuses. These pairs are that section, held in place:
+
+| directory | its pairs | what a failure there means |
+|---|---|---|
+| `shared/` | the subset the two dialects read alike over typed rows: joins, `IN`, `EXISTS`, aggregates, `CASE`, `COALESCE`, set operations, `WITH`, comparisons of two values of one kind | the SQLite reader lost, or changed, something the Postgres one has |
+| `dialect/` | what SQLite reads otherwise and the plan states: a `NULL` sorts first, a name in any case and in any of three kinds of quotes, a number with a point is a float, an integer written out against a float, `JOIN` without `ON`, an alias read first by `ORDER BY`, the row id that is never NULL, strings equal only when identical | the plan states PostgreSQL's reading of one of them |
+| `constraints/` | what SQLite holds a table's rows to: a primary key that holds NULL unless it is the row id or says `NOT NULL`, a `VARCHAR(n)` of any length, a `SMALLINT` of 64 bits, a `FOREIGN KEY` it enforces between columns of one kind, carried as a reference, and one it compares after a conversion, left out; a `CHECK`, left out. Only these pairs carry `cvc5` and `cvc5-bounded` pins, and CI's `cvc5` job runs them | a constraint carried that SQLite does not hold every row to, or one lost on its way to cvc5 |
+| `refusals/` | one pair for each construct SQLite gives another meaning than the plan's operator of that name, or than the parser gives the text: two kinds in one comparison, arithmetic, `LIKE`, `\|\|`, `CAST`, a condition as a value, `LIMIT`, a column outside the `GROUP BY`, a select alias named in `WHERE`. Most are **equivalent as SQLite reads them** and an error, or another answer, to PostgreSQL; four are equivalent as PostgreSQL reads them and not as SQLite does (`'1' = 1`, `AVG`, a `COALESCE` over two kinds, `INTERSECT` after `UNION`) | the frontend started lowering one. On the four that is a false proof in waiting; on the others the pin moves the day the construct is read, and the reading is reviewed against what the SQLite engine found |
+
+## Running them
+
+```sh
+# The frontend and the provers need nothing of SQLite: the pair's header names the dialect.
+sqleq-check --expect pinned --axes frontend,sqleq-solver tests/pairs-sqlite
+# The fuzz axis runs each pair on the SQLite compiled into a sqleq-fuzz built with the `sqlite`
+# feature. There is no server to start.
+cargo build --release --features sqlite
+sqleq-check --expect pinned --axes frontend,fuzz,sqleq-solver tests/pairs-sqlite
+# The cvc5 axes, on the pairs that carry their pins (tools/build_cvc5.sh builds sqleq-cvc5):
+sqleq-check --expect pinned --axes frontend,cvc5,cvc5-bounded tests/pairs-sqlite/constraints
+```
+
+`sqleq-check` names the engine to `sqleq-fuzz` from the pair's dialect and from nothing else: a
+pair written in SQLite is never run on Postgres, and a `sqleq-fuzz` built without the feature
+answers `error` here, not a verdict about another database.
+
+Two axes do not read SQLite and say so without being run: `lean` and `sqlsolver-jvm` answer
+`unsupported`. `--dialect` is refused with `--expect pinned`: a pin names its dialect in the file.
+
+## Adding a pair
+
+The steps of [`tests/pairs`](../pairs/README.md#adding-a-pair), and three more:
+
+1. **Write the pair by hand**, on the invented schema the others share (`team`, `staff`). No pair
+   here comes from a benchmark, a corpus or a submission. A pair about a table the two do not
+   cover (a key of two columns, a `VARCHAR(3)`) declares its own.
+2. **Check the truth on SQLite 3.55.0**, not on Postgres and not from the manual: the fuzz axis
+   runs both sides on that SQLite, on typed rows. A `witness:` is a database of typed rows; one
+   that needs the text `'abc'` in an `INTEGER` column is no witness here.
+3. **For a construct the frontend refuses, pin a pair on which SQLite and PostgreSQL part**: one
+   that PostgreSQL's reading of the text would prove and SQLite tells apart, where there is one,
+   and else one that is equivalent to SQLite alone. Its `expect frontend: refuse:unsupported` is
+   the whole point, and a prover's `no-plan` beside it.
+
+## Last review on every axis
+
+* **frontend**, **sqleq-solver** — this tree, the solver on Z3 5.1.0.
+* **fuzz** — `sqleq-fuzz --engine sqlite` of this tree, on the SQLite 3.55.0 it compiles in.
+* **cvc5**, **cvc5-bounded** (`constraints/` only) — `sqleq-cvc5` of this tree on the cvc5
+  `tools/build_cvc5.sh` pins.
