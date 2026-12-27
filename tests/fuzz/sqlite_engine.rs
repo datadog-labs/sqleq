@@ -1225,6 +1225,224 @@ fn sqlite_computes_as_the_frontends_dialect_reads_arithmetic() {
     assert_eq!(text("AVG(a) FROM (SELECT 9223372036854775807 AS a UNION ALL SELECT 1)"), "4.611686018427388e18");
 }
 
+/// What the frontend's dialect reads of strings, asked of SQLite: `LIKE` as the match of the value
+/// and the pattern in lower case, `LOWER` and `UPPER` as maps of the ASCII letters, `SUBSTR` from
+/// places that are not negative as PostgreSQL's `SUBSTRING`, and each function of strings as NULL
+/// of a NULL argument and of nothing else.
+#[test]
+fn sqlite_reads_strings_as_the_frontends_dialect_does() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, u TEXT, a INTEGER, b INTEGER, d DATE)";
+    let none = "SELECT COUNT(*) FROM t WHERE id <> id";
+    let never = |failing: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {failing}"), none, ddl, SAME);
+    let sometimes = |holding: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {holding}"), none, ddl, DIFFER);
+
+    // `LIKE` is the match of the two in lower case that tells `a` from `A`, which SQLite has as
+    // `GLOB`, with `*` for `%` and `?` for `_`. And `LIKE` itself does not tell them apart.
+    for pattern in ["a%", "%A%", "_b", "%", "", "A_c%", "ab", "%B", "_", "%a%B%", "1%"] {
+        let glob = pattern.to_ascii_lowercase().replace('%', "*").replace('_', "?");
+        never(&format!("(s LIKE '{pattern}') IS NOT (LOWER(s) GLOB '{glob}')"));
+        never(&format!("(s LIKE '{pattern}') IS NOT (s LIKE '{}')", pattern.to_ascii_lowercase()));
+        never(&format!("(s LIKE '{pattern}') IS NOT (UPPER(s) LIKE '{}')", pattern.to_ascii_uppercase()));
+        never(&format!("(s LIKE '{pattern}' IS NULL) <> (s IS NULL) OR typeof(s LIKE '{pattern}') NOT IN ('integer', 'null')"));
+    }
+    sometimes("s LIKE 'a%' AND NOT s GLOB 'a*'");
+    sometimes("s LIKE 'ab' AND s <> 'ab'");
+    // A column declared a date holds a string, matched like any other.
+    never("(d LIKE '2%') IS NOT (LOWER(d) GLOB '2*')");
+
+    // `LOWER` and `UPPER` map the ASCII letters and nothing else, so the last one applied decides.
+    never("LOWER(LOWER(s)) <> LOWER(s) OR LOWER(UPPER(s)) <> LOWER(s) OR UPPER(UPPER(s)) <> UPPER(s) OR UPPER(LOWER(s)) <> UPPER(s)");
+    never("LENGTH(LOWER(s)) <> LENGTH(s) OR LENGTH(UPPER(s)) <> LENGTH(s)");
+    sometimes("LOWER(s) <> s");
+    sometimes("UPPER(s) <> s");
+
+    // NULL of a NULL argument, and of no other.
+    never("(LOWER(s) IS NULL) <> (s IS NULL) OR (UPPER(s) IS NULL) <> (s IS NULL) OR (LENGTH(s) IS NULL) <> (s IS NULL)");
+    never("(TRIM(s) IS NULL) <> (s IS NULL) OR (LTRIM(s) IS NULL) <> (s IS NULL) OR (RTRIM(s) IS NULL) <> (s IS NULL)");
+    never("(LTRIM(s, u) IS NULL) <> (s IS NULL OR u IS NULL) OR (RTRIM(s, u) IS NULL) <> (s IS NULL OR u IS NULL)");
+    never("(TRIM(s, u) IS NULL) <> (s IS NULL OR u IS NULL) OR TRIM(s, u) <> LTRIM(RTRIM(s, u), u)");
+    never("(INSTR(s, u) IS NULL) <> (s IS NULL OR u IS NULL) OR (s || u IS NULL) <> (s IS NULL OR u IS NULL)");
+    // `REPLACE` is not such a function: of an empty string to look for it is the value, whatever
+    // is to be put for it.
+    never("(REPLACE(s, u, d) IS NULL) <> (s IS NULL OR u IS NULL OR (d IS NULL AND u <> ''))");
+    sometimes("REPLACE(s, u, d) IS NOT NULL AND d IS NULL");
+    never("(SUBSTR(s, a) IS NULL) <> (s IS NULL OR a IS NULL) OR (SUBSTR(s, a, b) IS NULL) <> (s IS NULL OR a IS NULL OR b IS NULL)");
+    never("(SUBSTR(s, a + b) IS NULL) <> (s IS NULL OR a IS NULL OR b IS NULL)");
+    // And of the kind the plan gives each.
+    never("typeof(LENGTH(s)) NOT IN ('integer', 'null') OR typeof(INSTR(s, u)) NOT IN ('integer', 'null')");
+    never(
+        "typeof(LOWER(s)) NOT IN ('text', 'null') OR typeof(SUBSTR(s, a, b)) NOT IN ('text', 'null') \
+         OR typeof(REPLACE(s, u, d)) NOT IN ('text', 'null') OR typeof(TRIM(s)) NOT IN ('text', 'null') \
+         OR typeof(s || u) NOT IN ('text', 'null') OR typeof(SUBSTR(d, 1, 4)) NOT IN ('text', 'null')",
+    );
+
+    // A cast of a string to a number is one of that kind, and NULL of a NULL alone.
+    never("typeof(CAST(s AS INTEGER)) NOT IN ('integer', 'null') OR (CAST(s AS INTEGER) IS NULL) <> (s IS NULL)");
+    never("typeof(CAST(s AS REAL)) NOT IN ('real', 'null') OR (CAST(s AS REAL) IS NULL) <> (s IS NULL)");
+    never("typeof(CAST(d AS INTEGER)) NOT IN ('integer', 'null') OR typeof(CAST(SUBSTR(d, 1, 4) AS REAL)) NOT IN ('real', 'null')");
+
+    // `||` joins: the characters of the one, then of the other, grouped either way.
+    never("LENGTH(s || u) <> LENGTH(s) + LENGTH(u) OR SUBSTR(s || u, 1, LENGTH(s)) <> s OR (s || u) || d <> s || (u || d)");
+    never("s || '' <> s OR '' || s <> s");
+
+    // `SUBSTR` reads the integer of a whole number: a float past 64 bits is the end of them, and
+    // the float of the least integer is the least integer.
+    never("SUBSTR(s, a + b) <> SUBSTR(s, CAST(a + b AS INTEGER)) OR SUBSTR(s, 1, a - b) <> SUBSTR(s, 1, CAST(a - b AS INTEGER))");
+    never("SUBSTR(s, a * b, a - b) <> SUBSTR(s, CAST(a * b AS INTEGER), CAST(a - b AS INTEGER))");
+    sometimes("typeof(a + b) = 'real' AND SUBSTR(s, a + b) IS NOT NULL");
+    // The length of what a string holds bounds what is cut of it, and a place is counted in
+    // characters, from 1.
+    never("LENGTH(SUBSTR(s, a, b)) > LENGTH(s) OR LENGTH(SUBSTR(s, a)) > LENGTH(s)");
+    never("SUBSTR(s, 1) <> s OR SUBSTR(s, 0) <> s OR SUBSTR(s, 1, LENGTH(s)) <> s OR SUBSTR(s, 0, 1) <> ''");
+    never("INSTR(s, u) < 0 OR INSTR(s, u) > LENGTH(s) OR (u = '' AND INSTR(s, u) <> 1) OR INSTR(s, s) <> 1");
+    never("INSTR(s, u) > 0 AND SUBSTR(s, INSTR(s, u), LENGTH(u)) <> u");
+    never("REPLACE(s, '', u) <> s OR REPLACE(s, u, u) <> s");
+
+    // The values themselves, on one row.
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    let text = |sql: &str| -> String {
+        db.query_row(&format!("SELECT {sql}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                rusqlite::types::Value::Null => "NULL".to_string(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Real(r) => format!("{r:?}"),
+                rusqlite::types::Value::Text(t) => format!("'{t}'"),
+                rusqlite::types::Value::Blob(_) => "a blob".to_string(),
+            })
+        })
+        .unwrap_or_else(|e| format!("error: {e}"))
+    };
+    for (sql, want) in [
+        // LIKE: ASCII letters alone lose their case, `_` is one character and `%` any run of them,
+        // and a backslash is itself.
+        ("'ABC' LIKE 'abc'", "1"),
+        ("'HÉLLO' LIKE 'héllo'", "0"),
+        ("'HéLLO' LIKE 'héllo'", "1"),
+        ("'héllo' LIKE 'h_llo'", "1"),
+        ("'héllo' LIKE 'h__llo'", "0"),
+        ("'a%b' LIKE 'a\\%b'", "0"),
+        ("'a\\%b' LIKE 'a\\%b'", "1"),
+        ("'' LIKE ''", "1"),
+        ("'' LIKE '%'", "1"),
+        ("'a' LIKE ''", "0"),
+        ("NULL LIKE 'a'", "NULL"),
+        ("'a' LIKE NULL", "NULL"),
+        // Of a number it matches the text.
+        ("12 LIKE '1%'", "1"),
+        ("12.0 LIKE '12'", "0"),
+        // LIKE ranks with `=`, from the left, and below `||`.
+        ("'a' LIKE 'a' = 1", "1"),
+        ("'1' LIKE ('a' = 1)", "0"),
+        ("'ab' LIKE 'a' || '%'", "1"),
+        // LOWER and UPPER.
+        ("LOWER('ÀBC')", "'Àbc'"),
+        ("UPPER('àbc')", "'àBC'"),
+        ("LOWER(12)", "'12'"),
+        // SUBSTR, from a place that is not negative as PostgreSQL's SUBSTRING.
+        ("SUBSTR('hello', 2, 3)", "'ell'"),
+        ("SUBSTRING('hello', 2, 3)", "'ell'"),
+        ("SUBSTR('hello', 0, 2)", "'h'"),
+        ("SUBSTR('hello', 0)", "'hello'"),
+        ("SUBSTR('hello', 4, 9)", "'lo'"),
+        ("SUBSTR('hello', 9)", "''"),
+        ("SUBSTR('hello', 2, 0)", "''"),
+        ("SUBSTR('héllo', 2, 2)", "'él'"),
+        // And from one that is.
+        ("SUBSTR('hello', -2)", "'lo'"),
+        ("SUBSTR('hello', -9, 6)", "'he'"),
+        ("SUBSTR('hello', 4, -2)", "'el'"),
+        ("SUBSTR('hello', 2.9)", "'ello'"),
+        ("SUBSTR('hello', '2')", "'ello'"),
+        ("SUBSTR(12345, 2, 2)", "'23'"),
+        // A cast of a string: the number it begins with, past its blanks, and 0 of none.
+        ("CAST('12abc' AS INTEGER)", "12"),
+        ("CAST(' 12' AS INTEGER)", "12"),
+        ("CAST('abc' AS INTEGER)", "0"),
+        ("CAST('' AS INTEGER)", "0"),
+        ("CAST('1.9' AS INTEGER)", "1"),
+        ("CAST('1e3' AS INTEGER)", "1"),
+        ("CAST('9999999999999999999' AS INTEGER)", "9223372036854775807"),
+        ("CAST('1.9' AS INTEGER) <> CAST('1.9' AS REAL)", "1"),
+        ("CAST('1.5x' AS REAL)", "1.5"),
+        ("CAST('1e3' AS REAL)", "1000.0"),
+        ("CAST('abc' AS REAL)", "0.0"),
+        ("typeof(CAST('7' AS REAL))", "'real'"),
+        // In arithmetic the same string is an integer or a float, by what it spells.
+        ("typeof('7' + 0)", "'integer'"),
+        ("typeof('7.0' + 0)", "'real'"),
+        // INSTR, LENGTH, REPLACE, TRIM.
+        ("INSTR('abcabc', 'bc')", "2"),
+        ("INSTR('abc', 'C')", "0"),
+        ("INSTR('héllo', 'l')", "3"),
+        ("INSTR('abc', '')", "1"),
+        ("LENGTH('héllo')", "5"),
+        ("LENGTH('')", "0"),
+        ("LENGTH(1.0)", "3"),
+        ("REPLACE('aaa', 'aa', 'b')", "'ba'"),
+        ("REPLACE('abc', 'B', 'x')", "'abc'"),
+        ("REPLACE('abc', '', 'x')", "'abc'"),
+        ("REPLACE('abc', '', NULL)", "'abc'"),
+        ("REPLACE('abc', 'b', NULL)", "NULL"),
+        ("TRIM('  a b  ')", "'a b'"),
+        ("LTRIM('  a b  ')", "'a b  '"),
+        ("RTRIM('  a b  ')", "'  a b'"),
+        ("TRIM(char(9) || 'a' || char(9))", "'\ta\t'"),
+        ("LTRIM('xyxaxy', 'xy')", "'axy'"),
+        ("RTRIM('xyxaxy', 'xy')", "'xyxa'"),
+        ("TRIM('xyxaxy', 'xy')", "'a'"),
+        ("SUBSTR('abc', -0)", "'abc'"),
+        // `||` joins the text of any two values, and binds before `*`.
+        ("'a' || 'b'", "'ab'"),
+        ("'a' || NULL", "NULL"),
+        ("1 || 2", "'12'"),
+        ("1.0 || 'x'", "'1.0x'"),
+        ("2 * 3 || 4", "68"),
+        ("'a' || 1 * 2", "0"),
+        ("1 + 2 || 3", "24"),
+        ("-1 || 2", "'-12'"),
+    ] {
+        assert_eq!(text(sql), want, "{sql}");
+    }
+    // What SQLite does not have: the parser's other forms of TRIM and SUBSTRING.
+    for sql in [
+        "TRIM(BOTH 'x' FROM 'xax')",
+        "TRIM('a', 'b', 'c')",
+        "SUBSTRING('abc' FROM 2)",
+        "SUBSTR('abc', 1 FOR 2)",
+        "SUBSTR('abc')",
+        "'a' ILIKE 'A'",
+    ] {
+        assert!(text(sql).starts_with("error:"), "{sql}: {}", text(sql));
+    }
+
+    // And PostgreSQL's SUBSTRING and LIKE, which is what the plan says: of the same strings, from
+    // the same places, they are SQLite's, the match over the two in lower case.
+    if let Some((_, mut client)) = postgres() {
+        let mut asked = |sql: &str| -> String {
+            let row = client.query_one(&format!("SELECT ({sql})::text"), &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            row.get::<_, Option<String>>(0).map_or("NULL".to_string(), |t| format!("'{t}'"))
+        };
+        for s in ["", "a", "hello", "héllo wörld", "2012-07-04 10:00:00"] {
+            for from in 0..8 {
+                assert_eq!(text(&format!("SUBSTR('{s}', {from})")), asked(&format!("SUBSTRING('{s}', {from})")), "{s} from {from}");
+                for length in 0..8 {
+                    let (lite, pg) = (format!("SUBSTR('{s}', {from}, {length})"), format!("SUBSTRING('{s}', {from}, {length})"));
+                    assert_eq!(text(&lite), asked(&pg), "{lite}");
+                }
+            }
+        }
+        for s in ["", "a", "A", "ab", "Ab", "aB", "abc", "a_c", "ABC%", "héllo", "HÉLLO", "ba", "b"] {
+            for pattern in ["", "a", "A%", "%b", "_", "__", "a_c", "%", "%B%", "h_llo", "H%O", "é", "_É%"] {
+                let lite = text(&format!("'{s}' LIKE '{pattern}'"));
+                let (low, folded) = (s.to_ascii_lowercase(), pattern.to_ascii_lowercase());
+                let pg = asked(&format!("CASE WHEN '{low}' LIKE '{folded}' THEN 1 ELSE 0 END"));
+                assert_eq!(format!("'{lite}'"), pg, "'{s}' LIKE '{pattern}'");
+            }
+        }
+    }
+}
+
 /// Which of two rows that tie a slice keeps is no matter of the query's meaning. SQLite keeps the
 /// one it reads first, and it reads the same join written the other way round in the other order:
 /// the two queries below are one to every reading of SQL, and return two rows. So the frontend's

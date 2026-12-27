@@ -255,7 +255,7 @@ fn the_dialect_does_not_outlive_its_lowering() {
     let before = postgres(pg_a, pg_b).unwrap();
     read("SELECT id FROM staff");
     assert_eq!(postgres(pg_a, pg_b).unwrap(), before);
-    refused("SELECT LENGTH(name) AS h FROM staff", "the function LENGTH");
+    refused("SELECT HEX(name) AS h FROM staff", "the function HEX");
     assert_eq!(postgres(pg_a, pg_b).unwrap(), before);
     // To PostgreSQL the untyped literal '1' takes the type of what it meets; had the SQLite reading
     // stayed entered, this would be a conversion, and refused.
@@ -1289,8 +1289,6 @@ fn an_average_a_cast_and_a_rounding_are_what_sqlite_computes() {
         ("SELECT CAST(pay AS NUMERIC) FROM staff", "CAST to NUMERIC"),
         ("SELECT CAST(pay AS DECIMAL(10, 2)) FROM staff", "CAST to DECIMAL(10,2)"),
         ("SELECT CAST(pay AS INTEGER(4)) FROM staff", "CAST to INTEGER(4)"),
-        ("SELECT CAST(name AS INTEGER) FROM staff", "arithmetic over a string"),
-        ("SELECT CAST(joined AS REAL) FROM staff", "arithmetic over a string"),
         // The names the reader gives a cast are no functions of SQLite's.
         ("SELECT lite_real(pay) FROM staff", "the function LITE_REAL"),
         ("SELECT \"lite_integer\"(pay) FROM staff", "the function \"lite_integer\""),
@@ -1323,6 +1321,197 @@ fn an_average_a_cast_and_a_rounding_are_what_sqlite_computes() {
     refused("SELECT ABS(name) FROM staff", "arithmetic over a string");
     refused("SELECT NULLIF(pay, 'a') FROM staff", "NULLIF of a value of type INTEGER against one of type VARCHAR");
     refused("SELECT NULLIF(pay) FROM staff", "NULLIF over 1 argument(s)");
+}
+
+/// SQLite's `LIKE` matches without the case of ASCII letters, which is to match the value and the
+/// pattern in lower case as PostgreSQL's `LIKE` does. The plan says that: SQLite's `LOWER` of the
+/// value, under a name of the dialect's own, against the pattern in lower case.
+#[test]
+fn a_like_is_of_the_value_and_the_pattern_in_lower_case() {
+    let like = |pattern: &str| format!("SELECT id FROM staff WHERE name LIKE '{pattern}'");
+    one_plan(&like("%Al%"), &like("%aL%"));
+    one_plan(&like("%Al%"), "SELECT id FROM staff WHERE LOWER(name) LIKE '%al%'");
+    one_plan(&like("%Al%"), "SELECT id FROM staff WHERE UPPER(name) LIKE '%AL%'");
+    one_plan("SELECT id FROM staff WHERE name NOT LIKE 'A_'", "SELECT id FROM staff WHERE NOT name LIKE 'a_'");
+    one_plan(&like("a_"), "SELECT id FROM staff WHERE name LIKE ('A_')");
+    two_plans(&like("%al%"), &like("%al"));
+    two_plans(&like("al"), "SELECT id FROM staff WHERE name = 'al'");
+    two_plans(&like("a_"), "SELECT id FROM staff WHERE code LIKE 'a_'");
+    // `||` binds before LIKE, to SQLite and to the parser.
+    one_plan("SELECT id FROM staff WHERE name || code LIKE 'A%'", "SELECT id FROM staff WHERE (name || code) LIKE 'a%'");
+    assert_eq!(
+        items("name LIKE 'A%', 'AbC' LIKE 'a_C', joined LIKE '2012-%', name NOT LIKE '%'"),
+        [
+            "CASE(LIKE(q_lite_lower(c1), a%), 1, NOT(LIKE(q_lite_lower(c1), a%)), 0, NULL)",
+            "CASE(LIKE(abc, a_c), 1, NOT(LIKE(abc, a_c)), 0, NULL)",
+            "CASE(LIKE(q_lite_lower(c5), 2012-%), 1, NOT(LIKE(q_lite_lower(c5), 2012-%)), 0, NULL)",
+            "CASE(NOT(LIKE(q_lite_lower(c1), %)), 1, NOT(NOT(LIKE(q_lite_lower(c1), %))), 0, NULL)",
+        ]
+    );
+    // The string `null` is one the lowering writes in two halves, a value or a pattern.
+    read("SELECT id FROM staff WHERE name LIKE 'NULL' OR 'Null' LIKE 'nul_'");
+    read("SELECT SUM(name LIKE 'a%'), COUNT(*) FROM staff GROUP BY team HAVING MAX(name LIKE '%z') = 1");
+    for (q, said) in [
+        ("SELECT id FROM staff WHERE name LIKE code", "LIKE with a pattern that is not a string written out"),
+        ("SELECT id FROM staff WHERE name LIKE 'a' || '%'", "LIKE with a pattern that is not a string written out"),
+        ("SELECT id FROM staff WHERE name LIKE 7", "LIKE with a pattern that is not a string written out"),
+        ("SELECT id FROM staff WHERE name LIKE NULL", "LIKE with a pattern that is not a string written out"),
+        // A backslash is itself to SQLite and an escape to PostgreSQL's LIKE.
+        ("SELECT id FROM staff WHERE name LIKE 'a\\%'", "a backslash in a LIKE pattern"),
+        // Of a number SQLite matches the text it writes the number as.
+        ("SELECT id FROM staff WHERE pay LIKE '1%'", "LOWER of an integer"),
+        ("SELECT id FROM staff WHERE rate LIKE '1%'", "LOWER of a float"),
+        ("SELECT id FROM staff WHERE pay + 1 LIKE '1%'", "LOWER of a whole number"),
+        // SQLite ranks LIKE with `=`, below `<`, and groups a chain of them from the left; the
+        // parser takes `'a' = 1` for the pattern.
+        ("SELECT id FROM staff WHERE name = code LIKE 'a'", "as an operand of LIKE without parentheses"),
+        ("SELECT id FROM staff WHERE name LIKE 'a' = 1", "LIKE with a pattern that is not a string written out"),
+        ("SELECT id FROM staff WHERE name LIKE 'a' LIKE '1'", "as an operand of LIKE without parentheses"),
+        ("SELECT id FROM staff WHERE pay < team LIKE '1'", "without parentheses"),
+        ("SELECT id FROM staff WHERE name ILIKE 'a'", "SQLite reads a name there"),
+    ] {
+        refused(q, said);
+    }
+}
+
+/// SQLite's functions of strings are in the plan under names of the dialect's own, since
+/// PostgreSQL's of the same name are others: its `LOWER` and `UPPER` map by a locale, and its
+/// `SUBSTRING` fails on a negative length. `||` of two strings is PostgreSQL's, and so is `SUBSTR`
+/// from a start and for a length written out that are not negative.
+#[test]
+fn a_function_of_strings_is_named_as_sqlites_own() {
+    assert_eq!(
+        items(
+            "LOWER(name), UPPER(name), LOWER(UPPER(name)), UPPER(LOWER(UPPER(name))), LOWER('AbC'), UPPER('AbC'), \
+             LENGTH(name), INSTR(name, 'a'), REPLACE(name, 'a', code), TRIM(name), LTRIM(name), RTRIM(name), \
+             LTRIM(name, 'x'), RTRIM(name, code), TRIM(name, 'x'), SUBSTR(name, -0)"
+        ),
+        [
+            "q_lite_lower(c1)",
+            "q_lite_upper(c1)",
+            "q_lite_lower(c1)",
+            "q_lite_upper(c1)",
+            "abc",
+            "ABC",
+            "q_lite_length(c1)",
+            "q_lite_instr(c1, a)",
+            "q_lite_replace(c1, a, c6)",
+            "q_lite_trim(c1)",
+            "q_lite_ltrim(c1)",
+            "q_lite_rtrim(c1)",
+            "q_lite_ltrim(c1, x)",
+            "q_lite_rtrim(c1, c6)",
+            "q_lite_trim(c1, x)",
+            // A place written with a sign is left to SQLite's own, zero as well.
+            "q_lite_substr(c1, -(0))",
+        ]
+    );
+    // What the parser reads and SQLite does not have.
+    refused("SELECT SUBSTR(name, 1 FOR 2) FROM staff", "FOR outside quotes: SQLite has it in no query");
+    refused("SELECT TRIM(name, 'x', 'y') FROM staff", "TRIM of more than two arguments");
+    refused("SELECT name AS for FROM staff", "FOR outside quotes");
+    read("SELECT name AS \"for\" FROM staff");
+    refused("SELECT TRIM('x' FROM name) FROM staff", "TRIM with BOTH, LEADING, TRAILING or FROM");
+    // `SUBSTR` and `SUBSTRING` are one function. From a place written out and not negative it
+    // takes the characters PostgreSQL's does; a negative start counts from the end, and a
+    // negative length takes the characters before the start.
+    assert_eq!(
+        items(
+            "SUBSTR(name, 1, 4), SUBSTRING(name, 1, 4), substr(name, 0), SUBSTR(name, 2), SUBSTR(name, 0, 0), \
+             SUBSTR(name, -2), SUBSTR(name, 2, -1), SUBSTR(name, pay), SUBSTR(name, 1, INSTR(name, ':') - 1), \
+             SUBSTR(name, pay + 1, team), SUBSTR(joined, 1, 4), SUBSTR(name, NULL), SUBSTR('abc', 2)"
+        ),
+        [
+            "SUBSTRING(c1, 1, 4)",
+            "SUBSTRING(c1, 1, 4)",
+            "SUBSTRING(c1, 0)",
+            "SUBSTRING(c1, 2)",
+            "SUBSTRING(c1, 0, 0)",
+            "q_lite_substr(c1, -(2))",
+            "q_lite_substr(c1, 2, -(1))",
+            "q_lite_substr(c1, c3)",
+            "q_lite_substr(c1, 1, q_lite_sub_int(q_lite_instr(c1, :), 1))",
+            "q_lite_substr(c1, q_lite_add_int(c3, 1), c2)",
+            "SUBSTRING(c5, 1, 4)",
+            "q_lite_substr(c1, NULL)",
+            "SUBSTRING(abc, 2)",
+        ]
+    );
+    assert_eq!(
+        items("name || code, name || '-' || code, 'a' || 'b', (name || 'x') || code, name || (code || 'x'), 'null'"),
+        ["||(c1, c6)", "||(||(c1, -), c6)", "||(a, b)", "||(||(c1, x), c6)", "||(c1, ||(c6, x))", "||(n, ull)"]
+    );
+    // A cast of a string to a number is the number the string begins with, a function of the
+    // string under a name of its own; arithmetic over the string itself is not read.
+    assert_eq!(
+        items("CAST(name AS INTEGER), CAST(joined AS REAL), CAST(SUBSTR(joined, 1, 4) AS INT) + 1, CAST('12' AS BIGINT), CAST(name AS FLOAT) / 2"),
+        [
+            "q_lite_text_int(c1)",
+            "q_lite_text_real(c5)",
+            "q_lite_add_int(1, q_lite_text_int(SUBSTRING(c5, 1, 4)))",
+            "q_lite_text_int(12)",
+            "q_lite_div_float(q_lite_text_real(c1), q_cast_float8(2.0))",
+        ]
+    );
+    refused("SELECT SUBSTR(joined, 1, 4) + 1 FROM staff", "arithmetic over a string");
+    refused("SELECT CAST(name AS NUMERIC) FROM staff", "CAST to NUMERIC");
+    // What a function of strings returns is a string or an integer like any other.
+    read("SELECT id FROM staff WHERE SUBSTR(joined, 1, 4) = '2012' AND LENGTH(name) > 3 AND INSTR(name, 'a') = 0");
+    read("SELECT SUBSTR(joined, 1, 7), COUNT(*), MAX(LENGTH(name)) FROM staff GROUP BY SUBSTR(joined, 1, 7) ORDER BY 1");
+    read("SELECT LENGTH(name) + 1, LENGTH(name) * 2 > pay, CASE WHEN name LIKE 'a%' THEN name || '!' ELSE UPPER(code) END FROM staff");
+    read("SELECT id FROM staff WHERE LOWER(name) IN (SELECT LOWER(title) FROM team) OR TRIM(name) < 'b'");
+    for (q, said) in [
+        // Of a number SQLite reads the text it writes the number as.
+        ("SELECT name || pay FROM staff", "a conversion of an integer to VARCHAR"),
+        ("SELECT rate || name FROM staff", "which is not one the dialect reads"),
+        ("SELECT LOWER(pay) FROM staff", "LOWER of an integer"),
+        ("SELECT UPPER(rate) FROM staff", "UPPER of a float"),
+        ("SELECT LENGTH(pay) FROM staff", "LENGTH of an integer"),
+        ("SELECT LENGTH(pay + 1) FROM staff", "LENGTH of a whole number"),
+        ("SELECT INSTR(name, 1) FROM staff", "INSTR of an integer"),
+        ("SELECT REPLACE(name, 'a', pay) FROM staff", "REPLACE of an integer"),
+        ("SELECT TRIM(pay) FROM staff", "TRIM of an integer"),
+        ("SELECT LTRIM(name, 0) FROM staff", "LTRIM of an integer"),
+        ("SELECT SUBSTR(pay, 1, 2) FROM staff", "SUBSTR of an integer"),
+        ("SELECT SUBSTR(name, rate) FROM staff", "SUBSTR from or for a float"),
+        ("SELECT SUBSTR(name, 1.5) FROM staff", "SUBSTR from or for a float"),
+        ("SELECT SUBSTR(name, '2') FROM staff", "SUBSTR from or for a string"),
+        ("SELECT SUBSTR(name, 1, joined) FROM staff", "SUBSTR from or for a string of a column declared a date"),
+        // And of a string, in arithmetic, the number it begins with.
+        ("SELECT LENGTH(name) + name FROM staff", "arithmetic over a string"),
+        ("SELECT pay * (name || '1') FROM staff", "arithmetic over a string"),
+        // A string of a column declared a date is of a kind of its own; what is cut from one is not.
+        ("SELECT id FROM staff WHERE SUBSTR(joined, 1, 4) = joined", "a comparison holds a string and a string of a column declared a date"),
+        // The forms SQLite does not have, or has under other arguments.
+        ("SELECT SUBSTRING(name FROM 2 FOR 3) FROM staff", "FOR outside quotes: SQLite has it in no query"),
+        ("SELECT SUBSTR(name) FROM staff", "SUBSTRING with FROM or FOR, or with no position"),
+        ("SELECT TRIM(LEADING FROM name) FROM staff", "TRIM with BOTH, LEADING, TRAILING or FROM"),
+        ("SELECT LOWER(name, 'x') FROM staff", "LOWER over 2 argument(s)"),
+        ("SELECT INSTR(name) FROM staff", "INSTR over 1 argument(s)"),
+        ("SELECT REPLACE(name, 'a') FROM staff", "REPLACE over 2 argument(s)"),
+        ("SELECT RTRIM(name, 'a', 'b') FROM staff", "RTRIM over 3 argument(s)"),
+        ("SELECT LENGTH(DISTINCT name) FROM staff", "LENGTH over 1 argument(s) with DISTINCT or ALL"),
+        ("SELECT CONCAT(name, code) FROM staff", "the function CONCAT"),
+        ("SELECT GROUP_CONCAT(name) FROM staff", "the function GROUP_CONCAT"),
+        ("SELECT PRINTF('%s', name) FROM staff", "the function PRINTF"),
+        // The names the reader gives these are no functions of SQLite's.
+        ("SELECT lite_lower(name) FROM staff", "the function LITE_LOWER"),
+        ("SELECT lite_substr(name, 1) FROM staff", "the function LITE_SUBSTR"),
+    ] {
+        refused(q, said);
+    }
+    // SQLite ranks `||` above `*`, and the parser beside it: beside arithmetic, one of the two is
+    // read in parentheses only.
+    for q in [
+        "SELECT LENGTH(name) * 2 || code FROM staff",
+        "SELECT name || LENGTH(name) * 2 FROM staff",
+        "SELECT name || code + 1 FROM staff",
+        "SELECT pay + name || code FROM staff",
+        "SELECT name || -pay FROM staff",
+        "SELECT pay % 2 || name FROM staff",
+    ] {
+        refused(q, "`||` beside arithmetic without parentheses");
+    }
 }
 
 /// What SQLite computes otherwise than the plan's operator of the same name, or by rules the plan
@@ -1411,7 +1600,6 @@ fn what_sqlite_means_otherwise_is_refused() {
         ("SELECT TOTAL(pay) FROM staff", "the function TOTAL"),
         ("SELECT GROUP_CONCAT(name) FROM staff", "the function GROUP_CONCAT"),
         ("SELECT IF(pay > 1, 1, 2) FROM staff", "the function IF"),
-        ("SELECT LENGTH(name) FROM staff", "the function LENGTH"),
         ("SELECT STRFTIME('%Y', joined) FROM staff", "the function STRFTIME"),
         ("SELECT MIN(pay, 1) FROM staff", "MIN over 2 argument(s)"),
         ("SELECT MAX(DISTINCT pay) FROM staff", "MAX over 1 argument(s) with DISTINCT or ALL"),
@@ -1422,7 +1610,7 @@ fn what_sqlite_means_otherwise_is_refused() {
         ("SELECT \"count\"(*) FROM staff", "the function \"count\""),
         ("SELECT CAST(pay AS TEXT) FROM staff", "CAST to TEXT"),
         ("SELECT +pay FROM staff", "the operator + before a value"),
-        ("SELECT id FROM staff WHERE name LIKE name", "LIKE: not read yet"),
+        ("SELECT id FROM staff WHERE name LIKE name", "LIKE with a pattern that is not a string written out"),
         ("SELECT id FROM staff WHERE name GLOB name", "the operator GLOB: not read yet"),
         ("SELECT id FROM staff WHERE (pay, team) = (1, 2)", "a row of several values"),
         ("SELECT id FROM staff WHERE pay IS team", "the operator IS: not read yet"),
@@ -1444,7 +1632,6 @@ fn what_sqlite_means_otherwise_is_refused() {
 #[test]
 fn a_token_sqlite_reads_otherwise_is_refused() {
     for (q, said) in [
-        ("SELECT name || 'x' FROM staff", "`||` is not read yet"),
         ("SELECT id FROM staff WHERE pay = ?", "a parameter is not read"),
         ("SELECT id FROM staff WHERE pay = ?1", "a parameter is not read"),
         ("SELECT id FROM staff WHERE pay = :p", "a parameter is not read"),
@@ -1456,8 +1643,9 @@ fn a_token_sqlite_reads_otherwise_is_refused() {
         ("SELECT id FROM staff WHERE name -> 'a' = 'b'", "not a token the SQLite dialect reads"),
         ("SELECT id FROM staff WHERE name = E'a'", "SQLite reads a name there, an alias"),
         ("SELECT id FROM staff WHERE name IS 'x'", "IS is read before NULL and NOT NULL only"),
-        ("SELECT id FROM staff WHERE name LIKE 'a%'", "LIKE and its kin are not read yet"),
-        ("SELECT id FROM staff WHERE name GLOB 'a*'", "LIKE and its kin are not read yet"),
+        ("SELECT id FROM staff WHERE name GLOB 'a*'", "of LIKE and its kin the SQLite dialect reads LIKE alone"),
+        ("SELECT id FROM staff WHERE name REGEXP 'a'", "of LIKE and its kin the SQLite dialect reads LIKE alone"),
+        ("SELECT id FROM staff WHERE name LIKE 'a!%' ESCAPE '!'", "LIKE with ESCAPE is not read"),
         ("SELECT id FROM staff /* a /* b */ c */", "a comment inside a comment"),
         ("SELECT id FROM staff # a comment", "not a token the SQLite dialect reads"),
         ("SELECT id FROM staff WHERE pay = 1x", "right after a number"),

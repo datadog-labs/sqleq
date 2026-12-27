@@ -2368,6 +2368,61 @@ itself over generated rows, since the fuzzer compares two floats to a tolerance 
 the last bit of one. `tests/pairs-sqlite/arithmetic/` holds a pair for each reading, beside pairs
 that PostgreSQL's reading of the text would prove and SQLite tells apart.
 
+### Strings in SQLite
+
+A string of a typed row is text: characters, none of them U+0000. SQLite's `=` and its order
+compare two strings byte by byte, as the plan's do. Its functions of strings are not PostgreSQL's
+of the same names, so each that differs is in the plan under a name of this dialect's
+(`q_lite_…`), a function to every prover:
+
+| in the pair | to SQLite | in the plan |
+|---|---|---|
+| `x LIKE 'pattern'` | the match that ignores the case of the ASCII letters; `%` is any run of characters and `_` any one; nothing is an escape | `LIKE` of `q_lite_lower(x)` and the pattern in lower case |
+| `LOWER(x)`, `UPPER(x)` | the ASCII letters mapped, and every other character left | `q_lite_lower`, `q_lite_upper`; of two applied in turn, the last |
+| `a \|\| b`, of two strings | the two joined | `\|\|`, the provers' own |
+| `SUBSTR(x, start)`, `SUBSTR(x, start, length)`, also spelled `SUBSTRING`, with a start and a length written out, neither negative | the characters from `start`, counted from 1, as many as `length` | `SUBSTRING`, the provers' own: PostgreSQL's takes the same characters |
+| `SUBSTR` from or for any other whole number | a negative start counts from the end, and a negative length takes the characters before the start | `q_lite_substr` |
+| `LENGTH(x)`, `INSTR(x, y)` | the count of characters; the place of the first `y` in `x`, counted from 1, or 0 | `q_lite_length`, `q_lite_instr` |
+| `REPLACE(x, y, z)` | `z` for each `y` in `x`, and `x` where `y` is empty | `q_lite_replace` |
+| `TRIM(x)`, `LTRIM(x)`, `RTRIM(x)`, and each of `x, y` | blanks, or the characters of `y`, taken off both ends, the left or the right | `q_lite_trim`, `q_lite_ltrim`, `q_lite_rtrim` |
+| `CAST(x AS INTEGER)`, `CAST(x AS REAL)`, of a string | the number the string begins with, past its blanks: an integer held to 64 bits, or a float; 0 where it begins with none | `q_lite_text_int`, `q_lite_text_real` |
+
+**`LIKE`.** To match without the case of the ASCII letters is to match the value and the pattern
+in lower case with a match that tells case apart, which PostgreSQL's `LIKE` is, and the plan says
+exactly that: SQLite's `LOWER` of the value, and the pattern written in lower case. So `'%al%'`
+and `'%Al%'` are one pattern, `name LIKE 'a%'` and `LOWER(name) LIKE 'a%'` one plan, and `=`,
+which tells `'ANN'` from `'ann'`, is another operation than a `LIKE` with no wildcard.
+`sqleq-cvc5` reads a pattern as the regular expression it is, over a value it knows nothing of
+but that it is a function of `x`: it proves `name LIKE 'ann'` equal to `LOWER(name) = 'ann'`, and
+has no way to `name = 'ann'`. The pattern is read where it is a string written out, which the
+frontend can put in lower case. A backslash in one is itself to SQLite and an escape to
+PostgreSQL's `LIKE`, and is refused, as `ESCAPE` is.
+
+**Of a number.** SQLite's functions of strings take a number as the text it writes the number as
+(`LENGTH(12)` is 2, and `1.0 || 'x'` is `'1.0x'`). That text is not in the plan, so a number
+where one of them reads a string is refused. The other way round, `SUBSTR` cuts a float to an
+integer and reads a string as the number it begins with: a start and a length are read where they
+are whole numbers. A result of integer arithmetic there (`INSTR(x, ':') - 1`) is read by its
+value, [which arithmetic may not do](#arithmetic-in-sqlite): `SUBSTR` takes the integer of the
+number, and the float of the least integer is the least integer. Arithmetic over a string stays
+refused: there the string is an integer or a float by what it spells (`'7' + 0` is an integer and
+`'7.0' + 0` a float), where a `CAST` says which.
+
+**`||` beside arithmetic.** SQLite ranks `||` above `*`, and the parser beside it: `2 * 3 || 4`
+is `2 * (3 || 4)` to SQLite, 68, and `(2 * 3) || 4` to the parser. Beside arithmetic, one of the
+two is read in parentheses only.
+
+**NULL.** Each of these functions but `REPLACE` is NULL where an argument is and of no other
+arguments. `sqleq-solver` and `sqleq-cvc5` are told so by name, as they are of PostgreSQL's casts;
+QED takes each for a function that may be NULL. `REPLACE` returns its first argument where the
+second is the empty string, whatever the third is (`REPLACE(x, '', NULL)` is `x`), so it is a
+function that may be NULL or not of any arguments, to every prover.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above over generated rows, and
+PostgreSQL of what its `SUBSTRING` and `LIKE` return of the same strings.
+`tests/pairs-sqlite/strings/` holds a pair for each reading, beside pairs that PostgreSQL's
+reading of the text would prove and SQLite tells apart.
+
 ### What is refused, by name
 
 Each of these is something SQLite accepts and means in its own way. The frontend names it in its
@@ -2378,14 +2433,17 @@ refusal, and a later change reads it once the plan can say what SQLite computes
 |---|---|---|
 | two kinds in one comparison, `CASE`, `COALESCE`, `IN` or set operation (`name = 1`, `pay = '1'`, `joined < '2020-01-01'`, `COALESCE(pay, 'none')`) | converted by the affinity of the columns, then compared by class: a number is below every string | an error, or the literal read as the column's type |
 | an integer column against a float (`pay = rate`, `pay = 1.5`) | compared as the two numbers, exactly | the integer as a float, which past 2^53 is another number |
-| arithmetic over a string (`name + 0`, `CAST(name AS INTEGER)`, `-name`) | the number the string begins with, and 0 where it begins with none | an error |
+| arithmetic over a string (`name + 0`, `-name`, `SUBSTR(joined, 1, 4) + 1`); a cast of one to a number is read ([above](#strings-in-sqlite)) | the number the string begins with, an integer or a float by what it spells, and 0 where it begins with none | an error |
 | `/` or `%` of what integer arithmetic computes (`(a + b) / c`), `SUM` or `AVG` of it, arithmetic over it read through a column, a `CASE` or a call ([above](#arithmetic-in-sqlite)) | past 64 bits the result is a float, and the operation one of floats | an error past 64 bits |
 | arithmetic over a `CASE` or a `COALESCE` that returns a float or an integer written out (`COALESCE(rate, 0) * 2`) | computed with the one it is | with a float |
 | a condition as an operand of a comparison, of arithmetic, of `IS NULL`, `BETWEEN` or `IN`, outside parentheses (`a = b < c`) | `=`, `<>`, `IS` and `IN` rank below `<`: `a = (b < c)` | an error: its comparison signs rank alike and do not chain |
 | `+` before a value | the value, of whatever kind | of a number only |
-| `\|\|` | the text of any two values, joined | of strings only |
-| `LIKE`, `GLOB`, `REGEXP`, `MATCH` | `LIKE` ignores the case of ASCII letters | exact |
-| a `CAST` to a string or to `NUMERIC`; every function but `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `ABS` and `ROUND`; `ROUND` to a number of digits not written out | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
+| `\|\|` of a number, and a number where `LIKE` or a function of strings reads a string (`pay \|\| ''`, `pay LIKE '1%'`, `LENGTH(pay)`) | the text SQLite writes the number as | an error, or PostgreSQL's text of it |
+| `\|\|` beside arithmetic, outside parentheses (`2 * 3 \|\| 'x'`) | `\|\|` ranks above `*`: `2 * '3x'`, which is 6 | `\|\|` ranks below `+`: `'6x'` |
+| `LIKE` with a pattern that is no string written out, with a backslash in it, or with `ESCAPE`; `GLOB`, `REGEXP`, `MATCH` | a backslash is itself; `GLOB` tells case apart, `REGEXP` and `MATCH` are no functions until one is loaded | a backslash is an escape; other operators, or none |
+| `SUBSTR` from or for a float or a string (`SUBSTR(name, 2.9)`, `SUBSTR(name, '2')`) | the float cut to an integer; the number the string begins with | an error, or a pattern |
+| `SUBSTRING(x FROM 2)`, `SUBSTR(x, 1 FOR 2)`, `TRIM(BOTH y FROM x)` | an error: SQLite has commas there | what the parser reads them as |
+| a `CAST` to a string or to `NUMERIC`; every function but `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `ABS`, `ROUND` and the functions of strings [above](#strings-in-sqlite); `ROUND` to a number of digits not written out | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
 | `SUM` and `AVG` of floats | the sum in the order the rows were met | the same, which is why PostgreSQL's are refused too |
 | `TRUE`, `FALSE` | the integers 1 and 0 | booleans |
 | a string where a condition stands (`WHERE name`) | true where the number it begins with is not 0 | an error |
@@ -2425,6 +2483,11 @@ its proof rests on the names alone. The Lean axis and the JVM fork's bridge answ
 its declared name. A string column has no length. And a string is over SQLite's alphabet as a
 typed row has it: every code point but U+0000 and the surrogates. SQLite can store a NUL in a
 string; a typed row does not hold one, and the fuzzer draws none.
+
+`sqleq-solver` and `sqleq-cvc5` are told one thing more, by name: the functions of strings of
+this dialect, and its casts of a string to a number, are NULL where an argument is and of no
+other arguments ([above](#strings-in-sqlite)). `q_lite_replace` is not among them, and neither
+is any name of its arithmetic, which is NULL of a zero divisor.
 
 An order between two strings (`<`, `MIN`, `MAX`, a key of a slice) is in the plan under the name
 it has for PostgreSQL, an order the provers know nothing of but that it is one. SQLite's is the
