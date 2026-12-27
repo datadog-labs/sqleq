@@ -1352,6 +1352,10 @@ for both — not that either returns the rows you meant. A difference in the pag
 another count, offset or ordering — lowers to a different term, and goes unproved unless the two are
 equal for a reason the prover can see (`LIMIT 0` is empty, `OFFSET 0` is no offset).
 
+A pair in SQLite is not read this way. There a slice that ties leave open is refused, because
+SQLite settles the ties of two queries over the same rows in two ways on a database of four rows
+([below](#a-limit-in-sqlite)).
+
 One difference in the ordering is no difference in the slice, and is not written into the term: a
 sort key that cannot order two rows the slice reads (`lower::DeadKeys`). The slice is the same
 slice without such a key, whatever the database does with ties, so this asks nothing more of the
@@ -1374,8 +1378,8 @@ Everything else keeps its keys, and its place in the clause: an expression, a co
 bounds or equates under an `OR`, to another column or to a call (a function may be volatile), a
 tiebreak after a column that is no key (`ORDER BY ready_at` against `ORDER BY ready_at, id`: the
 second is one of the answers the first may give, not the same slice), a unique column that may be
-NULL, and any key over a join, a grouping, a `DISTINCT` or a derived table. A pair in MySQL is not
-read this way.
+NULL, and any key over a join, a grouping, a `DISTINCT` or a derived table. A pair in MySQL or
+in SQLite is not read this way.
 
 ### The first row of a sorted column is its extremum
 
@@ -1421,8 +1425,9 @@ whatever its source holds, so each subquery is that row's value and never the NU
 the row around them is one row of those values; the one aggregation computes the same functions
 over the same rows. It is taken only where no enclosing row is in scope (the statement itself, a
 CTE, a derived table that is not `LATERAL`), and only where the sources are one lowered relation,
-node for node: two filters that differ in a parameter are two sources. Both rules are PostgreSQL's alone; a pair in MySQL is not read this
-way.
+node for node: two filters that differ in a parameter are two sources. A pair in MySQL is read
+by neither rule. One in SQLite is read by the first, with SQLite's placement of NULLs
+([below](#a-limit-in-sqlite)), and not by the second.
 
 ## A row lock is part of the query, and its place is part of the lock
 
@@ -2083,8 +2088,9 @@ is refused:
    before it, a `UNIQUE` one being a key of the table; and `SELECT` over one table, a chain of
    `JOIN … ON`, `LEFT JOIN … ON` and `CROSS JOIN`, or tables with a comma between them, derived
    tables with an alias, non-recursive `WITH`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`,
-   `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`, `ORDER BY`, subqueries under `IN` and `EXISTS`
-   and as a value, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `IN`
+   `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`, `ORDER BY`, `LIMIT` with its counts written
+   out ([below](#a-limit-in-sqlite)), subqueries under `IN` and `EXISTS` and as a value, the
+   comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `IN`
    over a list, `CASE` and `IIF`, `COALESCE` and `IFNULL`, and the aggregates `COUNT`, `SUM`,
    `MIN` and `MAX` of one argument. A condition stands only where SQLite reads a condition, and
    a value only where it reads a value: to SQLite each is also the other (a condition is the
@@ -2101,7 +2107,8 @@ is refused:
    and the class of each (`text_col = 1` compares two strings, `'1' = 1` is false, every number
    sorts below every string), and none of that is in a plan. `SUM` is read of integers, `MIN`,
    `MAX` and `COUNT` of any kind, and a subquery used as a value only where it returns one row at
-   most whatever the tables hold: an aggregate over all the rows of its source.
+   most whatever the tables hold: an aggregate over all the rows of its source, or a query cut
+   to a row by `LIMIT 1`.
 
    One meeting of two kinds is read. An integer written out and held against a float (`rate = 1`,
    `rate > -3`) is the float of that integer, where it is at most 2^53 and so a float exactly:
@@ -2120,6 +2127,8 @@ refuses both.
 | in the pair | to SQLite | how the plan says it |
 |---|---|---|
 | `ORDER BY x` | a `NULL` sorts below every value: first ascending, last descending | the order's `NULLS FIRST` or `NULLS LAST`, written out, which the comparison of the two final orderings reads ([above](#and-the-order-they-come-in)) |
+| `LIMIT n`, `LIMIT n OFFSET m`, `LIMIT m, n`, where no tie can change the rows kept | `n` rows of the order after its first `m`, the count last where a comma is written | the slice's `Sort` node, each key with its placement of NULLs written out; `LIMIT m, n` as `LIMIT n OFFSET m`, and an offset of 0 left out ([below](#a-limit-in-sqlite)) |
+| `GROUP BY team ORDER BY COUNT(*), team LIMIT n`, the aggregate being no select item | the aggregate computed beside the select list, and the groups sorted by it | the query with the aggregate as one more item, sliced, and projected back onto the items written |
 | a name of a table, a column, an alias or a `WITH` query | matched without regard to the case of ASCII letters, in `"…"`, `` `…` ``, `[…]` or no quotes | folded to lower case wherever it is written |
 | `1.5`, `-0.25` | a float | PostgreSQL's `float8` of the shortest text of that float, so `1.50` and `1.5` are one constant; never a `numeric`, which SQLite does not have |
 | an integer written out against a float | the two compared as numbers | the float of the integer, where it is exact (the second list) |
@@ -2184,6 +2193,108 @@ outside quotes. Two it reads, because the place is decided by the token before:
 
 `tests/fuzz/sqlite_engine.rs` asks SQLite of each of these places.
 
+### A `LIMIT` in SQLite
+
+A `LIMIT` is read wherever a query is: at the end of either query of the pair, in a derived
+table, a `WITH` query or a subquery, and after a set operation, which it then slices whole. It
+becomes the `Sort` node a slice is in every dialect. What is SQLite's own:
+
+- **No tie is left open.** The other dialects take a slice for a function of its rows, as if the
+  database settled ties alike on both sides ([above](#a-row-slice-is-taken-as-deterministic)).
+  SQLite does not: of the rows that tie where the `LIMIT` cuts it keeps the ones it reads first,
+  and the order it reads rows in follows how the query is written and run. Over
+  `team (id, title)` holding `(1, 'bob')` and `(2, 'ann')`, and `staff (id, name, pay)` holding
+  `(1, 'ann', 5)` and `(2, 'bob', 5)`,
+
+  ```sql
+  SELECT s.name FROM staff AS s JOIN team AS t ON s.name = t.title ORDER BY s.pay DESC LIMIT 1
+  SELECT s.name FROM team AS t JOIN staff AS s ON s.name = t.title ORDER BY s.pay DESC LIMIT 1
+  ```
+
+  return `ann` and `bob`: the same rows, sliced alike, and two answers. The reading above would
+  prove the two equal, and `sqleq-fuzz` would not contradict it, since it takes no difference
+  from the rows a tie chose ([fuzz.md](fuzz.md#the-sqlite-engine)). So in this dialect a slice is
+  read only where the plan says it keeps the same rows however ties are settled
+  (`sqlite::settled`):
+
+  - it keeps no row (`LIMIT 0`); or
+  - no two rows it sorts tie: the columns sorted by hold a set of columns no two of those rows
+    agree on, two NULLs agreeing as they tie; or
+  - two rows that tie are one row twice: every column of the rows sorted is sorted by, or holds
+    one value in all of them, being a literal or a column of a query around.
+
+  The columns no two rows agree on are read off the plan and nothing else (`sqlite::row_keys`):
+  a key of a table none of whose columns holds NULL, which a primary key that SQLite lets hold
+  NULL is not; the keys of a grouping; all the columns of a `DISTINCT`; a key of each side of a
+  join, taken together; and a key of the rows a filter, a slice, an `EXCEPT` or an `INTERSECT`
+  keeps some of. A projection keeps the keys whose columns it returns as they are. `ORDER BY pay
+  DESC, id LIMIT 1` over `staff` is read, and so is the join above sorted by `s.pay DESC, s.id,
+  t.id`; `ORDER BY pay DESC LIMIT 1` is refused, and so is a `LIMIT` with no `ORDER BY`, unless
+  it keeps no row or reads one row at most, or rows that are all alike (`SELECT 1 FROM staff
+  LIMIT 2`). The rule is conservative: a join on a key of one side whose slice is sorted by a
+  key of the other is refused, although no two of its rows tie.
+
+  A slice the two queries end in alike is held to the same rule. The frontend drops such a slice
+  from both sides before it lowers them (`normalize::strip_identical_pagination`), which is sound
+  where the slice is a function of its rows and not otherwise: the two joins above end alike. So
+  a pair that writes a `LIMIT` is lowered once with every slice in place, for this check alone
+  (`sqlite::keeping_slices`), and a refusal there is the pair's.
+
+  One statement spelled twice is read whatever it leaves to a tie. Two queries that are alike
+  token for token, but for the case of a keyword or a name, the quotes around a name (backticks,
+  brackets or none), the words `AS` before a name, `INNER` before `JOIN`, `OUTER` in `LEFT OUTER
+  JOIN` and `ASC`, `==` for `=`, and the names their tables go by, are one program to SQLite,
+  and one program over one database keeps the same rows twice (`sqlite::one_statement`). The
+  names the tables go by are compared as the places of their tables, and only where the text
+  says which table each stands for: a name given to two tables, or written anywhere but where
+  it is given, before a `.` and at the end of a name after one, may be another thing of that
+  name somewhere, and the pair is then two statements. So are the same tables joined the other
+  way round, the two sides of a comparison exchanged, a join written with a comma, and any
+  difference in a string, a number, a name in double quotes or an alias of a select item.
+  `SELECT s.name FROM staff AS s ORDER BY s.pay DESC LIMIT 1` beside ``SELECT `staff`.`name`
+  FROM `staff` ORDER BY `staff`.`pay` DESC LIMIT 1`` is read.
+- **The counts.** `LIMIT n`, `LIMIT n OFFSET m` and `LIMIT m, n`, with whole numbers written out
+  in digits. `LIMIT m, n` is `LIMIT n OFFSET m`, the count last, and an offset of 0 is left out,
+  so that `LIMIT 0, n` is the plan of `LIMIT n`. To SQLite a negative count is no bound and a
+  negative offset skips nothing; a float is the count where it is whole, a string where it reads
+  as a number, an expression its value, and anything else an error once the query runs. None of
+  those is read. `LIMIT ALL`, an `OFFSET` with no `LIMIT` and `FETCH` are not SQLite's, and are
+  refused although the parser reads them.
+- **Where a NULL sorts.** Each key of a slice carries the placement SQLite gives its NULLs: first
+  where the key ascends and last where it descends, unless the key says otherwise. `ORDER BY pay
+  LIMIT 1` and `ORDER BY pay NULLS LAST LIMIT 1` are two slices here, and one to PostgreSQL.
+- **The order of the values.** A key is a column of one kind (the second list
+  [above](#sound-by-refusal-twice)), and SQLite sorts two values of one kind as the plan's type
+  orders them: numbers by their value, strings by their bytes. A key under a `COLLATE` is
+  refused.
+- **The first row of a sorted column** is lowered as the `MIN` or `MAX` it is, under the
+  conditions PostgreSQL's is ([above](#the-first-row-of-a-sorted-column-is-its-extremum)), read
+  with SQLite's placement of NULLs. `(SELECT e … ORDER BY e DESC LIMIT 1)` is `MAX(e)` as it
+  stands, a NULL being last there. `ORDER BY e LIMIT 1` is `MIN(e)` only where no row sorted
+  holds a NULL: a top-level conjunct of the `WHERE` says `e IS NOT NULL`, or `e` is a column
+  SQLite holds to `NOT NULL`, which is one declared so or the row id and no other primary key.
+  SQLite's `MIN` and `MAX` compare as its `ORDER BY` does over values of one kind. The keys
+  that order nothing ([above](#a-row-slice-is-taken-as-deterministic)) are not dropped in this
+  dialect, so `ORDER BY id, pay LIMIT 3` and `ORDER BY id LIMIT 3` are two plans.
+- **A subquery used as a value** may be a query cut by a literal `LIMIT 1` or `LIMIT 0`,
+  whatever it skips: it returns one row at most, and that is the row SQLite takes. Which row
+  that is must not hang on a tie, as for any other slice.
+- **Groups sorted by an aggregate that is no select item** (`SELECT team FROM staff GROUP BY team
+  ORDER BY COUNT(*) DESC, team LIMIT 1`). SQLite computes the aggregate beside the select list and
+  sorts the groups by it. The lowering has no column to sort by there, and refuses the key in
+  the other dialects; in this one the query is lowered with the aggregate as one more select
+  item, sliced, and projected back onto the items written (`lower::grouped_slice_widened`). One
+  more item changes no group and no other item. It is not done under `DISTINCT`, where one more
+  item is another row, and a position in the `ORDER BY` past the items written is refused, as
+  SQLite rejects it: it would count the item added. A key that is a column outside the
+  `GROUP BY` stays refused with every such column.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite of each reading, the two joins above among them, and
+of two spellings of a statement by the program `EXPLAIN` lists for each.
+`tests/pairs-sqlite/slices/` holds a pair for each reading beside the pair PostgreSQL's reading
+of the same text would prove. `tests/pairs-sqlite/refusals/a_limit_over_rows_that_tie.sql` is the pair
+of the two joins, with the rows that tell them apart.
+
 ### What is refused, by name
 
 Each of these is something SQLite accepts and means in its own way. The frontend names it in its
@@ -2201,8 +2312,11 @@ refusal, and a later change reads it once the plan can say what SQLite computes
 | `SUM` of floats; `AVG` | the sum in the order the rows were met; always a float | a `numeric` average of integers |
 | a condition where a value is read (`SELECT a = 1`, `SUM(a > 0)`), a value where a condition is (`WHERE a`), `TRUE`, `FALSE` | the integers 1 and 0; true where not 0 | a boolean, or an error |
 | `a IS b`, `a IS NOT b` other than of `NULL` | an equality that holds of two NULLs | of booleans only |
-| a subquery used as a value that may return several rows | the first of them | an error |
-| `LIMIT`, `OFFSET` | the rows kept follow SQLite's order of NULLs and of ties | theirs |
+| a subquery used as a value that may return several rows (one cut to a row by `LIMIT 1` is read) | the first of them | an error |
+| a `LIMIT` or `OFFSET` that is no whole number written out in digits (`LIMIT -1`, `LIMIT 2.0`, `LIMIT '2'`, `LIMIT 1 + 1`) | no bound where the count is negative, and no row skipped where the offset is; the number a whole float is, or a string reads as; an error once the query runs otherwise | an error, or another count |
+| `LIMIT ALL`, an `OFFSET` with no `LIMIT`, `FETCH` | an error | read |
+| a `LIMIT` over rows its `ORDER BY` may leave tied, or with no `ORDER BY` (`ORDER BY pay DESC LIMIT 1`, `LIMIT 3`), also where both queries end in it alike, unless the two are one statement spelled twice ([above](#a-limit-in-sqlite)) | of the rows that tie, the ones it reads first, which two queries of the same rows may read in two orders | any of them; read as one choice made alike on both sides |
+| a key of a `SELECT DISTINCT` under a `LIMIT` that the select list does not hold; a key of a grouped query under one that is neither a select item nor an aggregate | sorted by the value of some row | an error, which is how the lowering refuses it |
 | `USING`, `NATURAL`, `RIGHT` and `FULL` joins, a join in parentheses, a derived table without an alias | read | read otherwise in part (the columns of `USING`), or not at all |
 | a select alias named in `WHERE`, `ON`, `HAVING`, or inside a key of `GROUP BY` or `ORDER BY` | the select item, where no table of the query has a column of that name | a column of a query around, or an error |
 | a keyword of SQLite as a name outside quotes, but `VIRTUAL` and `MATCH` where they are names ([above](#a-keyword-that-is-a-name)); `rowid`, `_rowid_`, `oid` | a keyword where the grammar takes one; the table's row id | a name; a column of its own |
@@ -2234,9 +2348,12 @@ its declared name. A string column has no length. And a string is over SQLite's 
 typed row has it: every code point but U+0000 and the surrogates. SQLite can store a NUL in a
 string; a typed row does not hold one, and the fuzzer draws none.
 
-An order between two strings (`<`, `MIN`, `MAX`) is in the plan under the name it has for
-PostgreSQL, an order the provers know nothing of but that it is one. SQLite's is the order of the
-bytes, which is one such order, so a proof holds of it.
+An order between two strings (`<`, `MIN`, `MAX`, a key of a slice) is in the plan under the name
+it has for PostgreSQL, an order the provers know nothing of but that it is one. SQLite's is the
+order of the bytes, which is one such order, so a proof holds of it. A slice is read as it is in
+any dialect: `sqleq-solver` and QED take it for a function of its source, its keys and its
+counts, and `sqleq-cvc5` computes it where the keys hold a key of the rows and are integers or
+strings.
 
 What is said above of errors holds here as well. SQLite fails on a `SUM` of integers that leaves
 64 bits, where the plan's integers are unbounded for every prover but `sqleq-cvc5`; a proof says

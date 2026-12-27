@@ -967,6 +967,203 @@ fn sqlite_reads_its_own_spellings_as_the_frontends_dialect_does() {
     }
 }
 
+/// What the frontend's dialect reads of a `LIMIT`, asked of SQLite: `LIMIT m, n` is `LIMIT n
+/// OFFSET m`, a NULL is first where the key ascends, the top row of a sorted column is its `MIN`
+/// or `MAX` where no NULL comes first, an aggregate that is no select item sorts the groups, and
+/// each count the dialect refuses is one SQLite reads otherwise or rejects. The keys hold a key
+/// of the rows, so that the rows a slice keeps are the query's own and are compared.
+#[test]
+fn sqlite_slices_as_the_frontends_dialect_reads_a_slice() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER, s TEXT, f REAL, d DATE); \
+               CREATE TABLE u (k TEXT PRIMARY KEY, n INTEGER NOT NULL, w VARCHAR(8) UNIQUE)";
+    let top = |slice: &str| format!("SELECT id, ({slice}) FROM t");
+    for (a, b, want) in [
+        // The two spellings of a count and an offset, and an offset of no row.
+        ("SELECT id FROM t ORDER BY id LIMIT 1, 2".to_string(), "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1".to_string(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 1, 2".into(), "SELECT id FROM t ORDER BY id LIMIT 1 OFFSET 2".into(), DIFFER),
+        ("SELECT id FROM t ORDER BY id LIMIT 0, 2".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 0".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), DIFFER),
+        ("SELECT id FROM t ORDER BY id LIMIT 0".into(), "SELECT id FROM t WHERE 1 = 0".into(), SAME),
+        // A NULL sorts below every value: first ascending, last descending, unless the key says.
+        ("SELECT b FROM t ORDER BY b LIMIT 1".into(), "SELECT b FROM t ORDER BY b ASC NULLS FIRST LIMIT 1".into(), SAME),
+        ("SELECT b FROM t ORDER BY b LIMIT 1".into(), "SELECT b FROM t ORDER BY b NULLS LAST LIMIT 1".into(), DIFFER),
+        ("SELECT b FROM t ORDER BY b DESC LIMIT 1".into(), "SELECT b FROM t ORDER BY b DESC NULLS LAST LIMIT 1".into(), SAME),
+        ("SELECT b FROM t ORDER BY b DESC LIMIT 1".into(), "SELECT b FROM t ORDER BY b DESC NULLS FIRST LIMIT 1".into(), DIFFER),
+        ("SELECT s, id FROM t ORDER BY s, id LIMIT 2".into(), "SELECT s, id FROM t ORDER BY s NULLS FIRST, id LIMIT 2".into(), SAME),
+        ("SELECT s, id FROM t ORDER BY s, id LIMIT 2".into(), "SELECT s, id FROM t ORDER BY s NULLS LAST, id LIMIT 2".into(), DIFFER),
+        // The top row of a column sorted downwards is its greatest value, of each kind.
+        (top("SELECT b FROM t ORDER BY b DESC LIMIT 1"), top("SELECT MAX(b) FROM t"), SAME),
+        (top("SELECT s FROM t ORDER BY 1 DESC LIMIT 1"), top("SELECT MAX(s) FROM t"), SAME),
+        (top("SELECT f AS x FROM t ORDER BY x DESC LIMIT 1"), top("SELECT MAX(f) FROM t"), SAME),
+        (top("SELECT d FROM t ORDER BY d DESC, id LIMIT 1"), top("SELECT MAX(d) FROM t"), SAME),
+        (top("SELECT b FROM t i WHERE i.a = t.a ORDER BY b DESC LIMIT 1"), top("SELECT MAX(b) FROM t i WHERE i.a = t.a"), SAME),
+        // Sorted upwards it is the least where no NULL comes first, and a NULL where one does.
+        (top("SELECT b FROM t ORDER BY b LIMIT 1"), top("SELECT MIN(b) FROM t"), DIFFER),
+        (top("SELECT b FROM t ORDER BY b NULLS LAST LIMIT 1"), top("SELECT MIN(b) FROM t"), SAME),
+        (top("SELECT b FROM t WHERE b IS NOT NULL ORDER BY b LIMIT 1"), top("SELECT MIN(b) FROM t"), SAME),
+        (top("SELECT b FROM t ORDER BY b DESC NULLS FIRST LIMIT 1"), top("SELECT MAX(b) FROM t"), DIFFER),
+        (top("SELECT a FROM t ORDER BY a LIMIT 1"), top("SELECT MIN(a) FROM t"), SAME),
+        (top("SELECT id FROM t ORDER BY id LIMIT 1"), top("SELECT MIN(id) FROM t"), SAME),
+        // A key that is no row id holds NULL, and so does a UNIQUE column.
+        (top("SELECT k FROM u ORDER BY k LIMIT 1"), top("SELECT MIN(k) FROM u"), DIFFER),
+        (top("SELECT w FROM u ORDER BY w LIMIT 1"), top("SELECT MIN(w) FROM u"), DIFFER),
+        (top("SELECT k FROM u ORDER BY k DESC LIMIT 1"), top("SELECT MAX(k) FROM u"), SAME),
+        // The second row is not the greatest, and a slice of no row is NULL.
+        (top("SELECT id FROM t ORDER BY id DESC LIMIT 1 OFFSET 1"), top("SELECT MAX(id) FROM t"), DIFFER),
+        (top("SELECT id FROM t ORDER BY id LIMIT 0"), "SELECT id, NULL FROM t".into(), SAME),
+        // Groups sorted by an aggregate the select list does not hold.
+        (
+            "SELECT a FROM t GROUP BY a ORDER BY COUNT(*) DESC, a LIMIT 1".into(),
+            "SELECT x.a FROM (SELECT a, COUNT(*) AS c FROM t GROUP BY a) x ORDER BY x.c DESC, x.a LIMIT 1".into(),
+            SAME,
+        ),
+        (
+            "SELECT a FROM t GROUP BY a ORDER BY MAX(b), a LIMIT 2".into(),
+            "SELECT x.a FROM (SELECT a, MAX(b) AS m FROM t GROUP BY a) x ORDER BY x.m NULLS FIRST, x.a LIMIT 2".into(),
+            SAME,
+        ),
+        (
+            "SELECT a FROM t GROUP BY a ORDER BY MAX(b), a LIMIT 2".into(),
+            "SELECT x.a FROM (SELECT a, MAX(b) AS m FROM t GROUP BY a) x ORDER BY x.m NULLS LAST, x.a LIMIT 2".into(),
+            DIFFER,
+        ),
+        (
+            "SELECT a FROM t GROUP BY a ORDER BY COUNT(*) DESC, a LIMIT 1".into(),
+            "SELECT a FROM t GROUP BY a ORDER BY COUNT(b) DESC, a LIMIT 1".into(),
+            DIFFER,
+        ),
+        // The counts the dialect refuses: a negative one is no bound, a whole float and a string
+        // that reads as a number are that number, and a negative offset skips nothing.
+        ("SELECT id FROM t ORDER BY id LIMIT -1".into(), "SELECT id FROM t ORDER BY id".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT -1 OFFSET 1".into(), "SELECT id FROM t WHERE id > (SELECT MIN(id) FROM t) ORDER BY id".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 2.0".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT '2'".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 1 + 1".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET -3".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+    ] {
+        lite.expect(&a, &b, ddl, want);
+    }
+    // And what SQLite rejects.
+    for rejected in [
+        "SELECT id FROM t LIMIT 2.5",
+        "SELECT id FROM t LIMIT NULL",
+        "SELECT id FROM t LIMIT 'two'",
+        "SELECT id FROM t LIMIT ALL",
+        "SELECT id FROM t OFFSET 2",
+        "SELECT id FROM t LIMIT 2 OFFSET 1 ROWS",
+        "SELECT id FROM t FETCH FIRST 2 ROWS ONLY",
+        "SELECT id FROM t LIMIT a",
+        "SELECT a FROM t GROUP BY a ORDER BY COUNT(*) DESC, 2 LIMIT 1",
+        "SELECT id FROM t LIMIT 1 UNION SELECT id FROM t",
+    ] {
+        let label = lite.label(rejected, "SELECT id FROM t", ddl);
+        assert!(label.starts_with("ERROR:") || label.starts_with("NOT-COMPARABLE"), "{label}\n  {rejected}");
+    }
+}
+
+/// Which of two rows that tie a slice keeps is no matter of the query's meaning. SQLite keeps the
+/// one it reads first, and it reads the same join written the other way round in the other order:
+/// the two queries below are one to every reading of SQL, and return two rows. So the frontend's
+/// dialect reads no slice a tie can change (`sqlite::settled`), and this engine takes no
+/// difference from one ([`a_choice_among_rows_is_no_difference`]).
+#[test]
+fn sqlite_settles_a_tie_by_the_order_it_reads_the_rows_in() {
+    let ddl = "CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL); \
+               CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT, pay INTEGER)";
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    db.execute_batch(ddl).expect("the tables");
+    db.execute_batch("INSERT INTO team VALUES (1, 'bob'), (2, 'ann'); INSERT INTO staff VALUES (1, 'ann', 5), (2, 'bob', 5)")
+        .expect("the rows");
+    let first = |sql: &str| -> String { db.query_row(sql, [], |row| row.get(0)).expect("one row") };
+    let lite = Lite::open();
+    // Two of the staff tie on their pay; with no ORDER BY every row ties.
+    for slice in ["ORDER BY s.pay DESC LIMIT 1", "LIMIT 1"] {
+        let a = format!("SELECT s.name FROM staff AS s JOIN team AS t ON s.name = t.title {slice}");
+        let b = format!("SELECT s.name FROM team AS t JOIN staff AS s ON s.name = t.title {slice}");
+        assert_ne!(first(&a), first(&b), "{slice}");
+        lite.expect(&a, &b, ddl, SAME);
+    }
+    // A key of the rows among the sort's leaves no tie, and the two are one row.
+    let slice = "ORDER BY s.pay DESC, s.id LIMIT 1";
+    let a = format!("SELECT s.name FROM staff AS s JOIN team AS t ON s.name = t.title {slice}");
+    let b = format!("SELECT s.name FROM team AS t JOIN staff AS s ON s.name = t.title {slice}");
+    assert_eq!(first(&a), first(&b), "{slice}");
+}
+
+/// Two spellings of one statement are one program to SQLite, and one program over one database
+/// returns one result whatever it leaves to the order rows are read in. The frontend's dialect
+/// reads a slice a tie can change where the two queries are such spellings
+/// (`sqlite::one_statement`): alike but for the case and the quotes of a name, the names the
+/// tables go by, the words `AS`, `INNER`, `OUTER` and `ASC`, and `==` for `=`. `EXPLAIN` lists
+/// the program: its instructions and their operands are held equal here, and those of the same
+/// join written the other way round are not.
+#[test]
+fn sqlite_runs_two_spellings_of_a_statement_as_one_program() {
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    db.execute_batch(
+        "CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL); \
+         CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT, team INTEGER, pay INTEGER)",
+    )
+    .expect("the tables");
+    // The program of a statement: each instruction with its five operands, without the comment.
+    // `Explain` does nothing when the program runs: its text is a line of `EXPLAIN QUERY PLAN`,
+    // which names a table as the statement does.
+    let program = |sql: &str| -> Vec<String> {
+        let mut statement = db.prepare(&format!("EXPLAIN {sql}")).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let rows = statement
+            .query_map([], |row| {
+                let cell = |i: usize| {
+                    row.get::<_, rusqlite::types::Value>(i).map(|v| match v {
+                        rusqlite::types::Value::Text(text) => text,
+                        other => format!("{other:?}"),
+                    })
+                };
+                let mut cells = (1..7).map(cell).collect::<Result<Vec<String>, _>>()?;
+                if cells[0] == "Explain" {
+                    cells[4].clear();
+                }
+                Ok(cells.join(" "))
+            })
+            .expect("the program");
+        rows.map(|row| row.expect("an instruction")).collect()
+    };
+    let a = "SELECT s.name FROM staff AS s INNER JOIN team AS t ON s.name = t.title WHERE s.pay <> 3 ORDER BY s.pay DESC, s.team ASC LIMIT 1";
+    for b in [
+        "select S.Name from Staff as S inner join Team as T on S.name = T.title where S.pay <> 3 order by S.pay desc, S.team asc limit 1",
+        "SELECT `s`.`name` FROM [staff] AS `s` INNER JOIN `team` AS [t] ON s.name = t.title WHERE s.pay <> 3 ORDER BY s.pay DESC, s.team ASC LIMIT 1",
+        "SELECT s.name FROM staff s JOIN team t ON s.name == t.title WHERE s.pay != 3 ORDER BY s.pay DESC, s.team LIMIT 1",
+        "SELECT x.name FROM staff AS x JOIN team AS s ON x.name = s.title WHERE x.pay <> 3 ORDER BY x.pay DESC, x.team LIMIT 1",
+        "SELECT staff.name FROM staff JOIN team ON staff.name = team.title WHERE staff.pay <> 3 ORDER BY staff.pay DESC, staff.team LIMIT 1",
+    ] {
+        assert_eq!(program(a), program(b), "{b}");
+    }
+    for (a, b) in [
+        (
+            "SELECT s.id FROM staff AS s LEFT OUTER JOIN team AS t ON s.team = t.id LIMIT 2",
+            "SELECT staff.id FROM staff LEFT JOIN team ON staff.team = team.id LIMIT 2",
+        ),
+        (
+            "SELECT t.id, (SELECT s.name FROM staff AS s WHERE s.team = t.id LIMIT 1) FROM team AS t",
+            "SELECT u.id, (SELECT v.name FROM staff v WHERE v.team = u.id LIMIT 1) FROM team u",
+        ),
+        (
+            "SELECT d.name FROM (SELECT s.name, s.pay FROM staff AS s ORDER BY s.pay DESC LIMIT 3) AS d",
+            "SELECT d.name FROM (SELECT staff.name, staff.pay FROM staff ORDER BY staff.pay DESC LIMIT 3) d",
+        ),
+        (
+            "SELECT s.team FROM staff AS s GROUP BY s.team ORDER BY COUNT(*) DESC LIMIT 1",
+            "SELECT x.team FROM staff AS x GROUP BY x.team ORDER BY COUNT(*) DESC LIMIT 1",
+        ),
+    ] {
+        assert_eq!(program(a), program(b), "{b}");
+    }
+    // Another statement of the same rows is another program: the tables the other way round.
+    let other = "SELECT s.name FROM team AS t INNER JOIN staff AS s ON s.name = t.title WHERE s.pay <> 3 ORDER BY s.pay DESC, s.team ASC LIMIT 1";
+    assert_ne!(program(a), program(other));
+}
+
 /// The engine is the one version its verdicts are claims about, and says so.
 #[test]
 fn the_engine_says_which_sqlite_it_is() {

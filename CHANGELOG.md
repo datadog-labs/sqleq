@@ -9,6 +9,32 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The SQLite dialect reads `LIMIT`** (#484). `LIMIT n`, `LIMIT n OFFSET m` and SQLite's
+  `LIMIT m, n` (the count last) are read wherever a query is, with counts written out in digits,
+  and become the slice every dialect has, each key carrying SQLite's placement of NULLs: first
+  where it ascends. An offset of 0 is left out. A subquery used as a value may be a query cut
+  to a row by `LIMIT 1`, and the first row of a column sorted by itself is lowered as its `MAX`
+  or `MIN` where no NULL can come first, as in PostgreSQL. A slice of groups sorted by an
+  aggregate that is no select item (`GROUP BY team ORDER BY COUNT(*) DESC, team LIMIT 1`), which
+  the lowering refuses elsewhere, is lowered in this dialect as the query with the aggregate in
+  its select list, sliced, and projected back. Refused by name: a count SQLite reads otherwise (a
+  negative one is no bound, a whole float or a numeric string is that number), `LIMIT ALL`, and
+  an `OFFSET` with no `LIMIT`.
+
+  Ties are **not** read as in the other dialects, where a slice is a function of its rows. Of the
+  rows that tie where a `LIMIT` cuts, SQLite keeps the ones it reads first, and the same join
+  written with its tables the other way round keeps another row under the same `ORDER BY … LIMIT
+  1`. So a slice is read only where the plan says no tie can change the rows it keeps: it keeps
+  no row, or its `ORDER BY` holds columns no two of its rows agree on (a key of a table that
+  holds no NULL, the keys of a grouping, the columns of a `DISTINCT`, a key of each table of a
+  join), or the rows that tie are alike in every column. `ORDER BY pay DESC, id LIMIT 1` is
+  read; `ORDER BY pay DESC LIMIT 1` and a bare `LIMIT 3` are refused, also where both queries end
+  in them alike. One exception: two queries that are one statement spelled twice (alike but for
+  the case and the quotes of a name, the names their tables go by, and the words `AS`, `INNER`,
+  `OUTER` and `ASC`) are one program to SQLite, which keeps the same rows twice, and are read
+  whatever they leave to a tie. `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each
+  reading; see `docs/SOUNDNESS.md`, "A `LIMIT` in SQLite".
+
 - **The SQLite dialect reads SQLite's own spellings of what the plan states** (#484). `==` is
   `=`; `IIF` is the `CASE` of its conditions and values, with an `ELSE` where a value is left
   over; `IFNULL` is `COALESCE` of two; a comma between tables is a join with no `ON`, grouped

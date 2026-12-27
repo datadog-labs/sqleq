@@ -246,11 +246,11 @@ judges such a pair on a MySQL server, never on Postgres.
 Or **in SQLite** (`--dialect sqlite`, `-- dialect: sqlite`), read as SQLite 3.55.0 reads it with
 foreign keys enforced. SQLite stores a value of any class in any column, so a proof there is
 about **typed rows**: databases whose values are of the kind their column declares, or NULL. That
-reader is newer and narrower still. It lowers joins, subqueries, set operations, grouping and
-comparisons between two values of one kind, states what a plan can state (a `NULL` sorts first,
-names in any case and any quotes, a primary key that holds NULL), and refuses the rest by name:
-arithmetic, `LIKE`, `||`, `CAST`, `LIMIT` and every comparison across two kinds, where SQLite
-converts by rules of its own.
+reader is newer and narrower still. It lowers joins, subqueries, set operations, grouping, a
+`LIMIT` whose `ORDER BY` leaves no tie, and comparisons between two values of one kind, states
+what a plan can state (a `NULL` sorts first, names in any case and any quotes, a primary key that
+holds NULL), and refuses the rest by name: arithmetic, `LIKE`, `||`, `CAST`, a `LIMIT` a tie can
+change and every comparison across two kinds, where SQLite converts by rules of its own.
 [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md#a-pair-written-in-sqlite) has the list, and `sqleq-fuzz`
 judges such a pair on the SQLite it compiles in.
 

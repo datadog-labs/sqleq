@@ -5,12 +5,13 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:unsupported
--- expect fuzz: no-counterexample-unordered
--- expect sqleq-solver: no-plan
--- origin: the rows a LIMIT keeps follow SQLite's order of NULLs; LIMIT is not read yet
--- argument: SQLite's ascending order puts a NULL first, asked or not, and the first row's pay
---   is one value whichever row that is
+-- expect frontend: emit-reflexive
+-- expect fuzz: no-counterexample
+-- expect sqleq-solver: proved-literal
+-- origin: the first row of a column sorted downwards, where a NULL is last, is lowered as
+--   the MAX it is
+-- argument: a descending order puts every NULL after the values, so its first row is the
+--   greatest value, and NULL where there is none: what MAX says
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -21,5 +22,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT pay FROM staff ORDER BY pay LIMIT 1;
-SELECT pay FROM staff ORDER BY pay NULLS FIRST LIMIT 1;
+SELECT id, (SELECT pay FROM staff ORDER BY pay DESC LIMIT 1) FROM team;
+SELECT id, (SELECT MAX(pay) FROM staff) FROM team;
