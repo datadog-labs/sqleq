@@ -5,12 +5,11 @@
 
 -- dialect: sqlite
 -- truth: equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit-reflexive
 -- expect fuzz: no-counterexample
--- expect sqleq-solver: no-plan
--- origin: SQLite's IIF is a CASE; not read yet
--- argument: IIF returns its second argument where the first holds and its third where it does
---   not, a NULL among them
+-- expect sqleq-solver: proved-literal
+-- origin: SQLite spells = as == too
+-- argument: the two spell one comparison
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -21,5 +20,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT IIF(pay > 1, 'a', 'b') FROM staff;
-SELECT CASE WHEN pay > 1 THEN 'a' ELSE 'b' END FROM staff;
+SELECT id FROM staff WHERE pay == 3 AND name == 'ann';
+SELECT id FROM staff WHERE pay = 3 AND name = 'ann';

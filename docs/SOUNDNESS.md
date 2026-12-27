@@ -2065,27 +2065,30 @@ is refused:
 
 1. **Before the lowering, the text.** It is cut into tokens, and a token is read only if SQLite
    and the parser are known to cut it alike: names and keywords, whole numbers and numbers with
-   one point, strings in single quotes, the comparison signs `=`, `<>`, `!=`, `<`, `<=`, `>`,
-   `>=`, `-` before a number, `*`, parentheses, `.`, `,` and `;`. A whole number has at most 18
-   digits, which 64 bits hold, and a number with a point at most 15, so that it is one float
+   one point, strings in single quotes, the comparison signs `=`, `==`, `<>`, `!=`, `<`, `<=`,
+   `>`, `>=`, `-` before a number, `*`, parentheses, `.`, `,` and `;`. A whole number has at most
+   18 digits, which 64 bits hold, and a number with a point at most 15, so that it is one float
    however it is read. A string has no escape but `''`, and stands only where SQLite reads a
    value: after a name, a number, a string or `)` it is an alias to SQLite. A name outside quotes
    is ASCII letters, digits and `_`, and is none of SQLite's keywords, since SQLite may read the
    keyword where the parser read a name (`a ISNULL`); in double quotes, backticks or brackets it
    may also hold blanks and the signs `-()%/`. `rowid`, `_rowid_` and `oid` are no names here.
+   Two keywords are names where SQLite's grammar has no place for the keyword, and are read as
+   SQLite reads them ([below](#a-keyword-that-is-a-name)).
 
    Then the statement is parsed with sqlparser's SQLite grammar and admitted node by node:
    `CREATE TABLE` over the types above with `NOT NULL`, `DEFAULT`, `PRIMARY KEY`,
    `AUTOINCREMENT`, `UNIQUE`, `CHECK` and `FOREIGN KEY`
-   ([below](#check-and-foreign-key-in-sqlite)); and `SELECT` over one table or a chain of
-   `JOIN … ON`, `LEFT JOIN … ON` and `CROSS JOIN`, derived tables with an alias, non-recursive
-   `WITH`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION`, `UNION ALL`, `INTERSECT` and
-   `EXCEPT`, `ORDER BY`, subqueries under `IN` and `EXISTS` and as a value, the comparisons,
-   `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `IN` over a list, `CASE`, `COALESCE`,
-   and the aggregates `COUNT`, `SUM`, `MIN` and `MAX` of one argument. A condition stands only
-   where SQLite reads a condition, and a value only where it reads a value: to SQLite each is
-   also the other (a condition is the integer 1 or 0, a number is true where it is not 0), which
-   no plan says yet.
+   ([below](#check-and-foreign-key-in-sqlite)); `CREATE INDEX` over columns of a table created
+   before it, a `UNIQUE` one being a key of the table; and `SELECT` over one table, a chain of
+   `JOIN … ON`, `LEFT JOIN … ON` and `CROSS JOIN`, or tables with a comma between them, derived
+   tables with an alias, non-recursive `WITH`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`,
+   `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`, `ORDER BY`, subqueries under `IN` and `EXISTS`
+   and as a value, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `IN`
+   over a list, `CASE` and `IIF`, `COALESCE` and `IFNULL`, and the aggregates `COUNT`, `SUM`,
+   `MIN` and `MAX` of one argument. A condition stands only where SQLite reads a condition, and
+   a value only where it reads a value: to SQLite each is also the other (a condition is the
+   integer 1 or 0, a number is true where it is not 0), which no plan says yet.
 2. **After the lowering, the plan.** The plan the provers are about to read is walked with a kind
    for every column and every expression: an integer, a float, a string, a string of a column
    declared a date, or NULL written out, which is of every kind. A column of a table has the kind
@@ -2124,9 +2127,62 @@ refuses both.
 | `SMALLINT`, `INT`, `TINYINT` | an integer of 64 bits | `bigint` |
 | `PRIMARY KEY` | unique, and `NOT NULL` only where the column says so or is the table's row id, a lone `INTEGER PRIMARY KEY`: any other primary key column holds NULL, any number of them | `PRIMARY KEY` where no column of it holds NULL, and `UNIQUE` elsewhere |
 | `JOIN` or `INNER JOIN` without `ON` | a cross join | `CROSS JOIN` |
+| a comma between tables (`FROM a, b JOIN c ON …`) | a join with no `ON`, of the rank of `JOIN` and grouped with the joins beside it from the left: the `ON` of a join after it reads the table before it | `CROSS JOIN`, in that grouping; to PostgreSQL a comma groups last, and that table is out of reach |
+| `==` | `=` | `=` |
+| `IIF(c, a, b)`, `IIF(c, a)`, `IIF(c1, a1, c2, a2, …, e)` | the value after the first condition that holds; the value left over where none does, or NULL where none is left over | the `CASE` of those conditions and values, under the rules a `CASE` is read by |
+| `IFNULL(a, b)` | the first of the two that is not NULL | `COALESCE(a, b)` |
+| a name in double quotes that names nothing (`name = "ann"`) | the string of its text | that string, where the name is known to name nothing ([below](#a-name-in-double-quotes)) |
+| `VIRTUAL`, and `MATCH` where no value stands before it (`SELECT Match.id FROM Match`) | a name: the grammar has no place for the keyword there | the name ([below](#a-keyword-that-is-a-name)) |
+| `CREATE UNIQUE INDEX i ON t (a, b)` | no two rows of `t` alike in `a` and `b` where neither is NULL; a `FOREIGN KEY` may point at the two | a unique key of the table, which a `FOREIGN KEY` of a table created after the index is read against |
 | a select item with no alias that is not a column (`COUNT(*)`, `(a)`, `1`) | named after its text | given a name no reference can spell, so that a reference by the name PostgreSQL would give it (`count`) does not resolve |
 | a chain of `UNION`, `INTERSECT` and `EXCEPT` | grouped from the left, `INTERSECT` like the others, with no parentheses | read only where the parser groups it so too: no set operation to the right of another |
 | a final `ORDER BY` | read by SQLite's rules for a name: an alias of the select list first, then a column of the query's tables | compared apart from the plan as in the other dialects; a name that is no alias and that more than one table of the query may have is refused, since SQLite rejects it or, under a set operation, reads another query's column |
+
+### A name in double quotes
+
+SQLite looks a name in double quotes up like any other where a value stands: among the columns of
+the query's tables and of the queries around it, a table's row id among them, and among the
+aliases of the select list. A derived table's columns are called by an alias, by a column's own
+name, or by the text of the select item as it is written (`"COUNT(*)"`), and where two would be
+called alike SQLite makes a name up (`a:1`). Only where the name is none of these is it a string.
+
+The frontend does not work out which names are in reach at a place. It reads such a name as a
+string where **its text is written nowhere else in the pair**: not in the tables, not in either
+query, in any case of its letters. Then no table, column or alias is called so, and no select
+item is written so. Three places do not count, because no name begins or ends inside one: the
+inside of a string, the inside of a comment, and another name in double quotes that stands where
+a value stands, which is the same string. Nor does the middle of a word: `"T"` is not written in
+`t1`. So `name = "ann"` against `name = 'ann'` is read, and against `SELECT id AS ann` it is not:
+the name is left a name, and the lowering refuses the column it does not find.
+
+Three more are no strings. A row id's name (`"rowid"`) and a name SQLite makes up (`"a:1"`,
+`"column1"`) are never read as one. A text with `"`, a backtick, a backslash or a control
+character in it is not read: another way of quoting writes the first two twice, and PostgreSQL
+may take the third for an escape. And a select item that is such a name and nothing more,
+`SELECT "x" FROM t`, is the string while SQLite calls its column `x`, so where the same name
+stands once more in the statement the pair is refused: the other may be that column, which under
+a `LEFT JOIN` is NULL where the string is not.
+
+A name that the dialect's rule for names does not allow (`"St. Louis"`, `"O'Brien"`) is read
+where it is such a string, wherever it is written, and refused otherwise.
+
+### A keyword that is a name
+
+SQLite's parser takes a keyword for a name wherever its grammar has no place for the keyword.
+For most keywords that depends on what follows, and the frontend reads none of them as a name
+outside quotes. Two it reads, because the place is decided by the token before:
+
+* `VIRTUAL` is a keyword only in `CREATE VIRTUAL TABLE`. Anywhere but after `CREATE` it is a
+  name.
+* `MATCH` is an operator, which follows a value, and a clause of `REFERENCES`, which follows the
+  table referred to and its columns. After `(`, `,`, `.`, a comparison sign, and the keywords
+  `SELECT`, `DISTINCT`, `ALL`, `FROM`, `JOIN`, `ON`, `WHERE`, `AND`, `OR`, `BY`, `HAVING`,
+  `CASE`, `WHEN`, `THEN`, `ELSE`, `BETWEEN`, `AS`, `TABLE`, `EXISTS` and `REFERENCES` no value
+  has ended, and it is a name. After `NOT` it may be either (`a NOT MATCH b`), and it is left
+  the keyword, as it is after any other keyword and after a name, a number, a string and `)`.
+  Left the keyword, it is refused wherever SQLite would take it for a name.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite of each of these places.
 
 ### What is refused, by name
 
@@ -2141,17 +2197,18 @@ refusal, and a later change reads it once the plan can say what SQLite computes
 | `+`, `-`, `*`, `/`, `%` | NULL on a zero divisor; a float where two integers leave 64 bits; a string read as the number it begins with | errors, or other results |
 | `\|\|` | the text of any two values, joined | of strings only |
 | `LIKE`, `GLOB`, `REGEXP`, `MATCH` | `LIKE` ignores the case of ASCII letters | exact |
-| `CAST`, and every function but `COALESCE` | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
+| `CAST`, and every function but `COALESCE`, `IFNULL` and `IIF` | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
 | `SUM` of floats; `AVG` | the sum in the order the rows were met; always a float | a `numeric` average of integers |
 | a condition where a value is read (`SELECT a = 1`, `SUM(a > 0)`), a value where a condition is (`WHERE a`), `TRUE`, `FALSE` | the integers 1 and 0; true where not 0 | a boolean, or an error |
 | `a IS b`, `a IS NOT b` other than of `NULL` | an equality that holds of two NULLs | of booleans only |
-| `==` | `=` | not an operator |
 | a subquery used as a value that may return several rows | the first of them | an error |
 | `LIMIT`, `OFFSET` | the rows kept follow SQLite's order of NULLs and of ties | theirs |
-| a comma between tables, `USING`, `NATURAL`, `RIGHT` and `FULL` joins, a join in parentheses, a derived table without an alias | read | read otherwise in part (the columns of `USING`), or not at all |
+| `USING`, `NATURAL`, `RIGHT` and `FULL` joins, a join in parentheses, a derived table without an alias | read | read otherwise in part (the columns of `USING`), or not at all |
 | a select alias named in `WHERE`, `ON`, `HAVING`, or inside a key of `GROUP BY` or `ORDER BY` | the select item, where no table of the query has a column of that name | a column of a query around, or an error |
-| a keyword of SQLite as a name outside quotes; `rowid`, `_rowid_`, `oid` | a keyword where the grammar takes one; the table's row id | a name; a column of its own |
-| a name in double quotes that names no column | the string | an error, which is how the lowering refuses it |
+| a keyword of SQLite as a name outside quotes, but `VIRTUAL` and `MATCH` where they are names ([above](#a-keyword-that-is-a-name)); `rowid`, `_rowid_`, `oid` | a keyword where the grammar takes one; the table's row id | a name; a column of its own |
+| a name in double quotes that names nothing, and whose text is written elsewhere in the pair, or is a select item and stands once more in its statement ([above](#a-name-in-double-quotes)) | the string | an error, which is how the lowering refuses it |
+| an index over part of a table (`WHERE`), over an expression or under a collation; one over a name in double quotes that is no column; one named as a table or another index is; a `UNIQUE` one created after a `FOREIGN KEY` to its columns was read | read; an index over the string, a `UNIQUE` one leaving the table one row at most; an error; a key the `FOREIGN KEY` is then enforced against | read otherwise, or an error |
+| a table or an index whose name begins with `sqlite_` | an error: SQLite keeps such names for its own | a table |
 | a column outside the `GROUP BY` keys that is not one value in each group | the value of some row of the group, of the row `MIN` or `MAX` chose beside one such aggregate | an error, which is how the lowering refuses it |
 | a set operation to the right of another, or in parentheses | grouped from the left; no parentheses | `INTERSECT` first |
 | a `WITH` query named in itself, or in a query of its `WITH` before it (`WITH t AS (SELECT 1 AS a UNION SELECT a FROM t)`, `WITH a AS (SELECT … FROM b), b AS (…)`) | the `WITH` query: every query of a `WITH` is in reach of every other and of itself, and one that names itself is recursive, with the word `RECURSIVE` or without | the table of that name, or an error |

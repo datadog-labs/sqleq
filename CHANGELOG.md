@@ -9,6 +9,22 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The SQLite dialect reads SQLite's own spellings of what the plan states** (#484). `==` is
+  `=`; `IIF` is the `CASE` of its conditions and values, with an `ELSE` where a value is left
+  over; `IFNULL` is `COALESCE` of two; a comma between tables is a join with no `ON`, grouped
+  with the joins beside it from the left as SQLite groups it, so that the `ON` of a join after
+  it reads the table before it. A name in double quotes that names nothing is the string of its
+  text, as SQLite has it, where the text is written nowhere else in the pair but inside
+  strings, comments and other such names, so that no table, column, alias or select item can be
+  called by it; anywhere else the name is left a name. `VIRTUAL`, and `MATCH` where no value
+  stands before it, are names, as they are to SQLite's grammar there. `CREATE INDEX` over
+  columns of a table is read, and a `UNIQUE` one is a key of the table, which a `FOREIGN KEY`
+  of a later table may point at. Refused by name: an index over part of a table, over an
+  expression, or over a name in double quotes that is no column (to SQLite an index over a
+  string), and a table or an index named `sqlite_…`, which SQLite does not create and the
+  reader took for a table until now. `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each
+  reading; see `docs/SOUNDNESS.md`, "A name in double quotes" and "A keyword that is a name".
+
 - **`--dialect sqlite`: a pair written in SQLite, read as SQLite reads it or refused** (#484).
   `sqleq-frontend --dialect sqlite`, `sqleq-check --dialect sqlite` and a pair file headed
   `-- dialect: sqlite` ask whether two queries are equivalent to SQLite 3.55.0 with foreign keys

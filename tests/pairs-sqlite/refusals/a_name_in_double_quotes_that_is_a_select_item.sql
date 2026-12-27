@@ -4,12 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- dialect: sqlite
--- truth: equivalent
+-- truth: not-equivalent
 -- expect frontend: refuse:unsupported
--- expect fuzz: no-counterexample
+-- expect fuzz: counterexample
 -- expect sqleq-solver: no-plan
--- origin: SQLite spells = as == too; not read yet
--- argument: the two spell one comparison
+-- origin: a select item that is a name in double quotes naming nothing is the string, and SQLite
+--   calls its column by the name's text: the same name outside the derived table is that column,
+--   NULL on the rows the LEFT JOIN fills in, and no string
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -20,5 +21,5 @@ CREATE TABLE staff (
   rate REAL,
   joined DATE
 );
-SELECT id FROM staff WHERE pay == 3;
-SELECT id FROM staff WHERE pay = 3;
+SELECT s.id FROM staff s LEFT JOIN (SELECT "none", id FROM team) t ON t.id = s.team WHERE "none" IS NULL;
+SELECT s.id FROM staff s LEFT JOIN (SELECT 'none' AS word, id FROM team) t ON t.id = s.team WHERE 'none' IS NULL;

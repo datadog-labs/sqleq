@@ -444,7 +444,9 @@ fn a_table_the_dialect_does_not_read_is_refused() {
     table_refused("CREATE TABLE t (key INTEGER);", "key as a name");
     table_refused("CREATE TABLE main.t (a INTEGER);", "a table named with its database");
     table_refused("CREATE TABLE t (a INTEGER, FOREIGN KEY (z) REFERENCES t (a));", "a FOREIGN KEY over z, a column the table does not have");
-    table_refused("CREATE TABLE t (a INTEGER); CREATE INDEX i ON t (a);", "the SQLite dialect reads CREATE TABLE and a pair of SELECT statements");
+    table_refused("CREATE TABLE sqlite_t (a INTEGER);", "a name that begins with sqlite_");
+    table_refused("CREATE TABLE \"SQLite_t\" (a INTEGER);", "a name that begins with sqlite_");
+    table_refused("CREATE VIRTUAL TABLE t USING fts5 (a);", "the SQLite dialect reads CREATE TABLE");
     table_refused("CREATE TABLE t (a INTEGER); CREATE VIEW v AS SELECT a FROM t;", "the SQLite dialect reads CREATE TABLE");
     table_refused("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);", "the SQLite dialect reads CREATE TABLE");
     // `INTEGER PRIMARY KEY DESC` is no row id, and holds NULL: the parser does not read it.
@@ -527,6 +529,245 @@ fn two_kinds_do_not_meet() {
     read("SELECT NULL, name FROM staff UNION SELECT name, NULL FROM staff");
 }
 
+/// The two sides of the pair lower to one plan: the first is in a spelling of SQLite's own, and
+/// the second says the same in the spelling the plan is made from.
+#[track_caller]
+fn one_plan_over(ddl: &str, a: &str, b: &str) {
+    let plan = sqlite_over(ddl, a, b).unwrap_or_else(|e| panic!("{a}\n{b}\n  refused: {e}"));
+    assert_eq!(queries(&plan)[0], queries(&plan)[1], "{a}\n  is not\n{b}");
+}
+
+#[track_caller]
+fn one_plan(a: &str, b: &str) {
+    one_plan_over(LITE_DDL, a, b);
+}
+
+/// SQLite's own spellings of what the plan states already: `==`, `IIF`, `IFNULL`, and a comma
+/// between tables. Each lowers to the plan of the spelling the dialects share.
+#[test]
+fn a_spelling_of_sqlites_own_is_read_as_what_it_says() {
+    // `==` is `=`, before a string as before a number.
+    one_plan("SELECT id FROM staff WHERE pay == 1 AND name == 'ann'", "SELECT id FROM staff WHERE pay = 1 AND name = 'ann'");
+    // `IIF` is a `CASE`: of one condition or of several, with a value left over for `ELSE` or not.
+    one_plan("SELECT IIF(pay > 1, 'a', 'b') FROM staff", "SELECT CASE WHEN pay > 1 THEN 'a' ELSE 'b' END FROM staff");
+    one_plan("SELECT iif(pay > 1, name) FROM staff", "SELECT CASE WHEN pay > 1 THEN name END FROM staff");
+    one_plan(
+        "SELECT IIF(pay > 3, 'a', pay > 1, 'b', 'c') FROM staff",
+        "SELECT CASE WHEN pay > 3 THEN 'a' WHEN pay > 1 THEN 'b' ELSE 'c' END FROM staff",
+    );
+    one_plan(
+        "SELECT IIF(pay > 3, 'a', pay > 1, 'b') FROM staff",
+        "SELECT CASE WHEN pay > 3 THEN 'a' WHEN pay > 1 THEN 'b' END FROM staff",
+    );
+    one_plan(
+        "SELECT team, SUM(IIF(pay > 1, pay, id)) FROM staff WHERE IIF(team = 1, pay, id) > 2 GROUP BY team HAVING MAX(IIF(pay > 1, 1, 0)) = 1",
+        "SELECT team, SUM(CASE WHEN pay > 1 THEN pay ELSE id END) FROM staff WHERE CASE WHEN team = 1 THEN pay ELSE id END > 2 GROUP BY team HAVING MAX(CASE WHEN pay > 1 THEN 1 ELSE 0 END) = 1",
+    );
+    // `IFNULL` is `COALESCE` of two.
+    one_plan("SELECT IFNULL(name, 'x'), ifnull(pay, team) FROM staff", "SELECT COALESCE(name, 'x'), COALESCE(pay, team) FROM staff");
+    for (q, said) in [
+        ("SELECT IIF(pay > 1) FROM staff", "IIF over 1 argument(s)"),
+        ("SELECT IIF() FROM staff", "IIF over 0 argument(s)"),
+        ("SELECT IIF(DISTINCT pay > 1, 1, 2) FROM staff", "IIF over 3 argument(s) with DISTINCT or ALL"),
+        ("SELECT IIF(*) FROM staff", "IIF with `*`"),
+        ("SELECT IIF(pay > 1, 1, 2) OVER () FROM staff", "the window function IIF"),
+        ("SELECT \"iif\"(pay > 1, 1, 2) FROM staff", "the function \"iif\""),
+        // What a `CASE` is refused for.
+        ("SELECT IIF(pay, 1, 2) FROM staff", "the value pay where a condition stands"),
+        ("SELECT IIF(pay > 1, pay > 2, 1) FROM staff", "where a value stands"),
+        ("SELECT id FROM staff WHERE IIF(pay > 1, pay > 2, pay > 3)", "where a value stands"),
+        ("SELECT IIF(pay > 1, 1, 'b') FROM staff", "a conversion of an integer to VARCHAR"),
+        ("SELECT IFNULL(pay) FROM staff", "IFNULL over 1 argument(s)"),
+        ("SELECT IFNULL(pay, 1, 2) FROM staff", "IFNULL over 3 argument(s)"),
+        ("SELECT IFNULL(DISTINCT pay, 1) FROM staff", "IFNULL over 2 argument(s) with DISTINCT or ALL"),
+        ("SELECT IFNULL(pay, 'x') FROM staff", "a conversion of an integer to VARCHAR"),
+    ] {
+        refused(q, said);
+    }
+    // A comma between tables is a join with no ON.
+    one_plan("SELECT s.id FROM staff s, team t WHERE s.team = t.id", "SELECT s.id FROM staff s CROSS JOIN team t WHERE s.team = t.id");
+    one_plan(
+        "SELECT s.id FROM staff s, (SELECT id FROM team) d WHERE d.id = s.team",
+        "SELECT s.id FROM staff s CROSS JOIN (SELECT id FROM team) d WHERE d.id = s.team",
+    );
+    // SQLite groups it with the joins beside it, from the left: the ON of a join after it reads
+    // the table before it, which to PostgreSQL is out of reach there.
+    one_plan(
+        "SELECT s.id FROM staff s, tag g JOIN team t ON s.team = t.id",
+        "SELECT s.id FROM staff s CROSS JOIN tag g JOIN team t ON s.team = t.id",
+    );
+    one_plan(
+        "SELECT s.id FROM staff s, tag g LEFT JOIN team t ON s.team = t.id, staff u",
+        "SELECT s.id FROM staff s CROSS JOIN tag g LEFT JOIN team t ON s.team = t.id CROSS JOIN staff u",
+    );
+    refused("SELECT staff.id FROM staff, staff", "two tables named staff in one FROM");
+    refused("SELECT s.id FROM staff s, team t NATURAL JOIN tag", "NATURAL, USING, RIGHT and FULL are not read");
+    refused("SELECT id FROM staff, team", "the column id without its table");
+}
+
+/// A name in double quotes that names nothing is a string to SQLite. It is read as one where
+/// its text is written nowhere else in the pair, so that no table, column, alias or select item
+/// can be called by it.
+#[test]
+fn a_name_in_double_quotes_that_names_nothing_is_a_string() {
+    let lone = "SELECT id FROM staff WHERE name = 'ann'";
+    one_plan("SELECT id FROM staff WHERE name = \"ann\"", lone);
+    // With the letters as written, and with what no name the dialect reads may hold.
+    one_plan(
+        "SELECT id FROM staff WHERE name = \"O'Brien\" OR name IN (\"St. Louis, MO\", \"a/b\", \"Ann\")",
+        "SELECT id FROM staff WHERE name = 'O''Brien' OR name IN ('St. Louis, MO', 'a/b', 'Ann')",
+    );
+    one_plan("SELECT \"zz top\", id FROM staff", "SELECT 'zz top', id FROM staff");
+    // The text may stand in a string, in a comment, in another such name, and inside a word.
+    one_plan("SELECT id FROM staff WHERE name = \"ann\" /* ann */ OR code = \"ANN\" -- ann\n", "SELECT id FROM staff WHERE name = 'ann' OR code = 'ANN'");
+    one_plan("SELECT id FROM staff WHERE name = \"am\"", "SELECT id FROM staff WHERE name = 'am'");
+    one_plan("SELECT id FROM staff t1 WHERE name = \"T\"", "SELECT id FROM staff t1 WHERE name = 'T'");
+
+    // What the text names, it is: a column, in any case.
+    one_plan("SELECT id FROM staff WHERE name = \"CODE\"", "SELECT id FROM staff WHERE name = code");
+    // Written elsewhere in the pair, it may be a name there, and is left one: an alias of the
+    // other query, a table's alias, a number, the text of a select item.
+    for other in [
+        "SELECT id AS zz FROM staff",
+        "SELECT id FROM staff zz",
+        "SELECT id FROM staff WHERE name = [zz]",
+        "SELECT id FROM staff WHERE pay = zz",
+    ] {
+        let (kind, why) = refusal_of(sqlite("SELECT id FROM staff WHERE name = \"zz\"", other), other);
+        assert!(kind == "schema" && why.contains("zz"), "{other}: {kind}: {why}");
+    }
+    let (kind, why) = refusal_of(sqlite("SELECT id FROM staff WHERE name = \"2014\"", "SELECT id FROM staff WHERE pay = 2014"), "a number");
+    assert_eq!(kind, "schema", "{why}");
+    let (kind, why) = refusal_of(sqlite("SELECT \"max(pay)\" FROM (SELECT MAX(pay) FROM staff) d", "SELECT MAX(pay) FROM staff"), "a text name");
+    assert_eq!(kind, "schema", "{why}");
+    refused("SELECT pay AS zz FROM staff WHERE name = \"zz\"", "the select alias zz named in WHERE or ON");
+    // A name SQLite makes up for a column of a derived table, and a row id's.
+    refused("SELECT d.id FROM (SELECT id, id FROM staff) d WHERE \"id:1\" = 1", "the name \"id:1\"");
+    refused("SELECT id FROM staff WHERE name = \"rowid\"", "it is a table's row id to SQLite");
+    let (kind, why) = refusal_of(sqlite(lone, "SELECT id FROM staff WHERE name = \"column1\""), "column1");
+    assert_eq!(kind, "schema", "{why}");
+    // A text with a sign another quoting writes twice or PostgreSQL reads as an escape.
+    refused("SELECT id FROM staff WHERE name = \"a\\b\"", "the name \"a\\b\"");
+    refused("SELECT id FROM staff WHERE name = \"a`b\"", "the name \"a`b\"");
+    refused("SELECT id FROM staff WHERE name = \"a\"\"b\"", "the name \"a\"\"b\"");
+    refused("SELECT id FROM staff WHERE name = \"two\nlines\"", "the name \"two\nlines\"");
+    // A select item that is such a name and no more is the string, and SQLite calls its column
+    // by the text: where the text stands again in the statement, that may be the column.
+    refused(
+        "SELECT s.id FROM staff s LEFT JOIN (SELECT \"zz\", id FROM team) d ON d.id = s.team WHERE \"zz\" IS NULL",
+        "\"zz\" as a select item and once more in its statement",
+    );
+    refused("SELECT (\"zz\") FROM staff WHERE name = \"ZZ\"", "as a select item and once more in its statement");
+    one_plan(
+        "SELECT s.id FROM staff s LEFT JOIN (SELECT \"zz\", id FROM team) d ON d.id = s.team WHERE s.name = \"zy\"",
+        "SELECT s.id FROM staff s LEFT JOIN (SELECT 'zz', id FROM team) d ON d.id = s.team WHERE s.name = 'zy'",
+    );
+    // Where SQLite reads a name and no value, it is a name: an alias here, which the string of
+    // the other side does not make a column.
+    one_plan("SELECT id \"zz y\" FROM staff \"z z\" WHERE name = 'zz y'", "SELECT id FROM staff WHERE name = 'zz y'");
+    refused("SELECT id AS \"St. Louis\" FROM staff", "the name \"St. Louis\"");
+    table_refused("CREATE TABLE t (\"a.b\" INTEGER);", "the name \"a.b\"");
+    // As a key it is a constant, which is refused like any other.
+    refused("SELECT id FROM staff ORDER BY \"zz\"", "the ORDER BY key 'zz': a constant");
+    refused("SELECT team FROM staff GROUP BY \"zz\"", "the GROUP BY key 'zz': a constant");
+    refused("SELECT id FROM staff WHERE pay IN \"zz\"", "not a form the SQLite dialect reads");
+}
+
+/// `VIRTUAL` and `MATCH` are keywords SQLite's grammar has a place for only after `CREATE` and
+/// after a value: anywhere else SQLite takes the word for a name, and so does the dialect.
+#[test]
+fn a_keyword_sqlite_takes_for_a_name_is_one() {
+    let ddl = "
+        CREATE TABLE schools (id INTEGER PRIMARY KEY, Virtual TEXT, name TEXT, UNIQUE (Virtual, name));
+        CREATE TABLE IF NOT EXISTS Match (
+          id INTEGER PRIMARY KEY, Match INTEGER, home INTEGER REFERENCES schools (id),
+          FOREIGN KEY (Match) REFERENCES Match (id)
+        );";
+    let same = |a: &str, b: &str| one_plan_over(ddl, a, b);
+    same(
+        "SELECT Virtual, s.VIRTUAL FROM schools s WHERE virtual = 'F' AND NOT Virtual = name GROUP BY Virtual ORDER BY Virtual",
+        "SELECT \"virtual\", s.\"virtual\" FROM schools s WHERE \"virtual\" = 'F' AND NOT \"virtual\" = name GROUP BY \"virtual\" ORDER BY \"virtual\"",
+    );
+    // `MATCH` after each word and sign SQLite reads a name after.
+    same(
+        "SELECT Match, Match.id, COUNT(Match), COUNT(DISTINCT Match) FROM Match WHERE Match = 3 AND Match > 1 OR id < Match GROUP BY Match, Match.id HAVING Match >= 2 ORDER BY Match",
+        "SELECT \"match\", \"match\".id, COUNT(\"match\"), COUNT(DISTINCT \"match\") FROM \"match\" WHERE \"match\" = 3 AND \"match\" > 1 OR id < \"match\" GROUP BY \"match\", \"match\".id HAVING \"match\" >= 2 ORDER BY \"match\"",
+    );
+    same(
+        "SELECT ALL CASE Match WHEN Match THEN Match ELSE Match END FROM schools s JOIN Match ON Match.home = s.id AND Match BETWEEN Match AND Match.id",
+        "SELECT ALL CASE \"match\" WHEN \"match\" THEN \"match\" ELSE \"match\" END FROM schools s JOIN \"match\" ON \"match\".home = s.id AND \"match\" BETWEEN \"match\" AND \"match\".id",
+    );
+    same("SELECT DISTINCT Match AS Match, id AS virtual FROM Match", "SELECT DISTINCT \"match\" AS \"match\", id AS \"virtual\" FROM \"match\"");
+    same(
+        "SELECT id FROM schools s WHERE EXISTS (SELECT Match FROM Match WHERE Match == s.id AND id IN (Match, 2))",
+        "SELECT id FROM schools s WHERE EXISTS (SELECT \"match\" FROM \"match\" WHERE \"match\" = s.id AND id IN (\"match\", 2))",
+    );
+    // After a value, and after NOT and IN, where it may be the operator, the word stays the keyword.
+    let over = |q: &str, said: &str| {
+        let (kind, why) = refusal_of(sqlite_over(ddl, q, q), q);
+        assert!(kind == "unsupported" && why.contains(said), "{q}: {kind}: {why}");
+    };
+    over("SELECT id FROM Match WHERE NOT Match = 3", "Match as a name: it is a keyword of SQLite");
+    over("SELECT id Match FROM Match", "the operator MATCH");
+    over("SELECT id FROM schools WHERE name MATCH 'x'", "a string after MATCH");
+    let q = "SELECT id FROM schools WHERE name NOT MATCH name";
+    let (kind, why) = refusal_of(sqlite_over(ddl, q, q), q);
+    assert_eq!(kind, "parse", "{why}");
+    over("SELECT id FROM Match WHERE id IN Match", "not a form the SQLite dialect reads");
+    // Every other keyword is a name only in quotes.
+    over("SELECT id AS key FROM schools", "key as a name: it is a keyword of SQLite");
+    // In a REFERENCES, after the table referred to, it is the clause, which SQLite takes no
+    // notice of.
+    let q = "SELECT a FROM t";
+    let ddl = "CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER REFERENCES t (a) MATCH FULL, c INTEGER REFERENCES t MATCH SIMPLE);";
+    let plan = sqlite_over(ddl, q, q).unwrap_or_else(|e| panic!("{ddl}\n  refused: {e}"));
+    assert_eq!(plan["schemas"][0]["references"].as_array().map(Vec::len), Some(2), "{}", plan["schemas"][0]);
+}
+
+/// An index over columns of a table is read, and a `UNIQUE` one is a key of the table: to the
+/// plan, and to a `FOREIGN KEY` of a table created after it.
+#[test]
+fn an_index_is_read_and_a_unique_one_is_a_key() {
+    let model = "CREATE TABLE model (id INTEGER PRIMARY KEY, maker INTEGER, name TEXT);";
+    let q = "SELECT m.id FROM model m JOIN car c ON c.model = m.name";
+    let ddl = format!(
+        "{model}
+         CREATE UNIQUE INDEX IF NOT EXISTS \"Model Name\" ON Model (Name DESC);
+         CREATE INDEX model_maker ON model (maker ASC, name);
+         CREATE TABLE car (id INTEGER PRIMARY KEY, model TEXT REFERENCES model (name));"
+    );
+    let plan = sqlite_over(&ddl, q, q).unwrap_or_else(|e| panic!("refused: {e}"));
+    assert_eq!(plan["schemas"][0]["unique"], json!([[2]]), "{}", plan["schemas"][0]);
+    assert_eq!(plan["schemas"][1]["references"], json!([{"columns": [1], "table": 0, "to": [2]}]));
+    assert!(plan["schemas"][1].get("left_out").is_none(), "{}", plan["schemas"][1]);
+    // An index that is not UNIQUE is no key.
+    let plan = sqlite_over(&format!("{model} CREATE INDEX i ON model (name);"), "SELECT id FROM model", "SELECT id FROM model").unwrap();
+    assert!(plan["schemas"][0].get("unique").is_none(), "{}", plan["schemas"][0]);
+    for (index, said) in [
+        ("CREATE UNIQUE INDEX i ON model (name) WHERE maker > 1", "this states something more"),
+        ("CREATE UNIQUE INDEX i ON model (name COLLATE NOCASE)", "which is not a column by its name"),
+        ("CREATE UNIQUE INDEX i ON model (lower(name))", "which is not a column by its name"),
+        ("CREATE UNIQUE INDEX i ON model ('name')", "which is not a column by its name"),
+        // In double quotes, what is no column is a string to SQLite, and the index one over it.
+        ("CREATE UNIQUE INDEX i ON model (\"nome\")", "an index over nome, which is no column of model"),
+        ("CREATE UNIQUE INDEX i ON model (name, Name)", "an index over the column name twice"),
+        ("CREATE UNIQUE INDEX i ON maker (name)", "maker is no table created before it"),
+        ("CREATE UNIQUE INDEX Model ON model (name)", "a table or an index of that name is there already"),
+        ("CREATE INDEX i ON model (name); CREATE INDEX I ON model (maker)", "a table or an index of that name is there already"),
+        ("CREATE INDEX i ON model (name); CREATE TABLE I (a INTEGER)", "an index of that name is there already"),
+        ("CREATE UNIQUE INDEX main.i ON model (name)", "named with its database"),
+        ("CREATE UNIQUE INDEX sqlite_i ON model (name)", "a name that begins with sqlite_"),
+        ("CREATE UNIQUE INDEX key ON model (name)", "key as a name"),
+        // The FOREIGN KEY was read as one to no key, which the index would make one.
+        (
+            "CREATE TABLE car (model TEXT REFERENCES model (name)); CREATE UNIQUE INDEX i ON model (name)",
+            "a UNIQUE index on model after a FOREIGN KEY to columns of it that were no key",
+        ),
+    ] {
+        table_refused(&format!("{model} {index};"), said);
+    }
+}
+
 /// What SQLite computes otherwise than the plan's operator of the same name, or by rules the plan
 /// does not state: each is refused by name, before or after the lowering.
 #[test]
@@ -553,7 +794,6 @@ fn what_sqlite_means_otherwise_is_refused() {
     refused("SELECT id FROM staff LIMIT 1 OFFSET 2", "LIMIT or OFFSET");
     refused("SELECT id FROM staff WHERE EXISTS (SELECT 1 FROM team LIMIT 1)", "LIMIT or OFFSET");
     // Joins SQLite reads by rules of its own, or the parser otherwise.
-    refused("SELECT s.id FROM staff s, team t", "a comma between tables");
     refused("SELECT s.id FROM staff s JOIN team t USING (id)", "NATURAL, USING, RIGHT and FULL are not read");
     refused("SELECT s.id FROM staff s NATURAL JOIN team t", "NATURAL, USING, RIGHT and FULL are not read");
     refused("SELECT s.id FROM staff s RIGHT JOIN team t ON s.team = t.id", "NATURAL, USING, RIGHT and FULL are not read");
@@ -579,9 +819,6 @@ fn what_sqlite_means_otherwise_is_refused() {
     refused("SELECT d.n FROM (SELECT pay AS \"max(pay)\", MAX(pay), id AS n FROM staff) d", "SQLite names the value after its text");
     read("SELECT d.id FROM (SELECT id, COUNT(*) FROM staff GROUP BY id) d");
     let (kind, why) = refusal_of(sqlite("SELECT \"max(pay)\" FROM (SELECT MAX(pay) FROM staff) d", "SELECT MAX(pay) FROM staff"), "a text name");
-    assert_eq!(kind, "schema", "{why}");
-    // A name in double quotes that names no column is a string to SQLite.
-    let (kind, why) = refusal_of(sqlite("SELECT id FROM staff WHERE name = \"ann\"", "SELECT id FROM staff WHERE name = 'ann'"), "a string in double quotes");
     assert_eq!(kind, "schema", "{why}");
     // Set operations SQLite does not have, or groups otherwise than the parser.
     refused("SELECT id FROM staff INTERSECT ALL SELECT id FROM team", "SQLite has UNION, UNION ALL, INTERSECT and EXCEPT");
@@ -632,8 +869,7 @@ fn what_sqlite_means_otherwise_is_refused() {
         ("SELECT AVG(pay) FROM staff", "the function AVG"),
         ("SELECT TOTAL(pay) FROM staff", "the function TOTAL"),
         ("SELECT GROUP_CONCAT(name) FROM staff", "the function GROUP_CONCAT"),
-        ("SELECT IFNULL(pay, 0) FROM staff", "the function IFNULL"),
-        ("SELECT IIF(pay > 1, 1, 2) FROM staff", "the function IIF"),
+        ("SELECT IF(pay > 1, 1, 2) FROM staff", "the function IF"),
         ("SELECT NULLIF(pay, 0) FROM staff", "the function NULLIF"),
         ("SELECT LENGTH(name) FROM staff", "the function LENGTH"),
         ("SELECT STRFTIME('%Y', joined) FROM staff", "the function STRFTIME"),
@@ -674,7 +910,6 @@ fn a_token_sqlite_reads_otherwise_is_refused() {
         ("SELECT pay + 1 FROM staff", "arithmetic is not read yet"),
         ("SELECT pay / 2 FROM staff", "arithmetic is not read yet"),
         ("SELECT pay % 2 FROM staff", "arithmetic is not read yet"),
-        ("SELECT id FROM staff WHERE pay == 1", "write `=`"),
         ("SELECT id FROM staff WHERE pay = ?", "a parameter is not read"),
         ("SELECT id FROM staff WHERE pay = ?1", "a parameter is not read"),
         ("SELECT id FROM staff WHERE pay = :p", "a parameter is not read"),
