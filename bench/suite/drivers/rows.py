@@ -17,7 +17,8 @@ one row a pair to OUT, in that order, the moment the pair is answered:
 
 `verdict` is the tool's word: EQ, EQ-UNORDERED (the same rows, and nothing about their order),
 NEQ, BOUNDED (no counterexample up to `k`), UNKNOWN (it gave up), UNSUPPORTED (it does not take
-the pair), TIMEOUT, or ERROR (it failed). `seconds` is the
+the pair), ENGINE-REFUSED (the engine it runs the pair on refuses one of the two queries as
+written), TIMEOUT, or ERROR (it failed). `seconds` is the
 pair's time as the driver counts it, which is what the limit is about; `cex` is a counterexample
 as INSERT statements, or what the tool gave where it gave no statements.
 
@@ -39,7 +40,7 @@ import os
 import sys
 import time
 
-VERDICTS = ("EQ", "EQ-UNORDERED", "NEQ", "BOUNDED", "UNKNOWN", "UNSUPPORTED", "TIMEOUT", "ERROR")
+VERDICTS = ("EQ", "EQ-UNORDERED", "NEQ", "BOUNDED", "UNKNOWN", "UNSUPPORTED", "ENGINE-REFUSED", "TIMEOUT", "ERROR")
 T = float(os.environ.get("T", "10"))                 # seconds a pair
 GRACE = float(os.environ.get("SUITE_GRACE", "5"))    # seconds past T before a pair is killed
 

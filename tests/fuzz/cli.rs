@@ -11,6 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use sqleq::check::axes::fuzz::{fuzz_one, Pair};
+
 const BIN: &str = env!("CARGO_BIN_EXE_sqleq-fuzz");
 
 /// A fresh directory under the target directory, so nothing is written outside the build tree.
@@ -186,6 +188,29 @@ fn file_mode_cuts_where_postgres_cuts() {
         assert!(!st.status.success(), "{engine}: {st:?}");
         let err = String::from_utf8_lossy(&st.stderr);
         assert!(err.contains("cannot cut"), "{engine}: {err}");
+    }
+}
+
+/// Issue #472. What `sqleq-check` records of a pair the program answers with an error: the engine
+/// refuses a query, the queries raise on the rows, or the pair is not read. The driver of
+/// `bench/suite` is held to the same rows (`test_drivers_sqleq_qed_spes.py`).
+#[test]
+fn an_error_says_whether_the_engine_refused_a_query() {
+    if !engines().contains(&"postgres") {
+        return;
+    }
+    let pair = scratch("errors").join("pair.sql");
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../data/fuzz_errors.json")).unwrap();
+    for c in &cases {
+        let why = &c["why"];
+        std::fs::write(&pair, c["pair"].as_str().unwrap()).unwrap();
+        let path = pair.to_string_lossy();
+        let said = fuzz_one(BIN, Pair::File(&path), 60.0, 0, sqleq::Dialect::Postgres, true);
+        assert_eq!(said.word, "error", "{why}");
+        // The file is named by its whole path, which is this machine's.
+        assert_eq!(said.note.replace(&*path, "pair.sql"), c["f_note"].as_str().unwrap(), "{why}");
+        assert_eq!(said.raw.unwrap_or_default(), c["f_raw"], "{why}");
     }
 }
 

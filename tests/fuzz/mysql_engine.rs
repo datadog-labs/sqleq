@@ -581,6 +581,11 @@ fn what_mysql_rejects_is_an_error() {
     let got = my.label("SELECT a, b FROM t GROUP BY a", "SELECT a, MIN(b) FROM t GROUP BY a", grouped);
     assert!(got.starts_with("ERROR:") && got.contains("only_full_group_by"), "{got}");
     assert!(!got.contains("sqleq_fz_"), "{got}");
+    // On either side, and it is MySQL's refusal of the query, not an error of a trial (#472).
+    let (refused, taken) = ("SELECT a, b FROM t GROUP BY a", "SELECT a, MIN(b) FROM t GROUP BY a");
+    for (a, b) in [(refused, taken), (taken, refused)] {
+        assert!(my.outcome(a, b, grouped).timing.engine_refused, "A: {a}\n  B: {b}");
+    }
     // What it accepts under that mode: a column the grouped key determines.
     my.expect("SELECT id, a FROM t GROUP BY id", "SELECT id, a FROM t", grouped, "NO-COUNTEREXAMPLE");
 
@@ -590,13 +595,15 @@ fn what_mysql_rejects_is_an_error() {
     assert_eq!(my.label("SELECT id FROM emp", "SELECT id FROM Emp", cased), "ERROR:Table 'emp' doesn't exist");
 
     // A statement that runs past the engine's limit is an error, never a verdict.
-    let got = my.label(
+    let slow = my.outcome(
         "SELECT SUM(t1.a + t14.a) FROM t t1, t t2, t t3, t t4, t t5, t t6, t t7, t t8, t t9, t t10, \
          t t11, t t12, t t13, t t14",
         "SELECT SUM(a) FROM t",
         "CREATE TABLE t (a INT)",
     );
+    let got = slow.verdict.label();
     assert!(got.starts_with("ERROR:") && got.contains("maximum statement execution time"), "{got}");
+    assert!(!slow.timing.engine_refused);
 }
 
 /// A choice MySQL makes among tied rows is not a difference between two statements.
@@ -779,6 +786,17 @@ fn the_command_line_names_the_engine() {
         assert!(out.status.success(), "{out:?}");
         assert_eq!(text.lines().next(), Some("NO-COUNTEREXAMPLE"), "{text}");
         assert!(text.lines().any(|l| l.starts_with(&format!("engine: mysql {}.", my::SERIES))), "{text}");
+        assert!(!text.contains("engine refused: "), "{text}");
+
+        // A query MySQL refuses: the error, and a line that says whose it is.
+        let refused = dir.join("refused.sql");
+        std::fs::write(&refused, "CREATE TABLE t (id INT PRIMARY KEY);\nSELECT id FROM t;\nSELECT nope FROM t;\n").expect("write");
+        let out = run(&["file", refused.to_str().expect("a path"), "--engine", "mysql"]);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let error = "Unknown column 'nope' in 'field list'";
+        assert_eq!(text.lines().next(), Some(format!("ERROR:{error}").as_str()), "{text}");
+        assert!(text.lines().any(|l| l == format!("engine refused: {error}")), "{text}");
 
         // A batch, on two connections.
         let corpus = dir.join("corpus.csv");

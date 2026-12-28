@@ -666,6 +666,23 @@ fn what_sqlite_rejects_is_an_error() {
     lite.refused("SELECT a FROM t GROUP BY", "SELECT a FROM t", NUMBERS, "NOT-COMPARABLE:parse");
     lite.refused("SELECT a, b FROM t", "SELECT a FROM t", NUMBERS, "ERROR:no such column: b");
     lite.refused("SELECT a FROM t UNION SELECT a, id FROM t", "SELECT a FROM t", NUMBERS, "ERROR:");
+    // Whichever side it is, that is SQLite's refusal of the query (#472).
+    let (refused, taken) = ("SELECT nope FROM t", "SELECT a FROM t");
+    for (a, b) in [(refused, taken), (taken, refused)] {
+        assert!(lite.outcome(a, b, NUMBERS).timing.engine_refused, "A: {a}\n  B: {b}");
+    }
+    // An error SQLite raises only when it runs the query is not.
+    let raised = lite.outcome("SELECT a FROM t LIMIT 'x'", taken, NUMBERS);
+    assert_eq!(raised.verdict.label(), "ERROR:datatype mismatch");
+    assert!(!raised.timing.engine_refused);
+    // Nor is the error of a function that this build lacks and another SQLite may have.
+    for a in ["SELECT sqrt(a) FROM t", "SELECT a FROM t WHERE a REGEXP '^1'"] {
+        let missing = lite.outcome(a, taken, NUMBERS);
+        assert!(missing.verdict.label().starts_with("ERROR:no such function: "), "{}", missing.verdict.label());
+        assert!(!missing.timing.engine_refused, "{a}");
+    }
+    // A wrong call of a function it has is a refusal.
+    assert!(lite.outcome("SELECT abs(a, 1) FROM t", taken, NUMBERS).timing.engine_refused);
     // A sum past 64 bits raises an error, on the rows that reach it and on no others: the
     // trials that ran without one are the pair's, and the verdict says there were others.
     let o = lite.outcome("SELECT SUM(a) FROM t", "SELECT SUM(a + 0) FROM t", NUMBERS);
@@ -2094,6 +2111,17 @@ fn the_command_line_names_the_engine() {
     let text = run(&["file", &same, "--engine", "sqlite"]);
     assert_eq!(text.lines().next(), Some("NO-COUNTEREXAMPLE"), "{text}");
     assert!(text.lines().any(|l| l == engine), "{text}");
+    assert!(!text.contains("engine refused: "), "{text}");
+
+    // A query SQLite refuses: the last line says whose error it is. SQLite's message quotes the query,
+    // of which the first line is kept.
+    let refused = write(
+        "refused.sql",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);\nSELECT id FROM t;\nSELECT nope\nFROM t;\n",
+    );
+    let text = run(&["file", &refused, "--engine", "sqlite"]);
+    assert_eq!(text.lines().next(), Some("ERROR:no such column: nope in SELECT nope"), "{text}");
+    assert_eq!(text.lines().last(), Some("engine refused: no such column: nope in SELECT nope"), "{text}");
 
     // A final `ORDER BY` the frontend does not show the same on both sides: the engine compares
     // the rows and not the two lists, and says so, unless it is asked for the rows alone. The
