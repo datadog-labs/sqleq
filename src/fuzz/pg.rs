@@ -1613,6 +1613,8 @@ fn about_the_statement(code: &str, message: &str, has_parameters: bool) -> bool 
         // The code of a type that is not there, but also of a setting (`current_setting('app.tenant')`)
         // or a role, which the application makes.
         "42704" => message.starts_with("type "),
+        // `appdb.public.t`, which a server takes when connected to the database `appdb`.
+        "0A000" => !message.starts_with("cross-database references"),
         _ => ["0A", "22", "3F", "42"].contains(&&code[..2.min(code.len())]),
     }
 }
@@ -4039,6 +4041,7 @@ mod tests {
         }
         assert!(about_the_statement("42704", "type \"datetime\" does not exist", false));
         assert!(!about_the_statement("42704", "unrecognized configuration parameter \"app.tenant\"", false));
+        assert!(!about_the_statement("0A000", "cross-database references are not implemented", false));
         // Beside a parameter, not one its undeclared type can cause.
         for c in ["42601", "42703", "42P01", "3F000"] {
             assert!(about_the_statement(c, "", true), "{c}");

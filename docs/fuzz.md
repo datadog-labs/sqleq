@@ -924,6 +924,7 @@ application's own database:
 
 - a setting, role or collation that is not there;
 - a date out of range (`'25/12/2023'`, where the application reads the day first);
+- a name qualified with its database (`appdb.public.t`);
 - an ambiguous call;
 - a missing function, in a pair with a dropped default;
 - any error, in a pair with a stood-in type;

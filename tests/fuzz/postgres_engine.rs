@@ -1906,6 +1906,8 @@ fn any_other_error_is_no_refusal() {
         ("SELECT id FROM t WHERE b = current_setting('app.tenant')", "SELECT id FROM t", "unrecognized configuration parameter"),
         ("SELECT id FROM t WHERE 'app_admin'::regrole IS NOT NULL", "SELECT id FROM t", "role \"app_admin\" does not exist"),
         ("SELECT id FROM t WHERE d >= '25/12/2023'", "SELECT id FROM t", "date/time field value out of range"),
+        // The application's database may be named `appdb`.
+        ("SELECT id FROM appdb.public.t", "SELECT id FROM t", "cross-database references are not implemented"),
         // `EXPLAIN` takes no `TRUNCATE`, and calls it a syntax error; Postgres runs it.
         ("TRUNCATE t", "INSERT INTO t (id) SELECT 1 / count(*) FROM t WHERE false", "division by zero"),
         // Nor is it one where the other statement raises those very words.
