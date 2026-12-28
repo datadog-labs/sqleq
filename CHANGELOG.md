@@ -399,6 +399,20 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **`--dialect` and `--engine` against a pair file's `-- dialect:` header are a usage error**
+  (#509). `sqleq-frontend --dialect mysql` on a file headed `-- dialect: sqlite` lowered it as
+  MySQL without a word, and `sqleq-fuzz file --engine postgres` ran it on Postgres. Both now exit
+  2 and name the header and the option: the two are statements about one file, and one of them is
+  wrong. An option that agrees with the header changes nothing, `--engine duckdb` goes with a
+  PostgreSQL header, and `$SQLEQ_FUZZ_ENGINE` is a default that a header overrides without an
+  error. A file whose header names a dialect there is no reading of (`spark`, `calcite`,
+  `cockroach`, `tsql`, `standard`) was read as PostgreSQL by both tools; it is now an error unless
+  `--dialect` or `--engine` says what to read it as, which is what `sqleq-check
+  --other-dialects-as` passes. A line meant as the header and not read as one (`-- Dialect:
+  mysql`, a header below the first statement) is an error to both, as it was to `sqleq-check`.
+  `sqleq-check --dialect` is unchanged: it is the default for the files of a run that have no
+  header.
+
 - **`sqleq-cvc5` holds a row to its time limit itself** (#514). cvc5 is given the limit as
   `tlimit-per` and acts on it only while it searches: a check that is preprocessing, or deep in
   one step of a theory, runs on for seconds or for minutes, and where it was seen to come back,
@@ -644,6 +658,19 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-frontend`, `sqleq-fuzz file` and `sqleq-lean` read a pair file's `-- dialect:` header**
+  (#509). Only `sqleq-check` read it, and turned it into `--dialect` and `--engine` for the tools
+  it runs. Run by hand on a file headed `-- dialect: sqlite` or `-- dialect: mysql`, the frontend
+  lowered the pair as PostgreSQL and wrote a plan that names no dialect, which `sqleq-solver` and
+  QED then proved: `SELECT owner FROM badge WHERE code IS NOT NULL` against `SELECT owner FROM
+  badge` over `code TEXT PRIMARY KEY`, which SQLite tells apart on a row whose key is NULL.
+  `sqleq-fuzz file` ran such a file on Postgres and gave Postgres's verdict, and `sqleq-lean`
+  parsed it as PostgreSQL. All three now read the header with the reader `sqleq-check` uses
+  (`check::inputs::header_dialect`): the frontend lowers the pair in the header's dialect and
+  writes that plan, the fuzzer runs it on that dialect's engine (or says the build has not got
+  it), and `sqleq-lean` answers `unsupported` in the words of the check's Lean axis, without
+  parsing the file; it has a new `--other-dialects-as postgres`. A file with no header is read
+  as before: as `--dialect` or `--engine` says, else as PostgreSQL.
 - **`sqleq-fuzz` says when an error is the engine's refusal of a query** (#472). A pair whose second
   query names a column the schema has not, and a pair the fuzzer failed on, were both an `ERROR`,
   and both a `crash` in `bench/suite`. On the PostgreSQL, MySQL and SQLite engines the first now has a

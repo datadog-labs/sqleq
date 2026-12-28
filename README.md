@@ -234,8 +234,9 @@ What it does **not** support, it refuses by name — window functions, `LATERAL`
 aggregate query, and others — rather than lowering something it cannot lower faithfully. That trade
 is the whole soundness argument, and [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md) makes it.
 
-All of that is PostgreSQL. A pair can also be **written in MySQL** (`--dialect mysql`, or a
-`-- dialect: mysql` line at the top of its file), and is then read as MySQL 8.4 reads it. That
+All of that is PostgreSQL. A pair can also be **written in MySQL** (a `-- dialect: mysql` line
+at the top of its file, or `--dialect mysql` for a file that has none), and is then read as
+MySQL 8.4 reads it. That
 reader is new and deliberately narrow: it lowers what the two dialects mean alike, states the few
 differences a plan can state (a `NULL` sorts first, a string in double quotes, a column named in
 any case), and refuses the rest by name, `/` and `||` and a string compared with a number among
@@ -243,7 +244,7 @@ them, where MySQL computes something else than PostgreSQL does under the same sp
 [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md#a-pair-written-in-mysql) has the list, and `sqleq-fuzz`
 judges such a pair on a MySQL server, never on Postgres.
 
-Or **in SQLite** (`--dialect sqlite`, `-- dialect: sqlite`), read as SQLite 3.55.0 reads it with
+Or **in SQLite** (`-- dialect: sqlite`, `--dialect sqlite`), read as SQLite 3.55.0 reads it with
 foreign keys enforced. SQLite stores a value of any class in any column, so a proof there is about
 **typed rows**: databases whose values are of the kind their column declares, or NULL. That reader
 is newer and narrower still. It lowers joins, subqueries, set operations, grouping (with a column
@@ -323,7 +324,10 @@ A single file containing, in order:
 
 `-- key: value` comment lines at the top of a file are optional; the pinned pairs in
 [`tests/pairs/`](tests/pairs/README.md) and in `examples/` use them to record what each axis
-answers, and `-- dialect: mysql` there says the pair is written in MySQL.
+answers, and `-- dialect: mysql` or `-- dialect: sqlite` there says the pair is written in MySQL
+or in SQLite. Every tool that is handed the file reads that line: `sqleq-check`, and
+`sqleq-frontend`, `sqleq-fuzz file` and `sqleq-lean` run by hand. An option that names another
+dialect than the line (`--dialect`, `--engine`) is an error, not a second opinion.
 
 ## Building
 

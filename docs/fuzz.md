@@ -71,9 +71,21 @@ other major version is refused — serves it on a unix socket in a fresh
 temp directory, and stops and removes it when the run ends (or when the process is killed). The
 first run builds a template cluster under `$SQLEQ_PG_CACHE` (default `~/.cache/sqleq`); every later
 one copies it. `$SQLEQ_FUZZ_ENGINE` sets the default for a run that names no `--engine`.
-`sqleq-check` always names one, from the dialect of the pair and from nothing else: Postgres, or
-MySQL for [a pair written in MySQL](check.md#a-pair-written-in-mysql). It names neither DuckDB
-nor SQLite.
+
+A pair file says what it is written in, in a `-- dialect: <name>` line in the comment block it
+opens with, and `file` mode reads it ([check.md](check.md#a-pair-written-in-mysql) has the
+header's rule): the pair runs on that dialect's engine, `mysql` for `-- dialect: mysql` and
+`sqlite` for `-- dialect: sqlite`, with no `--engine` and whatever `$SQLEQ_FUZZ_ENGINE` is. The
+variable is a default, set for no file in particular, so the header wins over it without a word;
+a header that names PostgreSQL leaves `duckdb` in force, since DuckDB runs PostgreSQL's pairs.
+`--engine` is a statement about the pair, as the header is: `--engine` for another dialect than
+the header's is a usage error, exit 2, that names both, and nothing is run. A header that names a
+dialect no engine reads (`spark`, `calcite`, `cockroach`, `tsql`, `standard`) is an error unless
+`--engine` says where to run the pair. `csv` and `row` read a corpus, which has no header.
+
+`sqleq-check` always names an engine, from the dialect of the pair and from nothing else:
+Postgres, MySQL for [a pair written in MySQL](check.md#a-pair-written-in-mysql), or SQLite for
+[a pair written in SQLite](check.md#a-pair-written-in-sqlite). It never names DuckDB.
 
 How the Postgres engine differs from the DuckDB one:
 
@@ -891,9 +903,11 @@ options: -j/--jobs N (csv workers, default 1)  --trials N (default 120)  --rows 
          --order compare|ignore (default compare)
 ```
 
-With `--engine mysql`, `file` cuts the file into statements as MySQL's lexer does (a backslash
-escapes in a string, `"…"` is a string, `#` starts a comment), and with `--engine sqlite` as
-SQLite's does ([The SQLite engine](#the-sqlite-engine)).
+On the MySQL engine, `file` cuts the file into statements as MySQL's lexer does (a backslash
+escapes in a string, `"…"` is a string, `#` starts a comment), and on the SQLite engine as
+SQLite's does ([The SQLite engine](#the-sqlite-engine)). The engine of a file with a
+`-- dialect:` header is that dialect's ([Engines](#engines)), so `sqleq-fuzz file pair.sql` is
+enough for it.
 
 `row` and `file` print the verdict on the first line. A `NOT-EQUIVALENT` is followed by a
 `counterexample: …` line holding the instance, and a `NO-COUNTEREXAMPLE` that only some trials

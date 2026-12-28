@@ -991,6 +991,33 @@ fn a_pair_in_a_dialect_there_is_no_reading_of_is_passed_over() {
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
     assert_eq!(report["cases"].as_array().map(Vec::len), Some(1), "{report}");
     assert!(f.argv_log.exists(), "the case runs");
+    // The frontend reads the header too (#509), and has no reading of `spark` either: it is told
+    // what the run reads the pair as, PostgreSQL included.
+    assert!(read(&f.argv_log).contains("--dialect postgres"), "{}", read(&f.argv_log));
+    for as_ in ["mysql", "sqlite"] {
+        let _ = std::fs::remove_file(&f.argv_log);
+        let (ran, report) = reported(&f, "frontend", &["--other-dialects-as", as_], &env);
+        assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+        assert!(read(&f.argv_log).contains(&format!("--dialect {as_}")), "{}", read(&f.argv_log));
+        assert_eq!(report["cases"][0]["dialect"], as_, "{report}");
+    }
+    // sqleq-lean reads the header as well: the file it is handed is one the run reads as
+    // PostgreSQL, and it is told so.
+    let lean_argv = f.path().join("lean.argv");
+    let la = lean_argv.to_string_lossy().into_owned();
+    let lean_env = [("FAKE_LEAN", "proved-gather"), ("FAKE_LEAN_ARGV", la.as_str())];
+    let (ran, report) = reported(&f, "lean", &["--other-dialects-as", "postgres"], &lean_env);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert_eq!(report["cases"][0]["l_verdict"], "proved-gather", "{report}");
+    assert!(read(&lean_argv).contains("--other-dialects-as postgres"), "{}", read(&lean_argv));
+    // A pair with no such header is lowered by the command it always was.
+    let _ = std::fs::remove_file(&f.argv_log);
+    std::fs::write(&f.case, pair(&NEQ_OK, &[])).unwrap();
+    let (ran, _) = reported(&f, "frontend", &["--other-dialects-as", "postgres"], &env);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert!(!read(&f.argv_log).contains("--dialect"), "{}", read(&f.argv_log));
+    std::fs::write(&f.case, &spark).unwrap();
+    let _ = std::fs::remove_file(&f.argv_log);
     // Beside a pair that is read, it is passed over and the other runs.
     let go = |argv: &[&str]| run(f.path(), &argv.iter().map(|x| s(x)).collect::<Vec<_>>(), &env);
     let suite = f.path().join("suite");

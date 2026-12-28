@@ -43,8 +43,10 @@ fn budget_args(seed: u64) -> Vec<String> {
         .collect()
 }
 
-/// The engine that judges a pair written in `dialect`: the database whose SQL it is.
-fn engine(dialect: crate::Dialect) -> &'static str {
+/// The engine that judges a pair written in `dialect`: the database whose SQL it is. The one
+/// mapping for `sqleq-check`, which names the engine from a case's dialect, and for `sqleq-fuzz`
+/// itself, which names it from a pair file's header.
+pub fn engine(dialect: crate::Dialect) -> &'static str {
     match dialect {
         crate::Dialect::Postgres => "postgres",
         crate::Dialect::MySql => "mysql",

@@ -7,6 +7,7 @@
 //! (issues #63, #67), `file` mode reads an `ALTER TABLE` as DDL (issue #64) and cuts statements
 //! where Postgres does (issue #93), and the engine is Postgres unless it is told otherwise. Each test runs on both engines, Postgres only where a
 //! PostgreSQL 17 is there to run on (always, when `$SQLEQ_PG_REQUIRED` says one must be).
+//! A pair file's `-- dialect:` header is one of the things that tell it otherwise (issue #509).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -239,4 +240,117 @@ fn the_engine_is_postgres_unless_told_otherwise() {
     );
     let duck = run(Some("duckdb"));
     assert!(duck.lines().any(|l| l.starts_with("engine: duckdb ")), "{duck}");
+}
+
+/// A pair file headed `-- dialect: <name>`, over [`alter_pair`]'s statements.
+fn headed_pair(dir: &Path, dialect: &str) -> PathBuf {
+    let pair = dir.join(format!("{dialect}.sql"));
+    std::fs::write(
+        &pair,
+        format!(
+            "-- a pair\n-- dialect: {dialect}\ncreate table t (id INTEGER NOT NULL, a INTEGER);\n\
+             alter table t add primary key (id);\n\
+             SELECT id FROM t;\nSELECT DISTINCT id FROM t;\n"
+        ),
+    )
+    .unwrap();
+    pair
+}
+
+/// `sqleq-fuzz file` on `pair`, with `$SQLEQ_FUZZ_ENGINE` as `env` says and `--engine` as `flag`
+/// says: the exit code, the standard output and the standard error.
+fn file_mode(pair: &Path, env: Option<&str>, flag: Option<&str>) -> (Option<i32>, String, String) {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("file").arg(pair).env_remove("SQLEQ_FUZZ_ENGINE");
+    if let Some(e) = env {
+        cmd.env("SQLEQ_FUZZ_ENGINE", e);
+    }
+    if let Some(e) = flag {
+        cmd.args(["--engine", e]);
+    }
+    let st = cmd.output().unwrap();
+    (
+        st.status.code(),
+        String::from_utf8_lossy(&st.stdout).into_owned(),
+        String::from_utf8_lossy(&st.stderr).into_owned(),
+    )
+}
+
+/// The file's own word on its dialect picks the engine (issue #509). A file headed
+/// `-- dialect: sqlite` ran on Postgres, whose verdict is no fact about the pair; it now runs on
+/// SQLite, whatever the default is, or not at all where this build has no SQLite. A header that
+/// names PostgreSQL leaves the engine in force alone where that engine runs PostgreSQL's pairs,
+/// which DuckDB does.
+#[test]
+fn a_pair_files_header_picks_its_engine_over_the_default() {
+    let dir = scratch("header-engine");
+    let lite = headed_pair(&dir, "sqlite");
+    for env in [None, Some("postgres"), Some("duckdb")] {
+        let (code, out, err) = file_mode(&lite, env, None);
+        if cfg!(feature = "sqlite") {
+            assert_eq!(code, Some(0), "{env:?}: {err}");
+            assert!(out.lines().any(|l| l.starts_with("engine: sqlite ")), "{env:?}: {out}");
+        } else {
+            // The engine was named from the header, and this build has not got it: an error that
+            // says so, where there was a verdict of Postgres's.
+            assert_eq!(code, Some(1), "{env:?}: {out}");
+            assert!(err.contains("the SQLite engine is not in this build"), "{env:?}: {err}");
+            assert!(!out.contains("engine: "), "{env:?}: {out}");
+        }
+    }
+    let pg = headed_pair(&dir, "postgres");
+    let (code, out, err) = file_mode(&pg, Some("duckdb"), None);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.lines().any(|l| l.starts_with("engine: duckdb ")), "{out}");
+    // A default for another dialect's pairs is no word on this file: the header's engine runs.
+    if engines().contains(&"postgres") {
+        let (code, out, err) = file_mode(&pg, Some("mysql"), None);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(out.lines().any(|l| l.starts_with("engine: postgres 17.")), "{out}");
+    }
+}
+
+/// `--engine` is a statement about the pair, as its header is. The two against each other are a
+/// usage error, exit 2, that names both, and nothing is run. A header that names a dialect no
+/// engine reads is run as `--engine` says, and is an error without one, whatever
+/// `$SQLEQ_FUZZ_ENGINE` is: that is a default, set for no file at all.
+#[test]
+fn an_engine_named_against_the_header_is_a_usage_error() {
+    let dir = scratch("header-against");
+    let lite = headed_pair(&dir, "sqlite");
+    for (flag, written) in [("postgres", "postgres"), ("duckdb", "postgres"), ("mysql", "mysql")] {
+        let (code, out, err) = file_mode(&lite, None, Some(flag));
+        assert_eq!(code, Some(2), "{flag}: {out}{err}");
+        assert!(out.is_empty(), "{flag}: {out}");
+        assert!(err.contains("`dialect: sqlite`"), "{flag}: {err}");
+        assert!(err.contains(&format!("`--engine {flag}` is for a pair written in {written}")), "{flag}: {err}");
+    }
+    let mine = headed_pair(&dir, "mysql");
+    let (code, _, err) = file_mode(&mine, None, Some("duckdb"));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("`dialect: mysql`") && err.contains("`--engine duckdb`"), "{err}");
+
+    let spark = headed_pair(&dir, "spark");
+    for env in [None, Some("duckdb")] {
+        let (code, out, err) = file_mode(&spark, env, None);
+        assert_eq!(code, Some(2), "{env:?}: {out}{err}");
+        assert!(err.contains("`dialect: spark` is a dialect there is no reading of"), "{env:?}: {err}");
+        assert!(err.contains("`--engine`"), "{env:?}: {err}");
+    }
+    let (code, out, err) = file_mode(&spark, None, Some("duckdb"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.lines().any(|l| l.starts_with("engine: duckdb ")), "{out}");
+
+    // An engine that agrees with the header is the engine, and DuckDB agrees with PostgreSQL's.
+    let pg = headed_pair(&dir, "postgres");
+    let (code, out, err) = file_mode(&pg, None, Some("duckdb"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.lines().any(|l| l.starts_with("engine: duckdb ")), "{out}");
+
+    // A line meant as the header and not read as one is an error too, not a comment.
+    let misspelled = dir.join("misspelled.sql");
+    std::fs::write(&misspelled, "-- Dialect: sqlite\ncreate table t (id INTEGER);\nSELECT id FROM t;\nSELECT id FROM t;\n").unwrap();
+    let (code, _, err) = file_mode(&misspelled, None, Some("duckdb"));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("names a dialect and is not the header that is read"), "{err}");
 }

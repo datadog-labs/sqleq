@@ -14,7 +14,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::ByDialect;
-use crate::check::inputs::{first_row_name, suffix, triviality_from_ir, triviality_from_text, CorpusRow, Item};
+use crate::check::inputs::{
+    first_row_name, header_dialect, suffix, triviality_from_ir, triviality_from_text, CorpusRow, Item, Written,
+};
 use crate::check::proc::run_cmd;
 use crate::check::util::{tail, truthy};
 
@@ -638,9 +640,14 @@ pub fn lower(
         };
         let mut argv = vec![frontend.to_string()];
         argv.extend(flags);
-        // Named only where it is not the frontend's own: a PostgreSQL case is lowered by the very
-        // command it always was.
-        if case.dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
+        // Named only where it is not what the frontend reads the file as by itself: a PostgreSQL
+        // case is lowered by the very command it always was. The frontend reads the header too,
+        // so a file whose header names a dialect there is no reading of (here by
+        // `--other-dialects-as`) is named its dialect whatever that is: the frontend refuses such
+        // a file unless it is told what to read it as.
+        let passed_over = std::fs::read_to_string(src)
+            .is_ok_and(|text| matches!(header_dialect(&text, src), Ok(Some(Written::Other(_)))));
+        if passed_over || case.dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
             argv.extend([s("--dialect"), s(case.dialect.name())]);
         }
         // Where no order is read, the plan is of the rows alone: no sort key is in it to prove.

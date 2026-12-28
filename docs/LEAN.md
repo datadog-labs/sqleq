@@ -451,7 +451,12 @@ own positive and negative controls are `lake build SqleqTest` in `lean/`.
 `sqleq-lean` can also be run on its own, over pair files, directories of them, or `--csv
 <corpus.csv>`, writing its own per-pair record (`sqleq-lean --help` lists the options). A pair
 file's record is keyed by its file name, so two files of one name in different directories are
-refused unless `--full-names` keys them by path, as `sqleq-check` always does. A few
+refused unless `--full-names` keys them by path, as `sqleq-check` always does. A pair file is
+read as PostgreSQL, the one dialect the translator reads: a file whose `-- dialect:` header names
+`mysql` or `sqlite` gets the record `unsupported`, with the reason the Lean axis of `sqleq-check`
+gives such a pair, and is not parsed. So does one whose header names a dialect there is no
+reading of (`spark`, say), unless `--other-dialects-as postgres` says to read it as PostgreSQL.
+A few
 options have no `sqleq-check` counterpart, among them `--batch` (pairs per Lean file) and
 `--translate-only`, which runs no Lean and reports, for each pair, its refusal or the claim it would
 be checked under.

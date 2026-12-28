@@ -8,11 +8,17 @@
 //! Lean, has the kernel check them, and reports a verdict (see the library docs and
 //! `docs/LEAN.md`). `sqleq-check --axes lean`, or `--lean`, runs it as one axis among the others;
 //! run it directly to check pair files or a corpus CSV on their own. `--help` lists the options.
+//!
+//! A pair file is read as PostgreSQL, the one dialect the translator reads. A file whose
+//! `-- dialect:` header ([`sqleq::check::inputs::header_dialect`]) names another gets the record
+//! the check's Lean axis gives such a pair, `unsupported`, and is not parsed.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use sqleq::check::axes::lean::reads_postgres_only;
+use sqleq::check::inputs::Written;
 use sqleq::lean::{check, run::Lean, Case};
 
 const USAGE: &str = "\
@@ -33,6 +39,12 @@ options:
                     (two pair files with one file name are refused without it)
   --translate-only  run no Lean: report each pair's refusal, or the claim it
                     would be checked under
+  --other-dialects-as postgres
+                    read a pair file whose `-- dialect:` header names spark,
+                    calcite, cockroach, tsql or standard as PostgreSQL
+
+A pair file is read as PostgreSQL. One whose `-- dialect:` header names another
+dialect is `unsupported`, and is not parsed.
 
 environment: LAKE (default `lake` on PATH), SQLEQ_LEAN_DIR (default the repository's lean/)";
 
@@ -54,6 +66,8 @@ fn main() -> ExitCode {
     let (mut json, mut csv, mut names, mut keep, mut plan) = (None, None, None, None, None);
     let (mut batch, mut jobs, mut timeout) = (50usize, 4usize, 600u64);
     let (mut full_names, mut translate_only) = (false, false);
+    // What a pair file whose header names a dialect there is no reading of is read as.
+    let mut other: Option<sqleq::Dialect> = None;
     let mut paths = Vec::new();
     while let Some(a) = args.next() {
         let mut val = |flag: &str| args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -67,6 +81,12 @@ fn main() -> ExitCode {
                 "--batch" => batch = val("--batch")?.parse().map_err(|e| format!("--batch: {e}"))?,
                 "--jobs" => jobs = val("--jobs")?.parse().map_err(|e| format!("--jobs: {e}"))?,
                 "--timeout" => timeout = val("--timeout")?.parse().map_err(|e| format!("--timeout: {e}"))?,
+                "--other-dialects-as" => {
+                    let name = val("--other-dialects-as")?;
+                    other = Some(sqleq::Dialect::parse(&name).ok_or_else(|| {
+                        format!("--other-dialects-as {name}: not one of {}", sqleq::Dialect::NAMES.join(", "))
+                    })?);
+                }
                 "--full-names" => full_names = true,
                 "--translate-only" => translate_only = true,
                 "-h" | "--help" => return Err(String::new()),
@@ -134,13 +154,30 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             }
-            match std::fs::read_to_string(&f) {
-                Ok(t) => cases.push(Case::from_file(name, &t)),
+            let text = match std::fs::read_to_string(&f) {
+                Ok(t) => t,
                 Err(e) => {
                     eprintln!("sqleq-lean: {}: {e}", f.display());
                     return ExitCode::from(2);
                 }
-            }
+            };
+            // The file's own word on what it is written in, read by the reader sqleq-check reads
+            // it with. A pair for MySQL or SQLite parsed here as PostgreSQL would get a verdict
+            // about a pair nobody wrote; it gets the answer the check's Lean axis gives it.
+            let written = match sqleq::check::inputs::header_dialect(&text, &f) {
+                Ok(None) => Ok(sqleq::Dialect::Postgres),
+                Ok(Some(Written::Read(d))) => Ok(d),
+                Ok(Some(Written::Other(name))) => other.ok_or(name),
+                Err(e) => {
+                    eprintln!("sqleq-lean: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            cases.push(match written {
+                Ok(sqleq::Dialect::Postgres) => Case::from_file(name, &text),
+                Ok(d) => Case::unread(name, reads_postgres_only(d.name())),
+                Err(dialect) => Case::unread(name, reads_postgres_only(dialect)),
+            });
         }
     }
     if cases.is_empty() {
