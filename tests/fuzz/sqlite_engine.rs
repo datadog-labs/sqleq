@@ -675,6 +675,14 @@ fn what_sqlite_rejects_is_an_error() {
     let raised = lite.outcome("SELECT a FROM t LIMIT 'x'", taken, NUMBERS);
     assert_eq!(raised.verdict.label(), "ERROR:datatype mismatch");
     assert!(!raised.timing.engine_refused);
+    // Nor is the error of a function that this build lacks and another SQLite may have.
+    for a in ["SELECT sqrt(a) FROM t", "SELECT a FROM t WHERE a REGEXP '^1'"] {
+        let missing = lite.outcome(a, taken, NUMBERS);
+        assert!(missing.verdict.label().starts_with("ERROR:no such function: "), "{}", missing.verdict.label());
+        assert!(!missing.timing.engine_refused, "{a}");
+    }
+    // A wrong call of a function it has is a refusal.
+    assert!(lite.outcome("SELECT abs(a, 1) FROM t", taken, NUMBERS).timing.engine_refused);
     // A sum past 64 bits raises an error, on the rows that reach it and on no others: the
     // trials that ran without one are the pair's, and the verdict says there were others.
     let o = lite.outcome("SELECT SUM(a) FROM t", "SELECT SUM(a + 0) FROM t", NUMBERS);

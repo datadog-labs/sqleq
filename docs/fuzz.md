@@ -338,8 +338,8 @@ runs far more of SQLite than the frontend reads: it needs no plan.
   `NONDET-SKIP`. `changes()`, `sqlite_version()` and the others that read the connection or the
   library are `NOT-COMPARABLE`, and so are the JSON, full-text and R-tree functions, which no
   pair has been checked against. This build of SQLite has no mathematical functions (`sqrt`,
-  `pow`, `ceil`), so a side that calls one is an `ERROR`, SQLite's own, with an `engine refused: …`
-  line, though a SQLite built with them takes it.
+  `pow`, `ceil`), so a side that calls one is an `ERROR`, SQLite's own, with no `engine refused: …`
+  line, since a SQLite built with them takes it.
 - **The clock is not read.** SQLite gives no way to hold it. A side that reads it
   (`CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `date('now')`, a date function with no
   time value, which means now, and one whose time value is `'subsec'` or `'subsecond'`, which
@@ -928,6 +928,9 @@ application's own database:
 - a missing function, in a pair with a dropped default;
 - any error, in a pair with a stood-in type;
 - beside a `$n`, any error but a syntax error or a missing column, table or schema.
+
+On SQLite a missing function is left out too: the application's SQLite may be compiled with it
+(`sqrt`), or the application may register it (`REGEXP`).
 
 `csv` mode takes each name in `names.txt` to the corpus row its digits number (`pairNNNN` is row
 `NNNN`), prints a `name: LABEL Tms` line per row as it finishes (with `(ok=K/N)` after the label when

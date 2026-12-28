@@ -2601,8 +2601,9 @@ fn run_loaded(
             Ok(columns) => *width = columns,
             Err(Raised { end: End::Denied(denied), .. }) => return denied.verdict(),
             Err(e) => {
-                // SQLite's refusal of the statement, unless it ran out of time to compile it.
-                timing.engine_refused = e.end == End::Error;
+                // SQLite's refusal of the statement, unless it ran out of time to compile it, or
+                // lacks a function (`sqrt`, `REGEXP`) that the application's SQLite may have.
+                timing.engine_refused = e.end == End::Error && !e.msg.starts_with("no such function:");
                 return Verdict::Error(e.msg);
             }
         }

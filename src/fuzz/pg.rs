@@ -656,7 +656,8 @@ pub struct Timing {
     /// Trials skipped because the bags could not be compared under `=`.
     pub uncomparable: usize,
     /// Whether the error the pair ended in is the engine's refusal of one of its two statements as
-    /// written.
+    /// written. Not where the application's own database may take the statement, as where only this
+    /// engine lacks a function.
     pub engine_refused: bool,
     pub round_trips: usize,
 }
