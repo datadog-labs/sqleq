@@ -22,7 +22,7 @@ the options ../../verieql-comparison/run_sqleq.sh gives it:
 |--------------|-----------------------------------------------------------|----------------------------------|
 | sqleq-solver | `--sqleq-solver-bin`, `--sqleq-solver-jobs 1`             | `s_bucket`: proved, proved-literal EQ; no-proof UNKNOWN; timeout; unsupported |
 | qed          | `--prover $QED_PROVER`, `$QED_SOLVERS` first on PATH      | `status`: provable EQ; unprovable UNKNOWN; timeout; refused UNSUPPORTED |
-| cvc5         | `--cvc5-bin`, `-t` such that cvc5's own limit is T (1.25 T) | `c_bucket`: proved, proved-literal EQ; model NEQ; no-proof, unknown UNKNOWN; timeout; unsupported |
+| cvc5         | `--cvc5-bin`, `-t` such that cvc5's own limit is T (T + 0.5) | `c_bucket`: proved, proved-literal EQ; model NEQ; no-proof, unknown UNKNOWN; timeout; unsupported |
 | cvc5-bounded | the same, and `--cvc5-bound $CVC5_BOUND`                  | `b_bucket`: model NEQ; no-model BOUNDED; timeout or unknown with every database up to k >= 1 rows a table ruled out BOUNDED, else TIMEOUT or UNKNOWN; proved-literal EQ; unsupported |
 | fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; counterexample-order NEQ or UNKNOWN (below); no-counterexample, no-counterexample-unordered UNKNOWN; timeout; error ENGINE-REFUSED, UNSUPPORTED or ERROR (below); any other word UNSUPPORTED |
 
@@ -523,9 +523,16 @@ def need(env, name):
 
 def cvc5_budget(t):
     """The `-t` at which cvc5's own limit is `t`, as every other solver has. sqleq-check sets that
-    limit two margins short of its budget, a margin being a tenth of the budget and between 0.05
-    and 2 s (src/check/axes/cvc5.rs): 1.25 t for a t of 0.4 to 16 s. Its kill comes at the budget."""
-    return max(min(1.25 * t, t + 4), t + 0.1)
+    limit two graces short of its budget, a grace being a twentieth of the budget in whole
+    milliseconds and between 0.05 and 0.25 s (`budget` in src/check/axes/cvc5.rs): t + 0.5 for a t
+    of 4.5 s and more. The driver ends a row cvc5 does not come back on a grace after the limit,
+    and the kill comes at the budget."""
+    ms = round(t * 1000)
+    if ms < 900:
+        return (ms + 100) / 1000
+    if ms >= 4500:
+        return (ms + 500) / 1000
+    return (20 * (ms // 18) + ms % 18) / 1000
 
 
 def command(axis, env):

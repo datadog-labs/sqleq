@@ -113,3 +113,44 @@ fn bounded_rows_are_bucketed_into_their_own_fields() {
     assert_eq!(cases[1].b_note, "none with at most 2 rows a table");
     assert!(cases.iter().all(|c| c.c_bucket.is_none()));
 }
+
+/// A row cvc5 does not come back on is ended by the driver, a grace after its limit (#514). On
+/// this join of two small tables cvc5 runs on for minutes past any limit it is given. The case
+/// has thirty seconds and the row one: the row is written near its own limit, as a `timeout`,
+/// whatever cvc5 does. What is checked is the time, so a cvc5 that learns to answer the pair
+/// passes too.
+#[test]
+fn a_row_ends_at_its_limit_whether_or_not_cvc5_stops() {
+    let Some(driver) = sqleq_cvc5() else {
+        eprintln!("skipped: sqleq-cvc5 is not built (set $SQLEQ_CVC5_BIN to require it)");
+        return;
+    };
+    let dir = TempDir::new("sqleq-cvc5-limit-test-").unwrap();
+    let d = dir.path();
+    let int = |c: usize| json!({"column": c, "type": "INTEGER"});
+    let one = json!({"operator": "1", "operand": [], "type": "INTEGER"});
+    let eq = |a: serde_json::Value, b: serde_json::Value| json!({"operator": "=", "type": "BOOLEAN", "operand": [a, b]});
+    let schemas = json!([
+        {"name": "team", "types": ["INTEGER", "VARCHAR"], "key": [[0]], "nullable": [false, true]},
+        {"name": "staff", "types": ["INTEGER", "INTEGER", "VARCHAR"], "key": [[0]], "nullable": [false, true, true]},
+    ]);
+    // SELECT name FROM staff WHERE team = 1
+    let staff = json!({"filter": {"source": {"scan": 1}, "condition": eq(int(1), one.clone())}});
+    let left = json!({"project": {"source": staff, "target": [{"column": 2, "type": "VARCHAR"}]}});
+    // SELECT title FROM team JOIN staff ON team.id = staff.team WHERE team.id = 1
+    let join = json!({"join": {"kind": "INNER", "left": {"scan": 0}, "right": {"scan": 1}, "condition": eq(int(0), int(3))}});
+    let joined = json!({"filter": {"source": join, "condition": eq(int(0), one)}});
+    let right = json!({"project": {"source": joined, "target": [{"column": 1, "type": "VARCHAR"}]}});
+    let plan = d.join("join.json");
+    std::fs::write(&plan, json!({"schemas": schemas, "queries": [left, right]}).to_string()).unwrap();
+    cvc5::write_job("join", &plan, &d.join(format!("{}.job.jsonl", ss_slug("join")))).unwrap();
+    let mut cases = vec![Case::new("join", "join")];
+    run_cvc5(&mut cases, d, &driver, 1, Some(1_000), 30.0, &|_| {});
+    let c = &cases[0];
+    let ms = c.c_ms.as_ref().and_then(|m| m.as_u64()).expect("the driver wrote the row, with its time");
+    assert!(ms < 2_500, "the row had 1 s and a grace of 250 ms, and took {ms} ms: {:?} ({:?})", c.c_bucket, c.c_verdict);
+    if c.c_verdict.as_deref() == Some("HANG") {
+        assert_eq!(c.c_bucket.as_deref(), Some(cvc5::TIMEOUT));
+        assert_eq!(c.c_note, "");
+    }
+}

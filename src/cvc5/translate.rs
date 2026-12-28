@@ -382,6 +382,14 @@ pub enum Bounded {
 /// limit, or a limit spent before the next one, ends the search as [`Bounded::Timeout`]. A table
 /// only a reference reaches takes the rows the references into it need (`Encoder::size_parents`).
 pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
+    check_bounded_with(input, opts, &|_| {})
+}
+
+/// [`check_bounded`], telling `ruled_out` each size as it is done: `ruled_out(k)` says that no
+/// database with at most `k` rows a table tells the two encodings apart. cvc5 does not always
+/// come back at its time limit, and a caller that then stops waiting for the search has this to
+/// say how far it got.
+pub fn check_bounded_with(input: &Input, opts: &Options, ruled_out: &dyn Fn(u32)) -> R<Bounded> {
     let t0 = std::time::Instant::now();
     let n = opts.bound.unwrap_or(1).max(1);
     // The tables the queries read, from an encoding with every table empty: a size is chosen for
@@ -434,6 +442,7 @@ pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
         }
         if !level_unknown && unknown.is_none() {
             checked = Some(k);
+            ruled_out(k);
         }
     }
     Ok(match unknown {

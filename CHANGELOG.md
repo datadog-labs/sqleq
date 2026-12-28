@@ -399,6 +399,19 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **`sqleq-cvc5` holds a row to its time limit itself** (#514). cvc5 is given the limit as
+  `tlimit-per` and acts on it only while it searches: a check that is preprocessing, or deep in
+  one step of a theory, runs on for seconds or for minutes, and where it was seen to come back,
+  it came back `unknown`. A grace period waited after the limit is then pure cost. The driver now waits 250 ms past
+  `--timeout-ms` before it writes the row as `HANG` and exits (it was 5 s; `--grace-ms` still
+  sets it). `sqleq-check` gives a case's driver all of the case's time but half a second (it kept
+  back up to 4 s), with a grace of a quarter of a second (it was up to 2 s), so a case cvc5 does
+  not come back on costs its limit and no more, and cvc5 has more of the limit to answer in.
+  The process is still killed at the case's deadline. A bounded search the driver stops waiting
+  for keeps what it had ruled out: `bound` on the `HANG` row, and `after none with at most k
+  rows a table` in `sqleq-check`'s note, where such a row said nothing. For that,
+  `sqleq::cvc5::check_bounded_with` is `check_bounded` with a callback for each size done.
+
 - **A final `ORDER BY` that is not shown the same on both sides is no longer `provable`** (#473,
   #474). sqleq dropped the `ORDER BY` a query ends in wherever no slice read it, also when the two
   sides ordered their rows differently: `SELECT a FROM t ORDER BY a` against `ORDER BY a DESC`,

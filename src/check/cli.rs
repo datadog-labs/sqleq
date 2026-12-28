@@ -383,9 +383,11 @@ pub struct Args {
     #[arg(long, value_name = "NAME=VALUE")]
     pub cvc5_opt: Vec<String>,
 
-    /// Per-case cap for the cvc5 axis, in ms (default: --timeout): cvc5's own time limit on its
-    /// check, with the process killed at the case's deadline as the backstop. Under --portfolio it
-    /// is also capped by what is left of the case's deadline. It caps cvc5-bounded too.
+    /// Per-case time limit for the cvc5 axis, in ms (default: --timeout). cvc5 is given it as its
+    /// own limit, and the driver ends a case that has no answer a moment after it whether or not
+    /// cvc5 stops, with the process killed at the case's deadline as the backstop. Under
+    /// --portfolio it is also capped by what is left of the case's deadline. It caps cvc5-bounded
+    /// too.
     #[arg(long, value_name = "MS")]
     pub cvc5_timeout: Option<u64>,
 

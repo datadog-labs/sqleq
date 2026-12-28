@@ -214,19 +214,21 @@ class Sqleq(unittest.TestCase):
         self.assertEqual(sqleq.command("sqleq-solver", env), (head + ["10", "-j", "1", "--axes", "frontend,sqleq-solver", "--bin-dir", "/b",
                                                                      "--sqleq-solver-bin", "/b/sqleq-solver", "--sqleq-solver-jobs", "1"], None))
         self.assertEqual(sqleq.command("qed", env), (head + ["10", "-j", "1", "--axes", "frontend,qed", "--bin-dir", "/b", "--prover", "/q/prover"], "/q/solvers"))
-        self.assertEqual(sqleq.command("cvc5", env)[0][5:], ["-t", "12.5", "-j", "1", "--axes", "frontend,cvc5", "--bin-dir", "/b", "--cvc5-bin", "/b/sqleq-cvc5"])
+        self.assertEqual(sqleq.command("cvc5", env)[0][5:], ["-t", "10.5", "-j", "1", "--axes", "frontend,cvc5", "--bin-dir", "/b", "--cvc5-bin", "/b/sqleq-cvc5"])
         self.assertEqual(sqleq.command("cvc5-bounded", env)[0][-2:], ["--cvc5-bound", "40"])
         self.assertEqual(sqleq.command("fuzz", env)[0][5:], ["-t", "10", "-j", "1", "--axes", "fuzz", "--bin-dir", "/b"])
         with self.assertRaises(KeyError):
             sqleq.command("cvc5-bounded", {**env, "CVC5_BOUND": ""})   # a bound nobody said is no bound
 
     def test_cvc5s_own_limit_is_the_limit_of_the_run(self):
-        def own(budget):   # src/check/axes/cvc5.rs, cvc5_one
+        def own(budget):   # src/check/axes/cvc5.rs, budget
             ms = int(budget * 1000)
-            return ms - 2 * min(max(ms // 10, 50), 2000)
-        for t in (0.2, 1, 10, 16, 20, 60):
-            self.assertEqual(own(sqleq.cvc5_budget(t)), int(t * 1000), t)
-        self.assertEqual(sqleq.cvc5_budget(10), 12.5)
+            return ms - 2 * min(max(ms // 20, 50), 250)
+        for t in (0.2, 0.899, 0.9, 1, 2, 4.499, 4.5, 10, 16, 20, 60, 600):
+            self.assertEqual(own(sqleq.cvc5_budget(t)), round(t * 1000), t)
+        self.assertEqual(sqleq.cvc5_budget(10), 10.5)
+        self.assertEqual(sqleq.cvc5_budget(1), 1.11)
+        self.assertEqual(sqleq.cvc5_budget(0.2), 0.3)
 
     def test_a_cvc5_model_is_written_as_rows_by_each_columns_type(self):
         tables = {"emp": ('"Emp"', ["INT", "VARCHAR", "BOOLEAN", "NUMERIC", "DATE", "TIME"]), "dept": ("DEPT", ["INTEGER"])}

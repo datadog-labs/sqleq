@@ -121,12 +121,13 @@ sqleq-check --portfolio --axes sqleq-solver,cvc5,fuzz --expect report-only -v pa
 | `--cvc5-bin PATH` | The binary (else `--bin-dir`, `$SQLEQ_CVC5_BIN`, `PATH`, this repo's build). |
 | `--cvc5-semantics bags\|sets` | Bag semantics, SQL's own, is the default; set semantics collapses duplicates and is far easier for the solver. Under sets the answers are `proved-sets` and `model-sets`: about the approximation, so they neither claim nor refute anything about the pair. |
 | `--cvc5-opt NAME=VALUE` | A further cvc5 `set-option`, repeatable. |
-| `--cvc5-timeout MS` | cvc5's own time limit on each case's check (default `-t`), with the process killed at the case's deadline as the backstop. |
+| `--cvc5-timeout MS` | The time limit of each case's check (default `-t`). cvc5 is given it as its own limit, and the driver ends a case with no answer a moment after it, whether or not cvc5 stops; the process is killed at the case's deadline as the backstop. |
 | `--cvc5-mem-gib G` | Cap each process's address space, as `ulimit -v` does. cvc5's workers reserve a 512 MiB stack each, which the cap counts, so give it a few GiB at least; a case the cap kills is an `error`. |
 
 Outside `--portfolio`, the axis runs in a pass of its own after the frontend's, one `sqleq-cvc5`
-process per case, `-j` wide: the driver is cheap to start, and cvc5 does not always notice its time limit inside a long
-rewrite, so a process the harness can kill is the only reliable cap. Under `--portfolio` it runs
+process per case, `-j` wide: the driver is cheap to start, and cvc5 often does not notice its time
+limit ([below](#known-limits)), so a process that ends itself at the limit, and that the harness
+can kill, is the only reliable cap. Under `--portfolio` it runs
 beside the other backends within the case's deadline. Its answers never move the exit code of
 `--expect equivalent` or `report-only`, except through an alarm; under `--expect pinned` its pins
 are checked like any axis's, and are bags answers: a pinned run refuses `--cvc5-semantics sets`
@@ -609,10 +610,22 @@ Any other text, and the conversion of a value that is not a literal, stays unint
 
 ## Known limits
 
-* **The time limit is polled.** cvc5 honours `tlimit-per` where it spends resources, and a long
-  rewrite or model construction can overrun it by seconds; the harness's process kill at the case's
-  deadline is the real cap, and the standalone driver writes `HANG` and exits 3 after `--grace-ms`,
-  as `sqleq-solver` does, for a caller to resume.
+* **cvc5 does not hold itself to its time limit, so the driver does** (#514). cvc5 is given the
+  limit as `tlimit-per`. It notices the limit wherever it counts its work, and what it then does
+  is tell its search to stop. A check that is searching stops there. One that is still
+  preprocessing, or deep in one step of a theory, runs on until it is next in the search: a
+  moment later on most problems, many seconds later on some, and on a join of two small tables,
+  where the rewriting of a filter over the join does not end, it was still running five minutes
+  after a four-second limit, as was the plain `cvc5` binary on the same problem. A terminator
+  (`Solver::setTerminator`) reaches the search by the same path and stops no more. A model found
+  after the limit is given up by cvc5 itself, and every check seen to come back late came back
+  `unknown`, so waiting for one buys nothing. So the driver ends the row itself: `--grace-ms`
+  after the limit (250 ms unless given) it writes the row as `HANG` and exits 3, as
+  `sqleq-solver` does, for a caller to resume on a fresh process, since a thread inside cvc5
+  cannot be stopped and a process can. `sqleq-check` gives a case's driver its time less two
+  such graces, at most half a second, and kills the process at the case's deadline as the
+  backstop. A `HANG` is a `timeout` like cvc5's own. On the bounded axis it keeps what the
+  search had ruled out, `after none with at most k rows a table`.
 * **A model's strings are the engine's, and are written whole** (#463). Where an order asks for
   the least string above `'a'`, cvc5 answers `'a'` followed by U+0000: `s > 'a'` and `s >= 'b'`
   under `COLLATE "C"` differed on a row PostgreSQL cannot hold, and so did `s > 'a'` and
