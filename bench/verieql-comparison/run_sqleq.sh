@@ -23,12 +23,19 @@ fi
 R=$RUNS/$SET
 mkdir -p "$R"
 TT=$T
+cvc5_budget() {
+  awk "BEGIN { ms = int($T * 1000 + 0.5)
+               if (ms < 900) b = ms + 100; else if (ms >= 4500) b = ms + 500; else b = 20 * int(ms / 18) + ms % 18
+               print b / 1000 }"
+}
 case $AXIS in
-  # sqleq-check sets cvc5's own limit a margin (a tenth of the budget) short of the budget, twice,
-  # and --cvc5-timeout would cap the budget, margins included. So no cap: at -t 1.25 T, cvc5's own
-  # limit is 1.25 T - 2 x 0.125 T = T, as every other solver has, and the kill comes at 1.25 T.
-  cvc5) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5"; TT=$(awk "BEGIN { print $T * 1.25 }") ;;
-  cvc5-bounded) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5 --cvc5-bound $CVC5_BOUND"; TT=$(awk "BEGIN { print $T * 1.25 }") ;;
+  # sqleq-check sets cvc5's own limit two graces short of the budget, a grace being a twentieth of
+  # the budget in whole milliseconds and between 0.05 and 0.25 s, and --cvc5-timeout would cap the
+  # budget, graces included. So no cap: at the -t of cvc5_budget, cvc5's own limit is T, as every
+  # other solver has, the driver ends a row cvc5 does not come back on a grace after it, and the
+  # kill comes at that -t (T + 0.5 for a T of 4.5 s and more).
+  cvc5) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5"; TT=$(cvc5_budget) ;;
+  cvc5-bounded) extra="--cvc5-bin $SQLEQ_BIN/sqleq-cvc5 --cvc5-bound $CVC5_BOUND"; TT=$(cvc5_budget) ;;
   # sqleq-check runs one sqleq-solver driver unless told otherwise: with $J of them, this solver
   # works under the load every other one has, $J pairs at once
   sqleq-solver) extra="--sqleq-solver-bin $SQLEQ_BIN/sqleq-solver --sqleq-solver-jobs $J" ;;

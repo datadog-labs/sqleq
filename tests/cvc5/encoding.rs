@@ -8,7 +8,7 @@
 //! refuses, and where the two semantics part.
 
 use serde_json::{json, Value};
-use sqleq::cvc5::{check, check_bounded, smt2, Bounded, Failure, Model, Options, Outcome, Refusal, Semantics};
+use sqleq::cvc5::{check, check_bounded, check_bounded_with, smt2, Bounded, Failure, Model, Options, Outcome, Refusal, Semantics};
 use sqleq::ir::{Input, TranslateError};
 
 fn table(name: &str, types: &[&str], nullable: &[bool], key: &[&[usize]]) -> Value {
@@ -1411,6 +1411,11 @@ fn a_numeric_column_holds_only_the_numbers_of_its_precision() {
     let input = as_mysql(limited("REAL", tenths), ids_where(">=", "REAL", "100"), none.clone());
     let at_3 = Options { bound: Some(3), ..opts(Semantics::Bags) };
     assert_eq!(solo(|| check_bounded(&input, &at_3)), Ok(Bounded::NoModel { rows: 3 }));
+    // Each size is told as it is ruled out, for a caller that stops waiting for a search cvc5
+    // does not come back from.
+    let told = std::cell::RefCell::new(Vec::new());
+    assert_eq!(solo(|| check_bounded_with(&input, &at_3, &|k| told.borrow_mut().push(k))), Ok(Bounded::NoModel { rows: 3 }));
+    assert_eq!(told.into_inner(), [0, 1, 2, 3]);
 
     let hundreds = json!({ "numeric": [3, -2] });
     let between = pred("AND", vec![

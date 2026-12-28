@@ -173,7 +173,7 @@ sqleq-check --keep ./work rewrites/
 | `--cvc5-bin PATH` | The `sqleq-cvc5` binary ([lookup order](#requirements)). |
 | `--cvc5-semantics bags\|sets` | The semantics it encodes under (default `bags`, SQL's own; `sets` collapses duplicates and is far easier for the solver). |
 | `--cvc5-opt NAME=VALUE` | A further cvc5 option, repeatable: `bags-deq-decompose=false`, say. |
-| `--cvc5-timeout MS` | cvc5's own cap on each case's check (default: `-t` in ms); the process is killed at the case's deadline regardless. |
+| `--cvc5-timeout MS` | The time limit of each case's check (default: `-t` in ms). The driver ends a case with no answer a moment after it, whether or not cvc5 stops; the process is killed at the case's deadline regardless. |
 | `--cvc5-mem-gib G` | Cap each `sqleq-cvc5` process's address space, as `ulimit -v` does. Its workers reserve a 512 MiB stack each, which the cap counts, so give it a few GiB at least; a case it kills is an `error`. |
 | `--lean` | Also run the Lean axis, `sqleq-lean`, over the `.sql` cases and corpus rows: `INSERT … VALUES` vs `INSERT … SELECT * FROM unnest(…)` pairs, proved under the gather rule (or, with generated cells such as `DEFAULT` or cells that compute a value, its weaker generated form). It reads the pair itself, so it answers pairs the frontend refuses. The same as adding `lean` to `--axes`; outside `--expect pinned` it never changes the exit code. See [`docs/LEAN.md`](LEAN.md). |
 | `--lean-bin PATH` | The `sqleq-lean` binary ([lookup order](#requirements)). It needs `lake` on `PATH`. |
@@ -486,8 +486,9 @@ the encoding.
 sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 3 -t 10 pairs/
 ```
 
-Each case is one process, killed at the case's deadline; `--cvc5-timeout` is cvc5's own cap within
-it, and `--cvc5-mem-gib` caps the process's address space. A case the cap kills is an `error`.
+Each case is one process, killed at the case's deadline; `--cvc5-timeout` is the check's time limit
+within it, which the driver holds the case to, and `--cvc5-mem-gib` caps the process's address
+space. A case the cap kills is an `error`.
 `--csv` gains the axis's `c_bucket`, `c_verdict`, `c_ms` and `c_note` columns when it is asked.
 [`docs/CVC5.md`](CVC5.md) has the encoding, its approximations and how to build the
 binary.

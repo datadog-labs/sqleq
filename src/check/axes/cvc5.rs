@@ -27,9 +27,9 @@
 //! only on a bigger database. It is a model finder beside the prover, as sqleq-fuzz is beside
 //! sqleq-solver, but over bags of symbolic rows rather than executed trials.
 //!
-//! The driver is cheap to start and stops on its own at cvc5's time limit, so the axis runs one
-//! process per case, in parallel like sqleq-fuzz, with the case's deadline as the backstop: cvc5
-//! does not always notice its limit inside a long rewrite, and a process can be killed where a
+//! The driver is cheap to start and ends a row itself a moment after its time limit, so the axis
+//! runs one process per case, in parallel like sqleq-fuzz, with the case's deadline as the
+//! backstop: cvc5 often does not notice its limit (#514), and a process can be ended where a
 //! thread cannot. The job is the plan itself under the case's name (`write_job`), packaged while
 //! the case's working directory still exists.
 
@@ -291,23 +291,36 @@ pub enum Answer {
     Failed(String),
 }
 
-/// sqleq-cvc5 on one job, within `timeout_s`: cvc5's own limit is set a margin short of it, so the
-/// driver can write its row; the process-group kill at the deadline is the backstop. The process's
-/// address space is capped at the driver's `mem_bytes`, when set.
+/// The time a case with `remaining_ms` left gives the driver, in milliseconds: the limit of the row
+/// (`--timeout-ms`, at most the axis's own `cap_ms`) and the grace after it (`--grace-ms`), at
+/// which the driver writes the row itself and exits. The limit is two graces short of the
+/// deadline: one for a cvc5 on its way back, one for the driver to write its row before the
+/// process is killed. The grace is short, a quarter of a second at most. A cvc5 that ignores its
+/// limit does not come back in any grace (#514), so a longer one only makes each such row cost
+/// more, and takes the same time from every row's limit.
+fn budget(remaining_ms: u64, cap_ms: Option<u64>) -> (u64, u64) {
+    let grace = (remaining_ms / 20).clamp(50, 250);
+    let limit = remaining_ms.saturating_sub(2 * grace).max(1).min(cap_ms.unwrap_or(u64::MAX));
+    (limit, grace)
+}
+
+/// sqleq-cvc5 on one job, within `timeout_s`: the row's limit is set a moment short of it
+/// (`budget`), and the driver ends the row there itself, so it can write it; the process-group
+/// kill at the deadline is the backstop. The process's address space is capped at the driver's
+/// `mem_bytes`, when set.
 pub fn cvc5_one(driver: &Cvc5Driver, name: &str, job: &Path, out: &Path, cap_ms: Option<u64>, timeout_s: f64) -> Answer {
     let _ = std::fs::remove_file(out);
     let remaining_ms = if timeout_s.is_finite() { (timeout_s * 1000.0) as u64 } else { u64::MAX };
     if remaining_ms == 0 {
         return Answer::CutOff;
     }
-    let margin = (remaining_ms / 10).clamp(50, 2000);
-    let cap = remaining_ms.saturating_sub(2 * margin).max(1).min(cap_ms.unwrap_or(u64::MAX));
+    let (limit, grace) = budget(remaining_ms, cap_ms);
     let mut argv = driver.cmd();
     argv.extend([
         job.to_string_lossy().into_owned(),
         out.to_string_lossy().into_owned(),
-        format!("--timeout-ms={cap}"),
-        format!("--grace-ms={margin}"),
+        format!("--timeout-ms={limit}"),
+        format!("--grace-ms={grace}"),
     ]);
     let cwd = job.parent().unwrap_or(Path::new("."));
     let r = crate::check::proc::run_limited(&argv, Some(cwd), &[], timeout_s.is_finite().then_some(timeout_s), driver.mem_bytes);
@@ -585,6 +598,9 @@ mod tests {
             (json!({"verdict": "UNKNOWN", "unknown": "TIMEOUT", "bound": 2}), UNKNOWN, "TIMEOUT, after none with at most 2 rows a table"),
             (json!({"verdict": "UNKNOWN", "unknown": "TIMEOUT", "bound": 0}), UNKNOWN, "TIMEOUT"),
             (json!({"verdict": "UNKNOWN", "killed": true, "bound": 1}), TIMEOUT, "after none with at most 1 row a table"),
+            // A search the driver stopped waiting for says how far it got, and one that got nowhere says nothing.
+            (json!({"verdict": "HANG", "killed": true, "bound": 2}), TIMEOUT, "after none with at most 2 rows a table"),
+            (json!({"verdict": "HANG", "killed": true}), TIMEOUT, ""),
             (
                 json!({"verdict": "NEQ", "model": {"tables": []}, "model_exact": false, "counterexample": "t=[(1)]"}),
                 UNKNOWN,
@@ -606,6 +622,23 @@ mod tests {
             assert_eq!(c.b_note, note, "{rec}");
             assert!(c.c_bucket.is_none(), "{rec}: the cvc5 axis's fields are left alone");
         }
+    }
+
+    /// The driver has nearly all of the case's time, and its grace does not grow with the case's.
+    #[test]
+    fn a_case_gives_the_driver_its_time_but_half_a_second() {
+        assert_eq!(budget(60_000, None), (59_500, 250));
+        assert_eq!(budget(600_000, None), (599_500, 250));
+        assert_eq!(budget(5_000, None), (4_500, 250));
+        // A short case keeps a twentieth of its time for each grace, 50 ms at least.
+        assert_eq!(budget(2_000, None), (1_800, 100));
+        assert_eq!(budget(100, None), (1, 50));
+        // The axis's own limit, where it is the shorter: the row ends a grace after it.
+        assert_eq!(budget(60_000, Some(4_000)), (4_000, 250));
+        assert_eq!(budget(3_000, Some(4_000)), (2_700, 150));
+        // No deadline: the limit and the grace still add up.
+        let (limit, grace) = budget(u64::MAX, None);
+        assert_eq!(limit.checked_add(grace), Some(u64::MAX - 250));
     }
 
     #[test]

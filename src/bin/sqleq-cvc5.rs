@@ -25,12 +25,18 @@
 //! `ERROR` when a cvc5 call failed, `HANG`, and `TRANSLATED` under `--dry-run`. Progress goes to
 //! stderr as `name verdict Nms`.
 //!
-//! `--timeout-ms` is cvc5's `tlimit-per`, the budget of the one `check-sat`, which cvc5 enforces
-//! itself. A row still running `--grace-ms` after it is written as `HANG` and the process exits
-//! with status 3 -- `IrDriver`'s self-halt, which a caller answers by resuming on a fresh process
-//! over the rows not yet written. `--semantics` picks bags (the default: SQL's own) or sets; each
-//! `--opt` is a further cvc5 `set-option`, `--opt=bags-deq-decompose=false` say; `--smt2=DIR` also
-//! writes each row's problem as `DIR/<name>.smt2`, for re-checking with the `cvc5` binary.
+//! `--timeout-ms` is the row's time, and the driver holds the row to it. cvc5 is given it as
+//! `tlimit-per`, the budget of the one `check-sat`, and acts on it only while it searches: a check
+//! that is preprocessing, or deep in one step of a theory, runs on for seconds or for minutes
+//! (#514). So the driver does not wait for it: a row still running `--grace-ms` after the limit
+//! is written as `HANG` and the process exits with status 3 -- `IrDriver`'s self-halt, which a
+//! caller answers by resuming on a fresh process over the rows not yet written. The grace is
+//! 250 ms unless given. It is there for a cvc5 that is on its way back at the limit, not for an
+//! answer: every check seen to come back later than that came back `unknown`.
+//!
+//! `--semantics` picks bags (the default: SQL's own) or sets; each `--opt` is a further cvc5
+//! `set-option`, `--opt=bags-deq-decompose=false` say; `--smt2=DIR` also writes each row's
+//! problem as `DIR/<name>.smt2`, for re-checking with the `cvc5` binary.
 //!
 //! A model is checked before it is written: cvc5 is asked for the value of each assertion in it,
 //! and a model in which one is `false` makes the row `UNKNOWN` (`cvc5's model does not satisfy the
@@ -49,7 +55,8 @@
 //! `BOUNDED`, with `bound: N`: no database that small tells the two queries apart, which is no
 //! proof. `UNKNOWN`'s `bound` is the
 //! largest size every database up to which was `unsat`; one that ran out of `--timeout-ms` before
-//! the bound is `killed`, wherever the clock stopped. Bags only.
+//! the bound is `killed`, wherever the clock stopped, and so is a `HANG`, whose `bound` is the
+//! largest size done when the driver stopped waiting. Bags only.
 //!
 //! `--plan` takes one `Input` JSON instead of a jobs file and prints the row to stdout.
 
@@ -57,11 +64,12 @@ use std::io::{BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sqleq::cvc5::{check, check_bounded, smt2, Bounded, Failure, Model, Options, Outcome, Semantics};
+use sqleq::cvc5::{check, check_bounded_with, smt2, Bounded, Failure, Model, Options, Outcome, Semantics};
 use sqleq::ir::{self, Input};
 use sqleq::ir::identical_sides;
 
@@ -119,6 +127,12 @@ struct Header {
 /// The stack each row's thread runs on: translation recurses over the plan, and cvc5 recurses over
 /// the terms it builds from it.
 const WORKER_STACK: usize = 512 << 20;
+
+/// How long past `--timeout-ms` a row is waited for, in milliseconds, unless `--grace-ms` says.
+/// A cvc5 that is searching at its limit is back within this. One that is not comes back seconds
+/// or minutes later, `unknown` wherever it was seen to, or never (#514): no grace is long enough
+/// for it, and each second of one is a second every such row costs.
+const GRACE_MS: u64 = 250;
 
 struct Config {
     cap_ms: Option<u64>,
@@ -178,7 +192,7 @@ fn inexact(model: &Model) -> String {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut positional: Vec<String> = Vec::new();
-    let mut cfg = Config { cap_ms: None, grace_ms: 5_000, dry: false, opts: Options::default(), smt2_dir: None };
+    let mut cfg = Config { cap_ms: None, grace_ms: GRACE_MS, dry: false, opts: Options::default(), smt2_dir: None };
     let mut plan: Option<String> = None;
     let mut name: Option<String> = None;
     for a in &args {
@@ -320,7 +334,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         if hung {
-            eprintln!("driver: {} did not stop within the grace period; exiting so the harness resumes on a fresh process", row.name);
+            eprintln!("driver: {} did not stop at its time limit; exiting so the harness resumes on a fresh process", row.name);
             return ExitCode::from(3);
         }
     }
@@ -369,7 +383,8 @@ fn too_deep(name: String, sem: Semantics) -> Row {
 }
 
 /// One job: tier 0 on the raw JSON, then the encoding and cvc5 on a thread of its own, waited for
-/// up to the cap plus the grace period. Returns the row and whether the row hung.
+/// up to the cap plus the grace period. Returns the row and whether the row hung: cvc5 was still
+/// running then, on a thread nothing can stop, so the caller ends the process.
 fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     let t0 = Instant::now();
     let sem = cfg.opts.semantics;
@@ -408,6 +423,9 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         }
     };
     let (tx, rx) = mpsc::channel();
+    // The largest size a bounded search has ruled out, for a row the search does not come back on.
+    let reached = Arc::new(AtomicI64::new(-1));
+    let ruled_out = Arc::clone(&reached);
     let opts = cfg.opts.clone();
     let dry = cfg.dry;
     let smt2_path = cfg.smt2_dir.as_ref().map(|d| d.join(format!("{}.smt2", slug(&name))));
@@ -431,7 +449,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
                 };
             }
             if opts.bound.is_some() {
-                return Done::Bounded(check_bounded(&input, &opts));
+                return Done::Bounded(check_bounded_with(&input, &opts, &|k| ruled_out.store(i64::from(k), Ordering::Relaxed)));
             }
             Done::Outcome(check(&input, &opts))
         }));
@@ -459,6 +477,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     let Some(done) = got else {
         row.verdict = "HANG";
         row.killed = true;
+        row.bound = u32::try_from(reached.load(Ordering::Relaxed)).ok();
         return (row, true);
     };
     row.killed = cfg.cap_ms.is_some_and(|c| row.ms > u128::from(c));
