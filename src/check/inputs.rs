@@ -102,32 +102,87 @@ pub fn dialect_of(
         return Ok(Written::Read(crate::Dialect::Postgres));
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let h = crate::check::suite::parse_header(&text);
+    Ok(match header_dialect(&text, path)? {
+        None => Written::Read(default.unwrap_or_default()),
+        Some(Written::Other(name)) => other.map_or(Written::Other(name), Written::Read),
+        Some(read) => read,
+    })
+}
+
+/// What a pair's own text says it is written in: its `-- dialect:` header, and `None` where it
+/// has none. The one reader of that header, for `sqleq-check` ([`dialect_of`]) and for each tool
+/// that is handed a pair file itself ([`single_file`]): were there two, a file could be one
+/// dialect to the tool that lowers it and another to the tool that judges the plan.
+///
+/// `shown` is the file's name, for the two errors: a header that names no dialect, and a line
+/// that names a dialect and is not the header (`names_a_dialect`).
+pub fn header_dialect(text: &str, shown: &Path) -> Result<Option<Written>, String> {
+    let h = crate::check::suite::parse_header(text);
     let header = h.lines.get("dialect").copied();
     if let Some(i) = (0..).zip(text.lines()).find_map(|(i, line)| (Some(i) != header && names_a_dialect(line)).then_some(i)) {
         return Err(format!(
             "{}: line {} names a dialect and is not the header that is read: that is `-- dialect: <name>`, spelled so, \
              once, in the comment block the file opens with",
-            path.display(),
+            shown.display(),
             i + 1
         ));
     }
     if header.is_none() {
-        return Ok(Written::Read(default.unwrap_or_default()));
+        return Ok(None);
     }
     if let Some(d) = crate::Dialect::parse(&h.dialect) {
-        return Ok(Written::Read(d));
+        return Ok(Some(Written::Read(d)));
     }
     if let Some(name) = OTHER_DIALECTS.iter().find(|n| **n == h.dialect) {
-        return Ok(other.map_or(Written::Other(name), Written::Read));
+        return Ok(Some(Written::Other(name)));
     }
     Err(format!(
         "{}: `dialect: {}` is not one of {}, nor a dialect that is passed over ({})",
-        path.display(),
+        shown.display(),
         h.dialect,
         crate::Dialect::NAMES.join(", "),
         OTHER_DIALECTS.join(", ")
     ))
+}
+
+/// The dialect a tool that is handed one pair file reads it in (`sqleq-frontend`, `sqleq-fuzz
+/// file`): the one its header names, else the one its option names, else `default`.
+///
+/// `option` is the tool's option for the dialect (`--dialect`, `--engine`), and `given` is its
+/// value where the command line has it, with the dialect that value stands for. An option that
+/// names another dialect than the header is an error that names both: the two are statements
+/// about the same file, and one of them is wrong. A header of [`OTHER_DIALECTS`] is read as the
+/// option says, and is an error without one: the tool has no reading of that dialect, and to read
+/// the pair as PostgreSQL unasked would be an answer about a pair its author did not write.
+///
+/// `default` is what a file that says nothing is, to a command line that says nothing:
+/// PostgreSQL, or what the tool's environment names (`$SQLEQ_FUZZ_ENGINE`). It is a default and
+/// no statement about this file, so a header wins over it without an error, and it reads no
+/// header of [`OTHER_DIALECTS`].
+pub fn single_file(
+    text: &str,
+    shown: &Path,
+    option: &str,
+    given: Option<(&str, crate::Dialect)>,
+    default: crate::Dialect,
+) -> Result<crate::Dialect, String> {
+    match (header_dialect(text, shown)?, given) {
+        (None, None) => Ok(default),
+        (None | Some(Written::Other(_)), Some((_, d))) => Ok(d),
+        (Some(Written::Read(h)), None) => Ok(h),
+        (Some(Written::Read(h)), Some((_, d))) if h == d => Ok(h),
+        (Some(Written::Read(h)), Some((value, d))) => Err(format!(
+            "{}: the header says `dialect: {}`, and `{option} {value}` is for a pair written in {}: one of the two is \
+             wrong (a file with a header needs no `{option}`)",
+            shown.display(),
+            h.name(),
+            d.name()
+        )),
+        (Some(Written::Other(name)), None) => Err(format!(
+            "{}: `dialect: {name}` is a dialect there is no reading of; `{option}` says what to read the pair as",
+            shown.display()
+        )),
+    }
 }
 
 /// Whether `line` says `dialect:` in a comment, as the header does: in any case, with any blanks,
@@ -453,5 +508,122 @@ mod tests {
         assert_eq!(display_name(&one[0], &common_root(&one)), "a.sql");
         let (_, w) = collect_inputs(&[d.path().join("notes.txt").to_string_lossy().into_owned()]);
         assert_eq!(w.len(), 1);
+    }
+
+    const PAIR: &str = "CREATE TABLE t (a INT);\nSELECT a FROM t;\nSELECT a FROM t;\n";
+
+    fn headed(dialect: &str) -> String {
+        format!("-- a pair\n-- dialect: {dialect}\n{PAIR}")
+    }
+
+    fn one(text: &str, given: Option<(&str, crate::Dialect)>) -> Result<crate::Dialect, String> {
+        single_file(text, Path::new("p.sql"), "--dialect", given, crate::Dialect::Postgres)
+    }
+
+    #[test]
+    fn a_header_is_what_the_text_says_and_no_header_is_none() {
+        use crate::Dialect::*;
+        let of = |text: &str| header_dialect(text, Path::new("p.sql"));
+        assert_eq!(of(PAIR), Ok(None));
+        for d in [Postgres, MySql, Sqlite] {
+            assert_eq!(of(&headed(d.name())), Ok(Some(Written::Read(d))));
+        }
+        for name in OTHER_DIALECTS {
+            assert_eq!(of(&headed(name)), Ok(Some(Written::Other(name))));
+        }
+    }
+
+    #[test]
+    fn a_file_alone_is_read_as_its_header_says_then_as_the_option_says_then_as_postgres() {
+        use crate::Dialect::*;
+        assert_eq!(one(PAIR, None), Ok(Postgres));
+        for d in [Postgres, MySql, Sqlite] {
+            assert_eq!(one(PAIR, Some((d.name(), d))), Ok(d), "no header, the option names {}", d.name());
+            assert_eq!(one(&headed(d.name()), None), Ok(d), "the header names {}", d.name());
+            assert_eq!(one(&headed(d.name()), Some((d.name(), d))), Ok(d), "both name {}", d.name());
+        }
+    }
+
+    #[test]
+    fn an_option_against_the_header_is_an_error_that_names_both() {
+        use crate::Dialect::*;
+        for (h, d) in [(Sqlite, MySql), (Sqlite, Postgres), (MySql, Sqlite), (MySql, Postgres), (Postgres, MySql), (Postgres, Sqlite)] {
+            let e = one(&headed(h.name()), Some((d.name(), d))).unwrap_err();
+            assert!(e.starts_with("p.sql: "), "{e}");
+            assert!(e.contains(&format!("`dialect: {}`", h.name())), "{e}");
+            assert!(e.contains(&format!("`--dialect {}`", d.name())), "{e}");
+        }
+        // The value is shown as it was written, beside the dialect it stands for.
+        let e = single_file(&headed("sqlite"), Path::new("p.sql"), "--engine", Some(("duckdb", Postgres)), Postgres).unwrap_err();
+        assert!(e.contains("`--engine duckdb` is for a pair written in postgres"), "{e}");
+    }
+
+    #[test]
+    fn a_default_is_for_a_file_that_says_nothing_and_is_no_statement_about_one_that_does() {
+        use crate::Dialect::*;
+        let with = |text: &str, given, default| single_file(text, Path::new("p.sql"), "--engine", given, default);
+        assert_eq!(with(PAIR, None, MySql), Ok(MySql));
+        // The option names the file's dialect; the default is what it was to be otherwise.
+        assert_eq!(with(PAIR, Some(("sqlite", Sqlite)), MySql), Ok(Sqlite));
+        // A header wins over it, and that is no error: the default was set for no file at all.
+        assert_eq!(with(&headed("sqlite"), None, MySql), Ok(Sqlite));
+        assert_eq!(with(&headed("postgres"), None, MySql), Ok(Postgres));
+        // And it does not stand in for the option where the header names no dialect that is read.
+        assert!(with(&headed("spark"), None, MySql).is_err());
+    }
+
+    #[test]
+    fn a_dialect_there_is_no_reading_of_is_read_as_the_option_says_and_not_without_one() {
+        use crate::Dialect::*;
+        for name in OTHER_DIALECTS {
+            for d in [Postgres, MySql, Sqlite] {
+                assert_eq!(one(&headed(name), Some((d.name(), d))), Ok(d));
+            }
+            let e = one(&headed(name), None).unwrap_err();
+            assert!(e.contains(&format!("`dialect: {name}` is a dialect there is no reading of")), "{e}");
+            assert!(e.contains("`--dialect`"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_header_that_names_nothing_or_is_misspelled_is_an_error_with_or_without_the_option() {
+        use crate::Dialect::*;
+        for given in [None, Some(("mysql", MySql))] {
+            let e = one(&headed("mysqll"), given).unwrap_err();
+            assert!(e.contains("`dialect: mysqll` is not one of postgres, mysql, sqlite"), "{e}");
+            for text in [
+                format!("-- Dialect: mysql\n{PAIR}"),
+                format!("--dialect: mysql\n{PAIR}"),
+                format!("/* dialect: mysql */\n{PAIR}"),
+                format!("{PAIR}-- dialect: mysql\n"),
+                format!("-- dialect: mysql\n-- dialect: mysql\n{PAIR}"),
+            ] {
+                let e = one(&text, given).unwrap_err();
+                assert!(e.contains("names a dialect and is not the header that is read"), "{text:?}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_check_reads_the_same_header_and_fills_in_its_own_defaults() {
+        use crate::Dialect::*;
+        let d = crate::check::util::TempDir::new("sqleq-inputs-test-").unwrap();
+        let file = |name: &str, text: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let plain = file("plain.sql", PAIR);
+        assert_eq!(dialect_of(&plain, None, None), Ok(Written::Read(Postgres)));
+        assert_eq!(dialect_of(&plain, Some(MySql), Some(Sqlite)), Ok(Written::Read(MySql)));
+        // A header wins over the run's default, without a word: `--dialect` of a run is for the
+        // files that say nothing.
+        let lite = file("lite.sql", &headed("sqlite"));
+        assert_eq!(dialect_of(&lite, Some(MySql), None), Ok(Written::Read(Sqlite)));
+        let spark = file("spark.sql", &headed("spark"));
+        assert_eq!(dialect_of(&spark, Some(MySql), None), Ok(Written::Other("spark")));
+        assert_eq!(dialect_of(&spark, None, Some(Postgres)), Ok(Written::Read(Postgres)));
+        // A plan names its dialect itself.
+        assert_eq!(dialect_of(&file("plan.json", "{}"), Some(MySql), None), Ok(Written::Read(Postgres)));
     }
 }

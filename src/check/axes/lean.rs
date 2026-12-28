@@ -38,10 +38,17 @@ pub const LEAN_ORDER: [&str; 11] = [
 ];
 pub const LEAN_PROVED: [&str; 3] = ["proved-gather", "proved-gather-generated", "proved-gather-computed"];
 
+/// Why there is no Lean answer on a pair written in `dialect`. The words of this axis, which does
+/// not ask sqleq-lean about such a pair, and of sqleq-lean itself, which is handed a pair file
+/// with a `-- dialect:` header by whoever runs it: one function, so the two say one thing.
+pub fn reads_postgres_only(dialect: &str) -> String {
+    format!("sqleq-lean reads PostgreSQL, and the pair is written in {dialect}")
+}
+
 /// The Lean axis's answer on a pair that is not written in PostgreSQL, without asking sqleq-lean.
 pub fn unsupported_dialect(x: &mut Case) {
     x.l_verdict = Some("unsupported".into());
-    x.l_reason = format!("sqleq-lean reads PostgreSQL, and the pair is written in {}", x.dialect.name());
+    x.l_reason = reads_postgres_only(x.dialect.name());
 }
 
 /// One record of sqleq-lean's JSON, onto its case.
@@ -144,6 +151,10 @@ fn run_group(
             names.to_string_lossy().into_owned(),
         ]);
     } else {
+        // Every pair file handed over is one this run reads as PostgreSQL ([`run_lean`]). One whose
+        // header names a dialect there is no reading of is here by `--other-dialects-as postgres`,
+        // and sqleq-lean, which reads that header too, is told the same.
+        argv.extend(["--other-dialects-as".into(), crate::Dialect::Postgres.name().into()]);
         argv.extend(todo.iter().map(|&i| cases[i].path.clone()));
     }
     let t0 = Instant::now();

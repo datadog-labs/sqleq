@@ -2074,6 +2074,85 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// A pair file headed `-- dialect: sqlite` runs on SQLite with no `--engine` (issue #509), and
+/// whatever `$SQLEQ_FUZZ_ENGINE` names. Before, it ran on Postgres, and the two pairs here got
+/// the opposite verdicts: a `TEXT PRIMARY KEY` holds `NULL` in SQLite and not in PostgreSQL, and
+/// `LIKE` tells `A` from `a` in PostgreSQL and not in SQLite.
+#[test]
+fn a_pair_file_headed_sqlite_runs_on_sqlite_without_being_told() {
+    let dir = scratch("header");
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("write");
+        path
+    };
+    let run = |pair: &PathBuf, env: Option<&str>, flag: Option<&str>| {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("file").arg(pair).env_remove("SQLEQ_FUZZ_ENGINE");
+        if let Some(e) = env {
+            cmd.env("SQLEQ_FUZZ_ENGINE", e);
+        }
+        if let Some(e) = flag {
+            cmd.args(["--engine", e]);
+        }
+        let out = cmd.output().expect("run sqleq-fuzz");
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let engine = format!("engine: sqlite {}", lite::VERSION);
+    let badge = write(
+        "badge.sql",
+        "-- dialect: sqlite\n\
+         CREATE TABLE badge (code TEXT PRIMARY KEY, owner INTEGER);\n\
+         SELECT owner FROM badge WHERE code IS NOT NULL;\n\
+         SELECT owner FROM badge;\n",
+    );
+    let staff = write(
+        "staff.sql",
+        "-- dialect: sqlite\n\
+         CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n\
+         SELECT id FROM staff WHERE name LIKE 'A%';\n\
+         SELECT id FROM staff WHERE name LIKE 'a%';\n",
+    );
+    for (env, flag) in [(None, None), (Some("postgres"), None), (Some("duckdb"), None), (None, Some("sqlite")), (Some("postgres"), Some("sqlite"))] {
+        let (code, out, err) = run(&badge, env, flag);
+        assert_eq!(code, Some(0), "{env:?} {flag:?}: {err}");
+        assert_eq!(out.lines().next(), Some("NOT-EQUIVALENT"), "{env:?} {flag:?}: {out}");
+        assert!(out.lines().any(|l| l.starts_with("counterexample: badge=[(")), "{env:?} {flag:?}: {out}");
+        assert!(out.lines().any(|l| l == engine), "{env:?} {flag:?}: {out}");
+        let (code, out, err) = run(&staff, env, flag);
+        assert_eq!(code, Some(0), "{env:?} {flag:?}: {err}");
+        assert_eq!(out.lines().next(), Some("NO-COUNTEREXAMPLE"), "{env:?} {flag:?}: {out}");
+        assert!(out.lines().any(|l| l == engine), "{env:?} {flag:?}: {out}");
+    }
+    // An engine named against the header is refused, and names both: no verdict of Postgres's on
+    // a pair written for SQLite, and none of SQLite's on one written for PostgreSQL.
+    let (code, out, err) = run(&badge, None, Some("postgres"));
+    assert_eq!(code, Some(2), "{out}{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("`dialect: sqlite`") && err.contains("`--engine postgres`"), "{err}");
+    let pg = write(
+        "pg.sql",
+        "-- dialect: postgres\nCREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n\
+         SELECT id FROM staff;\nSELECT id FROM staff;\n",
+    );
+    let (code, out, err) = run(&pg, None, Some("sqlite"));
+    assert_eq!(code, Some(2), "{out}{err}");
+    assert!(err.contains("`dialect: postgres`") && err.contains("`--engine sqlite` is for a pair written in sqlite"), "{err}");
+    // A file with no header is what `--engine`, then the default, says it is, as before.
+    let bare = write(
+        "bare.sql",
+        "CREATE TABLE badge (code TEXT PRIMARY KEY, owner INTEGER);\n\
+         SELECT owner FROM badge WHERE code IS NOT NULL;\n\
+         SELECT owner FROM badge;\n",
+    );
+    for (env, flag) in [(Some("sqlite"), None), (None, Some("sqlite"))] {
+        let (code, out, err) = run(&bare, env, flag);
+        assert_eq!(code, Some(0), "{env:?} {flag:?}: {err}");
+        assert_eq!(out.lines().next(), Some("NOT-EQUIVALENT"), "{env:?} {flag:?}: {out}");
+        assert!(out.lines().any(|l| l == engine), "{env:?} {flag:?}: {out}");
+    }
+}
+
 /// `sqleq-fuzz --engine sqlite` runs a pair file and a batch on the engine, names it, and says
 /// of a pair whose two lists it does not compare that it did not.
 #[test]

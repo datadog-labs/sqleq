@@ -102,6 +102,20 @@ pub struct Case {
 }
 
 impl Case {
+    /// A pair file that is not read, for `why`: one its `-- dialect:` header says is written for
+    /// another database than PostgreSQL. Its record is `unsupported`, and nothing of its text is
+    /// parsed: the parser here is PostgreSQL's, and what it made of the file would be no fact
+    /// about the pair.
+    pub fn unread(name: String, why: String) -> Case {
+        Case {
+            name,
+            pair: Err(Refusal::Unsupported(why)),
+            schema: Schema::default(),
+            ddl: Vec::new(),
+            sql: (String::new(), String::new()),
+        }
+    }
+
     /// A pair file: optional DDL, then exactly two statements, which are the pair.
     pub fn from_file(name: String, text: &str) -> Case {
         let mut parts = crate::pgddl::split_ddl(text);

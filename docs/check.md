@@ -87,6 +87,20 @@ line that names a dialect in a comment and is not that header (`-- Dialect: mysq
 first statement) is a setup error, exit 2, in every mode: read as a comment it would leave the pair
 to be lowered and judged as PostgreSQL.
 
+The tools `sqleq-check` runs read the same header, with the same reader, when they are run by
+hand on a pair file, so a file is one dialect to all of them:
+
+| tool | a file with a `-- dialect:` header |
+|---|---|
+| `sqleq-frontend` | lowered in the header's dialect, with no `--dialect`. `--dialect` is for a file that has no header; one that names another dialect than the header is a usage error, exit 2, that names both |
+| `sqleq-fuzz file` | run on the engine of the header's dialect, whatever `$SQLEQ_FUZZ_ENGINE` is. `--engine` against the header is a usage error, exit 2; `--engine duckdb` goes with a PostgreSQL header ([fuzz.md](fuzz.md#engines)) |
+| `sqleq-lean` | a file headed `mysql` or `sqlite` is `unsupported`, in the words of the Lean axis, and is not parsed |
+
+A header that names one of the dialects below, which no tool has a reading of, is an error to
+`sqleq-frontend` and to `sqleq-fuzz file` unless `--dialect` or `--engine` says what to read the
+pair as, and is `unsupported` to `sqleq-lean` unless it is given `--other-dialects-as postgres`.
+Under `--other-dialects-as`, `sqleq-check` passes each of the three what it needs.
+
 A benchmark suite can hold pairs in dialects `sqleq-check` has no reading of. A case whose header
 says `-- dialect:` `spark`, `calcite`, `cockroach`, `tsql` or `standard` is **passed over**: it is
 not run, it has no record in the output, and one `note:` line on stderr counts such cases by

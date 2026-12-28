@@ -25,10 +25,14 @@
 //! before the pair's two refuses the pair, since the reader does not read it. It composes with the
 //! inference flags.
 //!
-//! `--dialect mysql` reads the pair as MySQL 8.4 does, as far as [`sqleq::mysql`] says,
-//! `--dialect sqlite` as SQLite 3.55 does over typed rows, as far as [`sqleq::sqlite`] says, and
-//! `--dialect postgres` is the default. The MySQL and SQLite dialects read their schema from the
-//! input's `CREATE TABLE`s only, so they go with none of the flags above.
+//! A pair is read in the dialect its file says it is written in: a `-- dialect: mysql` line in the
+//! comment block the file opens with reads it as MySQL 8.4 does, as far as [`sqleq::mysql`] says,
+//! `-- dialect: sqlite` as SQLite 3.55 does over typed rows, as far as [`sqleq::sqlite`] says, and
+//! a file with no such line is PostgreSQL's. `--dialect <name>` says the same of a file that has
+//! no header; against a header that names another dialect it is a usage error, exit 2, and so is
+//! a header that names a dialect there is no reading of (`spark`, say) without a `--dialect` to
+//! read it as ([`sqleq::check::inputs::single_file`]). The MySQL and SQLite dialects read their
+//! schema from the input's `CREATE TABLE`s only, so they go with none of the flags above.
 //!
 //! `--order ignore` lowers each pair as its rows alone: where two queries sort by values they do
 //! not return, the plan does not carry those values ([`sqleq::rows_alone`]). `--order compare` is
@@ -53,11 +57,14 @@ use std::process::ExitCode;
 use sqleq::{corpus, ByDialect, CatalogSource, Dialect};
 
 const USAGE: &str = "usage: sqleq-frontend [--infer|--infer-seeded] [--ddl <schema.sql>] [--order compare|ignore] <input.sql> [out.json]
-       sqleq-frontend --dialect mysql|sqlite [--order compare|ignore] <input.sql> [out.json]
+       sqleq-frontend [--dialect postgres|mysql|sqlite] [--order compare|ignore] <input.sql> [out.json]
        sqleq-frontend [--infer|--infer-seeded] [--order compare|ignore] --csv <corpus.csv> -o <dir> [--report <report.json>] [--limit N]
        sqleq-frontend --sqlsolver --ir <input.json> [--name <id>] [-o <job.jsonl>]
 
-Lowers a SQL pair to prover input. To check pairs end to end, run sqleq-check.";
+Lowers a SQL pair to prover input. To check pairs end to end, run sqleq-check.
+
+The pair is read in the dialect its `-- dialect: <name>` header names, PostgreSQL without one.
+--dialect is for a file that has no header: against a header that names another it is an error.";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -94,10 +101,12 @@ fn main() -> ExitCode {
         }
         None => None,
     };
-    let dialect = match opt("--dialect") {
-        None => Dialect::Postgres,
+    // What the command line says the pair is written in, where it says. The file has its own word
+    // on that, which is read once the file is.
+    let given: Option<(String, Dialect)> = match opt("--dialect") {
+        None => None,
         Some(name) => match Dialect::parse(&name) {
-            Some(d) => d,
+            Some(d) => Some((name, d)),
             None => {
                 eprintln!("--dialect {name}: not one of {}", Dialect::NAMES.join(", "));
                 return ExitCode::from(2);
@@ -126,13 +135,12 @@ fn main() -> ExitCode {
     }
     // The MySQL and SQLite dialects read one pair file, with its own CREATE TABLEs: `--ddl` is
     // Postgres DDL, the corpus is Postgres's, and a plan already lowered has its dialect in it.
-    let declared_only = dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true });
-    if declared_only && (ddl_path.is_some() || csv_path.is_some() || sqlsolver) {
-        eprintln!(
-            "--dialect {} reads a pair file: it does not go with --ddl, --csv or --sqlsolver",
-            dialect.name()
-        );
-        return ExitCode::from(2);
+    let declared_only = |d: Dialect| d.pick(ByDialect { postgres: false, mysql: true, sqlite: true });
+    if let Some((_, d)) = given.as_ref().filter(|(_, d)| declared_only(*d)) {
+        if ddl_path.is_some() || csv_path.is_some() || sqlsolver {
+            eprintln!("--dialect {} reads a pair file: it does not go with --ddl, --csv or --sqlsolver", d.name());
+            return ExitCode::from(2);
+        }
     }
     // The one SQLSolver-axis mode: package one already-lowered plan. It has no corpus form, because
     // the plan it packages is the one a caller has already handed the QED prover.
@@ -165,6 +173,26 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // The pair's dialect: its header's, then `--dialect`'s, then PostgreSQL. Read here and not from
+    // the option alone, so that the plan of a file headed `-- dialect: sqlite` is a SQLite plan
+    // whoever runs this binary on it, and never a PostgreSQL plan a prover then proves.
+    let flag = given.as_ref().map(|(name, d)| (name.as_str(), *d));
+    let dialect = match sqleq::check::inputs::single_file(&src, Path::new(path), "--dialect", flag, Dialect::Postgres) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    // The same refusal as `--dialect mysql --ddl`, for a dialect the header named.
+    if declared_only(dialect) && ddl_path.is_some() {
+        eprintln!(
+            "{path}: a pair written in {} is read with its own CREATE TABLEs: it does not go with --ddl",
+            dialect.name()
+        );
+        return ExitCode::from(2);
+    }
 
     let ddl = match ddl_path.as_deref().map(std::fs::read_to_string) {
         Some(Ok(d)) => Some(d),

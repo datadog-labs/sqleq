@@ -16,7 +16,8 @@
 //! Options: `--jobs N` (or `-j N`), `--trials N`, `--rows N`, `--seed N`,
 //! `--engine postgres|duckdb|mysql|sqlite` (default `$SQLEQ_FUZZ_ENGINE`, else `postgres`; see
 //! `sqleq::fuzz::pg`, `sqleq::fuzz::my` for MySQL, which reads the pair as MySQL does, and
-//! `sqleq::fuzz::lite` for SQLite, which reads it as SQLite does), and
+//! `sqleq::fuzz::lite` for SQLite, which reads it as SQLite does; a pair file that names its
+//! dialect in a `-- dialect:` header runs on that dialect's engine, see [`engine_of_file`]), and
 //! `--order compare|ignore` (default `compare`: where a query of the pair ends in an `ORDER BY`,
 //! the two lists are compared as well as the two bags, by the columns the frontend finds each
 //! query to sort by, see `sqleq::pair_orderings`; the same rows in an order the other query's
@@ -26,7 +27,8 @@
 //! Any
 //! verdict exits 0; an input that cannot be read, a missing argument, or an engine this build has
 //! not got, exits 1; no mode, an unknown one, an unknown engine, or an unknown `--order`, prints the
-//! usage and exits 2. A
+//! usage and exits 2, and so does, with its reason alone, a pair file whose `-- dialect:` header
+//! and `--engine` name two dialects. A
 //! panic while testing one pair is that pair's `ERROR:panic: …` verdict, and in `csv` mode the
 //! worker goes on to the next row.
 
@@ -85,7 +87,9 @@ options:
                  MySQL 8.4 server $SQLEQ_MYSQL_URL names, which reads the pair as MySQL does
                  and compares SELECT pairs only; or sqlite (a build with the `sqlite`
                  feature), the SQLite 3.55.0 compiled into it, which reads the pair as SQLite
-                 does and compares SELECT pairs only, on rows of the kinds their columns declare
+                 does and compares SELECT pairs only, on rows of the kinds their columns declare.
+                 A pair file with a `-- dialect: <name>` header runs on that dialect's engine,
+                 whatever the default is; --engine against such a header is an error
   --order O      compare (default): where a query ends in an ORDER BY, the order of the rows is
                  compared too. The same rows in an order the other query's ORDER BY never gives
                  are NOT-EQUIVALENT-ORDER; no counterexample, where the frontend does not show
@@ -97,7 +101,10 @@ fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::default();
     let mut jobs = 1usize;
-    let mut engine = std::env::var("SQLEQ_FUZZ_ENGINE").unwrap_or_else(|_| "postgres".to_string());
+    // What `--engine` names, where the command line has it. `$SQLEQ_FUZZ_ENGINE` is a default; only
+    // this is a statement about the pair at hand, which a pair file's header is held against
+    // ([`engine_of_file`]).
+    let mut flag: Option<String> = None;
     let mut order = "compare".to_string();
     let mut pos: Vec<String> = Vec::new();
 
@@ -121,7 +128,7 @@ fn main() -> ExitCode {
             }
             "--engine" => {
                 i += 1;
-                engine = raw.get(i).cloned().unwrap_or_default();
+                flag = Some(raw.get(i).cloned().unwrap_or_default());
             }
             "--seed" => {
                 i += 1;
@@ -140,6 +147,10 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    let engine = flag
+        .clone()
+        .or_else(|| std::env::var("SQLEQ_FUZZ_ENGINE").ok())
+        .unwrap_or_else(|| "postgres".to_string());
     if !ENGINES.contains(&engine.as_str()) {
         eprintln!("unknown engine {engine:?}: expected {ENGINES_LISTED}\n{USAGE}");
         return ExitCode::from(2);
@@ -155,7 +166,16 @@ fn main() -> ExitCode {
     let result = match pos.first().map(String::as_str) {
         Some("csv") => run_csv(&pos[1..], cfg, jobs.max(1), &engine, ordered),
         Some("row") => run_row(&pos[1..], cfg, &engine, ordered),
-        Some("file") => run_file(&pos[1..], cfg, &engine, ordered),
+        Some("file") => match run_file(&pos[1..], cfg, &engine, flag.as_deref(), ordered) {
+            // What the file says it is written in does not go with what the command line says: a
+            // mistake in how the tool was called, as an unknown engine is.
+            Err(FileError::Dialect(e)) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            Err(FileError::Other(e)) => Err(e),
+            Ok(()) => Ok(()),
+        },
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -593,9 +613,48 @@ fn run_row(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result<
     test_one(a, b, ddl, cfg, engine, &Text::Row(idx, a, b, ddl), ordered)
 }
 
-fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result<(), String> {
+/// Why `file` mode tested no pair: what the file and the command line say of its dialect do not
+/// go together (exit 2), or anything else (exit 1).
+enum FileError {
+    Dialect(String),
+    Other(String),
+}
+
+impl From<String> for FileError {
+    fn from(e: String) -> FileError {
+        FileError::Other(e)
+    }
+}
+
+impl From<&str> for FileError {
+    fn from(e: &str) -> FileError {
+        FileError::Other(e.to_string())
+    }
+}
+
+/// The engine a pair file runs on. The file's dialect is its `-- dialect:` header's, else
+/// `--engine`'s (`flag`), else that of `engine`, the engine in force
+/// ([`sqleq::check::inputs::single_file`], the rule `sqleq-frontend` reads a file by). Where the
+/// engine in force runs pairs of that dialect it is the engine; where it does not, it is a
+/// default (`$SQLEQ_FUZZ_ENGINE`, or `postgres`) that was set for no file at all, and the pair
+/// runs on its own dialect's engine: a verdict on a file headed `-- dialect: sqlite` is SQLite's.
+/// `--engine` against the header is the `Err`, as is a header no engine reads without one.
+fn engine_of_file(src: &str, path: &Path, engine: &str, flag: Option<&str>) -> Result<String, String> {
+    let unknown = |e: &str| format!("{e} is not an engine: one of {}", ENGINES.join(", "));
+    let given = match flag {
+        Some(e) => Some((e, written_for(e).ok_or_else(|| unknown(e))?)),
+        None => None,
+    };
+    let default = written_for(engine).ok_or_else(|| unknown(engine))?;
+    let dialect = sqleq::check::inputs::single_file(src, path, "--engine", given, default)?;
+    Ok(if dialect == default { engine } else { sqleq::check::axes::fuzz::engine(dialect) }.to_string())
+}
+
+fn run_file(args: &[String], cfg: Config, engine: &str, flag: Option<&str>, ordered: bool) -> Result<(), FileError> {
     let path = args.first().ok_or("file mode needs <pair.sql>")?;
     let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let engine = engine_of_file(&src, Path::new(path), engine, flag).map_err(FileError::Dialect)?;
+    let engine = engine.as_str();
     // Drop the frontend's `declare ... function` DSL lines (not runnable SQL), then split into
     // statements: CREATE*, ALTER* and DROP* form the DDL, the remaining two are the query pair. An
     // `ALTER TABLE ... ADD PRIMARY KEY` or a `DROP INDEX` is as much a part of the schema as the
@@ -626,14 +685,11 @@ fn run_file(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result
         }
     }
     if queries.len() != 2 {
-        return Err(format!(
-            "expected exactly 2 statements besides the DDL, got {}",
-            queries.len()
-        ));
+        return Err(format!("expected exactly 2 statements besides the DDL, got {}", queries.len()).into());
     }
     let ddl = ddl_parts.join(";\n");
     // The frontend reads the file as it is written, `declare` lines and all.
-    test_one(&queries[0], &queries[1], &ddl, cfg, engine, &Text::File(&src), ordered)
+    Ok(test_one(&queries[0], &queries[1], &ddl, cfg, engine, &Text::File(&src), ordered)?)
 }
 
 /// Whether a line of a pair file is one of the frontend's `declare ... function` lines.
