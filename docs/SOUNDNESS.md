@@ -2148,6 +2148,8 @@ finds anywhere else.
 | `VARCHAR(n)`, `CHAR(n)` | no length is enforced, and none is padded to | a string of no length |
 | `SMALLINT`, `INT`, `TINYINT` | an integer of 64 bits | `bigint` |
 | `PRIMARY KEY` | unique, and `NOT NULL` only where the column says so or is the table's row id, a lone `INTEGER PRIMARY KEY`: any other primary key column holds NULL, any number of them | `PRIMARY KEY` where no column of it holds NULL, and `UNIQUE` elsewhere |
+| a column outside the `GROUP BY` keys that the keys make one value in each group (`SELECT t.title … FROM staff s JOIN team t ON s.team = t.id GROUP BY s.team`) | the value of some row of the group, which every row of it has | one more key of the group, which makes no more groups ([below](#a-column-outside-group-by)) |
+| such a column of a table in the `FROM` where there is no `GROUP BY` (`SELECT name, COUNT(*) FROM staff WHERE name = 'ann'`) | that value, and NULL where there is no row | `MIN` of the column |
 | `JOIN` or `INNER JOIN` without `ON` | a cross join | `CROSS JOIN` |
 | a comma between tables (`FROM a, b JOIN c ON …`) | a join with no `ON`, of the rank of `JOIN` and grouped with the joins beside it from the left: the `ON` of a join after it reads the table before it | `CROSS JOIN`, in that grouping; to PostgreSQL a comma groups last, and that table is out of reach |
 | `==` | `=` | `=` |
@@ -2572,6 +2574,62 @@ subquery and a set operation over values of two kinds stay refused.
 `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above over generated rows, and
 `tests/pairs-sqlite/kinds/` holds a pair for each reading.
 
+### A column outside `GROUP BY`
+
+SQLite accepts, in the select list and the `HAVING` of a grouped query, a column that is no key
+and stands in no aggregate, and returns it from one row of the group: some row, or beside a single
+`MIN` or `MAX` a row that holds the extremum. The query has one answer where every row of a group
+has the same value there, and there the column is read: the lowering adds it to the keys, which
+makes no more groups (`lower::determined`, which the MySQL dialect reads by too). A column is one
+value in each group where it is
+
+* a key of the `GROUP BY`, written as the column;
+* equal to such a column in every row the query groups: `x = y` between two columns of the query's
+  own tables, written as one of the conjuncts of `WHERE` or of the `ON` of an inner join. A row of
+  the join has the two equal and not NULL, or, where a later `LEFT JOIN` filled both, both NULL;
+* held to a value written out by a conjunct of `WHERE` (`x = 5`, `x = 'ann'`);
+* a column of a table one of whose keys is among such columns, each column of that key saying
+  `NOT NULL` or standing in one of those equalities.
+
+The last is where SQLite differs. It holds two rows apart by a `PRIMARY KEY` or a `UNIQUE` key only
+where neither has a NULL in the key ([above](#what-sqlite-reads-otherwise-and-the-plan-states)),
+so the rows with a NULL there may be many, and they are one group: over
+`staff(code TEXT UNIQUE, name TEXT)`, `SELECT code, name FROM staff GROUP BY code` returns one
+row for all the staff with no code, with the name of one of them. An equality holds of no NULL.
+So a key column in one of the equalities is NULL only in a row an outer join filled, and such
+rows are a group of their own in which every column of the table is NULL; every other group
+agrees on a key with no NULL in it, and is one row of the table.
+
+The two sides of an equality are of one kind as the plan has kinds, two whole numbers or two
+strings. Two whole numbers are equal where they are one number, and two strings where they are the
+same bytes; a column declared a date is a string here, and equal to a text column where the two
+are the same string, since the text that spells a number is no value of a date column in a typed
+row. Of two kinds SQLite converts one side, and several values of it are then equal to one of the
+other: `'3'`, `'3.0'` and `' 3 '` to the integer 3. So nothing is read off an equality of two
+kinds, nor off one with a float column or a side that is computed. And nothing off the `ON` of an
+outer join, `IS NOT NULL`, two inequalities, or the keys of a derived table: what follows from
+those all the same is refused, as before.
+
+A select that aggregates with no `GROUP BY` has one group, of all its rows, and has it where there
+is no row too: SQLite then returns NULL for a column of a table in its `FROM`. Such a column that
+`WHERE` makes one value over the rows is read as its `MIN`, which is that value, and NULL over no
+row. It is not made a key, which would leave no group where there is no row. To the audit of
+comparisons it is a `MIN` and has the affinity of no column, so a comparison of two kinds over it
+is refused ([above](#two-kinds-in-one-comparison)), where the same column in a group of a
+`GROUP BY` is a key and keeps its affinity.
+
+Only a column of a table is read so. A column of a query in the `FROM`, or of a `WITH` query, is
+to SQLite the expression that query computes, and over no row it computes it with every column
+NULL: `SELECT x, COUNT(*) FROM (SELECT 7 AS x FROM staff) AS d WHERE x = 7` returns 7 beside the
+count 0 where `staff` is empty, and `MIN(x)` is NULL there; `COALESCE(pay, 7) AS x` gives 7 too,
+and `pay AS x` gives NULL. A column of a query around keeps its value. Both are refused with no
+`GROUP BY`; under a `GROUP BY` there is no group of no row, and they are read as any column is.
+
+A column whose rows differ within a group stays refused: which row SQLite returns is its choice,
+and on SQLite 3.55.0 it is the first row of the group it reads. So does SQLite's rule beside one
+`MIN` or `MAX`: the plan has no operator for the row that holds an extremum, and where several rows
+hold it the choice among them is SQLite's again.
+
 ### What is refused, by name
 
 Each of these is something SQLite accepts and means in its own way. The frontend names it in its
@@ -2613,16 +2671,12 @@ refusal, and a later change reads it once the plan can say what SQLite computes
 | a name in double quotes that names nothing, and whose text is written elsewhere in the pair, or is a select item and stands once more in its statement ([above](#a-name-in-double-quotes)) | the string | an error, which is how the lowering refuses it |
 | an index over part of a table (`WHERE`), over an expression or under a collation; one over a name in double quotes that is no column; one named as a table or another index is; a `UNIQUE` one created after a `FOREIGN KEY` to its columns was read | read; an index over the string, a `UNIQUE` one leaving the table one row at most; an error; a key the `FOREIGN KEY` is then enforced against | read otherwise, or an error |
 | a table or an index whose name begins with `sqlite_` | an error: SQLite keeps such names for its own | a table |
-| a column outside the `GROUP BY` keys that is not one value in each group | the value of some row of the group, of the row `MIN` or `MAX` chose beside one such aggregate | an error, which is how the lowering refuses it |
+| a column outside the `GROUP BY` keys that the keys are not read to make one value in each group ([above](#a-column-outside-group-by)) | the value of some row of the group, of a row that holds the extremum beside one `MIN` or `MAX` | an error, which is how the lowering refuses it |
 | a set operation to the right of another, or in parentheses | grouped from the left; no parentheses | `INTERSECT` first |
 | a `WITH` query named in itself, or in a query of its `WITH` before it (`WITH t AS (SELECT 1 AS a UNION SELECT a FROM t)`, `WITH a AS (SELECT … FROM b), b AS (…)`) | the `WITH` query: every query of a `WITH` is in reach of every other and of itself, and one that names itself is recursive, with the word `RECURSIVE` or without | the table of that name, or an error |
 | an `ORDER BY` name of a set operation that is no alias of its first select list, where that list holds the column of that name twice, under another alias, beside a `*`, or not at all (`SELECT id AS x, id … UNION … ORDER BY id`) | the first select item that is the column, under any alias; failing that, a column of the next query | the item of that name; an error |
 | `WITH RECURSIVE`, `VALUES`, windows, `INTERSECT ALL`, `EXCEPT ALL`, a number with an exponent, a blob, a parameter | read, or not SQLite's at all | read otherwise |
 | a table `WITHOUT ROWID`, `STRICT`, temporary or `AS SELECT`; a key over a column in an order or under a collation; a column of a type outside the table above | read | not the table the typed rows describe |
-
-A column outside the `GROUP BY` keys is read where PostgreSQL reads it: where the keys hold a
-primary key of its table that the catalog has as one, which in this dialect is a key no column of
-which holds NULL. Each group then has one value of the column, which is what SQLite returns.
 
 ### What the provers are told
 

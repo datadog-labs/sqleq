@@ -9,6 +9,25 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The SQLite dialect reads a column outside the `GROUP BY` that the keys determine** (#484).
+  SQLite takes such a column from one row of the group, so the query has one answer where every
+  row of a group has the same value there. That is read where the column is equal to a key in
+  every row grouped (`x = y` between two columns of one kind, a conjunct of `WHERE` or of the
+  `ON` of an inner join), where `WHERE` holds it to a value written out, and where it is a column
+  of a table whose key is among such columns: `SELECT t.title, COUNT(*) FROM staff s JOIN team t
+  ON s.team = t.id GROUP BY s.team`. The plan groups by the column too, as in the MySQL dialect.
+  A `PRIMARY KEY` or `UNIQUE` key that does not say `NOT NULL` holds any number of rows with a
+  NULL in it, which are one group, so such a key counts only where each of its columns says
+  `NOT NULL` or stands in one of those equalities, which hold of no NULL. With no `GROUP BY` the
+  rows are one group, and SQLite returns NULL for a column of a table in the `FROM` where there
+  is no row: such a column that `WHERE` makes one value is read there as its `MIN`. A column of
+  a query in the `FROM` is not, since over no row SQLite computes the expression behind it
+  (`7 AS x` is 7). Refused as before: a column whose rows differ within a group, SQLite's rule
+  beside one `MIN` or `MAX`, and what would follow from the `ON` of an outer join, an equality
+  of two kinds or with a float, or `IS NOT NULL`.
+  `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each reading; see `docs/SOUNDNESS.md`,
+  "A column outside `GROUP BY`".
+
 - **The SQLite dialect reads a comparison of two kinds, by affinity** (#484). SQLite converts
   one side of a comparison by the affinity of the other before it compares: a column has the
   affinity of its declared type, and a value that is computed or written out has none. Over

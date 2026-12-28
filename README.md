@@ -246,7 +246,8 @@ judges such a pair on a MySQL server, never on Postgres.
 Or **in SQLite** (`--dialect sqlite`, `-- dialect: sqlite`), read as SQLite 3.55.0 reads it with
 foreign keys enforced. SQLite stores a value of any class in any column, so a proof there is about
 **typed rows**: databases whose values are of the kind their column declares, or NULL. That reader
-is newer and narrower still. It lowers joins, subqueries, set operations, grouping, a `LIMIT`
+is newer and narrower still. It lowers joins, subqueries, set operations, grouping (with a column
+outside the `GROUP BY` where the keys make it one value in each group), a `LIMIT`
 whose `ORDER BY` leaves no tie, comparisons between two values of one kind and, where a column's
 affinity settles what SQLite makes of them, of two (`name = 1`, `pay = '7'`, `joined >=
 '2020-01-01'`), and arithmetic, `AVG`, casts between numbers and the functions of strings and of

@@ -43,7 +43,9 @@
 //! over all its rows; comparisons between two values of one kind, and of two where the kinds and
 //! the affinities say what SQLite makes of them (below); `AND`, `OR`, `NOT`, `IS [NOT] NULL`,
 //! `BETWEEN`, `IN` over a list, `CASE`, `COALESCE` and `NULLIF` over one kind;
-//! `COUNT`, `MIN`, `MAX`, and `SUM` and `AVG` of integers; `ORDER BY`, with a NULL first in an
+//! `COUNT`, `MIN`, `MAX`, and `SUM` and `AVG` of integers; a column outside the `GROUP BY` where
+//! the keys make it one value in each group (`lower::determined`), which with no `GROUP BY` is
+//! its `MIN` where it is a column of a table in the `FROM`; `ORDER BY`, with a NULL first in an
 //! ascending order as SQLite has it; and `LIMIT n`, `LIMIT n OFFSET m` and `LIMIT m, n` with
 //! their counts written out (`slice`), which keep the rows that order puts first, where the
 //! order says which rows those are (`settled`).
@@ -173,6 +175,9 @@
 //! * **A primary key may hold NULL.** SQLite enforces `NOT NULL` on a `PRIMARY KEY` column only
 //!   where it says so, or where the column is the table's `INTEGER PRIMARY KEY`, its row id. Any
 //!   other primary key reaches the catalog as `UNIQUE`.
+//! * **A column outside the `GROUP BY` whose rows differ in a group.** SQLite returns it from a
+//!   row of its choice, and from a row that holds the extremum beside one `MIN` or `MAX`. The
+//!   lowering reads the column only where the keys make it one value, and refuses the rest.
 //! * **Two kinds outside a comparison, and in one the rows decide.** A `CASE`, a `COALESCE`, a
 //!   `NULLIF`, an `IN` over a subquery or a set operation over values of two kinds returns or
 //!   compares either, as it is, which the plan does not say. A comparison of two kinds is read

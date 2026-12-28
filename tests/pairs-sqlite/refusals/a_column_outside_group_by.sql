@@ -4,13 +4,16 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- dialect: sqlite
--- truth: equivalent
+-- truth: not-equivalent
 -- expect frontend: refuse:unsupported
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: no-plan
 -- origin: SQLite returns a column outside GROUP BY from some row of the group, where PostgreSQL
---   rejects the query
--- argument: every row the filter keeps has the pay 5, so some row's pay is 5
+--   rejects the query. Where the rows of a group differ in it, which row is SQLite's choice, and
+--   the dialect reads the column only where the keys make it one value; the fuzz axis takes no
+--   difference from a row SQLite chose
+-- witness: staff = {(1, 'ann', 1, NULL, NULL, NULL, NULL), (2, 'bob', 1, NULL, NULL, NULL, NULL)}:
+--   A returns (1, 'ann') and B returns (1, 'bob')
 
 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL, founded DATE);
 CREATE TABLE staff (
@@ -19,7 +22,8 @@ CREATE TABLE staff (
   team INTEGER,
   pay INTEGER,
   rate REAL,
-  joined DATE
+  joined DATE,
+  code TEXT UNIQUE
 );
-SELECT team, pay FROM staff WHERE pay = 5 GROUP BY team;
-SELECT DISTINCT team, 5 FROM staff WHERE pay = 5;
+SELECT team, name FROM staff GROUP BY team;
+SELECT team, MAX(name) FROM staff GROUP BY team;

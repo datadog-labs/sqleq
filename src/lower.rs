@@ -4984,6 +4984,10 @@ struct AggCtx<'a> {
     /// reads as a select item ([`mysql_having_aliases`]), and the items as lowered.
     aliases: HashMap<String, Option<usize>>,
     items: Vec<Value>,
+    /// In the SQLite dialect, of a select with no `GROUP BY`: the columns of the tables in its
+    /// `FROM` that hold one value over all the rows it aggregates ([`determined`]), each read as
+    /// its `MIN` ([`AggCtx::lower_at`]).
+    one_valued: Vec<usize>,
 }
 
 impl AggCtx<'_> {
@@ -5174,6 +5178,17 @@ impl AggCtx<'_> {
         }
         if let Some(j) = self.key_match(e, whole)? {
             return Ok(json!({ "column": self.scope.base + j, "type": ty_of(&self.key_vals[j]) }));
+        }
+        // In the SQLite dialect, a column of a table in the `FROM` of a select with no `GROUP BY`:
+        // SQLite reads it off one of the rows, and gives NULL where there is none. Where every row
+        // has one value there, that is the least of them, and `MIN` is NULL over no row too.
+        if !self.one_valued.is_empty() && matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            if let Ok(v) = lower_expr(self.cat, self.scope, self.fns, e) {
+                if plain_col(&v).is_some_and(|level| self.one_valued.contains(&level)) {
+                    let least = Agg { op: "MIN".to_string(), args: vec![e.clone()], distinct: false, filter: None };
+                    return self.add_agg(least);
+                }
+            }
         }
         match e {
             Expr::Nested(i) => self.lower_at(i, whole),
@@ -5509,8 +5524,9 @@ fn post_columns(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr, out: &mut Vec
 ///
 /// `columns` says, of each key, whether it may count as grouping by the column it lowers to: in the
 /// MySQL dialect only where it is written as that column. Returns the columns the dependence is read
-/// from: those keys, and in the MySQL dialect what they determine ([`mysql_determined`]). A name of
-/// `aliases`, which `HAVING` reads as a select item ([`mysql_having_aliases`]), is no column there.
+/// from: those keys, and in the MySQL and SQLite dialects what they determine ([`determined`]). A
+/// name of `aliases`, which `HAVING` reads as a select item ([`mysql_having_aliases`]), is no column
+/// there.
 fn extend_with_determined(
     cat: &Catalog,
     scope: &Scope,
@@ -5522,8 +5538,8 @@ fn extend_with_determined(
 ) -> Vec<usize> {
     let mut grouped: Vec<usize> =
         key_vals.iter().zip(columns).filter(|(_, c)| **c).filter_map(|(v, _)| plain_col(v)).collect();
-    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: false }) && !key_vals.is_empty() {
-        grouped = mysql_determined(cat, scope, s, &grouped);
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: true }) && !key_vals.is_empty() {
+        grouped = determined(cat, scope, s, &grouped);
     }
     if grouped.is_empty() {
         return grouped;
@@ -5555,12 +5571,14 @@ fn extend_with_determined(
     grouped
 }
 
-/// In the MySQL dialect, the columns of this query MySQL 8.4 reads as one value in each group of
-/// `grouped`, the columns its `GROUP BY` keys are as written: those, and what they determine.
+/// In the MySQL and SQLite dialects, the columns of this query that hold one value in each group
+/// of `grouped`, the columns its `GROUP BY` keys are: those, and what they determine.
 ///
-/// MySQL reads a dependence off more than PostgreSQL's primary key (`ONLY_FULL_GROUP_BY`, "detection
-/// of functional dependence"), and accepts the queries that rest on it. Of what it reads, this
-/// takes the part that holds of every row the query groups, until nothing more follows:
+/// MySQL 8.4 reads a dependence off more than PostgreSQL's primary key (`ONLY_FULL_GROUP_BY`,
+/// "detection of functional dependence"), and accepts the queries that rest on it. SQLite accepts
+/// every column outside the `GROUP BY` and reads it off one row of the group, so a query that names
+/// one runs, and returns one answer where that column is one value in the group. Of what holds,
+/// this takes the part that holds of every row the query groups, until nothing more follows:
 ///
 /// * the columns of a table instance where it determines every column of a `UNIQUE` key whose
 ///   columns are all `NOT NULL`, a primary key among them ([`crate::catalog::Table::not_null_keys`]).
@@ -5579,7 +5597,27 @@ fn extend_with_determined(
 /// other (`'1'` and `'01'` to the integer 1). MySQL reads a dependence off that too, and returns one
 /// of the strings for a group that holds both. What MySQL reads besides (an `ON` of an outer join,
 /// a derived table's keys) is not read, which refuses the queries resting on it.
-fn mysql_determined(cat: &Catalog, scope: &Scope, s: &Select, grouped: &[usize]) -> Vec<usize> {
+///
+/// **In the SQLite dialect** a key need not say `NOT NULL`. SQLite holds two rows apart by a
+/// `UNIQUE` key, a `PRIMARY KEY` that is not the row id among them, only where neither has a NULL
+/// in it ([`crate::sqlite`], "A primary key may hold NULL"), so many rows with a NULL key may share
+/// a group. A column of the key that is in one of the equalities above is in no such row: the
+/// equality holds of every row the query groups, or of every row that the outer join did not fill,
+/// and it does not hold of a NULL. So a key counts where each of its columns says `NOT NULL` or is
+/// in such an equality: the rows of a group then have the instance filled with NULL, all of them, or
+/// agree on a key with no NULL in it, and are one row of the table.
+///
+/// The kinds are the two the plan has of a SQLite column that an equality reads as written, a whole
+/// number and a string. Two whole numbers are equal where they are one number. Two strings are
+/// equal where they are the same bytes: of two text columns SQLite converts neither, and of a
+/// column declared a date it converts the other side to a number where that spells one, which a
+/// value of the date column (text that spells no number, as the typed rows have it) is not equal
+/// to. A float column is of neither kind here, and what it is equal to is not read.
+///
+/// A SQLite select that aggregates with no `GROUP BY` has one group, of all its rows, and is asked
+/// this with no column grouped ([`lower_aggregate`]): what follows is what `WHERE` holds to a value
+/// written out, and what that determines.
+fn determined(cat: &Catalog, scope: &Scope, s: &Select, grouped: &[usize]) -> Vec<usize> {
     use std::collections::BTreeSet;
     fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
         match crate::casts::unwrap_nested(e) {
@@ -5629,19 +5667,27 @@ fn mysql_determined(cat: &Catalog, scope: &Scope, s: &Select, grouped: &[usize])
     }
     let mut pairs = Vec::new();
     let mut det: BTreeSet<usize> = grouped.iter().copied().collect();
+    // The columns in an equality read here: NULL in no row but one an outer join filled.
+    let mut never_null: BTreeSet<usize> = BTreeSet::new();
     for (c, filter) in filters.iter().map(|c| (c, true)).chain(ons.iter().map(|c| (c, false))) {
         let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = c else { continue };
         match (column(left), column(right)) {
-            (Some((x, k)), Some((y, l))) if k == l => pairs.push((x, y)),
+            (Some((x, k)), Some((y, l))) if k == l => {
+                pairs.push((x, y));
+                never_null.extend([x, y]);
+            }
             (Some((x, k)), None) | (None, Some((x, k))) if filter => {
                 let value = if column(left).is_some() { right } else { left };
                 if written(value).is_some_and(|kinds| kinds.contains(&k)) {
                     det.insert(x);
+                    never_null.insert(x);
                 }
             }
             _ => {}
         }
     }
+    // SQLite's key: one whose every column says NOT NULL or is in an equality.
+    let sqlite = crate::dialect::current().pick(ByDialect { postgres: false, mysql: false, sqlite: true });
     loop {
         let before = det.len();
         for &(x, y) in &pairs {
@@ -5652,7 +5698,19 @@ fn mysql_determined(cat: &Catalog, scope: &Scope, s: &Select, grouped: &[usize])
         }
         for b in scope.inner() {
             let Some(t) = b.table else { continue };
-            let keyed = cat.tables[t].not_null_keys().any(|k| k.iter().all(|&ci| det.contains(&(b.offset + ci))));
+            let table = &cat.tables[t];
+            let keyed = if sqlite {
+                table.keys.iter().any(|k| {
+                    !k.is_empty()
+                        && k.iter().all(|&ci| {
+                            let level = b.offset + ci;
+                            det.contains(&level)
+                                && (table.nullable.get(ci) == Some(&false) || never_null.contains(&level))
+                        })
+                })
+            } else {
+                table.not_null_keys().any(|k| k.iter().all(|&ci| det.contains(&(b.offset + ci))))
+            };
             if keyed {
                 det.extend(b.offset..b.offset + b.cols.len());
             }
@@ -6172,6 +6230,18 @@ fn lower_aggregate(
     let grouped = extend_with_determined(cat, scope, fns, s, &mut key_vals, &columns, &aliases);
     key_spelled.resize(key_vals.len(), None);
     let m = key_vals.len();
+    // With no `GROUP BY` the rows are one group, and a column `WHERE` holds to one value is one
+    // value in it. Of no row SQLite makes a group all the same, so the column is no key. There it
+    // gives NULL for a column of a table this select names in its `FROM`, and something else for
+    // the others: a column of a query in `FROM` is the expression that query computes, read over
+    // NULLs (`7` is 7, `COALESCE(n, 7)` is 7), and a column of a query around keeps its value.
+    let sqlite = crate::dialect::current().pick(ByDialect { postgres: false, mysql: false, sqlite: true });
+    let mut one_valued = if sqlite && key_vals.is_empty() { determined(cat, scope, s, &[]) } else { Vec::new() };
+    one_valued.retain(|&level| {
+        scope.binds[..scope.inner_count]
+            .iter()
+            .any(|b| b.table.is_some() && level >= b.offset && level < b.offset + b.cols.len())
+    });
     let mut ag = AggCtx {
         cat,
         scope,
@@ -6185,6 +6255,7 @@ fn lower_aggregate(
         funcs: Vec::new(),
         aliases: HashMap::new(),
         items: Vec::new(),
+        one_valued,
     };
 
     // Lower SELECT items and HAVING over the post-aggregation scope (both may introduce aggregates).

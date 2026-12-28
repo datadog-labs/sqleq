@@ -1840,6 +1840,108 @@ fn sqlite_compares_two_kinds_as_the_frontends_dialect_does() {
     }
 }
 
+/// A column outside the `GROUP BY` is one value in each group where the frontend's dialect reads
+/// it (`lower::determined`): equal to a key in every row grouped, held to a value by `WHERE`, or
+/// of a table whose key the keys determine. It is some row's among several where the dialect does
+/// not: under a `UNIQUE` key that two rows hold NULL in, and beside an integer that several strings
+/// spell. A select with no `GROUP BY` has one group, of no row over an empty table, and the column
+/// is NULL there, as its `MIN` is.
+#[test]
+fn sqlite_reads_a_column_outside_the_group_by_as_the_frontends_dialect_does() {
+    let ddl = "CREATE TABLE team (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT NOT NULL, founded DATE); \
+               CREATE TABLE staff (id INTEGER PRIMARY KEY, team INTEGER, code TEXT, name TEXT NOT NULL, pay INTEGER)";
+    let lite = Lite::open();
+    let joined = "FROM staff s JOIN team t ON s.team = t.id";
+    let by_code = "FROM staff s JOIN team t ON s.code = t.code";
+    for (a, b, want) in [
+        // Equal to a key in every row: the one team the key is the row id of.
+        (format!("SELECT t.title, COUNT(*) {joined} GROUP BY s.team"), format!("SELECT t.title, COUNT(*) {joined} GROUP BY s.team, t.title"), SAME),
+        (format!("SELECT t.title, COUNT(*) {joined} GROUP BY s.team"), format!("SELECT MIN(t.title), COUNT(*) {joined} GROUP BY s.team"), SAME),
+        (format!("SELECT t.title, COUNT(*) {joined} GROUP BY s.team"), format!("SELECT MAX(s.name), COUNT(*) {joined} GROUP BY s.team"), DIFFER),
+        ("SELECT t.title FROM staff s, team t WHERE s.team = t.id GROUP BY s.team".to_string(), "SELECT title FROM team WHERE id IN (SELECT team FROM staff)".to_string(), SAME),
+        // A UNIQUE key that may hold NULL, with the equality that leaves none in it.
+        (format!("SELECT t.title, COUNT(*) {by_code} GROUP BY s.code"), format!("SELECT t.title, COUNT(*) {by_code} GROUP BY s.code, t.title"), SAME),
+        (format!("SELECT t.id, t.title {by_code} GROUP BY s.code"), format!("SELECT DISTINCT t.id, t.title {by_code}"), SAME),
+        ("SELECT code, title, COUNT(*) FROM team WHERE code = 'a' GROUP BY code".to_string(), "SELECT code, title, 1 FROM team WHERE code = 'a'".to_string(), SAME),
+        // Without it, the rows that hold NULL there are one group.
+        ("SELECT code, COUNT(*) FROM team GROUP BY code".to_string(), "SELECT code, 1 FROM team".to_string(), DIFFER),
+        // Held to a value written out.
+        (
+            "SELECT team, name, COUNT(*) FROM staff WHERE name = 'a' GROUP BY team".to_string(),
+            "SELECT team, 'a', COUNT(*) FROM staff WHERE name = 'a' GROUP BY team".to_string(),
+            SAME,
+        ),
+        // A column declared a date is equal to a text column where the two are the same string.
+        (
+            "SELECT COUNT(*) FROM team t JOIN staff s ON s.code = t.founded WHERE s.code || '' <> t.founded || ''".to_string(),
+            "SELECT 0".to_string(),
+            SAME,
+        ),
+        // No GROUP BY: the value where there is a row, NULL where there is none, and a row either
+        // way, which a key would not give.
+        (
+            "SELECT name, COUNT(*) FROM staff WHERE name = 'a'".to_string(),
+            "SELECT MIN(name), COUNT(*) FROM staff WHERE name = 'a'".to_string(),
+            SAME,
+        ),
+        ("SELECT name, COUNT(*) FROM staff WHERE name = 'a'".to_string(), "SELECT 'a', COUNT(*) FROM staff WHERE name = 'a'".to_string(), DIFFER),
+        (
+            "SELECT name, COUNT(*) FROM staff WHERE name = 'a'".to_string(),
+            "SELECT name, COUNT(*) FROM staff WHERE name = 'a' GROUP BY name".to_string(),
+            DIFFER,
+        ),
+        (format!("SELECT t.title, s.pay, COUNT(*) {joined} WHERE s.id = 1"), format!("SELECT MIN(t.title), MIN(s.pay), COUNT(*) {joined} WHERE s.id = 1"), SAME),
+    ] {
+        lite.expect(&a, &b, ddl, want);
+    }
+
+    // The rows that say why the rest is not read.
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    db.execute_batch(ddl).expect("the tables");
+    db.execute_batch(
+        "INSERT INTO team VALUES (1, NULL, 'a', NULL), (2, NULL, 'b', NULL), (3, 'x', 'c', NULL); \
+         INSERT INTO staff VALUES (1, 3, '3', 'ann', 1), (2, 3, '3.0', 'bob', 2), (3, 3, ' 3 ', 'cy', 3)",
+    )
+    .expect("the rows");
+    let rows = |sql: &str| -> Vec<String> {
+        let mut statement = db.prepare(sql).expect(sql);
+        let width = statement.column_count();
+        let read = statement.query_map([], |row| {
+            let cells: Vec<String> = (0..width)
+                .map(|i| match row.get::<_, rusqlite::types::Value>(i) {
+                    Ok(rusqlite::types::Value::Null) => "NULL".to_string(),
+                    Ok(rusqlite::types::Value::Integer(i)) => i.to_string(),
+                    Ok(rusqlite::types::Value::Text(t)) => format!("'{t}'"),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            Ok(cells.join(", "))
+        });
+        read.expect(sql).map(|row| row.expect(sql)).collect()
+    };
+    // Two rows with no code are one group of the UNIQUE key, of two titles.
+    assert_eq!(rows("SELECT code, COUNT(*), COUNT(DISTINCT title) FROM team GROUP BY code ORDER BY code"), ["NULL, 2, 2", "'x', 1, 1"]);
+    // Three strings are equal to the one integer, so the integer does not determine the string.
+    assert_eq!(rows("SELECT t.id, COUNT(DISTINCT s.code) FROM staff s JOIN team t ON s.code = t.id GROUP BY t.id"), ["3, 3"]);
+    // Over no row: one row, and NULL for the column.
+    assert_eq!(rows("SELECT title, COUNT(*) FROM team WHERE code = 'zz'"), ["NULL, 0"]);
+    assert_eq!(rows("SELECT title, COUNT(*) FROM team WHERE code = 'zz' GROUP BY code"), [""; 0]);
+    assert_eq!(rows("SELECT title, COUNT(*) FROM team WHERE code = 'x'"), ["'c', 1"]);
+    // Over no row, a column of a query in FROM is the expression behind it, computed over NULLs:
+    // a value written out is itself, a column is NULL, and COALESCE takes its second argument.
+    let over = |x: &str, held: &str| format!("SELECT x, COUNT(*) FROM (SELECT {x} AS x FROM team WHERE code = 'zz') AS d WHERE x = {held}");
+    assert_eq!(rows(&over("7", "7")), ["7, 0"]);
+    assert_eq!(rows(&over("7", "7").replace("SELECT x,", "SELECT MIN(x),")), ["NULL, 0"]);
+    assert_eq!(rows(&over("title", "'c'")), ["NULL, 0"]);
+    assert_eq!(rows(&over("COALESCE(code, 'q')", "'q'")), ["'q', 0"]);
+    assert_eq!(rows("WITH d AS (SELECT 7 AS x FROM team WHERE code = 'zz') SELECT x, COUNT(*) FROM d WHERE x = 7"), ["7, 0"]);
+    // And a column of a query around keeps its value.
+    assert_eq!(
+        rows("SELECT id, (SELECT t.id + COUNT(*) FROM team u WHERE t.id = 3 AND u.code = 'zz') FROM team t ORDER BY id"),
+        ["1, 1", "2, 2", "3, 3"]
+    );
+}
+
 /// Which of two rows that tie a slice keeps is no matter of the query's meaning. SQLite keeps the
 /// one it reads first, and it reads the same join written the other way round in the other order:
 /// the two queries below are one to every reading of SQL, and return two rows. So the frontend's
