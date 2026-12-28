@@ -2832,8 +2832,9 @@ fn grouped(e: &Expr, operator: &str) -> Result<()> {
 }
 
 /// `c`, a condition where MySQL reads a value: the integer MySQL makes of it, 1 where it holds, 0
-/// where it does not, and NULL where it is neither. `TRUE` and `FALSE` are 1 and 0.
-fn as_integer(c: Expr) -> Expr {
+/// where it does not, and NULL where it is neither. `TRUE` and `FALSE` are 1 and 0. SQLite makes
+/// the same integer of a condition ([`crate::sqlite`]).
+pub(crate) fn as_integer(c: Expr) -> Expr {
     let number = |n: &str| Expr::Value(SqlValue::Number(n.to_string(), false).into());
     let mut inner = &c;
     while let Expr::Nested(x) = inner {
@@ -2855,8 +2856,9 @@ fn as_integer(c: Expr) -> Expr {
 }
 
 /// `v`, a value where MySQL reads a condition: true where it is not 0. A string or a date MySQL
-/// converts to a number first, and the plan check refuses that comparison with 0.
-fn as_condition(v: Expr) -> Expr {
+/// converts to a number first, and the plan check refuses that comparison with 0. So it is to
+/// SQLite ([`crate::sqlite`]).
+pub(crate) fn as_condition(v: Expr) -> Expr {
     Expr::Nested(Box::new(Expr::BinaryOp {
         left: Box::new(v),
         op: BinaryOperator::NotEq,

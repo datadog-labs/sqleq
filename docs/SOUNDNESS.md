@@ -1352,6 +1352,10 @@ for both — not that either returns the rows you meant. A difference in the pag
 another count, offset or ordering — lowers to a different term, and goes unproved unless the two are
 equal for a reason the prover can see (`LIMIT 0` is empty, `OFFSET 0` is no offset).
 
+A pair in SQLite is not read this way. There a slice that ties leave open is refused, because
+SQLite settles the ties of two queries over the same rows in two ways on a database of four rows
+([below](#a-limit-in-sqlite)).
+
 One difference in the ordering is no difference in the slice, and is not written into the term: a
 sort key that cannot order two rows the slice reads (`lower::DeadKeys`). The slice is the same
 slice without such a key, whatever the database does with ties, so this asks nothing more of the
@@ -1374,8 +1378,8 @@ Everything else keeps its keys, and its place in the clause: an expression, a co
 bounds or equates under an `OR`, to another column or to a call (a function may be volatile), a
 tiebreak after a column that is no key (`ORDER BY ready_at` against `ORDER BY ready_at, id`: the
 second is one of the answers the first may give, not the same slice), a unique column that may be
-NULL, and any key over a join, a grouping, a `DISTINCT` or a derived table. A pair in MySQL is not
-read this way.
+NULL, and any key over a join, a grouping, a `DISTINCT` or a derived table. A pair in MySQL or
+in SQLite is not read this way.
 
 ### The first row of a sorted column is its extremum
 
@@ -1421,8 +1425,9 @@ whatever its source holds, so each subquery is that row's value and never the NU
 the row around them is one row of those values; the one aggregation computes the same functions
 over the same rows. It is taken only where no enclosing row is in scope (the statement itself, a
 CTE, a derived table that is not `LATERAL`), and only where the sources are one lowered relation,
-node for node: two filters that differ in a parameter are two sources. Both rules are PostgreSQL's alone; a pair in MySQL is not read this
-way.
+node for node: two filters that differ in a parameter are two sources. A pair in MySQL is read
+by neither rule. One in SQLite is read by the first, with SQLite's placement of NULLs
+([below](#a-limit-in-sqlite)), and not by the second.
 
 ## A row lock is part of the query, and its place is part of the lock
 
@@ -2050,7 +2055,9 @@ database a proof is about.
 
 A column declared a date has `NUMERIC` affinity: SQLite stores `'2020'` there as the integer 2020,
 and holds a string that reads as a number against the column as the number. A typed row holds no
-such string, and the column is of a kind of its own, compared only with its like.
+such string, and the column is of a kind of its own: a string to every function, and to a
+comparison what that affinity makes of the other side
+([below](#two-kinds-in-one-comparison)).
 
 What the restriction leaves out is real: SQLite accepts the row `('abc')` into an `INTEGER`
 column, and two queries proved equivalent here can differ on a database that holds it. The proof
@@ -2066,9 +2073,9 @@ is refused:
 1. **Before the lowering, the text.** It is cut into tokens, and a token is read only if SQLite
    and the parser are known to cut it alike: names and keywords, whole numbers and numbers with
    one point, strings in single quotes, the comparison signs `=`, `==`, `<>`, `!=`, `<`, `<=`,
-   `>`, `>=`, `-` before a number, `*`, parentheses, `.`, `,` and `;`. A whole number has at most
-   18 digits, which 64 bits hold, and a number with a point at most 15, so that it is one float
-   however it is read. A string has no escape but `''`, and stands only where SQLite reads a
+   `>`, `>=`, the signs of arithmetic `+`, `-`, `*`, `/` and `%`, parentheses, `.`, `,` and `;`.
+   A whole number has at most 18 digits, which 64 bits hold, and a number with a point at most
+   15, so that it is one float however it is read. A string has no escape but `''`, and stands only where SQLite reads a
    value: after a name, a number, a string or `)` it is an alias to SQLite. A name outside quotes
    is ASCII letters, digits and `_`, and is none of SQLite's keywords, since SQLite may read the
    keyword where the parser read a name (`a ISNULL`); in double quotes, backticks or brackets it
@@ -2083,46 +2090,61 @@ is refused:
    before it, a `UNIQUE` one being a key of the table; and `SELECT` over one table, a chain of
    `JOIN … ON`, `LEFT JOIN … ON` and `CROSS JOIN`, or tables with a comma between them, derived
    tables with an alias, non-recursive `WITH`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`,
-   `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`, `ORDER BY`, subqueries under `IN` and `EXISTS`
-   and as a value, the comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `IN`
-   over a list, `CASE` and `IIF`, `COALESCE` and `IFNULL`, and the aggregates `COUNT`, `SUM`,
-   `MIN` and `MAX` of one argument. A condition stands only where SQLite reads a condition, and
-   a value only where it reads a value: to SQLite each is also the other (a condition is the
-   integer 1 or 0, a number is true where it is not 0), which no plan says yet.
+   `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`, `ORDER BY`, `LIMIT` with its counts written
+   out ([below](#a-limit-in-sqlite)), subqueries under `IN` and `EXISTS` and as a value, the
+   comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `IN`
+   over a list, `CASE` and `IIF`, `COALESCE` and `IFNULL`, `NULLIF`, the aggregates `COUNT`,
+   `SUM`, `AVG`, `MIN` and `MAX` of one argument, and arithmetic with `CAST` to a float or an
+   integer, `ABS` and `ROUND` ([below](#arithmetic-in-sqlite)). To SQLite a condition is also a
+   value, the integer 1 or 0, and a number a condition, true where it is not 0: each is rewritten
+   into the `CASE` or the comparison with 0 it is.
 2. **After the lowering, the plan.** The plan the provers are about to read is walked with a kind
    for every column and every expression: an integer, a float, a string, a string of a column
-   declared a date, or NULL written out, which is of every kind. A column of a table has the kind
-   its type declares; a computed one, the kind of its expression. The plan is admitted only if
-   every operation in it is on the list and meets values of one kind: a comparison, the branches
-   of a `CASE`, the arguments of `COALESCE`, the two sides of a set operation column by column,
-   `IN` and its subquery. Two values of one class SQLite compares as PostgreSQL compares two of
-   one type: integers and floats as numbers, strings byte by byte, which is the order of their
-   code points. Two of different kinds it compares by the affinity of the columns they came from
-   and the class of each (`text_col = 1` compares two strings, `'1' = 1` is false, every number
-   sorts below every string), and none of that is in a plan. `SUM` is read of integers, `MIN`,
+   declared a date, or NULL written out, which is of every kind; and two kinds of number that
+   SQLite may hold either way, a whole number computed by integer arithmetic and the result of a
+   `CASE` over a float and an integer ([below](#arithmetic-in-sqlite)). A column of a table has
+   the kind its type declares; a computed one, the kind of its expression. The plan is admitted only if
+   every operation in it is on the list and meets values of one kind: the branches of a `CASE`,
+   the arguments of `COALESCE`, the two sides of a set operation column by column, `IN` and its
+   subquery. Two values of one class SQLite compares as PostgreSQL compares two of one type:
+   integers and floats as numbers, strings byte by byte, which is the order of their code points.
+   Two of different kinds it compares by the affinity of the columns they came from and the class
+   of each (`text_col = 1` compares two strings, `'1' = 1` is false, every number sorts below
+   every string). A comparison of two kinds is read where the kinds and the affinities say what
+   that comes to, and the walk writes it into the plan in place of the comparison the lowering
+   made ([below](#two-kinds-in-one-comparison)); every other is refused. `SUM` is read of integers, `MIN`,
    `MAX` and `COUNT` of any kind, and a subquery used as a value only where it returns one row at
-   most whatever the tables hold: an aggregate over all the rows of its source.
+   most whatever the tables hold: an aggregate over all the rows of its source, or a query cut
+   to a row by `LIMIT 1`.
 
-   One meeting of two kinds is read. An integer written out and held against a float (`rate = 1`,
-   `rate > -3`) is the float of that integer, where it is at most 2^53 and so a float exactly:
-   SQLite compares the two numbers, and the two numbers are then the two floats. An integer
-   *column* against a float is refused, because past 2^53 the float of an integer is another
+   An integer written out and held against a float (`rate = 1`, `rate > -3`) is the float of
+   that integer, where it is at most 2^53 and so a float exactly: SQLite compares the two
+   numbers, and the two numbers are then the two floats. An integer *column* against a float
+   that is not written out is refused, because past 2^53 the float of an integer is another
    number.
 
 The second list reads the plan the lowering made, so it is also what keeps a conversion PostgreSQL
 would make out of a SQLite proof. Where the lowering would convert a value for the comparison it
 stands in (`pay = '1'` read as the integer 1, an integer beside a float), it writes the conversion
-under a name of this dialect's own (`q_lite_conv_…`) or of the type it converts to, and the walk
-refuses both.
+under a name of this dialect's own (`q_lite_conv_…`) or of the type it converts to. The walk takes
+the conversion off a comparison and reads the two operands as SQLite does, and refuses one it
+finds anywhere else.
 
 ### What SQLite reads otherwise, and the plan states
 
 | in the pair | to SQLite | how the plan says it |
 |---|---|---|
 | `ORDER BY x` | a `NULL` sorts below every value: first ascending, last descending | the order's `NULLS FIRST` or `NULLS LAST`, written out, which the comparison of the two final orderings reads ([above](#and-the-order-they-come-in)) |
+| `LIMIT n`, `LIMIT n OFFSET m`, `LIMIT m, n`, where no tie can change the rows kept | `n` rows of the order after its first `m`, the count last where a comma is written | the slice's `Sort` node, each key with its placement of NULLs written out; `LIMIT m, n` as `LIMIT n OFFSET m`, and an offset of 0 left out ([below](#a-limit-in-sqlite)) |
+| `GROUP BY team ORDER BY COUNT(*), team LIMIT n`, the aggregate being no select item | the aggregate computed beside the select list, and the groups sorted by it | the query with the aggregate as one more item, sliced, and projected back onto the items written |
 | a name of a table, a column, an alias or a `WITH` query | matched without regard to the case of ASCII letters, in `"…"`, `` `…` ``, `[…]` or no quotes | folded to lower case wherever it is written |
 | `1.5`, `-0.25` | a float | PostgreSQL's `float8` of the shortest text of that float, so `1.50` and `1.5` are one constant; never a `numeric`, which SQLite does not have |
 | an integer written out against a float | the two compared as numbers | the float of the integer, where it is exact (the second list) |
+| `name = 1`, `pay = '7'`, `pay > 2.5`, over a column of strings and columns of integers | one side converted by the affinity of the other, then the two compared | the comparison of two values of one kind: `name = '1'`, `pay = 7`, `pay > 2` ([below](#two-kinds-in-one-comparison)) |
+| `pay < 'abc'`, `STRFTIME('%Y', joined) > 2010`, `joined >= '2020'` over a column declared a date | a number and a string: the number is below the string | `x = x`, true wherever `x` is not NULL, or `x <> x`, true nowhere |
+| `a + b`, `a / b`, `CAST(a AS REAL)`, `AVG(a)`, `ROUND(x, 2)` | computed by SQLite's own rules: a float past 64 bits, NULL of a zero divisor, a float average | functions named as SQLite's own, which the provers read as functions and nothing more ([below](#arithmetic-in-sqlite)) |
+| a condition where a value stands (`SELECT a > 1`, `SUM(a > 1)`) | the integer 1 or 0, and NULL where it is unknown | `CASE WHEN a > 1 THEN 1 WHEN NOT a > 1 THEN 0 END` |
+| a number where a condition stands (`WHERE a`, `CASE WHEN a THEN …`) | true where it is not 0 | `a <> 0` |
 | `VARCHAR(n)`, `CHAR(n)` | no length is enforced, and none is padded to | a string of no length |
 | `SMALLINT`, `INT`, `TINYINT` | an integer of 64 bits | `bigint` |
 | `PRIMARY KEY` | unique, and `NOT NULL` only where the column says so or is the table's row id, a lone `INTEGER PRIMARY KEY`: any other primary key column holds NULL, any number of them | `PRIMARY KEY` where no column of it holds NULL, and `UNIQUE` elsewhere |
@@ -2134,7 +2156,8 @@ refuses both.
 | a name in double quotes that names nothing (`name = "ann"`) | the string of its text | that string, where the name is known to name nothing ([below](#a-name-in-double-quotes)) |
 | `VIRTUAL`, and `MATCH` where no value stands before it (`SELECT Match.id FROM Match`) | a name: the grammar has no place for the keyword there | the name ([below](#a-keyword-that-is-a-name)) |
 | `CREATE UNIQUE INDEX i ON t (a, b)` | no two rows of `t` alike in `a` and `b` where neither is NULL; a `FOREIGN KEY` may point at the two | a unique key of the table, which a `FOREIGN KEY` of a table created after the index is read against |
-| a select item with no alias that is not a column (`COUNT(*)`, `(a)`, `1`) | named after its text | given a name no reference can spell, so that a reference by the name PostgreSQL would give it (`count`) does not resolve |
+| a column in parentheses as a select item, with no alias (`(a)`, `((t.a))`) | the column, named `a`: a query around a derived table reads it by that name | the column, without the parentheses |
+| any other select item with no alias (`COUNT(*)`, `a + 1`, `1`) | named after its text as written, which a name in quotes spells in either case of its letters (`"count(*)"`, `[a + 1]`, `[1]`) | given a name no reference can spell, so that a reference by the name PostgreSQL would give it (`count`) does not resolve; a name that may be such a text is refused where it could be read off the item (the table of what is refused, below) |
 | a chain of `UNION`, `INTERSECT` and `EXCEPT` | grouped from the left, `INTERSECT` like the others, with no parentheses | read only where the parser groups it so too: no set operation to the right of another |
 | a final `ORDER BY` | read by SQLite's rules for a name: an alias of the select list first, then a column of the query's tables | compared apart from the plan as in the other dialects; a name that is no alias and that more than one table of the query may have is refused, since SQLite rejects it or, under a set operation, reads another query's column |
 
@@ -2184,6 +2207,371 @@ outside quotes. Two it reads, because the place is decided by the token before:
 
 `tests/fuzz/sqlite_engine.rs` asks SQLite of each of these places.
 
+### A `LIMIT` in SQLite
+
+A `LIMIT` is read wherever a query is: at the end of either query of the pair, in a derived
+table, a `WITH` query or a subquery, and after a set operation, which it then slices whole. It
+becomes the `Sort` node a slice is in every dialect. What is SQLite's own:
+
+- **No tie is left open.** The other dialects take a slice for a function of its rows, as if the
+  database settled ties alike on both sides ([above](#a-row-slice-is-taken-as-deterministic)).
+  SQLite does not: of the rows that tie where the `LIMIT` cuts it keeps the ones it reads first,
+  and the order it reads rows in follows how the query is written and run. Over
+  `team (id, title)` holding `(1, 'bob')` and `(2, 'ann')`, and `staff (id, name, pay)` holding
+  `(1, 'ann', 5)` and `(2, 'bob', 5)`,
+
+  ```sql
+  SELECT s.name FROM staff AS s JOIN team AS t ON s.name = t.title ORDER BY s.pay DESC LIMIT 1
+  SELECT s.name FROM team AS t JOIN staff AS s ON s.name = t.title ORDER BY s.pay DESC LIMIT 1
+  ```
+
+  return `ann` and `bob`: the same rows, sliced alike, and two answers. The reading above would
+  prove the two equal, and `sqleq-fuzz` would not contradict it, since it takes no difference
+  from the rows a tie chose ([fuzz.md](fuzz.md#the-sqlite-engine)). So in this dialect a slice is
+  read only where the plan says it keeps the same rows however ties are settled
+  (`sqlite::settled`):
+
+  - it keeps no row (`LIMIT 0`); or
+  - no two rows it sorts tie: the columns sorted by hold a set of columns no two of those rows
+    agree on, two NULLs agreeing as they tie; or
+  - two rows that tie are one row twice: every column of the rows sorted is sorted by, or holds
+    one value in all of them, being a literal or a column of a query around.
+
+  The columns no two rows agree on are read off the plan and nothing else (`sqlite::row_keys`):
+  a key of a table none of whose columns holds NULL, which a primary key that SQLite lets hold
+  NULL is not; the keys of a grouping; all the columns of a `DISTINCT`; a key of each side of a
+  join, taken together; and a key of the rows a filter, a slice, an `EXCEPT` or an `INTERSECT`
+  keeps some of. A projection keeps the keys whose columns it returns as they are. `ORDER BY pay
+  DESC, id LIMIT 1` over `staff` is read, and so is the join above sorted by `s.pay DESC, s.id,
+  t.id`; `ORDER BY pay DESC LIMIT 1` is refused, and so is a `LIMIT` with no `ORDER BY`, unless
+  it keeps no row or reads one row at most, or rows that are all alike (`SELECT 1 FROM staff
+  LIMIT 2`). The rule is conservative: a join on a key of one side whose slice is sorted by a
+  key of the other is refused, although no two of its rows tie.
+
+  A slice the two queries end in alike is held to the same rule. The frontend drops such a slice
+  from both sides before it lowers them (`normalize::strip_identical_pagination`), which is sound
+  where the slice is a function of its rows and not otherwise: the two joins above end alike. So
+  a pair that writes a `LIMIT` is lowered once with every slice in place, for this check alone
+  (`sqlite::keeping_slices`), and a refusal there is the pair's.
+
+  One statement spelled twice is read whatever it leaves to a tie. Two queries that are alike
+  token for token, but for the case of a keyword or a name, the quotes around a name (backticks,
+  brackets or none), the words `AS` before a name, `INNER` before `JOIN`, `OUTER` in `LEFT OUTER
+  JOIN` and `ASC`, `==` for `=`, and the names their tables go by, are one program to SQLite,
+  and one program over one database keeps the same rows twice (`sqlite::one_statement`). The
+  names the tables go by are compared as the places of their tables, and only where the text
+  says which table each stands for: a name given to two tables, or written anywhere but where
+  it is given, before a `.` and at the end of a name after one, may be another thing of that
+  name somewhere, and the pair is then two statements. So are the same tables joined the other
+  way round, the two sides of a comparison exchanged, a join written with a comma, and any
+  difference in a string, a number, a name in double quotes or an alias of a select item.
+  `SELECT s.name FROM staff AS s ORDER BY s.pay DESC LIMIT 1` beside ``SELECT `staff`.`name`
+  FROM `staff` ORDER BY `staff`.`pay` DESC LIMIT 1`` is read.
+- **The counts.** `LIMIT n`, `LIMIT n OFFSET m` and `LIMIT m, n`, with whole numbers written out
+  in digits. `LIMIT m, n` is `LIMIT n OFFSET m`, the count last, and an offset of 0 is left out,
+  so that `LIMIT 0, n` is the plan of `LIMIT n`. To SQLite a negative count is no bound and a
+  negative offset skips nothing; a float is the count where it is whole, a string where it reads
+  as a number, an expression its value, and anything else an error once the query runs. None of
+  those is read. `LIMIT ALL`, an `OFFSET` with no `LIMIT` and `FETCH` are not SQLite's, and are
+  refused although the parser reads them.
+- **Where a NULL sorts.** Each key of a slice carries the placement SQLite gives its NULLs: first
+  where the key ascends and last where it descends, unless the key says otherwise. `ORDER BY pay
+  LIMIT 1` and `ORDER BY pay NULLS LAST LIMIT 1` are two slices here, and one to PostgreSQL.
+- **The order of the values.** A key is a column of one kind (the second list
+  [above](#sound-by-refusal-twice)), and SQLite sorts two values of one kind as the plan's type
+  orders them: numbers by their value, strings by their bytes. A key under a `COLLATE` is
+  refused.
+- **The first row of a sorted column** is lowered as the `MIN` or `MAX` it is, under the
+  conditions PostgreSQL's is ([above](#the-first-row-of-a-sorted-column-is-its-extremum)), read
+  with SQLite's placement of NULLs. `(SELECT e … ORDER BY e DESC LIMIT 1)` is `MAX(e)` as it
+  stands, a NULL being last there. `ORDER BY e LIMIT 1` is `MIN(e)` only where no row sorted
+  holds a NULL: a top-level conjunct of the `WHERE` says `e IS NOT NULL`, or `e` is a column
+  SQLite holds to `NOT NULL`, which is one declared so or the row id and no other primary key.
+  SQLite's `MIN` and `MAX` compare as its `ORDER BY` does over values of one kind. The keys
+  that order nothing ([above](#a-row-slice-is-taken-as-deterministic)) are not dropped in this
+  dialect, so `ORDER BY id, pay LIMIT 3` and `ORDER BY id LIMIT 3` are two plans.
+- **A subquery used as a value** may be a query cut by a literal `LIMIT 1` or `LIMIT 0`,
+  whatever it skips: it returns one row at most, and that is the row SQLite takes. Which row
+  that is must not hang on a tie, as for any other slice.
+- **Groups sorted by an aggregate that is no select item** (`SELECT team FROM staff GROUP BY team
+  ORDER BY COUNT(*) DESC, team LIMIT 1`). SQLite computes the aggregate beside the select list and
+  sorts the groups by it. The lowering has no column to sort by there, and refuses the key in
+  the other dialects; in this one the query is lowered with the aggregate as one more select
+  item, sliced, and projected back onto the items written (`lower::grouped_slice_widened`). One
+  more item changes no group and no other item. It is not done under `DISTINCT`, where one more
+  item is another row, and a position in the `ORDER BY` past the items written is refused, as
+  SQLite rejects it: it would count the item added. A key that is a column outside the
+  `GROUP BY` stays refused with every such column.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite of each reading, the two joins above among them, and
+of two spellings of a statement by the program `EXPLAIN` lists for each.
+`tests/pairs-sqlite/slices/` holds a pair for each reading beside the pair PostgreSQL's reading
+of the same text would prove. `tests/pairs-sqlite/refusals/a_limit_over_rows_that_tie.sql` is the pair
+of the two joins, with the rows that tell them apart.
+
+### Arithmetic in SQLite
+
+SQLite computes with integers of 64 bits and with floats, and an operation says by its operands
+which. None of its operations is the provers' own of the same sign: cvc5's `+` is of unbounded
+integers and its `/` is total. So each is in the plan under a name of this dialect's
+(`q_lite_…`), which `sqleq-solver`, `sqleq-cvc5` and QED read as a function they know nothing of
+but that it is one, and that may be NULL:
+
+| in the pair | to SQLite | in the plan |
+|---|---|---|
+| `a + b`, `a - b`, `a * b`, `-a`, of integers | the integer where 64 bits hold it; past them the float of the same operation over the floats of the operands | `q_lite_add_int`, `q_lite_sub_int`, `q_lite_mul_int`, `q_lite_neg_int`, the operands of `+` and `*` in one order |
+| `a / b`, `a % b`, of integers | the quotient cut towards zero; the remainder, with the sign of the dividend; NULL where `b` is 0 | `q_lite_div_int`, `q_lite_mod_int` |
+| the same signs with a float operand | the integer operand made a float, and the operation of two floats; `%` of the integers of the two, as a float | `q_lite_add_float` and its kin, over `q_lite_real` of the integer; an integer written out is the float written out, so `x * 100` and `x * 100.0` are one plan |
+| `CAST(a AS REAL)` (`FLOAT`, `DOUBLE`), `a * 1.0`, `a / 1.0` | the float of an integer, and a float itself | `q_lite_real(a)`; a float is left as it is |
+| `CAST(x AS INTEGER)` (`INT`, `BIGINT`) | a float cut towards zero and held to 64 bits | `q_lite_int(x)` |
+| `AVG(a)`, of integers | a float: their sum over their count | the plan of `CAST(SUM(a) AS REAL) / COUNT(a)` |
+| `ROUND(x)`, `ROUND(x, n)` with `n` written out | always a float: of an integer the float of it, of a float the nearest with `n` digits, of which SQLite reads 30 at most | `q_lite_real(a)`; `q_lite_round_n(x)` |
+| `ABS(x)` | the distance from zero | `ABS`, the provers' own |
+
+So `CAST(a AS REAL) / b`, `a * 1.0 / b` and `a / CAST(b AS REAL)` are one plan, and `a / b` is
+another: the first three divide, and the last cuts.
+
+**Past 64 bits.** The result of integer arithmetic is a whole number that SQLite holds as an
+integer or as a float. To a comparison the two are one number: SQLite compares an integer and a
+float exactly, and `-9223372036854775807 - 2`, the float -9223372036854775808.0, is equal to the
+least integer. To arithmetic they are two: the integer plus 1 is the next integer, and the float
+plus 1 is the float again. A prover that knew such a result only by its value could put one for
+the other. So the plan is held to this:
+
+* Such a result is read as a value by what treats the two alike: a comparison, a key of a
+  grouping or an order, `DISTINCT`, a `CASE`, `MIN` and `MAX`, a cast to a float or to an integer,
+  `ABS`.
+* Arithmetic over such a result reads the arithmetic that made it. `a + b - 1` is
+  `q_lite_sub_int(q_lite_exact(s, a, b), 1)`, where `s` spells `a + b`: a function of the
+  spelling and of the integers that went in, which are one value each. Two such terms are equal
+  to a prover only where the spellings are one and the integers equal, and SQLite then computes
+  one thing. `(a + b) + c` and `a + (b + c)` are two plans, and differ where `a + b` leaves 64
+  bits and `b + c` does not.
+* Refused: `/` and `%` of such a result (SQLite then divides two floats, and the quotient need
+  be no whole number, which the plan's type says it is); `SUM` and `AVG` of one (a sum of floats
+  is the order the rows were met in); and arithmetic over one read through a column, a `CASE` or
+  a call, where the arithmetic that made it is out of sight. A quotient of two integers leaves 64
+  bits by one divisor only, -1, and a quotient by any other number written out is an integer, as
+  a remainder always is.
+
+A `CASE` or a `COALESCE` over a float and an integer written out (`COALESCE(rate, 0)`) returns
+either as it is. It is read where it is compared or returned, and refused under arithmetic, which
+SQLite computes with the one it is.
+
+**What a proof does not use.** The functions have no meaning to a prover, so it proves nothing
+from `a + 0 = a`, from the grouping of `+`, or from `a - a = 0`; the second is false of SQLite
+past 64 bits, and the others cost proofs. What it does use is that one operation over equal
+operands is one result, with the operands of `+` and `*` in either order, and the rewritings of
+the table above.
+
+**What a proof does not speak of.** SQLite fails on `ABS` of the least integer and on a `SUM` of
+integers that leaves 64 bits, and no proof speaks of a database on which a query fails
+([below](#what-the-provers-are-told)). `AVG` does not fail there: past 64 bits it adds the
+integers as floats, in the order it meets them. The plan's average is the float of the integers'
+sum over their count, which is what SQLite returns wherever that sum is an integer of 64 bits,
+and a proof that reads an `AVG` is of those databases.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above, as comparisons SQLite makes
+itself over generated rows, since the fuzzer compares two floats to a tolerance and cannot tell
+the last bit of one. `tests/pairs-sqlite/arithmetic/` holds a pair for each reading, beside pairs
+that PostgreSQL's reading of the text would prove and SQLite tells apart.
+
+### Strings in SQLite
+
+A string of a typed row is text: characters, none of them U+0000. SQLite's `=` and its order
+compare two strings byte by byte, as the plan's do. Its functions of strings are not PostgreSQL's
+of the same names, so each that differs is in the plan under a name of this dialect's
+(`q_lite_…`), a function to every prover:
+
+| in the pair | to SQLite | in the plan |
+|---|---|---|
+| `x LIKE 'pattern'` | the match that ignores the case of the ASCII letters; `%` is any run of characters and `_` any one; nothing is an escape | `LIKE` of `q_lite_lower(x)` and the pattern in lower case |
+| `LOWER(x)`, `UPPER(x)` | the ASCII letters mapped, and every other character left | `q_lite_lower`, `q_lite_upper`; of two applied in turn, the last |
+| `a \|\| b`, of two strings | the two joined | `\|\|`, the provers' own |
+| `SUBSTR(x, start)`, `SUBSTR(x, start, length)`, also spelled `SUBSTRING`, with a start and a length written out, neither negative | the characters from `start`, counted from 1, as many as `length` | `SUBSTRING`, the provers' own: PostgreSQL's takes the same characters |
+| `SUBSTR` from or for any other whole number | a negative start counts from the end, and a negative length takes the characters before the start | `q_lite_substr` |
+| `LENGTH(x)`, `INSTR(x, y)` | the count of characters; the place of the first `y` in `x`, counted from 1, or 0 | `q_lite_length`, `q_lite_instr` |
+| `REPLACE(x, y, z)` | `z` for each `y` in `x`, and `x` where `y` is empty | `q_lite_replace` |
+| `TRIM(x)`, `LTRIM(x)`, `RTRIM(x)`, and each of `x, y` | blanks, or the characters of `y`, taken off both ends, the left or the right | `q_lite_trim`, `q_lite_ltrim`, `q_lite_rtrim` |
+| `CAST(x AS INTEGER)`, `CAST(x AS REAL)`, of a string | the number the string begins with, past its blanks: an integer held to 64 bits, or a float; 0 where it begins with none | `q_lite_text_int`, `q_lite_text_real` |
+
+**`LIKE`.** To match without the case of the ASCII letters is to match the value and the pattern
+in lower case with a match that tells case apart, which PostgreSQL's `LIKE` is, and the plan says
+exactly that: SQLite's `LOWER` of the value, and the pattern written in lower case. So `'%al%'`
+and `'%Al%'` are one pattern, `name LIKE 'a%'` and `LOWER(name) LIKE 'a%'` one plan, and `=`,
+which tells `'ANN'` from `'ann'`, is another operation than a `LIKE` with no wildcard.
+`sqleq-cvc5` reads a pattern as the regular expression it is, over a value it knows nothing of
+but that it is a function of `x`: it proves `name LIKE 'ann'` equal to `LOWER(name) = 'ann'`, and
+has no way to `name = 'ann'`. The pattern is read where it is a string written out, which the
+frontend can put in lower case. A backslash in one is itself to SQLite and an escape to
+PostgreSQL's `LIKE`, and is refused, as `ESCAPE` is.
+
+**Of a number.** SQLite's functions of strings take a number as the text it writes the number as
+(`LENGTH(12)` is 2, and `1.0 || 'x'` is `'1.0x'`). That text is not in the plan, so a number
+where one of them reads a string is refused. The other way round, `SUBSTR` cuts a float to an
+integer and reads a string as the number it begins with: a start and a length are read where they
+are whole numbers. A result of integer arithmetic there (`INSTR(x, ':') - 1`) is read by its
+value, [which arithmetic may not do](#arithmetic-in-sqlite): `SUBSTR` takes the integer of the
+number, and the float of the least integer is the least integer. Arithmetic over a string stays
+refused: there the string is an integer or a float by what it spells (`'7' + 0` is an integer and
+`'7.0' + 0` a float), where a `CAST` says which. The one string read there is a `STRFTIME` that
+writes digits alone ([below](#dates-in-sqlite)).
+
+**`||` beside arithmetic.** SQLite ranks `||` above `*`, and the parser beside it: `2 * 3 || 4`
+is `2 * (3 || 4)` to SQLite, 68, and `(2 * 3) || 4` to the parser. Beside arithmetic, one of the
+two is read in parentheses only.
+
+**NULL.** Each of these functions but `REPLACE` is NULL where an argument is and of no other
+arguments. `sqleq-solver` and `sqleq-cvc5` are told so by name, as they are of PostgreSQL's casts;
+QED takes each for a function that may be NULL. `REPLACE` returns its first argument where the
+second is the empty string, whatever the third is (`REPLACE(x, '', NULL)` is `x`), so it is a
+function that may be NULL or not of any arguments, to every prover.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above over generated rows, and
+PostgreSQL of what its `SUBSTRING` and `LIKE` return of the same strings.
+`tests/pairs-sqlite/strings/` holds a pair for each reading, beside pairs that PostgreSQL's
+reading of the text would prove and SQLite tells apart.
+
+### Dates in SQLite
+
+SQLite has no type of dates. A column declared `DATE` or `DATETIME` holds a string in a typed row,
+and the date and time functions read strings: a time value (`'2014-03-05'`, `'2014-03-05
+10:11:12'`), the modifiers after it (`'+1 month'`, `'start of year'`) and, of `STRFTIME`, a format
+before it. Each is in the plan as a function of its arguments:
+
+| in the pair | to SQLite | in the plan |
+|---|---|---|
+| `STRFTIME(format, x, …)` | the time value, after its modifiers, written under the format: a string | `q_lite_strftime` |
+| `DATE(x)` | `STRFTIME` of `x` under `%Y-%m-%d`, whatever string `x` is | `q_lite_strftime` under that format |
+| `DATE(x, …)` with modifiers, `TIME(x, …)`, `DATETIME(x, …)` | the date, the time, or both, of the time value after its modifiers: a string | `q_lite_date`, `q_lite_time`, `q_lite_datetime` |
+| `JULIANDAY(x, …)` | the day of the Julian calendar, a float | `q_lite_julianday` |
+| `+`, `-`, `*`, `/`, `%` and the negative of `STRFTIME` under `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%j`, `%W` or `%w` | the string is digits, with a sign before them at most, and arithmetic reads the integer they spell | the arithmetic of `q_lite_text_int` of it, which is the cast of the string to an integer |
+
+**`subsec`.** `TIME(x)` and `DATETIME(x)` write what `STRFTIME` writes under `%H:%M:%S` and
+`%Y-%m-%d %H:%M:%S` of every time value but one: the string `subsec` (or `subsecond`) in the place
+of a time value is the present moment with the fraction of its second, and of it `TIME` writes
+`'13:05:36.574'` where `STRFTIME` under `%H:%M:%S` writes `'13:05:36'`. The same word as a
+modifier does the same to them. A column may hold that word, so the two are functions of their
+own in the plan, and only `DATE`, which has no second to write, is one plan with its format.
+
+**NULL.** Each of these is NULL of a NULL argument. It is NULL of other arguments as well: of a
+string that is no time value, no modifier or no format (`STRFTIME('%Y', 'abc')`, `DATE(x,
+'bogus')`), and past the year 9999. So the provers are told nothing of where one is NULL, and a
+pair that turns on a date function's being NULL of a NULL stays unproved.
+
+**A string, and a number to arithmetic alone.** `STRFTIME('%Y', x)` is the string `'2014'`, equal
+to `'2014'` and to no number: against a number SQLite compares a string as a string, which sorts
+after every number, so `STRFTIME('%Y', x) > 2010` holds of every year there is, and is read as
+that ([below](#two-kinds-in-one-comparison)). Arithmetic converts a string to the
+number it begins with, an integer or a float by what the string spells. Under the nine formats of
+the table every result spells an integer, the one `CAST(… AS INTEGER)` reads of the string, so
+`STRFTIME('%Y', a) - STRFTIME('%Y', b)` is one plan with the difference of the two casts. Two
+formats that look alike are not among the nine. `%J` writes `2456721.5` at midnight and `2456722`
+at noon, a float and an integer. `%s`, the seconds since 1970, writes them with their fraction
+(`'1394014272.345'`) under `subsec`, as a modifier or in the place of the time value, which a
+column may hold; the nine write the same digits under it. And only arithmetic reads so: `ABS` and
+`ROUND` of a string are floats whatever it spells, and of a string they stay refused.
+
+**The clock.** A function of its arguments is what each of these is at one moment and on one
+machine. SQLite reads the clock where a time value is `'now'`, in any case of its letters, or
+`'subsec'`, where a date function is given no time value, and for `CURRENT_DATE`, `CURRENT_TIME`
+and `CURRENT_TIMESTAMP`; it reads the time zone of the machine for the modifiers `'localtime'` and
+`'utc'`. No pair is compared under either. So the frontend refuses a query that calls a date
+function and writes one of these words out as a string anywhere in it: among the function's
+arguments, or where a `CASE`, a derived table or a `WITH` may hand it on. That is more than SQLite
+reads as the clock (`WHERE name = 'now'` beside a `DATE(joined)` is refused too), and it is not
+all of it: a query may compute the word (`'no' || 'w'`), and a typed row may hold it in a column a
+query hands to `DATE`. There **a proof is of the two queries run at one moment on one machine**,
+and says no more: every reading above holds of any string at one moment, which is why `TIME`,
+`DATETIME` and `%s` are read as they are. The SQLite engine compares no row on which a date
+function reads the clock or the time zone (`docs/fuzz.md`).
+
+**A number as a time value** is a day of the Julian calendar to SQLite, or a count of seconds
+under the modifier `'unixepoch'`. The dialect reads the date functions of strings, and refuses a
+number there.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above over generated rows, and
+`tests/pairs-sqlite/dates/` holds a pair for each reading.
+
+### Two kinds in one comparison
+
+SQLite compares a number with a string, and first decides what each side is. It converts by
+**affinity** (<https://sqlite.org/datatype3.html>, 4.2): a column has the affinity of its declared
+type, a `CAST` that of the type it names, and every other value, computed or written out, has
+none.
+
+* Where one side has the affinity of a number (a column of integers, of floats or of dates) and
+  the other does not, a string on the other side becomes the number it spells, where the whole of
+  it spells one.
+* Where one side has the affinity of a string (a column of strings) and the other has none, a
+  number on the other side becomes the text SQLite writes it as.
+* Otherwise nothing is converted.
+
+Then every number is below every string, two numbers compare as numbers, an integer with a float
+exactly, and two strings byte by byte.
+
+In a typed row a column's values are of one kind, so the kinds of the two sides and their
+affinities say what the comparison comes to, and the plan holds that in place of the comparison
+the lowering wrote:
+
+| in the pair | to SQLite | in the plan |
+|---|---|---|
+| a column of strings against a number written out: `name = 1`, `name < 2.5` | the number as text, `'1'` and `'2.5'` | the comparison of two strings, `name = '1'` |
+| a column of numbers against a string written out that spells a number: `pay = ' 7 '`, `rate < '1.5'` | the number the string spells | the comparison of two numbers, `pay = 7` |
+| an integer against a float written out, or a string that spells one: `pay > 2.5`, `pay > '2.5'`, `pay = '2.5'` | the two numbers, compared exactly | the integer against the whole number next to the float, `pay > 2`; an `=` that holds of no row |
+| a number and a string that both stay what they are: a column of numbers against a string that spells no number (`pay < 'abc'`), two values of no affinity (`SUBSTR(name, 1, 4) = 2014`, `STRFTIME('%Y', joined) > 2010`, `pay + 0 = '1'`) | the number below the string, in every row | `x = x` of each side that may be NULL, true wherever none is, where the comparison holds of a number and a string; `x <> x`, true nowhere, where it does not |
+| a column declared a date against a number, or a string that spells one: `joined > 2020`, `joined >= '2020'`, `joined BETWEEN '2020' AND '2021'` | the date of a typed row spells no number: a string, above the number | the same `x = x` or `x <> x` |
+| a date and a string under `=` or `<>`, and under an order where the date is computed or the string is written out and spells no number: `joined = '2020-01-01'`, `joined < '2020-06-01'`, `joined = name` | the two strings, whatever SQLite converts: the date spells no number, and equals no string that does | the comparison of two strings the lowering wrote |
+
+`a BETWEEN x AND y` is `a >= x AND a <= y` to SQLite, `CASE a WHEN x` is `a = x`, and
+`a IN (x, y)` is `a = x OR a = y` with no affinity taken from `x` or `y`. Each is read as those
+comparisons, an `IN` list where every member is written out.
+
+**What a string spells.** To SQLite a string is a number where the whole of it, between blanks,
+is a sign or none, digits with one point among them or none, and an exponent or none. `'0x10'`,
+`''`, `'1 2'` and `'1,5'` spell no number and stay strings. The dialect reads the number of a
+string as it reads a number written out: an integer in at most 18 digits, a number with a point in
+at most 15, which is one float however it is read. A string that spells a number with an exponent
+or in more digits is a number to SQLite all the same, so a comparison of it with a column of
+numbers is refused, and with a column declared a date it is read, since any number is below a
+date.
+
+**What a number is written as.** An integer is its digits (`007` is `'7'`). SQLite 3.55 writes a
+float in 17 digits and shortens them to the shortest spelling that reads back as the float only
+where the sixteenth digit comes out clean, which it does not for every float: `0.000986` is
+written `0.0009859999999999999`. The dialect reads the text of a float written out from 0.001 up
+to 10^15 whose shortest spelling has at most 12 digits (`1.5`, `100.0`, `0.25`), where SQLite
+writes that spelling, and refuses the comparison of any other float with a column of strings.
+
+**What is refused**, since the rows decide it or the plan does not tell:
+
+* a column of numbers against a string that is read or computed (`pay = name`,
+  `rate = SUBSTR(name, 1, 2)`): the number the string spells in one row, a string in the next;
+* a column of strings against a number that is computed (`name = pay + 1`), which SQLite compares
+  as the text it writes the number as;
+* an order of a date column and a string that is read or computed (`joined < name`), which sorts
+  below every date in the rows where it spells a number;
+* an integer against a float that is not written out (`pay < rate`,
+  `pay > (SELECT AVG(pay) FROM staff)`): SQLite compares the two numbers exactly, and the plan
+  has no comparison of an integer with a float;
+* two values written out (`'1' = 1`);
+* a comparison of two kinds over a `CAST`, a column of a set operation, `MIN` or `MAX`. A `CAST`
+  has the affinity of its type and a column of a set operation that of either side, which the
+  walk does not follow, and the lowering writes the first row of a sorted column, which has the
+  affinity of the column, as its `MIN` or `MAX`, which has none;
+* every comparison of two kinds in a pair where the reader itself has dropped what tells a column
+  from a value: a float times `1.0` or over `1.0` read as the float, a `CAST` of a number written
+  out read as the number, a `CAST` of a float to a float read as the float (which may be a column
+  of a derived table that computes it, with no affinity where the `CAST` has one), a value read
+  as a condition, and an `IN` list with a member that is not written out, which SQLite holds
+  against the value before `IN` without the affinity a column would have.
+
+Outside a comparison two kinds do not meet: a `CASE`, a `COALESCE`, a `NULLIF`, an `IN` over a
+subquery and a set operation over values of two kinds stay refused.
+
+`tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each line above over generated rows, and
+`tests/pairs-sqlite/kinds/` holds a pair for each reading.
+
 ### What is refused, by name
 
 Each of these is something SQLite accepts and means in its own way. The frontend names it in its
@@ -2192,18 +2580,34 @@ refusal, and a later change reads it once the plan can say what SQLite computes
 
 | in the pair | to SQLite | to PostgreSQL |
 |---|---|---|
-| two kinds in one comparison, `CASE`, `COALESCE`, `IN` or set operation (`name = 1`, `pay = '1'`, `joined < '2020-01-01'`, `COALESCE(pay, 'none')`) | converted by the affinity of the columns, then compared by class: a number is below every string | an error, or the literal read as the column's type |
-| an integer column against a float (`pay = rate`, `pay = 1.5`) | compared as the two numbers, exactly | the integer as a float, which past 2^53 is another number |
-| `+`, `-`, `*`, `/`, `%` | NULL on a zero divisor; a float where two integers leave 64 bits; a string read as the number it begins with | errors, or other results |
-| `\|\|` | the text of any two values, joined | of strings only |
-| `LIKE`, `GLOB`, `REGEXP`, `MATCH` | `LIKE` ignores the case of ASCII letters | exact |
-| `CAST`, and every function but `COALESCE`, `IFNULL` and `IIF` | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
-| `SUM` of floats; `AVG` | the sum in the order the rows were met; always a float | a `numeric` average of integers |
-| a condition where a value is read (`SELECT a = 1`, `SUM(a > 0)`), a value where a condition is (`WHERE a`), `TRUE`, `FALSE` | the integers 1 and 0; true where not 0 | a boolean, or an error |
+| two kinds in one `CASE`, `COALESCE`, `NULLIF`, `IN` over a subquery or set operation (`COALESCE(pay, 'none')`), and in a comparison the rows decide or the plan does not tell ([above](#two-kinds-in-one-comparison): `pay = name`, `name = pay + 1`, `joined < name`, `'1' = 1`, `CAST(pay AS REAL) = '1'`) | converted by the affinity of the columns, then compared by class: a number is below every string | an error, or the literal read as the column's type |
+| an integer against a float that is not written out (`pay = rate`, `pay > (SELECT AVG(pay) FROM staff)`) | compared as the two numbers, exactly | the integer as a float, which past 2^53 is another number |
+| arithmetic over a string (`name + 0`, `-name`, `SUBSTR(joined, 1, 4) + 1`, `STRFTIME('%J', joined) + 0`, `STRFTIME('%s', joined) + 0`, `ABS(STRFTIME('%Y', joined))`); a cast of one to a number is read ([above](#strings-in-sqlite)), and so is a `STRFTIME` that writes digits alone ([above](#dates-in-sqlite)) | the number the string begins with, an integer or a float by what it spells, and 0 where it begins with none; `ABS` and `ROUND` make a float of any string | an error |
+| `/` or `%` of what integer arithmetic computes (`(a + b) / c`), `SUM` or `AVG` of it, arithmetic over it read through a column, a `CASE` or a call ([above](#arithmetic-in-sqlite)) | past 64 bits the result is a float, and the operation one of floats | an error past 64 bits |
+| arithmetic over a `CASE` or a `COALESCE` that returns a float or an integer written out (`COALESCE(rate, 0) * 2`) | computed with the one it is | with a float |
+| a condition as an operand of a comparison, of arithmetic, of `IS NULL`, `BETWEEN` or `IN`, outside parentheses (`a = b < c`) | `=`, `<>`, `IS` and `IN` rank below `<`: `a = (b < c)` | an error: its comparison signs rank alike and do not chain |
+| `+` before a value | the value, of whatever kind | of a number only |
+| `\|\|` of a number, and a number where `LIKE` or a function of strings reads a string (`pay \|\| ''`, `pay LIKE '1%'`, `LENGTH(pay)`) | the text SQLite writes the number as | an error, or PostgreSQL's text of it |
+| `\|\|` beside arithmetic, outside parentheses (`2 * 3 \|\| 'x'`) | `\|\|` ranks above `*`: `2 * '3x'`, which is 6 | `\|\|` ranks below `+`: `'6x'` |
+| `LIKE` with a pattern that is no string written out, with a backslash in it, or with `ESCAPE`; `GLOB`, `REGEXP`, `MATCH` | a backslash is itself; `GLOB` tells case apart, `REGEXP` and `MATCH` are no functions until one is loaded | a backslash is an escape; other operators, or none |
+| `SUBSTR` from or for a float or a string (`SUBSTR(name, 2.9)`, `SUBSTR(name, '2')`) | the float cut to an integer; the number the string begins with | an error, or a pattern |
+| `SUBSTRING(x FROM 2)`, `SUBSTR(x, 1 FOR 2)`, `TRIM(BOTH y FROM x)` | an error: SQLite has commas there | what the parser reads them as |
+| `'now'`, `'localtime'`, `'utc'` or `'subsec'` written anywhere in a query that calls a date function; a date function with no time value (`DATE()`, `STRFTIME('%Y')`); `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` | the clock, or the time zone of the machine ([above](#dates-in-sqlite)) | the clock too, under other names |
+| a number as a time value or a modifier (`DATE(pay)`); `UNIXEPOCH`, `TIMEDIFF` | a day of the Julian calendar, or seconds; functions of SQLite's own | no such functions |
+| a `CAST` to a string or to `NUMERIC`; every function but `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `ABS`, `ROUND`, the functions of strings [above](#strings-in-sqlite) and of dates [above](#dates-in-sqlite); `ROUND` to a number of digits not written out | SQLite's own conversions and functions, `MIN` and `MAX` of several arguments among them | PostgreSQL's |
+| `SUM` and `AVG` of floats | the sum in the order the rows were met | the same, which is why PostgreSQL's are refused too |
+| `TRUE`, `FALSE` | the integers 1 and 0 | booleans |
+| a string where a condition stands (`WHERE name`) | true where the number it begins with is not 0 | an error |
 | `a IS b`, `a IS NOT b` other than of `NULL` | an equality that holds of two NULLs | of booleans only |
-| a subquery used as a value that may return several rows | the first of them | an error |
-| `LIMIT`, `OFFSET` | the rows kept follow SQLite's order of NULLs and of ties | theirs |
+| a subquery used as a value that may return several rows (one cut to a row by `LIMIT 1` is read) | the first of them | an error |
+| a `LIMIT` or `OFFSET` that is no whole number written out in digits (`LIMIT -1`, `LIMIT 2.0`, `LIMIT '2'`, `LIMIT 1 + 1`) | no bound where the count is negative, and no row skipped where the offset is; the number a whole float is, or a string reads as; an error once the query runs otherwise | an error, or another count |
+| `LIMIT ALL`, an `OFFSET` with no `LIMIT`, `FETCH` | an error | read |
+| a `LIMIT` over rows its `ORDER BY` may leave tied, or with no `ORDER BY` (`ORDER BY pay DESC LIMIT 1`, `LIMIT 3`), also where both queries end in it alike, unless the two are one statement spelled twice ([above](#a-limit-in-sqlite)) | of the rows that tie, the ones it reads first, which two queries of the same rows may read in two orders | any of them; read as one choice made alike on both sides |
+| a key of a `SELECT DISTINCT` under a `LIMIT` that the select list does not hold; a key of a grouped query under one that is neither a select item nor an aggregate | sorted by the value of some row | an error, which is how the lowering refuses it |
 | `USING`, `NATURAL`, `RIGHT` and `FULL` joins, a join in parentheses, a derived table without an alias | read | read otherwise in part (the columns of `USING`), or not at all |
+| an `ON` that names what a table after its join answers to, by a qualifier or by a column (`a JOIN b ON b.k = c.z JOIN c ON …`, and `… ON b.k = z …` where `c` has a `z`), in its subqueries too, though one of them may have a table of its own with that column | of an inner join, read: a name of an `ON` is looked up in the whole `FROM`, the tables after the join among them, before the queries around, and the condition is one over the whole `FROM`; of a `LEFT JOIN` an error, as is a bare name that a table before the join has too | an error, or the column of a query around that answers to the name, which is how the lowering would read it ([#500](https://github.com/datadog-labs/sqleq/issues/500)) |
+| `HAVING` in a query with no `GROUP BY` and no aggregate among its select items (`SELECT 1 FROM staff HAVING COUNT(*) > 0`) | an error: an aggregate in the `HAVING` does not make the query an aggregate one | one group of all the rows |
+| a bare name that may be the text of a select item (one in quotes that is no plain word, such as `"a - 0"` or `[count(a)]`, one that begins with a digit, `null`) where a derived table or `WITH` query of the same `FROM` computes a column with no alias, or one of a query around does and no table of this `FROM` has the name; in an `ON`, where a table after its join does | the column of that derived table where the name is its text as written, before any column of a query around; else whatever column has the name | the column of a table that has the name, of a query around too, which is how the lowering would read it: the derived table's column has no name there ([#501](https://github.com/datadog-labs/sqleq/issues/501)). Give the column an alias |
 | a select alias named in `WHERE`, `ON`, `HAVING`, or inside a key of `GROUP BY` or `ORDER BY` | the select item, where no table of the query has a column of that name | a column of a query around, or an error |
 | a keyword of SQLite as a name outside quotes, but `VIRTUAL` and `MATCH` where they are names ([above](#a-keyword-that-is-a-name)); `rowid`, `_rowid_`, `oid` | a keyword where the grammar takes one; the table's row id | a name; a column of its own |
 | a name in double quotes that names nothing, and whose text is written elsewhere in the pair, or is a select item and stands once more in its statement ([above](#a-name-in-double-quotes)) | the string | an error, which is how the lowering refuses it |
@@ -2234,13 +2638,27 @@ its declared name. A string column has no length. And a string is over SQLite's 
 typed row has it: every code point but U+0000 and the surrogates. SQLite can store a NUL in a
 string; a typed row does not hold one, and the fuzzer draws none.
 
-An order between two strings (`<`, `MIN`, `MAX`) is in the plan under the name it has for
-PostgreSQL, an order the provers know nothing of but that it is one. SQLite's is the order of the
-bytes, which is one such order, so a proof holds of it.
+`sqleq-solver` and `sqleq-cvc5` are told one thing more, by name: the functions of strings of
+this dialect, and its casts of a string to a number, are NULL where an argument is and of no
+other arguments ([above](#strings-in-sqlite)). `q_lite_replace` is not among them, and neither
+is any name of its arithmetic, which is NULL of a zero divisor, or of its date functions, which
+are NULL of a string that is no date.
+
+A comparison of two kinds is in the plan as the comparison of one kind SQLite makes of it, under
+the names every plan has: no prover is told of affinity, and none reads a conversion.
+
+An order between two strings (`<`, `MIN`, `MAX`, a key of a slice) is in the plan under the name
+it has for PostgreSQL, an order the provers know nothing of but that it is one. SQLite's is the
+order of the bytes, which is one such order, so a proof holds of it. A slice is read as it is in
+any dialect: `sqleq-solver` and QED take it for a function of its source, its keys and its
+counts, and `sqleq-cvc5` computes it where the keys hold a key of the rows and are integers or
+strings.
 
 What is said above of errors holds here as well. SQLite fails on a `SUM` of integers that leaves
-64 bits, where the plan's integers are unbounded for every prover but `sqleq-cvc5`; a proof says
-the two sides return the same rows wherever both return any. Nor does the frontend check
+64 bits and on `ABS` of the least integer, where the plan's integers are unbounded for every
+prover but `sqleq-cvc5`; a proof says the two sides return the same rows wherever both return
+any. `sqleq-cvc5` holds the cells of a table to 64 bits and nothing else: what a function of this
+dialect returns is a number to it, which past 64 bits it is to SQLite too. Nor does the frontend check
 everything SQLite checks before it runs a query, and it refuses some of what SQLite takes (an `ON`
 that names a table to its right). A pair it reads and SQLite rejects can be proved, and returns
 rows on no database. The SQLite engine says `error` of it, so a run with the fuzz axis shows which

@@ -1600,6 +1600,10 @@ pub fn make_arith(opstr: &str, l: Value, r: Value, num_ty: &str) -> Value {
     if let Some(call) = crate::mysql::arith(opstr, &l, &r) {
         return call;
     }
+    // SQLite's arithmetic, which is NULL of a zero divisor and a float past 64 bits.
+    if let Some(call) = crate::sqlite::arith(opstr, &l, &r) {
+        return call;
+    }
     let int = |v: &Value| opstr != "||" && ty_of(v) == "INTEGER";
     let (l, r) = match (is_string_literal(&l), is_string_literal(&r)) {
         (true, false) if int(&r) => (cast_to(l, "INTEGER"), r),

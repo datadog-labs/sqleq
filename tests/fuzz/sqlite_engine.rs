@@ -797,13 +797,50 @@ fn sqlite_does_what_the_frontends_dialect_takes_it_to_do() {
         two,
         "NO-COUNTEREXAMPLE",
     );
-    // An ON may name a table to its right, which the frontend refuses as a name out of reach.
+    // An ON may name a table to its right, which the frontend refuses.
     lite.expect(
         "SELECT a.id FROM s a JOIN s b ON a.id = c.id JOIN s c ON b.id = c.id",
         "SELECT id FROM s",
         two,
         "NO-COUNTEREXAMPLE",
     );
+    // And it reads the name there before it reads it in a query around: `pay` in the first ON
+    // below is the pay of `c`, the table after the join, and not that of the `s` the subquery is
+    // run for. So the name is not left to the query around.
+    let within = |on: &str| format!("SELECT id, (SELECT COUNT(*) FROM team a JOIN team b ON {on} JOIN s c ON c.id = 1) FROM s");
+    lite.expect(&within("b.id = pay"), &within("b.id = c.pay"), two, "NO-COUNTEREXAMPLE");
+    lite.expect(&within("b.id = pay"), &within("b.id = s.pay"), two, "NOT-EQUIVALENT");
+    // Of a LEFT JOIN it is an error, and so is a name a table before the join has too.
+    lite.refused(&within("b.id = pay").replace("JOIN team b", "LEFT JOIN team b"), "SELECT id, 0 FROM s", two, "ERROR:ON clause references tables to its right");
+    lite.refused(&within("b.id = id"), "SELECT id, 0 FROM s", two, "ERROR:ambiguous column name: id");
+    // A HAVING is taken of an aggregate query alone, which an aggregate in the HAVING does not
+    // make of a query: one among the select items does, and a GROUP BY.
+    for q in ["SELECT 1 FROM s HAVING COUNT(*) > 0", "SELECT id FROM s WHERE id = 1 HAVING COUNT(*) > 0", "SELECT DISTINCT 1 FROM s HAVING MAX(pay) > 0"] {
+        lite.refused(q, "SELECT 1 FROM s", two, "ERROR:HAVING clause on a non-aggregate query");
+    }
+    lite.expect("SELECT COUNT(*) FROM s HAVING COUNT(*) >= 0", "SELECT COUNT(*) FROM s", two, "NO-COUNTEREXAMPLE");
+    lite.expect("SELECT 1 FROM s GROUP BY team HAVING COUNT(*) > 0", "SELECT 1 FROM s GROUP BY team", two, "NO-COUNTEREXAMPLE");
+
+    // A column in parentheses is the column, and a derived table's column of it has its name: the
+    // `id` below is the derived table's, and not that of the `s` around.
+    let over = |item: &str, cond: &str| format!("SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT {item} FROM team) AS d WHERE {cond})");
+    for item in ["(id)", "((id))", "(team.id)"] {
+        lite.expect(&over(item, "id = 1"), &over("id", "d.id = 1"), two, "NO-COUNTEREXAMPLE");
+        lite.expect(&over(item, "id = 1"), &over("id AS x", "s.id = 1"), two, "NOT-EQUIVALENT");
+    }
+    // Any other item with no alias is named after its text as written, which a name in quotes
+    // spells, in either case of its letters: `[id - 0]` below is the derived table's column, and
+    // not the column of that name that `o`, the table around, has. The blanks are part of the
+    // name: `[id-0]` is no column of the derived table, and is read off `o`.
+    let texts = "CREATE TABLE o (k INTEGER PRIMARY KEY, [id - 0] INTEGER, [id-0] INTEGER, [count(id)] INTEGER, [1] INTEGER); \
+                 CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT)";
+    let over = |item: &str, cond: &str| format!("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM (SELECT {item} FROM team) AS d WHERE {cond})");
+    for (item, name) in [("id - 0", "[id - 0]"), ("id - 0", "[ID - 0]"), ("COUNT(id)", "[count(id)]"), ("COUNT(id)", "\"COUNT(ID)\""), ("1", "[1]")] {
+        lite.expect(&over(item, &format!("{name} = 1")), &over(&format!("{item} AS x"), "d.x = 1"), texts, "NO-COUNTEREXAMPLE");
+        lite.expect(&over(item, &format!("{name} = 1")), &over(&format!("{item} AS x"), &format!("o.{name} = 1")), texts, "NOT-EQUIVALENT");
+    }
+    lite.expect(&over("id - 0", "[id-0] = 1"), &over("id - 0 AS x", "o.[id-0] = 1"), texts, "NO-COUNTEREXAMPLE");
+    lite.expect(&over("id - 0", "[id-0] = 1"), &over("id - 0 AS x", "d.x = 1"), texts, "NOT-EQUIVALENT");
 }
 
 /// The spellings of SQLite's own that the frontend's dialect reads as what they say, asked of
@@ -974,6 +1011,943 @@ fn sqlite_reads_its_own_spellings_as_the_frontends_dialect_does() {
     ] {
         lite.refused(q, q, &ddl, said);
     }
+}
+
+/// What the frontend's dialect reads of a `LIMIT`, asked of SQLite: `LIMIT m, n` is `LIMIT n
+/// OFFSET m`, a NULL is first where the key ascends, the top row of a sorted column is its `MIN`
+/// or `MAX` where no NULL comes first, an aggregate that is no select item sorts the groups, and
+/// each count the dialect refuses is one SQLite reads otherwise or rejects. The keys hold a key
+/// of the rows, so that the rows a slice keeps are the query's own and are compared.
+#[test]
+fn sqlite_slices_as_the_frontends_dialect_reads_a_slice() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER, s TEXT, f REAL, d DATE); \
+               CREATE TABLE u (k TEXT PRIMARY KEY, n INTEGER NOT NULL, w VARCHAR(8) UNIQUE)";
+    let top = |slice: &str| format!("SELECT id, ({slice}) FROM t");
+    for (a, b, want) in [
+        // The two spellings of a count and an offset, and an offset of no row.
+        ("SELECT id FROM t ORDER BY id LIMIT 1, 2".to_string(), "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1".to_string(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 1, 2".into(), "SELECT id FROM t ORDER BY id LIMIT 1 OFFSET 2".into(), DIFFER),
+        ("SELECT id FROM t ORDER BY id LIMIT 0, 2".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 0".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), DIFFER),
+        ("SELECT id FROM t ORDER BY id LIMIT 0".into(), "SELECT id FROM t WHERE 1 = 0".into(), SAME),
+        // A NULL sorts below every value: first ascending, last descending, unless the key says.
+        ("SELECT b FROM t ORDER BY b LIMIT 1".into(), "SELECT b FROM t ORDER BY b ASC NULLS FIRST LIMIT 1".into(), SAME),
+        ("SELECT b FROM t ORDER BY b LIMIT 1".into(), "SELECT b FROM t ORDER BY b NULLS LAST LIMIT 1".into(), DIFFER),
+        ("SELECT b FROM t ORDER BY b DESC LIMIT 1".into(), "SELECT b FROM t ORDER BY b DESC NULLS LAST LIMIT 1".into(), SAME),
+        ("SELECT b FROM t ORDER BY b DESC LIMIT 1".into(), "SELECT b FROM t ORDER BY b DESC NULLS FIRST LIMIT 1".into(), DIFFER),
+        ("SELECT s, id FROM t ORDER BY s, id LIMIT 2".into(), "SELECT s, id FROM t ORDER BY s NULLS FIRST, id LIMIT 2".into(), SAME),
+        ("SELECT s, id FROM t ORDER BY s, id LIMIT 2".into(), "SELECT s, id FROM t ORDER BY s NULLS LAST, id LIMIT 2".into(), DIFFER),
+        // The top row of a column sorted downwards is its greatest value, of each kind.
+        (top("SELECT b FROM t ORDER BY b DESC LIMIT 1"), top("SELECT MAX(b) FROM t"), SAME),
+        (top("SELECT s FROM t ORDER BY 1 DESC LIMIT 1"), top("SELECT MAX(s) FROM t"), SAME),
+        (top("SELECT f AS x FROM t ORDER BY x DESC LIMIT 1"), top("SELECT MAX(f) FROM t"), SAME),
+        (top("SELECT d FROM t ORDER BY d DESC, id LIMIT 1"), top("SELECT MAX(d) FROM t"), SAME),
+        (top("SELECT b FROM t i WHERE i.a = t.a ORDER BY b DESC LIMIT 1"), top("SELECT MAX(b) FROM t i WHERE i.a = t.a"), SAME),
+        // Sorted upwards it is the least where no NULL comes first, and a NULL where one does.
+        (top("SELECT b FROM t ORDER BY b LIMIT 1"), top("SELECT MIN(b) FROM t"), DIFFER),
+        (top("SELECT b FROM t ORDER BY b NULLS LAST LIMIT 1"), top("SELECT MIN(b) FROM t"), SAME),
+        (top("SELECT b FROM t WHERE b IS NOT NULL ORDER BY b LIMIT 1"), top("SELECT MIN(b) FROM t"), SAME),
+        (top("SELECT b FROM t ORDER BY b DESC NULLS FIRST LIMIT 1"), top("SELECT MAX(b) FROM t"), DIFFER),
+        (top("SELECT a FROM t ORDER BY a LIMIT 1"), top("SELECT MIN(a) FROM t"), SAME),
+        (top("SELECT id FROM t ORDER BY id LIMIT 1"), top("SELECT MIN(id) FROM t"), SAME),
+        // A key that is no row id holds NULL, and so does a UNIQUE column.
+        (top("SELECT k FROM u ORDER BY k LIMIT 1"), top("SELECT MIN(k) FROM u"), DIFFER),
+        (top("SELECT w FROM u ORDER BY w LIMIT 1"), top("SELECT MIN(w) FROM u"), DIFFER),
+        (top("SELECT k FROM u ORDER BY k DESC LIMIT 1"), top("SELECT MAX(k) FROM u"), SAME),
+        // The second row is not the greatest, and a slice of no row is NULL.
+        (top("SELECT id FROM t ORDER BY id DESC LIMIT 1 OFFSET 1"), top("SELECT MAX(id) FROM t"), DIFFER),
+        (top("SELECT id FROM t ORDER BY id LIMIT 0"), "SELECT id, NULL FROM t".into(), SAME),
+        // Groups sorted by an aggregate the select list does not hold.
+        (
+            "SELECT a FROM t GROUP BY a ORDER BY COUNT(*) DESC, a LIMIT 1".into(),
+            "SELECT x.a FROM (SELECT a, COUNT(*) AS c FROM t GROUP BY a) x ORDER BY x.c DESC, x.a LIMIT 1".into(),
+            SAME,
+        ),
+        (
+            "SELECT a FROM t GROUP BY a ORDER BY MAX(b), a LIMIT 2".into(),
+            "SELECT x.a FROM (SELECT a, MAX(b) AS m FROM t GROUP BY a) x ORDER BY x.m NULLS FIRST, x.a LIMIT 2".into(),
+            SAME,
+        ),
+        (
+            "SELECT a FROM t GROUP BY a ORDER BY MAX(b), a LIMIT 2".into(),
+            "SELECT x.a FROM (SELECT a, MAX(b) AS m FROM t GROUP BY a) x ORDER BY x.m NULLS LAST, x.a LIMIT 2".into(),
+            DIFFER,
+        ),
+        (
+            "SELECT a FROM t GROUP BY a ORDER BY COUNT(*) DESC, a LIMIT 1".into(),
+            "SELECT a FROM t GROUP BY a ORDER BY COUNT(b) DESC, a LIMIT 1".into(),
+            DIFFER,
+        ),
+        // The counts the dialect refuses: a negative one is no bound, a whole float and a string
+        // that reads as a number are that number, and a negative offset skips nothing.
+        ("SELECT id FROM t ORDER BY id LIMIT -1".into(), "SELECT id FROM t ORDER BY id".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT -1 OFFSET 1".into(), "SELECT id FROM t WHERE id > (SELECT MIN(id) FROM t) ORDER BY id".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 2.0".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT '2'".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 1 + 1".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+        ("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET -3".into(), "SELECT id FROM t ORDER BY id LIMIT 2".into(), SAME),
+    ] {
+        lite.expect(&a, &b, ddl, want);
+    }
+    // And what SQLite rejects.
+    for rejected in [
+        "SELECT id FROM t LIMIT 2.5",
+        "SELECT id FROM t LIMIT NULL",
+        "SELECT id FROM t LIMIT 'two'",
+        "SELECT id FROM t LIMIT ALL",
+        "SELECT id FROM t OFFSET 2",
+        "SELECT id FROM t LIMIT 2 OFFSET 1 ROWS",
+        "SELECT id FROM t FETCH FIRST 2 ROWS ONLY",
+        "SELECT id FROM t LIMIT a",
+        "SELECT a FROM t GROUP BY a ORDER BY COUNT(*) DESC, 2 LIMIT 1",
+        "SELECT id FROM t LIMIT 1 UNION SELECT id FROM t",
+    ] {
+        let label = lite.label(rejected, "SELECT id FROM t", ddl);
+        assert!(label.starts_with("ERROR:") || label.starts_with("NOT-COMPARABLE"), "{label}\n  {rejected}");
+    }
+}
+
+/// What the frontend's dialect reads of arithmetic, asked of SQLite. This engine compares two
+/// floats as numbers, to a tolerance, so each fact that is about the last bit of a float or
+/// about how a number is held is asked as a comparison SQLite makes itself: the rows of any
+/// instance for which the fact fails are counted, against a count of no rows.
+#[test]
+fn sqlite_computes_as_the_frontends_dialect_reads_arithmetic() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, x REAL, y REAL, s TEXT, d DATE)";
+    let none = "SELECT COUNT(*) FROM t WHERE id <> id";
+    // No row of any instance is one `failing` holds of; some row of some instance is.
+    let never = |failing: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {failing}"), none, ddl, SAME);
+    let sometimes = |holding: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {holding}"), none, ddl, DIFFER);
+
+    // Integer arithmetic past 64 bits is a float, and one no integer of 64 bits is next to but
+    // the least. A quotient leaves 64 bits by one divisor, and a remainder never.
+    sometimes("typeof(a + b) = 'real'");
+    sometimes("typeof(a - b) = 'real'");
+    sometimes("typeof(a * b) = 'real'");
+    sometimes("typeof(-a) = 'real'");
+    sometimes("typeof(a / b) = 'real'");
+    sometimes("typeof(a / -1) = 'real'");
+    never("typeof(a + b) = 'real' AND ABS(a + b) < 9223372036854775808.0");
+    never("typeof(a - b) = 'real' AND ABS(a - b) < 9223372036854775808.0");
+    never("typeof(a * b) = 'real' AND ABS(a * b) < 9223372036854775808.0");
+    never("typeof(a / b) = 'real' AND a / b <> 9223372036854775808.0");
+    never("typeof(a % b) = 'real'");
+    never("typeof(a / 2) = 'real' OR typeof(a / -2) = 'real' OR typeof(a / 1) = 'real' OR typeof(a / 1000000000000000000) = 'real'");
+    // The float past the low end is equal to the least integer, and arithmetic tells the two
+    // apart: the reason the plan reads arithmetic over a result by its spelling.
+    sometimes("a - 1 = a AND (a - 1) + 1 <> a + 1");
+    sometimes("(a + b) + id <> a + (b + id)");
+    sometimes("(a + 1) - 1 <> a");
+    // `+` and `*` give one result with their operands either way round, held one way.
+    never("a + b <> b + a OR typeof(a + b) <> typeof(b + a)");
+    never("a * b <> b * a OR typeof(a * b) <> typeof(b * a)");
+    never("x + y <> y + x OR x * y <> y * x");
+    // NULL of a NULL operand, of a zero divisor, and of nothing else.
+    never("(a + b IS NULL) <> (a IS NULL OR b IS NULL) OR (a - b IS NULL) <> (a IS NULL OR b IS NULL)");
+    never("(a * b IS NULL) <> (a IS NULL OR b IS NULL) OR (-a IS NULL) <> (a IS NULL)");
+    never("(a / b IS NULL) <> (a IS NULL OR b IS NULL OR b = 0) OR (a % b IS NULL) <> (a IS NULL OR b IS NULL OR b = 0)");
+    never("a / 0 IS NOT NULL OR a % 0 IS NOT NULL OR x / 0 IS NOT NULL OR x / 0.0 IS NOT NULL");
+
+    // Beside a float an integer is the float of it, on either side of each operator.
+    for op in ["+", "-", "*", "/"] {
+        never(&format!("a {op} x <> CAST(a AS REAL) {op} x OR (a {op} x IS NULL) <> (CAST(a AS REAL) {op} x IS NULL)"));
+        never(&format!("x {op} a <> x {op} CAST(a AS REAL) OR (x {op} a IS NULL) <> (x {op} CAST(a AS REAL) IS NULL)"));
+        never(&format!("typeof(a {op} x) NOT IN ('real', 'null')"));
+    }
+    never("x * 100 <> x * 100.0 OR x / 2 <> x / 2.0 OR x + 1 <> x + 1.0 OR 3 - x <> 3.0 - x");
+    // A float times 1.0 and over 1.0 is the float, and an integer times 1.0 the float of it.
+    never("x * 1.0 <> x OR 1.0 * x <> x OR x / 1.0 <> x");
+    never("a * 1.0 <> CAST(a AS REAL) OR 1.0 * a <> CAST(a AS REAL) OR a / 1.0 <> CAST(a AS REAL)");
+    never("typeof(a * 1.0) NOT IN ('real', 'null') OR typeof(CAST(a AS REAL)) NOT IN ('real', 'null')");
+    never("CAST(a + b AS REAL) <> (a + b) * 1.0");
+    // The remainder of a float is of the integers of the two, and a float.
+    never("x % a <> CAST(CAST(x AS INTEGER) % a AS REAL) OR a % x <> CAST(a % CAST(x AS INTEGER) AS REAL)");
+    never("x % y <> CAST(CAST(x AS INTEGER) % CAST(y AS INTEGER) AS REAL)");
+    never("typeof(x % a) NOT IN ('real', 'null') OR typeof(a % x) NOT IN ('real', 'null')");
+    never("(x % a IS NULL) <> (CAST(x AS INTEGER) % a IS NULL) OR (a % x IS NULL) <> (a % CAST(x AS INTEGER) IS NULL)");
+    never("-x <> 0.0 - x");
+
+    // A cast to INTEGER is one, ROUND is always a float, and of an integer the float of it; it
+    // reads no more than 30 digits and a negative count as none.
+    never("typeof(CAST(x AS INTEGER)) NOT IN ('integer', 'null') OR typeof(CAST(a + b AS INTEGER)) NOT IN ('integer', 'null')");
+    never("typeof(ROUND(x)) NOT IN ('real', 'null') OR typeof(ROUND(x, 2)) NOT IN ('real', 'null')");
+    never("typeof(ROUND(a)) NOT IN ('real', 'null') OR ROUND(a) <> CAST(a AS REAL) OR ROUND(a, 2) <> CAST(a AS REAL)");
+    never("ROUND(x, 31) <> ROUND(x, 30) OR ROUND(x, 0) <> ROUND(x) OR ROUND(x, -1) <> ROUND(x)");
+    never("ABS(a) <> CASE WHEN a < 0 THEN -a ELSE a END OR ABS(x) <> CASE WHEN x < 0 THEN -x ELSE x END");
+
+    // A condition is the integer 1 or 0, or NULL, and a number is a condition: true where it is
+    // not 0, an integer and a float alike.
+    let truth = |c: &str| format!("CASE WHEN {c} THEN 1 WHEN NOT ({c}) THEN 0 END");
+    for c in ["a > 1", "a = b", "a IS NULL", "s = 'a'", "a IN (1, 2)", "a BETWEEN 1 AND 2", "x > 1.5", "a > 1 AND b > 1", "NOT a > 1"] {
+        never(&format!("({c}) IS NOT {} OR typeof({c}) NOT IN ('integer', 'null')", truth(c)));
+    }
+    for (a, b) in [
+        ("SELECT id FROM t WHERE a", "SELECT id FROM t WHERE a <> 0"),
+        ("SELECT id FROM t WHERE x", "SELECT id FROM t WHERE x <> 0"),
+        ("SELECT id FROM t WHERE NOT a", "SELECT id FROM t WHERE NOT a <> 0"),
+        ("SELECT id FROM t WHERE x AND a", "SELECT id FROM t WHERE x <> 0 AND a <> 0"),
+        ("SELECT id FROM t WHERE x - 0.5", "SELECT id FROM t WHERE x - 0.5 <> 0"),
+        ("SELECT id, CASE WHEN a THEN 1 ELSE 2 END, IIF(x, 1, 2) FROM t", "SELECT id, CASE WHEN a <> 0 THEN 1 ELSE 2 END, IIF(x <> 0, 1, 2) FROM t"),
+        ("SELECT b, SUM(a > 1), COUNT(a > 1) FROM t GROUP BY b", "SELECT b, SUM(CASE WHEN a > 1 THEN 1 WHEN a <= 1 THEN 0 END), COUNT(a) FROM t GROUP BY b"),
+        ("SELECT id, NULLIF(a, 0), NULLIF(x, 0) FROM t", "SELECT id, CASE WHEN a = 0 THEN NULL ELSE a END, CASE WHEN x = 0 THEN NULL ELSE x END FROM t"),
+    ] {
+        lite.expect(a, b, ddl, SAME);
+    }
+    // SQLite ranks `=` below `<`, and `NOT` below both; a condition as an operand is read in
+    // parentheses only.
+    lite.expect("SELECT id FROM t WHERE a = b < 3", "SELECT id FROM t WHERE a = (b < 3)", ddl, SAME);
+    lite.expect("SELECT id FROM t WHERE a = b < 3", "SELECT id FROM t WHERE (a = b) < 3", ddl, DIFFER);
+    lite.expect("SELECT id FROM t WHERE NOT (a > 1) = 1", "SELECT id FROM t WHERE NOT ((a > 1) = 1)", ddl, SAME);
+
+    // An average of integers is the float of their sum over their count, of each group, and so
+    // is one of the distinct ones.
+    lite.expect("SELECT b, AVG(a) FROM t GROUP BY b", "SELECT b, CAST(SUM(a) AS REAL) / COUNT(a) FROM t GROUP BY b", ddl, SAME);
+    lite.expect("SELECT b, AVG(DISTINCT a) FROM t GROUP BY b", "SELECT b, CAST(SUM(DISTINCT a) AS REAL) / COUNT(DISTINCT a) FROM t GROUP BY b", ddl, SAME);
+    lite.expect("SELECT b, AVG(a) FROM t GROUP BY b", "SELECT b, SUM(a) / COUNT(a) FROM t GROUP BY b", ddl, DIFFER);
+    lite.expect(
+        "SELECT COUNT(*) FROM (SELECT AVG(a) AS m, CAST(SUM(a) AS REAL) / COUNT(a) AS n FROM t GROUP BY b) WHERE m <> n OR (m IS NULL) <> (n IS NULL)",
+        none,
+        ddl,
+        SAME,
+    );
+
+    // The values themselves, on one row.
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    let text = |sql: &str| -> String {
+        db.query_row(&format!("SELECT {sql}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                rusqlite::types::Value::Null => "NULL".to_string(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Real(r) => format!("{r:?}"),
+                rusqlite::types::Value::Text(t) => t,
+                rusqlite::types::Value::Blob(_) => "a blob".to_string(),
+            })
+        })
+        .unwrap_or_else(|e| format!("error: {e}"))
+    };
+    for (sql, want) in [
+        ("7 / 2", "3"),
+        ("-7 / 2", "-3"),
+        ("-7 % 2", "-1"),
+        ("7 % -2", "1"),
+        ("7 / 0", "NULL"),
+        ("7 % 0", "NULL"),
+        ("7.0 / 0", "NULL"),
+        ("7 / 2.0", "3.5"),
+        ("CAST(7 AS REAL) / 2", "3.5"),
+        ("7.5 % 2", "1.0"),
+        ("9223372036854775807 + 1", "9.223372036854776e18"),
+        ("typeof(9223372036854775807 + 1)", "real"),
+        ("-9223372036854775807 - 2 = -9223372036854775807 - 1", "1"),
+        ("(-9223372036854775807 - 2) + 1 = (-9223372036854775807 - 1) + 1", "0"),
+        ("(-9223372036854775807 - 1) / -1", "9.223372036854776e18"),
+        ("(-9223372036854775807 - 1) % -1", "0"),
+        ("CAST(9.9 AS INTEGER)", "9"),
+        ("CAST(-9.9 AS INTEGER)", "-9"),
+        ("CAST(1e30 AS INTEGER)", "9223372036854775807"),
+        ("ROUND(2.5)", "3.0"),
+        ("ROUND(-2.5)", "-3.0"),
+        ("ROUND(7)", "7.0"),
+        ("ROUND(2.345, 2)", "2.35"),
+        ("ABS(-7)", "7"),
+        ("ABS(-7.5)", "7.5"),
+        ("(3 > 2) + (2 > 3)", "1"),
+        ("typeof(3 > 2)", "integer"),
+        ("(NULL > 2) IS NULL", "1"),
+        ("AVG(a) FROM (SELECT 1 AS a UNION ALL SELECT 2)", "1.5"),
+        ("typeof(AVG(a)) FROM (SELECT 2 AS a UNION ALL SELECT 2)", "real"),
+    ] {
+        assert_eq!(text(sql), want, "{sql}");
+    }
+    // What SQLite fails on, where the plan's operation is defined: no proof says anything of a
+    // database on which a query fails.
+    for sql in ["ABS(-9223372036854775807 - 1)", "SUM(a) FROM (SELECT 9223372036854775807 AS a UNION ALL SELECT 1)"] {
+        assert!(text(sql).contains("integer overflow"), "{sql}: {}", text(sql));
+    }
+    // An average does not fail there: past 64 bits SQLite adds the integers as floats.
+    assert_eq!(text("AVG(a) FROM (SELECT 9223372036854775807 AS a UNION ALL SELECT 1)"), "4.611686018427388e18");
+}
+
+/// What the frontend's dialect reads of strings, asked of SQLite: `LIKE` as the match of the value
+/// and the pattern in lower case, `LOWER` and `UPPER` as maps of the ASCII letters, `SUBSTR` from
+/// places that are not negative as PostgreSQL's `SUBSTRING`, and each function of strings as NULL
+/// of a NULL argument and of nothing else.
+#[test]
+fn sqlite_reads_strings_as_the_frontends_dialect_does() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, u TEXT, a INTEGER, b INTEGER, d DATE)";
+    let none = "SELECT COUNT(*) FROM t WHERE id <> id";
+    let never = |failing: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {failing}"), none, ddl, SAME);
+    let sometimes = |holding: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {holding}"), none, ddl, DIFFER);
+
+    // `LIKE` is the match of the two in lower case that tells `a` from `A`, which SQLite has as
+    // `GLOB`, with `*` for `%` and `?` for `_`. And `LIKE` itself does not tell them apart.
+    for pattern in ["a%", "%A%", "_b", "%", "", "A_c%", "ab", "%B", "_", "%a%B%", "1%"] {
+        let glob = pattern.to_ascii_lowercase().replace('%', "*").replace('_', "?");
+        never(&format!("(s LIKE '{pattern}') IS NOT (LOWER(s) GLOB '{glob}')"));
+        never(&format!("(s LIKE '{pattern}') IS NOT (s LIKE '{}')", pattern.to_ascii_lowercase()));
+        never(&format!("(s LIKE '{pattern}') IS NOT (UPPER(s) LIKE '{}')", pattern.to_ascii_uppercase()));
+        never(&format!("(s LIKE '{pattern}' IS NULL) <> (s IS NULL) OR typeof(s LIKE '{pattern}') NOT IN ('integer', 'null')"));
+    }
+    sometimes("s LIKE 'a%' AND NOT s GLOB 'a*'");
+    sometimes("s LIKE 'ab' AND s <> 'ab'");
+    // A column declared a date holds a string, matched like any other.
+    never("(d LIKE '2%') IS NOT (LOWER(d) GLOB '2*')");
+
+    // `LOWER` and `UPPER` map the ASCII letters and nothing else, so the last one applied decides.
+    never("LOWER(LOWER(s)) <> LOWER(s) OR LOWER(UPPER(s)) <> LOWER(s) OR UPPER(UPPER(s)) <> UPPER(s) OR UPPER(LOWER(s)) <> UPPER(s)");
+    never("LENGTH(LOWER(s)) <> LENGTH(s) OR LENGTH(UPPER(s)) <> LENGTH(s)");
+    sometimes("LOWER(s) <> s");
+    sometimes("UPPER(s) <> s");
+
+    // NULL of a NULL argument, and of no other.
+    never("(LOWER(s) IS NULL) <> (s IS NULL) OR (UPPER(s) IS NULL) <> (s IS NULL) OR (LENGTH(s) IS NULL) <> (s IS NULL)");
+    never("(TRIM(s) IS NULL) <> (s IS NULL) OR (LTRIM(s) IS NULL) <> (s IS NULL) OR (RTRIM(s) IS NULL) <> (s IS NULL)");
+    never("(LTRIM(s, u) IS NULL) <> (s IS NULL OR u IS NULL) OR (RTRIM(s, u) IS NULL) <> (s IS NULL OR u IS NULL)");
+    never("(TRIM(s, u) IS NULL) <> (s IS NULL OR u IS NULL) OR TRIM(s, u) <> LTRIM(RTRIM(s, u), u)");
+    never("(INSTR(s, u) IS NULL) <> (s IS NULL OR u IS NULL) OR (s || u IS NULL) <> (s IS NULL OR u IS NULL)");
+    // `REPLACE` is not such a function: of an empty string to look for it is the value, whatever
+    // is to be put for it.
+    never("(REPLACE(s, u, d) IS NULL) <> (s IS NULL OR u IS NULL OR (d IS NULL AND u <> ''))");
+    sometimes("REPLACE(s, u, d) IS NOT NULL AND d IS NULL");
+    never("(SUBSTR(s, a) IS NULL) <> (s IS NULL OR a IS NULL) OR (SUBSTR(s, a, b) IS NULL) <> (s IS NULL OR a IS NULL OR b IS NULL)");
+    never("(SUBSTR(s, a + b) IS NULL) <> (s IS NULL OR a IS NULL OR b IS NULL)");
+    // And of the kind the plan gives each.
+    never("typeof(LENGTH(s)) NOT IN ('integer', 'null') OR typeof(INSTR(s, u)) NOT IN ('integer', 'null')");
+    never(
+        "typeof(LOWER(s)) NOT IN ('text', 'null') OR typeof(SUBSTR(s, a, b)) NOT IN ('text', 'null') \
+         OR typeof(REPLACE(s, u, d)) NOT IN ('text', 'null') OR typeof(TRIM(s)) NOT IN ('text', 'null') \
+         OR typeof(s || u) NOT IN ('text', 'null') OR typeof(SUBSTR(d, 1, 4)) NOT IN ('text', 'null')",
+    );
+
+    // A cast of a string to a number is one of that kind, and NULL of a NULL alone.
+    never("typeof(CAST(s AS INTEGER)) NOT IN ('integer', 'null') OR (CAST(s AS INTEGER) IS NULL) <> (s IS NULL)");
+    never("typeof(CAST(s AS REAL)) NOT IN ('real', 'null') OR (CAST(s AS REAL) IS NULL) <> (s IS NULL)");
+    never("typeof(CAST(d AS INTEGER)) NOT IN ('integer', 'null') OR typeof(CAST(SUBSTR(d, 1, 4) AS REAL)) NOT IN ('real', 'null')");
+
+    // `||` joins: the characters of the one, then of the other, grouped either way.
+    never("LENGTH(s || u) <> LENGTH(s) + LENGTH(u) OR SUBSTR(s || u, 1, LENGTH(s)) <> s OR (s || u) || d <> s || (u || d)");
+    never("s || '' <> s OR '' || s <> s");
+
+    // `SUBSTR` reads the integer of a whole number: a float past 64 bits is the end of them, and
+    // the float of the least integer is the least integer.
+    never("SUBSTR(s, a + b) <> SUBSTR(s, CAST(a + b AS INTEGER)) OR SUBSTR(s, 1, a - b) <> SUBSTR(s, 1, CAST(a - b AS INTEGER))");
+    never("SUBSTR(s, a * b, a - b) <> SUBSTR(s, CAST(a * b AS INTEGER), CAST(a - b AS INTEGER))");
+    sometimes("typeof(a + b) = 'real' AND SUBSTR(s, a + b) IS NOT NULL");
+    // The length of what a string holds bounds what is cut of it, and a place is counted in
+    // characters, from 1.
+    never("LENGTH(SUBSTR(s, a, b)) > LENGTH(s) OR LENGTH(SUBSTR(s, a)) > LENGTH(s)");
+    never("SUBSTR(s, 1) <> s OR SUBSTR(s, 0) <> s OR SUBSTR(s, 1, LENGTH(s)) <> s OR SUBSTR(s, 0, 1) <> ''");
+    never("INSTR(s, u) < 0 OR INSTR(s, u) > LENGTH(s) OR (u = '' AND INSTR(s, u) <> 1) OR INSTR(s, s) <> 1");
+    never("INSTR(s, u) > 0 AND SUBSTR(s, INSTR(s, u), LENGTH(u)) <> u");
+    never("REPLACE(s, '', u) <> s OR REPLACE(s, u, u) <> s");
+
+    // The values themselves, on one row.
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    let text = |sql: &str| -> String {
+        db.query_row(&format!("SELECT {sql}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                rusqlite::types::Value::Null => "NULL".to_string(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Real(r) => format!("{r:?}"),
+                rusqlite::types::Value::Text(t) => format!("'{t}'"),
+                rusqlite::types::Value::Blob(_) => "a blob".to_string(),
+            })
+        })
+        .unwrap_or_else(|e| format!("error: {e}"))
+    };
+    for (sql, want) in [
+        // LIKE: ASCII letters alone lose their case, `_` is one character and `%` any run of them,
+        // and a backslash is itself.
+        ("'ABC' LIKE 'abc'", "1"),
+        ("'HÉLLO' LIKE 'héllo'", "0"),
+        ("'HéLLO' LIKE 'héllo'", "1"),
+        ("'héllo' LIKE 'h_llo'", "1"),
+        ("'héllo' LIKE 'h__llo'", "0"),
+        ("'a%b' LIKE 'a\\%b'", "0"),
+        ("'a\\%b' LIKE 'a\\%b'", "1"),
+        ("'' LIKE ''", "1"),
+        ("'' LIKE '%'", "1"),
+        ("'a' LIKE ''", "0"),
+        ("NULL LIKE 'a'", "NULL"),
+        ("'a' LIKE NULL", "NULL"),
+        // Of a number it matches the text.
+        ("12 LIKE '1%'", "1"),
+        ("12.0 LIKE '12'", "0"),
+        // LIKE ranks with `=`, from the left, and below `||`.
+        ("'a' LIKE 'a' = 1", "1"),
+        ("'1' LIKE ('a' = 1)", "0"),
+        ("'ab' LIKE 'a' || '%'", "1"),
+        // LOWER and UPPER.
+        ("LOWER('ÀBC')", "'Àbc'"),
+        ("UPPER('àbc')", "'àBC'"),
+        ("LOWER(12)", "'12'"),
+        // SUBSTR, from a place that is not negative as PostgreSQL's SUBSTRING.
+        ("SUBSTR('hello', 2, 3)", "'ell'"),
+        ("SUBSTRING('hello', 2, 3)", "'ell'"),
+        ("SUBSTR('hello', 0, 2)", "'h'"),
+        ("SUBSTR('hello', 0)", "'hello'"),
+        ("SUBSTR('hello', 4, 9)", "'lo'"),
+        ("SUBSTR('hello', 9)", "''"),
+        ("SUBSTR('hello', 2, 0)", "''"),
+        ("SUBSTR('héllo', 2, 2)", "'él'"),
+        // And from one that is.
+        ("SUBSTR('hello', -2)", "'lo'"),
+        ("SUBSTR('hello', -9, 6)", "'he'"),
+        ("SUBSTR('hello', 4, -2)", "'el'"),
+        ("SUBSTR('hello', 2.9)", "'ello'"),
+        ("SUBSTR('hello', '2')", "'ello'"),
+        ("SUBSTR(12345, 2, 2)", "'23'"),
+        // A cast of a string: the number it begins with, past its blanks, and 0 of none.
+        ("CAST('12abc' AS INTEGER)", "12"),
+        ("CAST(' 12' AS INTEGER)", "12"),
+        ("CAST('abc' AS INTEGER)", "0"),
+        ("CAST('' AS INTEGER)", "0"),
+        ("CAST('1.9' AS INTEGER)", "1"),
+        ("CAST('1e3' AS INTEGER)", "1"),
+        ("CAST('9999999999999999999' AS INTEGER)", "9223372036854775807"),
+        ("CAST('1.9' AS INTEGER) <> CAST('1.9' AS REAL)", "1"),
+        ("CAST('1.5x' AS REAL)", "1.5"),
+        ("CAST('1e3' AS REAL)", "1000.0"),
+        ("CAST('abc' AS REAL)", "0.0"),
+        ("typeof(CAST('7' AS REAL))", "'real'"),
+        // In arithmetic the same string is an integer or a float, by what it spells.
+        ("typeof('7' + 0)", "'integer'"),
+        ("typeof('7.0' + 0)", "'real'"),
+        // INSTR, LENGTH, REPLACE, TRIM.
+        ("INSTR('abcabc', 'bc')", "2"),
+        ("INSTR('abc', 'C')", "0"),
+        ("INSTR('héllo', 'l')", "3"),
+        ("INSTR('abc', '')", "1"),
+        ("LENGTH('héllo')", "5"),
+        ("LENGTH('')", "0"),
+        ("LENGTH(1.0)", "3"),
+        ("REPLACE('aaa', 'aa', 'b')", "'ba'"),
+        ("REPLACE('abc', 'B', 'x')", "'abc'"),
+        ("REPLACE('abc', '', 'x')", "'abc'"),
+        ("REPLACE('abc', '', NULL)", "'abc'"),
+        ("REPLACE('abc', 'b', NULL)", "NULL"),
+        ("TRIM('  a b  ')", "'a b'"),
+        ("LTRIM('  a b  ')", "'a b  '"),
+        ("RTRIM('  a b  ')", "'  a b'"),
+        ("TRIM(char(9) || 'a' || char(9))", "'\ta\t'"),
+        ("LTRIM('xyxaxy', 'xy')", "'axy'"),
+        ("RTRIM('xyxaxy', 'xy')", "'xyxa'"),
+        ("TRIM('xyxaxy', 'xy')", "'a'"),
+        ("SUBSTR('abc', -0)", "'abc'"),
+        // `||` joins the text of any two values, and binds before `*`.
+        ("'a' || 'b'", "'ab'"),
+        ("'a' || NULL", "NULL"),
+        ("1 || 2", "'12'"),
+        ("1.0 || 'x'", "'1.0x'"),
+        ("2 * 3 || 4", "68"),
+        ("'a' || 1 * 2", "0"),
+        ("1 + 2 || 3", "24"),
+        ("-1 || 2", "'-12'"),
+    ] {
+        assert_eq!(text(sql), want, "{sql}");
+    }
+    // What SQLite does not have: the parser's other forms of TRIM and SUBSTRING.
+    for sql in [
+        "TRIM(BOTH 'x' FROM 'xax')",
+        "TRIM('a', 'b', 'c')",
+        "SUBSTRING('abc' FROM 2)",
+        "SUBSTR('abc', 1 FOR 2)",
+        "SUBSTR('abc')",
+        "'a' ILIKE 'A'",
+    ] {
+        assert!(text(sql).starts_with("error:"), "{sql}: {}", text(sql));
+    }
+
+    // And PostgreSQL's SUBSTRING and LIKE, which is what the plan says: of the same strings, from
+    // the same places, they are SQLite's, the match over the two in lower case.
+    if let Some((_, mut client)) = postgres() {
+        let mut asked = |sql: &str| -> String {
+            let row = client.query_one(&format!("SELECT ({sql})::text"), &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            row.get::<_, Option<String>>(0).map_or("NULL".to_string(), |t| format!("'{t}'"))
+        };
+        for s in ["", "a", "hello", "héllo wörld", "2012-07-04 10:00:00"] {
+            for from in 0..8 {
+                assert_eq!(text(&format!("SUBSTR('{s}', {from})")), asked(&format!("SUBSTRING('{s}', {from})")), "{s} from {from}");
+                for length in 0..8 {
+                    let (lite, pg) = (format!("SUBSTR('{s}', {from}, {length})"), format!("SUBSTRING('{s}', {from}, {length})"));
+                    assert_eq!(text(&lite), asked(&pg), "{lite}");
+                }
+            }
+        }
+        for s in ["", "a", "A", "ab", "Ab", "aB", "abc", "a_c", "ABC%", "héllo", "HÉLLO", "ba", "b"] {
+            for pattern in ["", "a", "A%", "%b", "_", "__", "a_c", "%", "%B%", "h_llo", "H%O", "é", "_É%"] {
+                let lite = text(&format!("'{s}' LIKE '{pattern}'"));
+                let (low, folded) = (s.to_ascii_lowercase(), pattern.to_ascii_lowercase());
+                let pg = asked(&format!("CASE WHEN '{low}' LIKE '{folded}' THEN 1 ELSE 0 END"));
+                assert_eq!(format!("'{lite}'"), pg, "'{s}' LIKE '{pattern}'");
+            }
+        }
+    }
+}
+
+/// What the frontend's dialect reads of dates, asked of SQLite: each date and time function as a
+/// string, or a float of `JULIANDAY`, that is NULL of a NULL argument; `DATE`, `TIME` and
+/// `DATETIME` of a time value alone as `STRFTIME` under the format each writes; and `STRFTIME`
+/// under a format that writes digits alone as the integer the digits spell, to arithmetic.
+#[test]
+fn sqlite_reads_dates_as_the_frontends_dialect_does() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, ts DATETIME, s TEXT, u TEXT)";
+    let none = "SELECT COUNT(*) FROM t WHERE id <> id";
+    let never = |failing: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {failing}"), none, ddl, SAME);
+    let sometimes = |holding: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {holding}"), none, ddl, DIFFER);
+
+    // Of a time value alone, `DATE` is `STRFTIME` under a format, of any string. `TIME` and
+    // `DATETIME` are so of the strings the rows hold here, and not of the time value `subsec`
+    // (below, on one row: it is the clock, which no row here reads).
+    for x in ["d", "ts", "s"] {
+        never(&format!("DATE({x}) IS NOT STRFTIME('%Y-%m-%d', {x})"));
+    }
+    // Each is a string, and `JULIANDAY` a float, or NULL. The modifiers written out here are
+    // among the strings the rows hold.
+    never(
+        "typeof(STRFTIME('%Y', d)) NOT IN ('text', 'null') OR typeof(DATE(ts, s)) NOT IN ('text', 'null') \
+         OR typeof(TIME(ts, '+1 hour')) NOT IN ('text', 'null') OR typeof(DATETIME(d, u, 'start of month')) NOT IN ('text', 'null') \
+         OR typeof(STRFTIME(s, ts, u)) NOT IN ('text', 'null') OR typeof(DATE(s, '-1 year')) NOT IN ('text', 'null')",
+    );
+    never(
+        "typeof(JULIANDAY(d)) NOT IN ('real', 'null') OR typeof(JULIANDAY(ts, s)) NOT IN ('real', 'null') \
+         OR typeof(JULIANDAY(s)) NOT IN ('real', 'null') OR typeof(JULIANDAY(ts, '+1 day', 'weekday 0')) NOT IN ('real', 'null')",
+    );
+    // NULL of a NULL argument, in any place.
+    never("d IS NULL AND (STRFTIME('%Y', d) IS NOT NULL OR DATE(d) IS NOT NULL OR JULIANDAY(d, '+1 day') IS NOT NULL)");
+    never(
+        "s IS NULL AND (DATE(d, s) IS NOT NULL OR STRFTIME(s, d) IS NOT NULL OR JULIANDAY(ts, s) IS NOT NULL \
+         OR TIME(ts, '+1 hour', s) IS NOT NULL OR DATETIME(s) IS NOT NULL)",
+    );
+    // And of other strings as well: no date, no modifier.
+    sometimes("s IS NOT NULL AND DATE(s) IS NULL");
+    sometimes("d IS NOT NULL AND s IS NOT NULL AND DATE(d, s) IS NULL");
+    sometimes("STRFTIME('%Y', d) IS NOT NULL");
+    sometimes("DATE(d, '+1 day') <> DATE(d)");
+
+    // Under a format that writes digits alone, arithmetic reads the integer the string spells,
+    // which is the cast of the string to an integer.
+    for format in ["%Y", "%m", "%d", "%H", "%M", "%S", "%j", "%W", "%w"] {
+        for x in ["d", "ts", "s", "ts, '+1 month'"] {
+            let e = format!("STRFTIME('{format}', {x})");
+            let i = format!("CAST({e} AS INTEGER)");
+            never(&format!(
+                "typeof({e} + 0) NOT IN ('integer', 'null') OR {e} + 0 IS NOT {i} OR {e} - 7 IS NOT {i} - 7 \
+                 OR 7 - {e} IS NOT 7 - {i} OR {e} * 3 IS NOT {i} * 3 OR {e} / 3 IS NOT {i} / 3 OR 100 / {e} IS NOT 100 / {i} \
+                 OR {e} % 3 IS NOT {i} % 3 OR -{e} IS NOT -{i} OR {e} * 1.5 IS NOT {i} * 1.5 OR 1.5 - {e} IS NOT 1.5 - {i}"
+            ));
+        }
+        let (a, b) = (format!("STRFTIME('{format}', ts)"), format!("STRFTIME('{format}', d)"));
+        let (x, y) = (format!("CAST({a} AS INTEGER)"), format!("CAST({b} AS INTEGER)"));
+        never(&format!(
+            "{a} - {b} IS NOT {x} - {y} OR {a} + {b} IS NOT {x} + {y} OR {a} * {b} IS NOT {x} * {y} OR {a} / {b} IS NOT {x} / {y} \
+             OR {a} % {b} IS NOT {x} % {y} OR typeof({a} - {b}) NOT IN ('integer', 'null')"
+        ));
+    }
+    sometimes("STRFTIME('%Y', ts) - STRFTIME('%Y', d) <> 0");
+    // Under the modifier `subsec`, which a column may hold, `%s` writes the seconds with their
+    // fraction, a float to arithmetic; the nine formats write the digits they wrote.
+    for format in ["%Y", "%m", "%d", "%H", "%M", "%S", "%j", "%W", "%w"] {
+        let e = format!("STRFTIME('{format}', ts, s)");
+        never(&format!(
+            "s = 'subsec' AND (typeof({e} + 0) NOT IN ('integer', 'null') OR {e} + 0 IS NOT CAST({e} AS INTEGER) \
+             OR {e} IS NOT STRFTIME('{format}', ts))"
+        ));
+    }
+    sometimes("s = 'subsec' AND typeof(STRFTIME('%s', ts, s) + 0) = 'real'");
+    never("s = 'subsec' AND typeof(STRFTIME('%s', ts, s) + 0) = 'integer'");
+
+    // The values themselves, on one row.
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    let text = |sql: &str| -> String {
+        db.query_row(&format!("SELECT {sql}"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                rusqlite::types::Value::Null => "NULL".to_string(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Real(r) => format!("{r:?}"),
+                rusqlite::types::Value::Text(t) => format!("'{t}'"),
+                rusqlite::types::Value::Blob(_) => "a blob".to_string(),
+            })
+        })
+        .unwrap_or_else(|e| format!("error: {e}"))
+    };
+    for (sql, want) in [
+        ("STRFTIME('%Y', '2014-03-05')", "'2014'"),
+        ("DATE('2014-03-05 10:11:12')", "'2014-03-05'"),
+        ("TIME('2014-03-05 10:11:12')", "'10:11:12'"),
+        ("TIME('2014-03-05')", "'00:00:00'"),
+        ("DATETIME('2014-03-05')", "'2014-03-05 00:00:00'"),
+        ("JULIANDAY('2014-03-05')", "2456721.5"),
+        ("JULIANDAY('2014-03-05 12:00:00')", "2456722.0"),
+        ("DATE('2014-03-05', '+1 month', '-1 day')", "'2014-04-04'"),
+        // NULL of a NULL, of a string that is no time value, of a modifier and of a format that
+        // are none, and past the last year.
+        ("STRFTIME('%Y', NULL)", "NULL"),
+        ("STRFTIME(NULL, '2014-03-05')", "NULL"),
+        ("STRFTIME('%Y', 'abc')", "NULL"),
+        ("DATE('2014-03-05', 'bogus')", "NULL"),
+        ("STRFTIME('%q', '2014-03-05')", "NULL"),
+        ("DATE('9999-12-31', '+1 day')", "NULL"),
+        // A string of digits is its integer to arithmetic, with its sign.
+        ("STRFTIME('%Y', '2014-03-05') - STRFTIME('%Y', '2010-01-01')", "4"),
+        ("typeof(STRFTIME('%Y', '2014-03-05') - STRFTIME('%Y', '2010-01-01'))", "'integer'"),
+        ("STRFTIME('%m', '2014-03-05') + 1", "4"),
+        ("STRFTIME('%d', '2014-03-05') * 1.5", "7.5"),
+        ("STRFTIME('%j', '2014-03-05') / 7", "9"),
+        ("STRFTIME('%s', '2014-03-05 10:11:12.345', 'subsec')", "'1394014272.345'"),
+        ("STRFTIME('%s', '2014-03-05 10:11:13', 'subsec') / 7", "199144896.14285713"),
+        ("STRFTIME('%S', '2014-03-05 10:11:12.345', 'subsec')", "'12'"),
+        // In the place of a time value, `subsec` is the present moment with its fraction: `TIME`
+        // and `DATETIME` write the fraction and `STRFTIME` under their formats does not, `%s`
+        // writes it, and `DATE` and the nine formats write what they write of any moment.
+        ("length(TIME('subsec'))", "12"),
+        ("length(STRFTIME('%H:%M:%S', 'subsec'))", "8"),
+        ("length(DATETIME('SubSecond'))", "23"),
+        ("length(STRFTIME('%Y-%m-%d %H:%M:%S', 'subsec'))", "19"),
+        ("typeof(STRFTIME('%s', 'subsec') + 0)", "'real'"),
+        ("DATE('subsec') IS STRFTIME('%Y-%m-%d', 'subsec')", "1"),
+        ("typeof(STRFTIME('%Y', 'subsec') + 0) || typeof(STRFTIME('%S', 'subsec') + 0) || typeof(STRFTIME('%j', 'subsec') + 0)", "'integerintegerinteger'"),
+        ("STRFTIME('%Y', '-4713-11-24 12:00:00')", "'-4713'"),
+        ("STRFTIME('%Y', '-4713-11-24 12:00:00') + 1", "-4712"),
+        // To `ABS` and `ROUND` it is a float, and to `||` the string.
+        ("typeof(ABS(STRFTIME('%Y', '2014-03-05')))", "'real'"),
+        ("typeof(ROUND(STRFTIME('%Y', '2014-03-05')))", "'real'"),
+        ("STRFTIME('%m', '2014-03-05') || 1", "'031'"),
+        // The day of the Julian calendar is written with a fraction, or without one at noon.
+        ("STRFTIME('%J', '2014-03-05')", "'2456721.5'"),
+        ("STRFTIME('%J', '2014-03-05 12:00:00')", "'2456722'"),
+        ("typeof(STRFTIME('%J', '2014-03-05') + 0)", "'real'"),
+        ("typeof(STRFTIME('%J', '2014-03-05 12:00:00') + 0)", "'integer'"),
+        // Under `subsec` two of the three write the fraction of a second, and the format does not.
+        ("DATETIME('2014-03-05 10:11:12.345', 'subsec')", "'2014-03-05 10:11:12.345'"),
+        ("TIME('2014-03-05 10:11:12.345', 'subsec')", "'10:11:12.345'"),
+        ("STRFTIME('%Y-%m-%d %H:%M:%S', '2014-03-05 10:11:12.345', 'subsec')", "'2014-03-05 10:11:12'"),
+        // Against a number a string is a string, after every number.
+        ("STRFTIME('%Y', '2014-03-05') > 2010", "1"),
+        ("STRFTIME('%Y', '2014-03-05') < 9999", "0"),
+        ("STRFTIME('%Y', '2014-03-05') = 2014", "0"),
+        ("STRFTIME('%Y', '2014-03-05') = '2014'", "1"),
+        // A number is a day of the Julian calendar, and so is a string that spells one.
+        ("STRFTIME('%Y', 2456722)", "'2014'"),
+        ("STRFTIME('%Y', '2456722')", "'2014'"),
+        ("DATE(2456722.5)", "'2014-03-06'"),
+        ("DATE(0)", "'-4713-11-24'"),
+        // The clock, in any case of the letters.
+        ("STRFTIME('%Y', 'NOW') = STRFTIME('%Y', 'now')", "1"),
+        ("DATE() = DATE('now')", "1"),
+    ] {
+        assert_eq!(text(sql), want, "{sql}");
+    }
+    // What SQLite does not have: a date written after the name of its type.
+    assert!(text("DATE '2014-03-05'").starts_with("error:"), "{}", text("DATE '2014-03-05'"));
+}
+
+/// What the frontend's dialect makes of a comparison of two kinds, asked of SQLite over typed
+/// rows: the comparison of one kind it writes in its place, and why it refuses the rest.
+#[test]
+fn sqlite_compares_two_kinds_as_the_frontends_dialect_does() {
+    let lite = Lite::open();
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, f REAL, s TEXT, u TEXT, d DATE, ts DATETIME)";
+    let none = "SELECT COUNT(*) FROM t WHERE id <> id";
+    let never = |failing: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {failing}"), none, ddl, SAME);
+    let sometimes = |holding: &str| lite.expect(&format!("SELECT COUNT(*) FROM t WHERE {holding}"), none, ddl, DIFFER);
+    // The comparison `read` is the comparison `written`, NULL where it is and in no other row.
+    let is = |read: &str, written: &str| never(&format!("({read}) IS NOT ({written})"));
+
+    // A column of strings and a number written out: the text SQLite writes the number as.
+    is("s = 1", "s = '1'");
+    is("s <> 007", "s <> '7'");
+    is("s < -1", "s < '-1'");
+    is("1 = s", "'1' = s");
+    is("s = 1.5", "s = '1.5'");
+    is("s >= 2.50", "s >= '2.5'");
+    is("s = 100.0", "s = '100.0'");
+    sometimes("s = 1");
+    sometimes("s = 1.5");
+    // A column of numbers and a string written out: the number the string spells.
+    is("i = '1'", "i = 1");
+    is("i = ' 7 '", "i = 7");
+    is("i = '+7'", "i = 7");
+    is("i = '-7'", "i = -7");
+    is("i = '2.0'", "i = 2");
+    is("f = '1.5'", "f = 1.5");
+    is("f < '1'", "f < 1.0");
+    is("f >= ' 10.50'", "f >= 10.5");
+    sometimes("i = '1'");
+    sometimes("f = '1.5'");
+    // An integer and a number with a fraction: the whole number next to it, and never equal.
+    is("i > '2.5'", "i > 2");
+    is("i >= '2.5'", "i > 2");
+    is("i < '2.5'", "i < 3");
+    is("i <= '-2.5'", "i < -2");
+    is("i > 2.5", "i > 2");
+    is("i = 2.0", "i = 2");
+    is("i = '1.5'", "i <> i");
+    is("i <> '1.5'", "i = i");
+    is("i = 2.5", "i <> i");
+    // `IN` over a list, `BETWEEN` and the `CASE` of a value compare as `=` and `<=` do.
+    is("i IN (1, '2')", "i = 1 OR i = 2");
+    is("s IN (1, 'b')", "s = '1' OR s = 'b'");
+    is("i BETWEEN '1' AND 2", "i >= 1 AND i <= 2");
+    is("CASE s WHEN 1 THEN 1 ELSE 0 END", "CASE WHEN s = '1' THEN 1 ELSE 0 END");
+    is("CASE i WHEN '1' THEN 1 ELSE 0 END", "CASE WHEN i = 1 THEN 1 ELSE 0 END");
+
+    // A string that spells no number stays one beside a column of numbers, above every number.
+    is("i = 'abc'", "i <> i");
+    is("i <> 'abc'", "i = i");
+    is("i < 'abc'", "i = i");
+    is("i > ''", "i <> i");
+    is("i = '0x10'", "i <> i");
+    is("f >= '1,5'", "f <> f");
+    // A value that is computed has no affinity to convert the other side by.
+    is("SUBSTR(s, 1, 4) = 2014", "SUBSTR(s, 1, 4) <> SUBSTR(s, 1, 4)");
+    is("STRFTIME('%Y', d) > 2010", "STRFTIME('%Y', d) = STRFTIME('%Y', d)");
+    is("i + 0 = '1'", "i + 0 <> i + 0");
+    is("LENGTH(s) = u || ''", "LENGTH(s) <> LENGTH(s) OR u || '' <> u || ''");
+    is("LENGTH(s) < u || ''", "LENGTH(s) = LENGTH(s) AND u || '' = u || ''");
+    // A column declared a date holds a string that spells no number: it is above every number,
+    // and a string that spells one is a number beside it.
+    is("d = 2020", "d <> d");
+    is("d > 2020", "d = d");
+    is("d > i", "i = i AND d = d");
+    is("ts >= '2020'", "ts = ts");
+    is("d < '2020'", "d <> d");
+    is("d > '1e3'", "d = d");
+    is("d BETWEEN '2020' AND '2021'", "d = d AND d <> d");
+    // `=` of a date column and a string is of the two strings, and so is an order where the date
+    // is computed or the string is written out and spells no number. `x || ''` is the string `x`
+    // with no affinity, which SQLite converts nothing by.
+    is("d = s", "d || '' = s || ''");
+    is("d <> '2020'", "d || '' <> '2020'");
+    is("d = '2020-01-01'", "d || '' = '2020-01-01'");
+    is("d < '2020-01-01'", "d || '' < '2020-01-01'");
+    is("ts >= '2019-06-01 00:00:00'", "ts || '' >= '2019-06-01 00:00:00'");
+    is("COALESCE(d, d) < s", "d || '' < s || ''");
+    is("d = STRFTIME('%Y', d)", "d || '' = STRFTIME('%Y', d)");
+    sometimes("d = '2020-01-01'");
+
+    // What the dialect refuses, since the rows decide it. A column of numbers and a string that
+    // is read: the number it spells in one row, a string in the next.
+    sometimes("i = 7 AND s = '7' AND i = s");
+    sometimes("i = 7 AND s = '7.0' AND i = s");
+    sometimes("i = 7 AND s = 'abc' AND i < s");
+    // A column of strings and a number that is computed: the text SQLite writes the number as.
+    sometimes("i = 7 AND s = '7' AND i + 0 = s");
+    never("i + 0 = s || ''");
+    // An order of a date column and a string that is read.
+    sometimes("s = '7' AND (d < s) IS NOT (d || '' < s || '')");
+    // What the plan does not tell a column from. A product has no affinity and a `CAST` has that
+    // of its type, where the reader holds the operand itself; a member of an `IN` list has none,
+    // where the column it is has one; a string as a condition is the number it begins with; and
+    // the first row of a sorted column has the affinity of the column, where `MAX` has none.
+    sometimes("f = 1.5 AND (f * 1.0 = '1.5') IS NOT (f = '1.5')");
+    sometimes("s = '05' AND (s = CAST(5 AS INTEGER)) IS NOT (s = 5)");
+    sometimes("i = 1 AND ('1' IN (i)) IS NOT ('1' = i)");
+    sometimes("s = 'abc' AND s <> 0 AND NOT s");
+    lite.expect(
+        "SELECT COUNT(*) FROM t WHERE '5' = (SELECT x.i FROM t AS x WHERE x.i <= 5 ORDER BY x.i DESC LIMIT 1)",
+        "SELECT COUNT(*) FROM t WHERE '5' = (SELECT MAX(x.i) FROM t AS x WHERE x.i <= 5)",
+        ddl,
+        DIFFER,
+    );
+    // A column of a derived table has the affinity of what it is there, none of a value that
+    // is computed or written out, and a cast of it to REAL has that of a float.
+    lite.expect(
+        "SELECT COUNT(*) FROM (SELECT 2.5 AS g FROM t) AS x WHERE CAST(x.g AS REAL) = '2.5'",
+        "SELECT COUNT(*) FROM (SELECT 2.5 AS g FROM t) AS x WHERE x.g = '2.5'",
+        ddl,
+        DIFFER,
+    );
+    lite.expect(
+        "SELECT COUNT(*) FROM (SELECT f AS g FROM t) AS x WHERE CAST(x.g AS REAL) = '2.5'",
+        "SELECT COUNT(*) FROM (SELECT f AS g FROM t) AS x WHERE x.g = '2.5'",
+        ddl,
+        SAME,
+    );
+
+    // The values themselves, on one row.
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    db.execute_batch(
+        "CREATE TABLE n (i INTEGER, f REAL, s TEXT, d DATE); INSERT INTO n VALUES (7, 1.5, '7', '2020-01-01')",
+    )
+    .expect("one row");
+    let text = |sql: &str| -> String {
+        db.query_row(&format!("SELECT {sql} FROM n"), [], |row| {
+            row.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                rusqlite::types::Value::Null => "NULL".to_string(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Real(r) => format!("{r:?}"),
+                rusqlite::types::Value::Text(t) => format!("'{t}'"),
+                rusqlite::types::Value::Blob(_) => "a blob".to_string(),
+            })
+        })
+        .unwrap_or_else(|e| format!("error: {e}"))
+    };
+    for (sql, want) in [
+        // A string is a number where the whole of it spells one, between blanks: a sign, digits
+        // with a point or none, an exponent or none.
+        ("i = '7'", "1"),
+        ("i = ' 7 '", "1"),
+        ("i = '\t7\n'", "1"),
+        ("i = '+7'", "1"),
+        ("i = '7.0'", "1"),
+        ("i = '7.'", "1"),
+        ("i = '7e0'", "1"),
+        ("i = '0.7E1'", "1"),
+        ("i = '7x'", "0"),
+        ("i = '0x7'", "0"),
+        ("i = '7 7'", "0"),
+        ("i = '7,0'", "0"),
+        ("i = ''", "0"),
+        ("i < '7x'", "1"),
+        ("i < ''", "1"),
+        ("f = '1.5'", "1"),
+        ("f = '1.50'", "1"),
+        ("f = ' +1.5'", "1"),
+        ("f = '15e-1'", "1"),
+        ("f = '.15e1'", "1"),
+        ("f < '1.5x'", "1"),
+        // A number is its text beside a column of strings: an integer its digits, and a float
+        // with a point.
+        ("s = 7", "1"),
+        ("s = 07", "1"),
+        ("s = 7.0", "0"),
+        ("s < 7.5", "1"),
+        ("s > 6", "1"),
+        ("s > 10", "1"),
+        // With no column on either side nothing is converted, and a number is below a string.
+        ("'7' = 7", "0"),
+        ("'7' > 7", "1"),
+        ("s || '' = 7", "0"),
+        ("i + 0 = '7'", "0"),
+        ("i + 0 < '7'", "1"),
+        // A date is a string that spells no number, above every number.
+        ("d > 9999", "1"),
+        ("d = 2020", "0"),
+        ("d < '9999'", "0"),
+        ("d > '9999'", "1"),
+        ("d < '9999-'", "1"),
+        ("d = '2020-01-01'", "1"),
+        // The text SQLite 3.55 writes a float as: its shortest spelling where that is short, and
+        // 17 digits for some floats below 0.001 that are written in three.
+        ("CAST(1.5 AS TEXT)", "'1.5'"),
+        ("CAST(2.50 AS TEXT)", "'2.5'"),
+        ("CAST(100.0 AS TEXT)", "'100.0'"),
+        ("CAST(0.001 AS TEXT)", "'0.001'"),
+        ("CAST(123456789.125 AS TEXT)", "'123456789.125'"),
+        ("CAST(999999999999.0 AS TEXT)", "'999999999999.0'"),
+        ("CAST(0.000986 AS TEXT)", "'0.0009859999999999999'"),
+        ("CAST(0.38572929238135 AS TEXT)", "'0.38572929238135001'"),
+        ("'0.000986' = 0.000986 || ''", "0"),
+    ] {
+        assert_eq!(text(sql), want, "{sql}");
+    }
+}
+
+/// Which of two rows that tie a slice keeps is no matter of the query's meaning. SQLite keeps the
+/// one it reads first, and it reads the same join written the other way round in the other order:
+/// the two queries below are one to every reading of SQL, and return two rows. So the frontend's
+/// dialect reads no slice a tie can change (`sqlite::settled`), and this engine takes no
+/// difference from one ([`a_choice_among_rows_is_no_difference`]).
+#[test]
+fn sqlite_settles_a_tie_by_the_order_it_reads_the_rows_in() {
+    let ddl = "CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL); \
+               CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT, pay INTEGER)";
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    db.execute_batch(ddl).expect("the tables");
+    db.execute_batch("INSERT INTO team VALUES (1, 'bob'), (2, 'ann'); INSERT INTO staff VALUES (1, 'ann', 5), (2, 'bob', 5)")
+        .expect("the rows");
+    let first = |sql: &str| -> String { db.query_row(sql, [], |row| row.get(0)).expect("one row") };
+    let lite = Lite::open();
+    // Two of the staff tie on their pay; with no ORDER BY every row ties.
+    for slice in ["ORDER BY s.pay DESC LIMIT 1", "LIMIT 1"] {
+        let a = format!("SELECT s.name FROM staff AS s JOIN team AS t ON s.name = t.title {slice}");
+        let b = format!("SELECT s.name FROM team AS t JOIN staff AS s ON s.name = t.title {slice}");
+        assert_ne!(first(&a), first(&b), "{slice}");
+        lite.expect(&a, &b, ddl, SAME);
+    }
+    // A key of the rows among the sort's leaves no tie, and the two are one row.
+    let slice = "ORDER BY s.pay DESC, s.id LIMIT 1";
+    let a = format!("SELECT s.name FROM staff AS s JOIN team AS t ON s.name = t.title {slice}");
+    let b = format!("SELECT s.name FROM team AS t JOIN staff AS s ON s.name = t.title {slice}");
+    assert_eq!(first(&a), first(&b), "{slice}");
+}
+
+/// Two spellings of one statement are one program to SQLite, and one program over one database
+/// returns one result whatever it leaves to the order rows are read in. The frontend's dialect
+/// reads a slice a tie can change where the two queries are such spellings
+/// (`sqlite::one_statement`): alike but for the case and the quotes of a name, the names the
+/// tables go by, the words `AS`, `INNER`, `OUTER` and `ASC`, and `==` for `=`. `EXPLAIN` lists
+/// the program: its instructions and their operands are held equal here, and those of the same
+/// join written the other way round are not.
+#[test]
+fn sqlite_runs_two_spellings_of_a_statement_as_one_program() {
+    let db = rusqlite::Connection::open_in_memory().expect("a database in memory");
+    db.execute_batch(
+        "CREATE TABLE team (id INTEGER PRIMARY KEY, title TEXT NOT NULL, budget REAL); \
+         CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT, team INTEGER, pay INTEGER)",
+    )
+    .expect("the tables");
+    // The program of a statement: each instruction with its five operands, without the comment.
+    // `Explain` does nothing when the program runs: its text is a line of `EXPLAIN QUERY PLAN`,
+    // which names a table as the statement does.
+    let program = |sql: &str| -> Vec<String> {
+        let mut statement = db.prepare(&format!("EXPLAIN {sql}")).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let rows = statement
+            .query_map([], |row| {
+                let cell = |i: usize| {
+                    row.get::<_, rusqlite::types::Value>(i).map(|v| match v {
+                        rusqlite::types::Value::Text(text) => text,
+                        other => format!("{other:?}"),
+                    })
+                };
+                let mut cells = (1..7).map(cell).collect::<Result<Vec<String>, _>>()?;
+                if cells[0] == "Explain" {
+                    cells[4].clear();
+                }
+                Ok(cells.join(" "))
+            })
+            .expect("the program");
+        rows.map(|row| row.expect("an instruction")).collect()
+    };
+    let a = "SELECT s.name FROM staff AS s INNER JOIN team AS t ON s.name = t.title WHERE s.pay <> 3 ORDER BY s.pay DESC, s.team ASC LIMIT 1";
+    for b in [
+        "select S.Name from Staff as S inner join Team as T on S.name = T.title where S.pay <> 3 order by S.pay desc, S.team asc limit 1",
+        "SELECT `s`.`name` FROM [staff] AS `s` INNER JOIN `team` AS [t] ON s.name = t.title WHERE s.pay <> 3 ORDER BY s.pay DESC, s.team ASC LIMIT 1",
+        "SELECT s.name FROM staff s JOIN team t ON s.name == t.title WHERE s.pay != 3 ORDER BY s.pay DESC, s.team LIMIT 1",
+        "SELECT x.name FROM staff AS x JOIN team AS s ON x.name = s.title WHERE x.pay <> 3 ORDER BY x.pay DESC, x.team LIMIT 1",
+        "SELECT staff.name FROM staff JOIN team ON staff.name = team.title WHERE staff.pay <> 3 ORDER BY staff.pay DESC, staff.team LIMIT 1",
+    ] {
+        assert_eq!(program(a), program(b), "{b}");
+    }
+    for (a, b) in [
+        (
+            "SELECT s.id FROM staff AS s LEFT OUTER JOIN team AS t ON s.team = t.id LIMIT 2",
+            "SELECT staff.id FROM staff LEFT JOIN team ON staff.team = team.id LIMIT 2",
+        ),
+        (
+            "SELECT t.id, (SELECT s.name FROM staff AS s WHERE s.team = t.id LIMIT 1) FROM team AS t",
+            "SELECT u.id, (SELECT v.name FROM staff v WHERE v.team = u.id LIMIT 1) FROM team u",
+        ),
+        (
+            "SELECT d.name FROM (SELECT s.name, s.pay FROM staff AS s ORDER BY s.pay DESC LIMIT 3) AS d",
+            "SELECT d.name FROM (SELECT staff.name, staff.pay FROM staff ORDER BY staff.pay DESC LIMIT 3) d",
+        ),
+        (
+            "SELECT s.team FROM staff AS s GROUP BY s.team ORDER BY COUNT(*) DESC LIMIT 1",
+            "SELECT x.team FROM staff AS x GROUP BY x.team ORDER BY COUNT(*) DESC LIMIT 1",
+        ),
+    ] {
+        assert_eq!(program(a), program(b), "{b}");
+    }
+    // Another statement of the same rows is another program: the tables the other way round.
+    let other = "SELECT s.name FROM team AS t INNER JOIN staff AS s ON s.name = t.title WHERE s.pay <> 3 ORDER BY s.pay DESC, s.team ASC LIMIT 1";
+    assert_ne!(program(a), program(other));
 }
 
 /// The engine is the one version its verdicts are claims about, and says so.

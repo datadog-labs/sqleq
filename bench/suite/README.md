@@ -71,9 +71,13 @@ for the machine). [`run.toml`](run.toml) is the run file of a full pass.
 | `PASS/items/SET/TOOL.jsonl`, `TOOL.na.jsonl` | what the tool is handed for each pair, and the pairs it is not run on |
 | `PASS/export/SET/TOOL/` | the exporter's output, as written |
 | `PASS/slots/SET/TOOL/sNN/` | a slot's `in.jsonl`, `out.jsonl` (the driver's rows), `log`, `done.json` |
-| `PASS/stats.tsv` | set, tool, slot, try, exit, seconds, rows, pairs, driver starts, pairs that ended the driver, the slot's peak memory, out-of-memory kills, CPU time |
+| `PASS/stats.tsv` | set, tool, slot, try, exit, seconds, rows, pairs, driver starts, pairs that ended the driver, the largest peak memory of a pair (bytes), this try's out-of-memory kills, this try's CPU time (microseconds) |
 | `PASS/runs/SET/TOOL.jsonl` | **the result**: one record a pair, in the manifest's order |
 | `PASS/log`, `heartbeat`, `sampler.tsv` | what happened when |
+
+In `stats.tsv` the peak is the largest among all the rows the slot has for that set and tool, an
+earlier try's included. It leaves out the tool's warm-up and any attempt at a pair that ended the
+driver. `-` is a figure that is not known.
 
 A pass that stopped goes on where it stopped. A step during which the machine paused is marked
 spoiled and must be named with `--redo SET.TOOL`.

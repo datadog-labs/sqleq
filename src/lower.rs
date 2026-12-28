@@ -1005,7 +1005,10 @@ pub(crate) fn lower_query_ordered<'o>(
         None => crate::order::Side::None,
         Some(order) => final_order(cat, fns, q, order, &body, &out_cols, sortable.as_ref()),
     };
-    let rel = apply_pagination(cat, fns, q, body, &out_cols, sortable.as_ref())?;
+    let rel = match grouped_slice_widened(fns, q) {
+        Some(wide) => trimmed_slice(cat, fns, &wide, &[], out_cols.len())?.0,
+        None => apply_pagination(cat, fns, q, body, &out_cols, sortable.as_ref())?,
+    };
     Ok((rel, out_cols.into_iter().map(|(_, ty)| ty).collect(), side))
 }
 
@@ -1218,9 +1221,85 @@ fn final_order<'o>(
 /// returning the relation and its output columns. The output columns are needed when the query is a
 /// derived table or subquery so the enclosing query can resolve its columns.
 fn lower_query_ctx(cat: &Catalog, fns: &Fns, q: &Query, outer: &[Binding]) -> Result<(Value, OutCols)> {
+    if let Some(wide) = grouped_slice_widened(fns, q) {
+        let width = match q.body.as_ref() {
+            SetExpr::Select(s) => s.projection.len(),
+            _ => return Err(unsupported("ORDER BY key is not an output column")),
+        };
+        return trimmed_slice(cat, fns, &wide, outer, width);
+    }
     let (rel, out_cols, sortable) = lower_query_body(cat, fns, q, outer)?;
     let rel = apply_pagination(cat, fns, q, rel, &out_cols, sortable.as_ref())?;
     Ok((rel, out_cols))
+}
+
+/// In the SQLite dialect: `q` with one more select item for each key of its `ORDER BY` that no
+/// item holds, where `q` is a row slice of a grouped select and the key holds an aggregate
+/// (`SELECT team FROM staff GROUP BY team ORDER BY COUNT(*) DESC LIMIT 1`); `None` of any other
+/// query.
+///
+/// A grouped select's key has to be a select item's value ([`grouped_position`]), since nothing
+/// above its `Group` can address the rows of a group. Such a key is a value of the group all the
+/// same: SQLite computes it beside the select items, sorts the groups by it and returns the
+/// items. That is the query with the key as an item, sliced, and the item dropped again
+/// ([`trimmed_slice`]), and a new item changes no group and no other item. The item is written
+/// as the key is, so [`projected_as`] finds it for the key, and it is named as nothing in the
+/// query is. A `DISTINCT` is not widened: another item there is another row. Nor is a query with
+/// a key that is a position past its items, which would be a position of the wider one.
+///
+/// Only where a slice reads the order. Any other `ORDER BY` is no part of a plan.
+fn grouped_slice_widened(fns: &Fns, q: &Query) -> Option<Query> {
+    use sqlparser::ast::OrderByKind;
+    if !crate::dialect::current().pick(ByDialect { postgres: false, mysql: false, sqlite: true }) {
+        return None;
+    }
+    q.limit_clause.as_ref()?;
+    let SetExpr::Select(s) = q.body.as_ref() else { return None };
+    if !is_aggregated(fns, s) || s.distinct.is_some() || s.projection.iter().any(|it| item_expr(it).is_none()) {
+        return None;
+    }
+    let OrderByKind::Expressions(keys) = &q.order_by.as_ref()?.kind else { return None };
+    // A position counts the items written. One past them is an error, which the query as it is
+    // written gets below; here it would name an item added.
+    let written = i128::try_from(s.projection.len()).ok()?;
+    let in_range = |key: &Expr| matches!(key_position(key, "ORDER BY"), Ok(at) if at.is_none_or(|n| n <= written));
+    if !keys.iter().all(|key| in_range(&key.expr)) {
+        return None;
+    }
+    let hidden: Vec<&Expr> =
+        keys.iter().map(|key| &key.expr).filter(|e| contains_agg(fns, e) && projected_as(q, e).is_none()).collect();
+    if hidden.is_empty() {
+        return None;
+    }
+    let text = q.to_string().to_lowercase();
+    let stem = (0..).map(|n| format!("sqleq_slice_key_{n}_")).find(|stem| !text.contains(stem))?;
+    let mut wide = q.clone();
+    let SetExpr::Select(select) = wide.body.as_mut() else { return None };
+    for (n, e) in hidden.into_iter().enumerate() {
+        // One item for a key written twice: the second is then the first one's.
+        if select.projection.iter().any(|it| item_expr(it) == Some(e)) {
+            continue;
+        }
+        select.projection.push(SelectItem::ExprWithAlias {
+            expr: e.clone(),
+            alias: sqlparser::ast::Ident::new(format!("{stem}{n}")),
+        });
+    }
+    Some(wide)
+}
+
+/// The query `wide` lowered, and its first `width` columns alone: what
+/// [`grouped_slice_widened`] made of a query of `width` columns, without the items it added.
+fn trimmed_slice(cat: &Catalog, fns: &Fns, wide: &Query, outer: &[Binding], width: usize) -> Result<(Value, OutCols)> {
+    let (rel, mut out_cols) = lower_query_ctx(cat, fns, wide, outer)?;
+    if out_cols.len() <= width {
+        return Err(unsupported("ORDER BY key is not an output column"));
+    }
+    out_cols.truncate(width);
+    let base = Scope::outer_width(outer);
+    let trim: Vec<Value> =
+        out_cols.iter().enumerate().map(|(i, (_, t))| json!({ "column": base + i, "type": t })).collect();
+    Ok((json!({ "project": { "target": trim, "source": rel } }), out_cols))
 }
 
 /// [`lower_query_ctx`] up to the query's body: what it lowers to before [`apply_pagination`] reads
@@ -2576,7 +2655,7 @@ fn lower_fromless_select(cat: &Catalog, fns: &Fns, s: &Select, outer: &[Binding]
 /// Only where no enclosing row is in scope (the statement itself, a CTE, a derived table that is
 /// not `LATERAL`): the relation then means the same thing under the subquery and in its place. And only where each function reads plain columns of its
 /// own projection, which is all an aggregate's arguments are ([`AggCtx`]), so that moving them is
-/// renumbering them. PostgreSQL only, as [`first_row_as_extremum`] is.
+/// renumbering them. PostgreSQL only; [`first_row_as_extremum`] is read in SQLite as well.
 fn row_of_aggregates(targets: &[Value]) -> Option<Value> {
     if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
         return None;
@@ -2656,8 +2735,11 @@ fn row_of_aggregates(targets: &[Value]) -> Option<Value> {
 ///
 /// The aggregate is lowered from the statement itself, with its select item and its clauses
 /// changed, and not built here, so it is the plan the frontend writes for `min(e)` or it is
-/// nothing: what the frontend refuses of an aggregate leaves the slice as it was. PostgreSQL
-/// only: MySQL sorts NULLs the other way round and has its own reader of the clause.
+/// nothing: what the frontend refuses of an aggregate leaves the slice as it was. Not in the
+/// MySQL dialect, which has its own reader of the clause. In the SQLite dialect the reader has
+/// written out where each key puts its NULLs, first in an ascending order, so the test above is
+/// of SQLite's order; and SQLite's `MIN` and `MAX` compare as its `ORDER BY` does, numbers by
+/// their value and strings by their bytes, over rows whose values are of one kind.
 fn first_row_as_extremum(
     cat: &Catalog,
     fns: &Fns,
@@ -2666,7 +2748,7 @@ fn first_row_as_extremum(
     rel: &Value,
     ty: &str,
 ) -> Option<Value> {
-    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: false }) {
         return None;
     }
     // The plan: a `Sort` over the one output column, or one whose later keys were appended to
@@ -3370,6 +3452,13 @@ fn build_join_tree<'a>(
     let inner_count = binds.len();
     binds.extend(outer.iter().cloned()); // outer appended for correlated resolution only
     let scope = Scope { binds, inner_count, base, merged, merged_outer, retyped, coalesced };
+    if crate::dialect::current().pick(ByDialect { postgres: false, mysql: false, sqlite: true }) {
+        for step in &steps {
+            if let Some(on) = step.on {
+                sqlite_on_names_no_later_table(on, &scope.binds[step.upto..inner_count])?;
+            }
+        }
+    }
 
     let mut rel: Option<Value> = None;
     for (i, step) in steps.iter().enumerate() {
@@ -3388,6 +3477,51 @@ fn build_join_tree<'a>(
         });
     }
     Ok((scope, rel.expect("a join tree has a first factor")))
+}
+
+/// In the SQLite dialect: refuses an `ON` that names a table after its join, one of `later`.
+///
+/// SQLite looks a name of an `ON` up in the whole `FROM` of its select, the tables after the join
+/// among them, and only then in the queries around; a subquery in the `ON` reads its free names
+/// the same way. Of an inner join it then takes the condition as one over the whole `FROM`, as a
+/// conjunct of `WHERE` is (`a JOIN b ON b.k = c.z JOIN c ON 1` runs), and of a `LEFT JOIN` it
+/// rejects it ("ON clause references tables to its right"). A bare name that a table before the
+/// join has too is "ambiguous" to it. The lowering reads an `ON` over the tables up to its join
+/// and the queries around ([`Scope::prefix`]), as PostgreSQL does, so it would read such a name
+/// as a column of a query around where one has it: another column than SQLite reads.
+///
+/// So a name is refused where a table after the join answers to it: a qualified one by its
+/// qualifier, a bare one by a column. Every name in the `ON` is looked at, those of its
+/// subqueries among them, though a subquery may have a table of its own that the name is read
+/// off first: that refuses more than it must. A column that a later derived table computes with
+/// no alias has a name to SQLite, the text it was written as, so a name that may be such a text
+/// is refused where a later table has such a column (`Scope::no_text_name` says which names).
+fn sqlite_on_names_no_later_table(on: &Expr, later: &[Binding]) -> Result<()> {
+    let column = |name: &str| later.iter().any(|b| b.cols.iter().any(|(c, _)| c == name));
+    let text_named = later.iter().any(|b| b.cols.iter().any(|(c, _)| c == crate::mysql::NO_NAME || is_unnamed(c)));
+    let found = visit_expressions(on, |e| {
+        let named = match e {
+            Expr::Identifier(id) => {
+                let name = fold_name(id);
+                (column(&name) || (text_named && crate::scope::spells_a_text(&name))).then_some(name)
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let table = fold_name(&parts[parts.len() - 2]);
+                later.iter().any(|b| b.alias == table).then(|| parts.iter().map(fold_name).collect::<Vec<_>>().join("."))
+            }
+            _ => None,
+        };
+        match named {
+            Some(name) => ControlFlow::Break(name),
+            None => ControlFlow::Continue(()),
+        }
+    });
+    match found {
+        ControlFlow::Break(name) => Err(unsupported(format!(
+            "in the SQLite dialect, an ON that names {name}, which a table after its join answers to: SQLite looks              the name up in the whole FROM, and the ON is read over the tables up to its join"
+        ))),
+        ControlFlow::Continue(()) => Ok(()),
+    }
 }
 
 /// One FROM factor, lowered.
@@ -5120,6 +5254,9 @@ impl AggCtx<'_> {
                 if let Some(v) = crate::mysql::round_call(&name, &args, &operand) {
                     return v;
                 }
+                if let Some(v) = crate::sqlite::call(&name, &operand) {
+                    return Ok(v);
+                }
                 let ret = crate::equality::call_type(&name, &operand, fn_ret(self.fns, &name, &bare));
                 let operand = if crate::equality::returns_an_argument(&name) {
                     coerce_select_args(&name, operand, &ret)?
@@ -6116,6 +6253,10 @@ fn unary(op: &UnaryOperator, inner: Value) -> Result<Value> {
     match op {
         UnaryOperator::Plus => Ok(inner),
         UnaryOperator::Minus => {
+            // SQLite's negative, a float past 64 bits.
+            if let Some(v) = crate::sqlite::negation(&inner) {
+                return Ok(v);
+            }
             let ty = ty_of(&inner);
             Ok(json!({ "operator": "-", "operand": [inner], "type": ty }))
         }
@@ -6201,6 +6342,10 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
             }
             if let Some(v) = crate::mysql::round_call(&name, &args, &operand) {
                 return v;
+            }
+            // SQLite's conversions between numbers, its `ABS` and its `ROUND`.
+            if let Some(v) = crate::sqlite::call(&name, &operand) {
+                return Ok(v);
             }
             let ret = crate::equality::call_type(&name, &operand, fn_ret(fns, &name, &bare));
             let operand = if crate::equality::returns_an_argument(&name) {

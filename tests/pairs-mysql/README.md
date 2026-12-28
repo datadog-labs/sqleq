@@ -57,7 +57,7 @@ The steps of [`tests/pairs`](../pairs/README.md#adding-a-pair), and three more:
 
 ## Last review on every axis
 
-* **frontend**, **sqleq-solver** — this tree, the solver on Z3 5.1.0.
+* **frontend**, **sqleq-solver** — this tree, the solver on Z3 5.4.1.
 * **fuzz** — `sqleq-fuzz --engine mysql` of this tree on MySQL 8.4.13, the version CI's `mysql`
   job pins.
 * **cvc5**, **cvc5-bounded** (`constraints/` only) — `sqleq-cvc5` of this tree on the cvc5

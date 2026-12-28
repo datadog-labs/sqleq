@@ -169,8 +169,11 @@ def run(d):
                 say(f"the driver ended at {culprit}: {last_words[culprit]}")
     shutil.rmtree(step["env"]["TMPDIR"], ignore_errors=True)
     got, _ = rows(out)
+    # the step's peak is its largest pair's. Do not start memory.peak afresh for the step as well:
+    # drivers/rows.py does so for every pair, and on Linux 6.12 to 7.3 one restart lowers the other's peak
+    peaks = [r["peak_kb"] * 1024 for r in got if isinstance(r.get("peak_kb"), int)]
     done = {"items": len(items), "rows": len(got), "starts": starts, "died": sum(1 for r in got if r.get("died")),
-            "seconds": round(time.time() - t0, 1)}
+            "peak_bytes": max(peaks, default=None), "seconds": round(time.time() - t0, 1)}
     with open(f"{d}/done.json", "w") as f:
         json.dump(done, f)
     return 0 if len(got) == len(items) else 9
