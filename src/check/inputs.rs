@@ -185,6 +185,66 @@ pub fn single_file(
     }
 }
 
+/// The catalog a pair's own text asks to be lowered against: the name its `-- catalog:` header
+/// gives, and `None` where it has no such line. The one reader of that line, for `sqleq-check`
+/// ([`crate::check::case::catalog_flags`]) and for `sqleq-frontend` handed the file itself
+/// ([`single_file_catalog`]): were there two, the plan lowered by hand could be another than the
+/// plan `sqleq-check` judged, of the same file.
+///
+/// The name is one of [`crate::check::suite::CATALOGS`]. Any other is an error, where lowering
+/// against the declared catalog would be a plan the pair's author did not ask for. `shown` is the
+/// file's name, for that error.
+pub fn header_catalog(text: &str, shown: &Path) -> Result<Option<&'static str>, String> {
+    let h = crate::check::suite::parse_header(text);
+    if !h.lines.contains_key("catalog") {
+        return Ok(None);
+    }
+    let names = crate::check::suite::CATALOGS.map(|(name, _)| name);
+    match names.iter().find(|name| **name == h.catalog) {
+        Some(name) => Ok(Some(name)),
+        None => Err(not_a_catalog(shown, &h.catalog, &names)),
+    }
+}
+
+fn not_a_catalog(shown: &Path, value: &str, names: &[&str]) -> String {
+    format!("{}: `catalog: {value}` is not one of {}", shown.display(), names.join(", "))
+}
+
+/// The catalog `sqleq-frontend` lowers one pair file against: the one its header names, else the
+/// one its option asks for (`--infer`, `--infer-seeded`), else the declared one.
+///
+/// `given` is that option where the command line has it, with the catalog it stands for. An
+/// option for another catalog than the header's is an error that names both, as it is for the
+/// dialect ([`single_file`]): the two are statements about the same file, and one of them is
+/// wrong. That holds for a header that says `declared` too: it is the author saying the pair is
+/// to be read with its keys and its `NOT NULL`s, which neither inferred catalog of a file without
+/// the line would be told.
+pub fn single_file_catalog(
+    text: &str,
+    shown: &Path,
+    given: Option<(&str, crate::CatalogSource)>,
+) -> Result<crate::CatalogSource, String> {
+    use crate::check::suite::{catalog_source, CATALOGS};
+    let Some(name) = header_catalog(text, shown)? else {
+        return Ok(given.map_or(crate::CatalogSource::Declared, |(_, c)| c));
+    };
+    let names = CATALOGS.map(|(name, _)| name);
+    let Some(header) = catalog_source(name) else {
+        return Err(not_a_catalog(shown, name, &names));
+    };
+    match given {
+        Some((option, c)) if c != header => {
+            let asked = names.iter().find(|n| catalog_source(n) == Some(c)).copied().unwrap_or(option);
+            Err(format!(
+                "{}: the header says `catalog: {name}`, and `{option}` asks for the {asked} catalog: one of the two \
+                 is wrong (a file with a header needs no `{option}`)",
+                shown.display()
+            ))
+        }
+        _ => Ok(header),
+    }
+}
+
 /// Whether `line` says `dialect:` in a comment, as the header does: in any case, with any blanks,
 /// after `--`, `/*` or `#`, and with `=` for the colon. The header itself is such a line; any
 /// other is one its author meant as the header and the reader ([`crate::check::suite`]) takes for
@@ -625,5 +685,101 @@ mod tests {
         assert_eq!(dialect_of(&spark, None, Some(Postgres)), Ok(Written::Read(Postgres)));
         // A plan names its dialect itself.
         assert_eq!(dialect_of(&file("plan.json", "{}"), Some(MySql), None), Ok(Written::Read(Postgres)));
+    }
+
+    fn lowered_against(catalog: &str) -> String {
+        format!("-- a pair\n-- catalog: {catalog}\n{PAIR}")
+    }
+
+    /// The frontend's two options, as its command line has them.
+    const OPTIONS: [(&str, crate::CatalogSource); 2] =
+        [("--infer", crate::CatalogSource::Inferred), ("--infer-seeded", crate::CatalogSource::InferredSeeded)];
+
+    fn catalog(text: &str, given: Option<(&str, crate::CatalogSource)>) -> Result<crate::CatalogSource, String> {
+        single_file_catalog(text, Path::new("p.sql"), given)
+    }
+
+    #[test]
+    fn a_catalog_header_is_what_the_text_says_and_no_header_is_none() {
+        let of = |text: &str| header_catalog(text, Path::new("p.sql"));
+        assert_eq!(of(PAIR), Ok(None));
+        for (name, _) in crate::check::suite::CATALOGS {
+            assert_eq!(of(&lowered_against(name)), Ok(Some(name)));
+        }
+        // Beside a dialect header, in either order.
+        assert_eq!(of(&format!("-- dialect: sqlite\n-- catalog: inferred\n{PAIR}")), Ok(Some("inferred")));
+        assert_eq!(of(&format!("-- catalog: inferred\n-- dialect: sqlite\n{PAIR}")), Ok(Some("inferred")));
+        // What `sqleq-check` does not read as the header is not one here either.
+        assert_eq!(of(&format!("{PAIR}-- catalog: inferred\n")), Ok(None));
+        assert_eq!(of(&format!("-- Catalog: inferred\n{PAIR}")), Ok(None));
+    }
+
+    #[test]
+    fn a_file_alone_is_lowered_against_its_header_then_its_option_then_the_declared_catalog() {
+        use crate::CatalogSource::*;
+        assert_eq!(catalog(PAIR, None), Ok(Declared));
+        for (option, c) in OPTIONS {
+            assert_eq!(catalog(PAIR, Some((option, c))), Ok(c), "no header, {option}");
+        }
+        for (name, c) in [("declared", Declared), ("inferred", Inferred), ("inferred-seeded", InferredSeeded)] {
+            assert_eq!(catalog(&lowered_against(name), None), Ok(c), "the header names {name}");
+        }
+        // The header's own option says nothing new, and is no error.
+        assert_eq!(catalog(&lowered_against("inferred"), Some(OPTIONS[0])), Ok(Inferred));
+        assert_eq!(catalog(&lowered_against("inferred-seeded"), Some(OPTIONS[1])), Ok(InferredSeeded));
+    }
+
+    #[test]
+    fn an_option_against_the_catalog_header_is_an_error_that_names_both() {
+        for (name, given, asked) in [
+            ("inferred", OPTIONS[1], "inferred-seeded"),
+            ("inferred-seeded", OPTIONS[0], "inferred"),
+            // A header that says `declared` is a statement about the file like the other two.
+            ("declared", OPTIONS[0], "inferred"),
+            ("declared", OPTIONS[1], "inferred-seeded"),
+        ] {
+            let option = given.0;
+            let e = catalog(&lowered_against(name), Some(given)).unwrap_err();
+            assert!(e.starts_with("p.sql: "), "{e}");
+            assert!(e.contains(&format!("`catalog: {name}`")), "{e}");
+            assert!(e.contains(&format!("`{option}` asks for the {asked} catalog")), "{e}");
+            assert!(e.contains(&format!("needs no `{option}`")), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_catalog_header_that_names_no_catalog_is_an_error_with_or_without_the_option() {
+        for given in [None, Some(OPTIONS[0]), Some(OPTIONS[1])] {
+            let e = catalog(&lowered_against("guessed"), given).unwrap_err();
+            assert_eq!(e, "p.sql: `catalog: guessed` is not one of declared, inferred, inferred-seeded");
+        }
+    }
+
+    #[test]
+    fn the_check_names_the_frontend_the_flags_of_the_catalog_the_same_reader_finds() {
+        use crate::check::case::catalog_flags;
+        let d = crate::check::util::TempDir::new("sqleq-inputs-test-").unwrap();
+        let file = |name: &str, text: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let none: Vec<String> = Vec::new();
+        let plain = file("plain.sql", PAIR);
+        assert_eq!(catalog_flags(&plain, None), Ok(none.clone()));
+        assert_eq!(catalog_flags(&plain, Some("inferred-seeded")), Ok(vec!["--infer-seeded".to_string()]));
+        // A header wins over the run's `--catalog`, without a word, and its flags are the ones the
+        // frontend takes beside that header.
+        for (name, flags) in crate::check::suite::CATALOGS {
+            let p = file(&format!("{name}.sql"), &lowered_against(name));
+            let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+            assert_eq!(catalog_flags(&p, Some("inferred")), Ok(flags.clone()), "{name}");
+            let given = OPTIONS.iter().find(|(o, _)| flags.iter().any(|f| f == o)).copied();
+            assert_eq!(catalog(&lowered_against(name), given), Ok(crate::check::suite::catalog_source(name).unwrap()));
+        }
+        let e = catalog_flags(&file("guessed.sql", &lowered_against("guessed")), None).unwrap_err();
+        assert!(e.ends_with("guessed.sql: `catalog: guessed` is not one of declared, inferred, inferred-seeded"), "{e}");
+        // A plan has no header: the run's catalog, which no frontend is run with anyway.
+        assert_eq!(catalog_flags(&file("plan.json", "{}"), Some("inferred")), Ok(vec!["--infer".to_string()]));
     }
 }

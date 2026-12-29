@@ -329,6 +329,12 @@ or in SQLite. Every tool that is handed the file reads that line: `sqleq-check`,
 `sqleq-frontend`, `sqleq-fuzz file` and `sqleq-lean` run by hand. An option that names another
 dialect than the line (`--dialect`, `--engine`) is an error, not a second opinion.
 
+`-- catalog: inferred` or `-- catalog: inferred-seeded` there says what the pair is lowered
+against, which a pair with a `$N` needs: the declared catalog, the default, refuses a bare
+placeholder. `sqleq-check` and `sqleq-frontend` both read that line, so a file that carries it
+needs no `--catalog`, `--infer` or `--infer-seeded`; `sqleq-frontend` refuses a flag for another
+catalog than the line names.
+
 ## Building
 
 Recent stable Rust (edition 2021; MSRV 1.88, set by the locked dependency tree). sqleq is one

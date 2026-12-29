@@ -437,6 +437,33 @@ fn the_catalog_header_reaches_the_frontend() {
     assert!(first.split(' ').any(|a| a == "--infer-seeded"), "{first}");
 }
 
+/// `--catalog` is the catalog of a pair whose header names none, and a header wins over it. The
+/// frontend reads the header too and refuses a flag for another catalog than it names (#519), so
+/// the flag it is handed is the header's own, and none where the header says `declared`.
+#[test]
+fn the_catalog_flag_is_the_default_and_a_header_wins() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    let env = [("FAKE_ARGV", log.as_str())];
+    let rows: [(&[&str], &str, &[&str]); 6] = [
+        (&[], "declared", &[]),
+        (&[], "inferred", &["--infer"]),
+        (&[], "inferred-seeded", &["--infer-seeded"]),
+        (&["-- catalog: inferred"], "inferred-seeded", &["--infer"]),
+        (&["-- catalog: inferred-seeded"], "inferred", &["--infer-seeded"]),
+        (&["-- catalog: declared"], "inferred", &[]),
+    ];
+    for (header, flag, handed) in rows {
+        let _ = std::fs::remove_file(&f.argv_log);
+        std::fs::write(&f.case, pair(&NEQ_OK, header)).unwrap();
+        let (ran, _) = reported(&f, "frontend", &["--catalog", flag], &env);
+        assert_eq!(ran.code, 0, "{header:?} --catalog {flag}: {}{}", ran.out, ran.err);
+        let first = read(&f.argv_log).lines().next().unwrap_or("").to_string();
+        let got: Vec<&str> = first.split(' ').filter(|a| a.starts_with("--infer")).collect();
+        assert_eq!(got, handed, "{header:?} --catalog {flag}: {first}");
+    }
+}
+
 #[test]
 fn fuzz_alone_needs_no_frontend() {
     let f = Fakes::new();
