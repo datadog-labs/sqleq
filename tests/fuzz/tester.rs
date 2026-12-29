@@ -843,6 +843,41 @@ fn a_parameter_only_the_syntax_types_still_reaches_a_verdict() {
     );
 }
 
+/// Issue #520. `s LIKE $1` links `$1` to `s` as `s = $1` does, so the parameter was a value of the
+/// column on every trial, which has no wildcard in it: `LIKE` was `=` at every seed. A last block
+/// of trials now gives such a parameter a pattern with one, and a parameter that is no pattern
+/// takes none (the last pair: a wildcard in `$1` would select every row on its second side).
+#[test]
+fn a_pattern_matched_against_a_column_takes_a_wildcard() {
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)";
+    for seed in 0..4 {
+        let cfg = Config { seed, ..cfg() };
+        for (a, b) in [
+            ("SELECT id FROM t WHERE s LIKE $1", "SELECT id FROM t WHERE s = $1"),
+            ("SELECT id FROM t WHERE s = $1", "SELECT id FROM t WHERE s ILIKE $1"),
+            ("SELECT id FROM t WHERE s LIKE $1::text", "SELECT id FROM t WHERE s = $1"),
+        ] {
+            let v = test_pair(a, b, ddl, cfg);
+            let Verdict::NotEquivalent(w) = &v else {
+                panic!("seed {seed}: {}\n  A: {a}\n  B: {b}", v.label());
+            };
+            let bound = w.split("$1=").nth(1).unwrap_or_default();
+            assert!(bound.contains('%') || bound.contains('_'), "seed {seed}: {w}\n  A: {a}\n  B: {b}");
+        }
+        for (a, b) in [
+            ("SELECT id FROM t WHERE s LIKE $1", "SELECT id FROM t WHERE s LIKE $1 AND true"),
+            ("SELECT id FROM t WHERE s ILIKE $1", "SELECT id FROM t WHERE lower(s) LIKE lower($1)"),
+            (
+                "SELECT id FROM t WHERE s = $1",
+                "SELECT id FROM t WHERE s = $1 OR strpos($1, '%') > 0 OR strpos($1, '_') > 0",
+            ),
+        ] {
+            let v = test_pair(a, b, ddl, cfg);
+            assert!(matches!(v, Verdict::NoCounterexample), "seed {seed}: {}\n  A: {a}\n  B: {b}", v.label());
+        }
+    }
+}
+
 /// A DDL that declares two columns differing only in case is one Postgres would reject, so the table
 /// the queries were written against had a single folded column. DuckDB folds identically and refuses
 /// the whole `CREATE TABLE` if both are emitted, which cost the row its verdict.

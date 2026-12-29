@@ -668,6 +668,26 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-fuzz`: a `LIKE` pattern matched against a column takes a wildcard** (#520). A parameter
+  that is a `LIKE` pattern has patterns of its own to take (`%`, `%a%`, `a%`), and took them only
+  where it is matched against an expression. Matched against a bare column, `c LIKE $1` links the
+  parameter to `c` as `c = $1` does, so every trial drew it from the values the column holds, none
+  of which has a wildcard in it: `LIKE` was `=` on every trial. `SELECT id, body FROM idx WHERE
+  id LIKE $1` against `... WHERE id = $1` was `NO-COUNTEREXAMPLE` at every seed and at 1,920
+  trials, and so was the same pair of `DELETE`s, where `lower(id) LIKE $1` against `lower(id) =
+  $1` was refuted with `$1='%'`. A last `--trials / 4` trials, from a stream of their own after
+  every other block, now draw such a parameter about half the time as `%`, `_`, or a string the
+  column holds in that trial with `%` before it, after it or both (`LIKE ANY ($1)` too, each
+  element). Nothing is escaped and no backslash is added, so a pattern raises no error the string
+  it is made from would not. The parameter is the pattern of a `LIKE`, an `ILIKE` or a `SIMILAR
+  TO` in either statement that the pair links to a text column, read off the pair
+  (`typing::like_params`) and not off the slot's one `Need`, which `c = $1` read first takes.
+  Like the NULL trials these count toward nothing, so a pair can only gain a counterexample, every
+  earlier trial draws exactly what it drew, and a pair with no such parameter runs the trials it
+  ran. On the Postgres and the DuckDB engines; the MySQL and SQLite engines bind no parameter.
+  Two pins, `like_param_against_equality` and `like_param_against_equality_in_a_delete`. See
+  [A `LIKE` parameter may be a pattern](docs/fuzz.md#a-like-parameter-may-be-a-pattern).
+
 - **`sqleq-frontend` reads a pair file's `-- catalog:` header** (#519). Only `sqleq-check` read
   it, and turned it into `--infer` or `--infer-seeded` for the frontend. Run by hand on a file
   headed `-- catalog: inferred`, the frontend lowered the pair against the declared catalog: a
@@ -681,6 +701,7 @@ the command line, the IR or the library's API.
   `--ddl` too. A file with no such line is lowered as before: as the flag says, else against the
   declared catalog. `--csv` reads no pair file and takes the flag alone. `sqleq-fuzz` and
   `sqleq-lean` choose no catalog and are not affected.
+
 - **`sqleq-frontend`, `sqleq-fuzz file` and `sqleq-lean` read a pair file's `-- dialect:` header**
   (#509). Only `sqleq-check` read it, and turned it into `--dialect` and `--engine` for the tools
   it runs. Run by hand on a file headed `-- dialect: sqlite` or `-- dialect: mysql`, the frontend

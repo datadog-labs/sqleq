@@ -17,8 +17,8 @@ use {
     crate::fuzz::duck::{accepted_rows, open_db, run_side},
     crate::fuzz::forms::{table_forms, Forms, RowData},
     crate::fuzz::gen::{
-        array_element_type, cast_target, lit, randval, randval_cast, randval_col, randval_need,
-        CastTarget, Val,
+        array_element_type, cast_target, like_pattern, lit, randval, randval_cast, randval_col,
+        randval_need, CastTarget, Val,
     },
     crate::fuzz::limits::{self, Count},
     crate::fuzz::patterns as pat,
@@ -48,6 +48,9 @@ pub struct Config {
 
 /// Seeds the small-instance trials' stream, apart from the full-size trials' own.
 pub(crate) const SMALL_STREAM: u64 = 0x5eed_0fe3_177a_b100;
+
+/// Seeds the stream of the trials that give a `LIKE` parameter a pattern, apart from every other.
+pub(crate) const PATTERN_STREAM: u64 = 0x11ce_9a77_5eed_0101;
 
 /// The size of one table in a small-instance trial: 0 or 1 rows three times in ten each, otherwise
 /// anything from 2 to `nrows`.
@@ -393,6 +396,7 @@ pub fn test_pair(a: &str, b: &str, ddl: &str, cfg: Config) -> Verdict {
         .map(|(name, (_, _, vt, _))| (name.clone(), *vt))
         .collect();
     let pneed = typing::param_needs(&a, &b, &coltypes);
+    let plike = typing::like_params(&a, &b);
 
     let pcol = pat::param_cols(&a, &b, &coltype);
     let pcast = pat::param_casts(&a, &b);
@@ -499,16 +503,57 @@ pub fn test_pair(a: &str, b: &str, ddl: &str, cfg: Config) -> Verdict {
 
     let mut full_rng = StdRng::seed_from_u64(cfg.seed);
     let mut small_rng = StdRng::seed_from_u64(cfg.seed ^ SMALL_STREAM);
+    let mut pattern_rng = StdRng::seed_from_u64(cfg.seed ^ PATTERN_STREAM);
     let small_trials = cfg.trials / 4;
     let mut last_err: Option<String> = None;
     // Trials in which *both* sides ran. A pair where some trials error and the rest agree was really
     // tested; reporting it as ERROR (which the sticky `last_err` alone would do) hides that.
     let mut ok_trials = 0usize;
 
-    for i in 0..cfg.total_trials() {
+    // The pattern of a `LIKE` matched against a column (#520). `c LIKE $1` links `$1` to `c` as
+    // `c = $1` does, so every draw for it is of a value the column holds or of one of its type, and
+    // none has a wildcard in it: `LIKE` is `=` on every trial, and `c LIKE $1` is never told from
+    // `c = $1`. So a last `trials / 4` trials, after every other and from a stream of their own,
+    // draw as a full-size trial does, and such a parameter about half the time as a pattern with a
+    // wildcard (`like_pattern`). Every earlier trial draws exactly what it drew.
+    //
+    // Read off the pair and not off `pneed`, which holds one need a slot and so loses the pattern
+    // to a `c = $N` read before it. A cast to text is no cast of a pattern. These trials count
+    // toward nothing: one that raises is not reported and one that agrees is not one of the trials
+    // that ran, so a pair can only gain a counterexample. Not for a pair whose parameters do not
+    // line up, which has no verdict to gain.
+    let pattern_params: std::collections::HashSet<u32> = if misaligned.is_none() {
+        pnums
+            .iter()
+            .copied()
+            .filter(|n| {
+                let cast = pcast
+                    .get(n)
+                    .map(|t| if parray.contains(n) { array_element_type(t) } else { t.clone() })
+                    .and_then(|t| cast_target(&t));
+                plike.contains(n)
+                    && !neutral.contains_key(n)
+                    && cast.is_none_or(|ct| ct == CastTarget::V(VType::Varchar))
+                    && matches!(pcol.get(n).and_then(|c| colloc.get(c)), Some((_, _, VType::Varchar, _)))
+            })
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let pattern_trials = if pattern_params.is_empty() { 0 } else { cfg.trials / 4 };
+
+    for i in 0..cfg.total_trials() + pattern_trials {
+        let pattern = i >= cfg.total_trials();
+        // Not begun where no trial before them ran both sides: the verdict is then the error those
+        // raised, which is no verdict to turn into a counterexample.
+        if pattern && ok_trials == 0 {
+            break;
+        }
         // Every fifth trial is a small one, until there have been `small_trials` of them; see `Config`.
-        let small = i % 5 == 4 && i / 5 < small_trials;
-        let rng: &mut StdRng = if small {
+        let small = !pattern && i % 5 == 4 && i / 5 < small_trials;
+        let rng: &mut StdRng = if pattern {
+            &mut pattern_rng
+        } else if small {
             &mut small_rng
         } else {
             &mut full_rng
@@ -602,6 +647,11 @@ pub fn test_pair(a: &str, b: &str, ddl: &str, cfg: Config) -> Verdict {
                 if pneed.get(&n) == Some(&typing::Need::NumericString) {
                     return randval_need(typing::Need::NumericString, rng);
                 }
+                // On a pattern trial, about half the time, a pattern with a wildcard for the
+                // parameter that is one: a value of the column never has one.
+                if pattern && pattern_params.contains(&n) && rng.random_bool(0.5) {
+                    return like_pattern(&present, rng);
+                }
                 if col_survives_cast && !present.is_empty() && rng.random_bool(0.75) {
                     present.choose(rng).unwrap().clone() // bias to a value that exists in the column
                 } else if let Some(ct) = cast {
@@ -654,7 +704,9 @@ pub fn test_pair(a: &str, b: &str, ddl: &str, cfg: Config) -> Verdict {
         ) {
             Ok(v) => v,
             Err(e) => {
-                last_err = Some(err_msg(&e));
+                if !pattern {
+                    last_err = Some(err_msg(&e));
+                }
                 continue;
             }
         };
@@ -663,12 +715,16 @@ pub fn test_pair(a: &str, b: &str, ddl: &str, cfg: Config) -> Verdict {
         ) {
             Ok(v) => v,
             Err(e) => {
-                last_err = Some(err_msg(&e));
+                if !pattern {
+                    last_err = Some(err_msg(&e));
+                }
                 continue;
             }
         };
 
-        ok_trials += 1;
+        if !pattern {
+            ok_trials += 1;
+        }
 
         // No claim is available for a misaligned pair whichever way this trial comes out, so one trial
         // that ran both sides has settled everything still open — and comparing the remaining trials

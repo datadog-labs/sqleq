@@ -46,13 +46,15 @@ use regex::Regex;
 use crate::fuzz::forms::{table_forms, RowData};
 use crate::fuzz::gather::{self, Gather};
 use crate::fuzz::gen::{
-    self, array_element_type, cast_target, clocks, extended_scalars, randval, randval_cast, randval_col,
-    randval_extended, randval_need, specials, CastTarget, Shape, Val,
+    self, array_element_type, cast_target, clocks, extended_scalars, like_pattern, randval, randval_cast,
+    randval_col, randval_extended, randval_need, specials, CastTarget, Shape, Val,
 };
 use crate::fuzz::limits::{self, Count};
 use crate::fuzz::links;
 use crate::fuzz::literals;
-use crate::fuzz::pair::{is_query, order_broken, order_witness, small_size, Config, Verdict, SMALL_STREAM};
+use crate::fuzz::pair::{
+    is_query, order_broken, order_witness, small_size, Config, Verdict, PATTERN_STREAM, SMALL_STREAM,
+};
 
 /// Seeds the literal trials' stream, apart from the full and the small trials' ones.
 const LITERAL_STREAM: u64 = 0x11e7_e4a1_5eed_0b0d;
@@ -79,10 +81,12 @@ enum Block {
     Row,
     Extended,
     Null,
+    Pattern,
 }
 
 /// The block of trial `i`, given how many trials each block before the last has. Whatever is past
-/// them is a NULL trial.
+/// them is a pattern trial.
+#[allow(clippy::too_many_arguments)]
 fn trial_block(
     i: usize,
     ordinary: usize,
@@ -91,6 +95,7 @@ fn trial_block(
     wide: usize,
     row: usize,
     extended: usize,
+    null: usize,
 ) -> Block {
     if i < ordinary {
         Block::Ordinary
@@ -104,8 +109,10 @@ fn trial_block(
         Block::Row
     } else if i < ordinary + literal + special + wide + row + extended {
         Block::Extended
-    } else {
+    } else if i < ordinary + literal + special + wide + row + extended + null {
         Block::Null
+    } else {
+        Block::Pattern
     }
 }
 use crate::fuzz::patterns as pat;
@@ -641,6 +648,10 @@ pub struct Timing {
     /// with its type written out. Apart from `trials` as the row trials are, and for the same
     /// reason.
     pub null_trials: usize,
+    /// The pattern trials the pair was given after those, where a parameter is the pattern of a
+    /// `LIKE` on a text column. Apart from `trials` as the row trials are, and for the same
+    /// reason.
+    pub pattern_trials: usize,
     pub rows_tried: usize,
     pub rows_kept: usize,
     /// Per table: the rows drawn for it over every trial, and the ones Postgres accepted.
@@ -2054,6 +2065,8 @@ struct Analysis {
     /// Column name -> (table, index, element domain, is array), for drawing parameter values.
     colloc: HashMap<String, (String, usize, VType, bool)>,
     pneed: HashMap<u32, typing::Need>,
+    /// The parameters that are a `LIKE` pattern, whatever else they are.
+    plike: HashSet<u32>,
     pcol: HashMap<u32, String>,
     parray: BTreeSet<u32>,
     cuts: Vec<limits::Cut>,
@@ -2099,6 +2112,7 @@ fn analyze(
         .map(|(name, (_, _, vt, _))| (name.clone(), *vt))
         .collect();
     let pneed = typing::param_needs(pa, pb, &coltypes);
+    let plike = typing::like_params(pa, pb);
     let mut pcol = pat::param_cols(pa, pb, &coltype);
     // Under the gather rule each `VALUES` parameter is linked to the column it fills, so it is
     // drawn from what that column holds.
@@ -2157,6 +2171,7 @@ fn analyze(
     Analysis {
         colloc,
         pneed,
+        plike,
         pcol,
         parray,
         cuts,
@@ -2545,6 +2560,7 @@ fn run_pair(
     let Analysis {
         colloc,
         pneed,
+        plike,
         pcol,
         parray,
         cuts,
@@ -3087,10 +3103,52 @@ fn run_pair(
         Vec::new()
     };
     let null_trials = if null_params.is_empty() { 0 } else { cfg.trials / 4 };
+
+    // The pattern of a `LIKE` matched against a column (#520). `c LIKE $1` links `$1` to `c` as
+    // `c = $1` does, so every draw above is of a value the column holds or of one of its type,
+    // and none has a wildcard in it: `LIKE` is `=` on every trial, whatever the seed, and
+    // `c LIKE $1` is never told from `c = $1`. So a last `--trials / 4` trials, after every other
+    // and from a stream of their own, draw the rows and the parameters as a literal trial does,
+    // and such a parameter about half the time as a pattern with a wildcard
+    // ([`gen::like_pattern`]).
+    //
+    // A parameter takes part where it is the pattern of a `LIKE`, an `ILIKE` or a `SIMILAR TO`
+    // in either statement ([`typing::like_params`], whatever else the slot is), the pair links
+    // it to a text column that the type Postgres gave it fits, and no cast makes it anything but
+    // text. These trials count toward nothing, as the NULL trials do not, so a pair can only gain
+    // a counterexample; and by the NULL trials' rule, not under the gather rule nor for a pair
+    // whose parameters do not line up.
+    let pattern_params: HashSet<u32> = if gathered.is_none() && misaligned.is_none() {
+        pnums
+            .iter()
+            .copied()
+            .filter(|n| {
+                let pg = pgtypes.get(n).copied();
+                let is_array = match pg {
+                    Some((_, arr)) => arr,
+                    None => parray.contains(n),
+                };
+                let cast = pcast
+                    .get(n)
+                    .map(|t| if is_array { array_element_type(t) } else { t.clone() })
+                    .and_then(|t| cast_target(&t));
+                plike.contains(n)
+                    && !neutral.contains_key(n)
+                    && cast.is_none_or(|ct| ct == CastTarget::V(VType::Varchar))
+                    && pcol.get(n).and_then(|c| colloc.get(c)).is_some_and(|(_, _, vt, _)| {
+                        *vt == VType::Varchar && pg.is_none_or(|(p, _)| compatible(p, *vt))
+                    })
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let pattern_trials = if pattern_params.is_empty() { 0 } else { cfg.trials / 4 };
     timing.trials = cfg.total_trials() + literal_trials + special_trials + wide_trials;
     timing.row_trials = row_trials;
     timing.extended_trials = extended_trials;
     timing.null_trials = null_trials;
+    timing.pattern_trials = pattern_trials;
 
     let mut full_rng = StdRng::seed_from_u64(cfg.seed);
     let mut small_rng = StdRng::seed_from_u64(cfg.seed ^ SMALL_STREAM);
@@ -3100,12 +3158,15 @@ fn run_pair(
     let mut row_rng = StdRng::seed_from_u64(cfg.seed ^ ROW_STREAM);
     let mut extended_rng = StdRng::seed_from_u64(cfg.seed ^ EXTENDED_STREAM);
     let mut null_rng = StdRng::seed_from_u64(cfg.seed ^ NULL_STREAM);
+    let mut pattern_rng = StdRng::seed_from_u64(cfg.seed ^ PATTERN_STREAM);
     // Set once a special trial has run into the statement timeout: the rest of them are skipped.
-    // And the same for the row trials, for the extended trials and for the NULL trials.
+    // And the same for the row trials, for the extended trials, for the NULL trials and for the
+    // pattern trials.
     let mut special_over = false;
     let mut row_over = false;
     let mut extended_over = false;
     let mut null_over = false;
+    let mut pattern_over = false;
     let small_trials = cfg.trials / 4;
     let mut last_err: Option<String> = None;
     let mut ok_trials = 0usize;
@@ -3121,10 +3182,10 @@ fn run_pair(
         return Verdict::Error(e);
     }
 
-    // What the trials before the row, the extended and the NULL trials found, which those leave
-    // as it is.
+    // What the trials before the row, the extended, the NULL and the pattern trials found, which
+    // those leave as it is.
     let mut before_rows: Option<(Option<String>, usize)> = None;
-    for i in 0..timing.trials + row_trials + extended_trials + null_trials {
+    for i in 0..timing.trials + row_trials + extended_trials + null_trials + pattern_trials {
         let block = trial_block(
             i,
             cfg.total_trials(),
@@ -3133,14 +3194,17 @@ fn run_pair(
             wide_trials,
             row_trials,
             extended_trials,
+            null_trials,
         );
         let (literal, special, wide, row) =
             (block == Block::Literal, block == Block::Special, block == Block::Wide, block == Block::Row);
         let extended = block == Block::Extended;
         let null = block == Block::Null;
-        // A row trial, an extended trial and a NULL trial count toward nothing the verdict rests
-        // on: none is one of the trials that ran, and what one raises is not reported.
-        let uncounted = row || extended || null;
+        let pattern = block == Block::Pattern;
+        // A row trial, an extended trial, a NULL trial and a pattern trial count toward nothing
+        // the verdict rests on: none is one of the trials that ran, and what one raises is not
+        // reported.
+        let uncounted = row || extended || null || pattern;
         if (special && special_over) || (row && row_over) {
             continue;
         }
@@ -3154,6 +3218,10 @@ fn run_pair(
         }
         // And the NULL trials by the same rule.
         if null && (special_over || row_over || extended_over || null_over || ok_trials == 0) {
+            continue;
+        }
+        // And the pattern trials.
+        if pattern && (special_over || row_over || extended_over || null_over || pattern_over || ok_trials == 0) {
             continue;
         }
         if uncounted && before_rows.is_none() {
@@ -3184,7 +3252,9 @@ fn run_pair(
             .chain(zone.map(|z| format!("TimeZone: {z}")))
             .collect();
         let small = block == Block::Ordinary && i % 5 == 4 && i / 5 < small_trials;
-        let rng: &mut StdRng = if null {
+        let rng: &mut StdRng = if pattern {
+            &mut pattern_rng
+        } else if null {
             &mut null_rng
         } else if extended {
             &mut extended_rng
@@ -3218,8 +3288,8 @@ fn run_pair(
                 special_pools.get(t)
             } else {
                 // A NULL trial draws the pair's literals too: what a parameter's NULL changes is
-                // seen on the rows the rest of the statement selects.
-                literal_pools.get(t).filter(|_| literal || null)
+                // seen on the rows the rest of the statement selects. And so does a pattern trial.
+                literal_pools.get(t).filter(|_| literal || null || pattern)
             };
             // An extended trial draws each column its own way (`randval_extended`), and from no
             // other pool.
@@ -3356,6 +3426,11 @@ fn run_pair(
                 // And on an extended trial, one of those.
                 if !extended_vals.is_empty() && rng.random_bool(0.5) {
                     return extended_vals.choose(rng).unwrap().clone();
+                }
+                // On a pattern trial, about half the time, a pattern with a wildcard for the
+                // parameter that is one: a value of the column never has one.
+                if pattern && pattern_params.contains(&n) && rng.random_bool(0.5) {
+                    return like_pattern(&present, rng);
                 }
                 if col_survives_cast && !present.is_empty() && rng.random_bool(0.75) {
                     present.choose(rng).unwrap().clone()
@@ -3653,6 +3728,12 @@ fn run_pair(
                     // at once; a recursion that stops at `n = $1` never does).
                     if null {
                         null_over = true;
+                        timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
+                        continue;
+                    }
+                    // And a pattern trial's `%` selects every row where a value selects a few.
+                    if pattern {
+                        pattern_over = true;
                         timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
                         continue;
                     }
@@ -4243,10 +4324,10 @@ create table "s"."t" ("a" INTEGER);"#;
         {
             let earlier = total + literal + special + wide;
             for i in 0..earlier {
-                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0), before(i, total, literal, special), "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0, 0), before(i, total, literal, special), "{i}");
             }
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0), Block::Row, "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0, 0), Block::Row, "{i}");
             }
         }
     }
@@ -4278,11 +4359,11 @@ create table "s"."t" ("a" INTEGER);"#;
         ] {
             let earlier = total + literal + special + wide + row;
             for i in 0..earlier {
-                assert_eq!(trial_block(i, total, literal, special, wide, row, 40), before(i, total, literal, special, wide), "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, row, 40, 0), before(i, total, literal, special, wide), "{i}");
             }
             // What is past them is an extended trial, with row trials before it or without.
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide, row, 40), Block::Extended, "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, row, 40, 0), Block::Extended, "{i}");
             }
         }
     }
@@ -4317,14 +4398,58 @@ create table "s"."t" ("a" INTEGER);"#;
             let earlier = total + literal + special + wide + row + extended;
             for i in 0..earlier {
                 assert_eq!(
-                    trial_block(i, total, literal, special, wide, row, extended),
+                    trial_block(i, total, literal, special, wide, row, extended, 40),
                     before(i, total, literal, special, wide, row),
                     "{i}"
                 );
             }
             // Whatever is past them is a NULL trial, with extended trials before it or without.
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide, row, extended), Block::Null, "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, row, extended, 40), Block::Null, "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pattern_trials_change_the_block_of_no_earlier_trial() {
+        // The classification as it was before there were pattern trials, written out: whatever
+        // was past the extended trials was a NULL trial.
+        let before = |i: usize, total: usize, literal: usize, special: usize, wide: usize, row: usize, extended: usize| {
+            if i < total {
+                Block::Ordinary
+            } else if i < total + literal {
+                Block::Literal
+            } else if i < total + literal + special {
+                Block::Special
+            } else if i < total + literal + special + wide {
+                Block::Wide
+            } else if i < total + literal + special + wide + row {
+                Block::Row
+            } else if i < total + literal + special + wide + row + extended {
+                Block::Extended
+            } else {
+                Block::Null
+            }
+        };
+        for (total, literal, special, wide, row, extended, null) in [
+            (150, 30, 30, 30, 30, 30, 30),
+            (150, 0, 30, 0, 30, 0, 30),
+            (150, 30, 0, 30, 0, 30, 0),
+            (150, 0, 0, 0, 0, 0, 30),
+            (150, 0, 0, 0, 0, 0, 0),
+            (5, 1, 1, 1, 1, 1, 1),
+        ] {
+            let earlier = total + literal + special + wide + row + extended + null;
+            for i in 0..earlier {
+                assert_eq!(
+                    trial_block(i, total, literal, special, wide, row, extended, null),
+                    before(i, total, literal, special, wide, row, extended),
+                    "{i}"
+                );
+            }
+            // Whatever is past them is a pattern trial, with NULL trials before it or without.
+            for i in earlier..earlier + 40 {
+                assert_eq!(trial_block(i, total, literal, special, wide, row, extended, null), Block::Pattern, "{i}");
             }
         }
     }

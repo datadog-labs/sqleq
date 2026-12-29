@@ -30,7 +30,7 @@
 //! nothing infers a type from a name, a position, or a frequency. A slot no rule reaches keeps the
 //! integer fallback it already had.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
@@ -185,6 +185,42 @@ struct Needs {
     /// Needs read off a cast over the parameter itself: what the value must *convert to*. A stronger
     /// claim than any peer makes, so it is kept apart and merged over `out` at the end.
     hard: HashMap<u32, Need>,
+}
+
+/// The parameters that are the pattern of a `LIKE`, an `ILIKE` or a `SIMILAR TO` in either query.
+///
+/// [`param_needs`] gives a slot one need, the first its traversal meets, and none under a cast. So
+/// a pattern the pair also compares with a column (`c = $1` in one query, `c LIKE $1` in the other)
+/// is a [`Need::LikePattern`] or a [`Need::Type`] by the order of the two queries, and the pattern
+/// of `c LIKE $1::text` is neither. This reads the patterns alone: under parentheses or a cast,
+/// and whatever else the slot is.
+pub fn like_params(a: &str, b: &str) -> HashSet<u32> {
+    struct Patterns(HashSet<u32>);
+    impl Visitor for Patterns {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if let Expr::Like { pattern, .. } | Expr::ILike { pattern, .. } | Expr::SimilarTo { pattern, .. } = e {
+                let mut p: &Expr = pattern;
+                while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = p {
+                    p = inner;
+                }
+                if let Some(n) = placeholder(p) {
+                    self.0.insert(n);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut found = Patterns(HashSet::new());
+    for sql in [a, b] {
+        if let Ok(parsed) = crate::parse::sql(&PostgreSqlDialect {}, sql) {
+            for st in &parsed {
+                let _ = Statement::visit(st, &mut found);
+            }
+        }
+    }
+    found.0
 }
 
 /// `$N` → `N`, for a *bare* placeholder only. A placeholder under a cast is already typed by the cast
@@ -645,6 +681,39 @@ mod tests {
             need("SELECT 1 FROM t WHERE upper(s::text) ILIKE $1", 1),
             Some(Need::LikePattern)
         );
+    }
+
+    /// Issue #520. A slot has one need, the first read, so `s = $1` before `s LIKE $1` leaves the
+    /// pattern a `Need::Type`, and a pattern under a cast has none. [`like_params`] reads the
+    /// patterns whatever the order and under a cast; a parameter that is matched, or compared, and
+    /// is no pattern is not one.
+    #[test]
+    fn a_like_pattern_is_found_whatever_else_the_parameter_is() {
+        let set = |ns: &[u32]| ns.iter().copied().collect::<HashSet<u32>>();
+        let (eq, like) = ("SELECT 1 FROM t WHERE s = $1", "SELECT 1 FROM t WHERE s LIKE $1");
+        assert_eq!(param_needs(eq, like, &cols()).get(&1).copied(), ty(VType::Varchar));
+        assert_eq!(like_params(eq, like), set(&[1]));
+        assert_eq!(like_params(like, eq), set(&[1]));
+        for sql in [
+            "SELECT 1 FROM t WHERE s ILIKE $1",
+            "SELECT 1 FROM t WHERE s NOT LIKE ($1)",
+            "SELECT 1 FROM t WHERE s LIKE $1::text",
+            "SELECT 1 FROM t WHERE s LIKE ANY ($1)",
+            "SELECT 1 FROM t WHERE s LIKE ANY ($1::text[])",
+            "SELECT 1 FROM t WHERE s SIMILAR TO $1",
+            "DELETE FROM t WHERE s LIKE $1",
+        ] {
+            assert_eq!(like_params(sql, eq), set(&[1]), "{sql}");
+        }
+        for sql in [
+            "SELECT 1 FROM t WHERE $1 LIKE s",
+            "SELECT 1 FROM t WHERE s LIKE '%' || $1",
+            "SELECT 1 FROM t WHERE s ~ $1",
+            "SELECT 1 FROM t WHERE s = $1 AND s LIKE 'a%'",
+        ] {
+            assert_eq!(like_params(sql, eq), set(&[]), "{sql}");
+        }
+        assert_eq!(like_params("SELECT 1 FROM t WHERE s LIKE $2 AND a = $1", "SELECT 1 FROM t WHERE s ILIKE $3"), set(&[2, 3]));
     }
 
     /// The peer of a comparison types the parameter even when that peer is an expression rather than a

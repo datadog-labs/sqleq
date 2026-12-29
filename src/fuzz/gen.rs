@@ -558,6 +558,37 @@ pub fn randval_need(need: Need, rng: &mut StdRng) -> Val {
     }
 }
 
+/// A pattern for a `LIKE` parameter that is matched against a column: one with a wildcard in it.
+///
+/// A parameter compared with a column is drawn from the values that column holds, which is what
+/// lets `c = $1` select a row. Under `c LIKE $1` such a value holds no wildcard, so the match is an
+/// equality on every trial, and a pair whose two sides read the pattern differently is never told
+/// apart. These are the patterns that tell them apart: every row (`%`), every row of one character
+/// (`_`), and a value the column holds as a prefix, as a suffix and as a part.
+///
+/// A closed set, as [`randval_need`]'s are. Nothing is escaped and no backslash is added, so a
+/// pattern raises no error the value it is built from would not. Where the column holds no string,
+/// the patterns of [`Need::LikePattern`].
+pub fn like_pattern(present: &[Val], rng: &mut StdRng) -> Val {
+    let strings: Vec<&str> = present
+        .iter()
+        .filter_map(|v| match v {
+            Val::Str(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    let Some(v) = strings.choose(rng) else {
+        return randval_need(Need::LikePattern, rng);
+    };
+    Val::Str(match rng.random_range(0..5) {
+        0 => "%".to_string(),
+        1 => "_".to_string(),
+        2 => format!("{v}%"),
+        3 => format!("%{v}"),
+        _ => format!("%{v}%"),
+    })
+}
+
 /// Render a value as a SQL literal.
 pub fn lit(v: &Val) -> String {
     match v {
@@ -850,5 +881,36 @@ mod tests {
             sequenced: false,
         };
         assert!(matches!(randval_col(&c, &mut rng), Val::Int(_)));
+    }
+
+    /// Issue #520. A pattern for a column's `LIKE` parameter has a wildcard in it, and is `%`, `_`,
+    /// or a string the column holds with `%` before it, after it or both. A value that is no
+    /// string is not made one, and a column that holds none takes the need's own patterns.
+    #[test]
+    fn a_like_pattern_is_a_wildcard_or_a_held_string_beside_one() {
+        use std::collections::HashSet;
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let present = [Val::Str("ab".into()), Val::Int(3), Val::Null, Val::Str("c".into())];
+        let mut seen = HashSet::new();
+        for _ in 0..400 {
+            let Val::Str(p) = like_pattern(&present, &mut rng) else {
+                panic!("a pattern is a string");
+            };
+            seen.insert(p);
+        }
+        let want: HashSet<String> = ["%", "_", "ab%", "%ab", "%ab%", "c%", "%c", "%c%"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(seen, want);
+
+        let mut seen = HashSet::new();
+        for _ in 0..200 {
+            seen.insert(lit(&like_pattern(&[Val::Int(3), Val::Null], &mut rng)));
+            seen.insert(lit(&like_pattern(&[], &mut rng)));
+        }
+        let want: HashSet<String> = ["'%'", "'%a%'", "'a%'"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(seen, want);
     }
 }
