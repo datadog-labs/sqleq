@@ -59,6 +59,16 @@
 //! largest size done when the driver stopped waiting. Bags only.
 //!
 //! `--plan` takes one `Input` JSON instead of a jobs file and prints the row to stdout.
+//!
+//! A plan that lists its pair's goals ([`ir::goals`]) is answered goal by goal, each plan of the
+//! list as a problem of its own, and the plan's own two queries, which state the same pair, are
+//! not read. The row is `EQ` where every goal is. A model of one goal is a model of the plan, a
+//! database that tells its two queries apart, so the first is the row's `NEQ`. Otherwise the row
+//! is that of the first goal that got neither. `goal` names the goal a row that is not `EQ` is
+//! about. The goals share the row's time: each is given an even part of what is left when it
+//! starts. Under `--bound`, `BOUNDED` and `bound` say what holds of every goal. A list this build
+//! cannot read in full is `NOTRANS` (`goals:…`). With `--smt2`, each goal's problem is
+//! `DIR/<name>.<goal>.smt2`.
 
 use std::io::{BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
@@ -117,6 +127,9 @@ struct Row {
     /// no model was found within (`BOUNDED`), or the last bound with none (`UNKNOWN`).
     #[serde(skip_serializing_if = "Option::is_none")]
     bound: Option<u32>,
+    /// The goal the verdict is about, where the plan lists its goals and the row is not `EQ`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -304,7 +317,9 @@ fn main() -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        if text_depth(&line) > ir::MAX_DEPTH + 1 {
+        // The job adds a level to its plan's, and a plan that lists its goals holds each goal's
+        // plan a few levels down. Every plan is measured by itself when it is read.
+        if text_depth(&line) > ir::MAX_DEPTH + 1 + ir::GOAL_NESTING {
             let row = match serde_json::from_str::<Header>(&line) {
                 Ok(h) => too_deep(h.name.unwrap_or_else(|| "?".to_string()), cfg.opts.semantics),
                 Err(e) => {
@@ -373,6 +388,7 @@ fn blank(name: String, verdict: &'static str, sem: Semantics) -> Row {
         counterexample: None,
         dialect: None,
         bound: None,
+        goal: None,
     }
 }
 
@@ -407,14 +423,12 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
             return (row, false);
         }
     }
-    if identical_sides(&ir) {
-        row.verdict = "EQ";
-        row.literal = Some(true);
-        row.ms = t0.elapsed().as_millis();
-        return (row, false);
-    }
-    let input = match Input::parse(&ir) {
-        Ok(i) => i,
+    // The plans to answer: each goal's where the plan lists its pair's goals, under the goal's
+    // name, and otherwise the plan itself. A list this build does not read in full leaves the
+    // pair unanswered: a pair is proved by every goal or by none.
+    let listed: Vec<(Option<String>, serde_json::Value)> = match ir::goals(&ir) {
+        Ok(Some(goals)) => goals.into_iter().map(|g| (Some(g.name), g.plan)).collect(),
+        Ok(None) => vec![(None, ir)],
         Err(e) => {
             row.verdict = "NOTRANS";
             row.refused = Some(e.to_string());
@@ -422,36 +436,37 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
             return (row, false);
         }
     };
+    if listed.iter().all(|(_, plan)| identical_sides(plan)) {
+        row.verdict = "EQ";
+        row.literal = Some(true);
+        row.ms = t0.elapsed().as_millis();
+        return (row, false);
+    }
+    // A goal whose two trees are identical is equal by tier 0, and cvc5 is not asked about it.
+    let mut plans: Vec<(Option<String>, Input)> = Vec::new();
+    for (goal, plan) in listed.into_iter().filter(|(_, plan)| !identical_sides(plan)) {
+        match Input::parse(&plan) {
+            Ok(input) => plans.push((goal, input)),
+            Err(e) => {
+                row.verdict = "NOTRANS";
+                row.refused = Some(e.to_string());
+                row.goal = goal;
+                row.ms = t0.elapsed().as_millis();
+                return (row, false);
+            }
+        }
+    }
     let (tx, rx) = mpsc::channel();
     // The largest size a bounded search has ruled out, for a row the search does not come back on.
     let reached = Arc::new(AtomicI64::new(-1));
     let ruled_out = Arc::clone(&reached);
     let opts = cfg.opts.clone();
     let dry = cfg.dry;
-    let smt2_path = cfg.smt2_dir.as_ref().map(|d| d.join(format!("{}.smt2", slug(&name))));
+    let smt2_dir = cfg.smt2_dir.clone();
+    let stem = slug(&name);
     let worker = std::thread::Builder::new().stack_size(WORKER_STACK).spawn(move || {
         let done = panic::catch_unwind(AssertUnwindSafe(|| {
-            if let Some(p) = &smt2_path {
-                match smt2(&input, &opts) {
-                    Ok(text) => {
-                        if let Err(e) = std::fs::write(p, text) {
-                            eprintln!("cannot write {}: {e}", p.display());
-                        }
-                    }
-                    Err(Failure::Refused(_)) => {}
-                    Err(Failure::Cvc5(e)) => eprintln!("{}: {e}", p.display()),
-                }
-            }
-            if dry {
-                return match smt2(&input, &opts) {
-                    Ok(_) => Done::Translated,
-                    Err(e) => Done::Outcome(Err(e)),
-                };
-            }
-            if opts.bound.is_some() {
-                return Done::Bounded(check_bounded_with(&input, &opts, &|k| ruled_out.store(i64::from(k), Ordering::Relaxed)));
-            }
-            Done::Outcome(check(&input, &opts))
+            answer(&plans, &opts, dry, smt2_dir.as_deref(), &stem, &|k| ruled_out.store(i64::from(k), Ordering::Relaxed))
         }));
         let done = done.unwrap_or_else(|p| {
             let msg = p
@@ -459,7 +474,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
                 .cloned()
                 .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "panic".into());
-            Done::Panic(msg)
+            (Done::Panic(msg), None)
         });
         let _ = tx.send(done);
     });
@@ -474,12 +489,13 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         Some(b) => rx.recv_timeout(b).ok(),
     };
     row.ms = t0.elapsed().as_millis();
-    let Some(done) = got else {
+    let Some((done, goal)) = got else {
         row.verdict = "HANG";
         row.killed = true;
         row.bound = u32::try_from(reached.load(Ordering::Relaxed)).ok();
         return (row, true);
     };
+    row.goal = goal;
     row.killed = cfg.cap_ms.is_some_and(|c| row.ms > u128::from(c));
     match done {
         Done::Translated => row.verdict = "TRANSLATED",
@@ -536,6 +552,102 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         }
     }
     (row, false)
+}
+
+/// The answer to a job's plans, and the goal it is about where it is about one: the plan itself
+/// under no name, or each goal of a plan that lists its pair's goals.
+///
+/// The plan's two queries are equivalent where every goal's are, so every goal is asked. A
+/// database that tells one goal's two queries apart tells the plan's apart, and the first such
+/// answer is returned at once. A goal that gets no answer (an `unknown`, a refusal, a cvc5 error) is kept while the
+/// goals after it are asked, for one of them may still have a model, and is the answer if none
+/// has. Each goal is given an even part of the time left when it starts, so that one goal that
+/// runs out its time leaves the others theirs; a job of one plan is given `opts` as they are.
+///
+/// Under `--bound`, what is said of sizes is what holds of every goal: no model within `rows`
+/// where none has one, and the sizes ruled out where one stopped short. `ruled_out` hears of a
+/// size as it is ruled out, for a job of one plan only: with several, a size is ruled out for the
+/// pair only once it is for every goal.
+fn answer(
+    plans: &[(Option<String>, Input)],
+    opts: &Options,
+    dry: bool,
+    smt2_dir: Option<&Path>,
+    stem: &str,
+    ruled_out: &dyn Fn(u32),
+) -> (Done, Option<String>) {
+    let started = Instant::now();
+    let single = plans.len() == 1;
+    // The first goal that got no answer.
+    let mut open: Option<(Done, Option<String>)> = None;
+    // Under `--bound`, the size each goal ruled out every database up to, where it did.
+    let mut sizes: Vec<Option<u32>> = Vec::new();
+    for (k, (goal, input)) in plans.iter().enumerate() {
+        let mut opts = opts.clone();
+        if let (Some(cap), false) = (opts.timeout_ms, single) {
+            let left = cap.saturating_sub(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            opts.timeout_ms = Some((left / (plans.len() - k) as u64).max(1));
+        }
+        if let Some(dir) = smt2_dir {
+            let file = match goal {
+                Some(goal) => format!("{stem}.{}.smt2", slug(goal)),
+                None => format!("{stem}.smt2"),
+            };
+            let p = dir.join(file);
+            match smt2(input, &opts) {
+                Ok(text) => {
+                    if let Err(e) = std::fs::write(&p, text) {
+                        eprintln!("cannot write {}: {e}", p.display());
+                    }
+                }
+                Err(Failure::Refused(_)) => {}
+                Err(Failure::Cvc5(e)) => eprintln!("{}: {e}", p.display()),
+            }
+        }
+        let done = if dry {
+            match smt2(input, &opts) {
+                Ok(_) => continue,
+                Err(e) => Done::Outcome(Err(e)),
+            }
+        } else if opts.bound.is_some() {
+            Done::Bounded(check_bounded_with(input, &opts, &|size| {
+                if single {
+                    ruled_out(size)
+                }
+            }))
+        } else {
+            Done::Outcome(check(input, &opts))
+        };
+        match done {
+            Done::Outcome(Ok(Outcome::Equivalent)) => {}
+            Done::Bounded(Ok(Bounded::NoModel { rows })) => sizes.push(Some(rows)),
+            Done::Outcome(Ok(Outcome::Different { .. } | Outcome::Incomparable(_)))
+            | Done::Bounded(Ok(Bounded::Different { .. } | Bounded::Incomparable(_))) => return (done, goal.clone()),
+            other => {
+                sizes.push(match &other {
+                    Done::Bounded(Ok(Bounded::Unknown { checked, .. } | Bounded::Timeout { checked })) => *checked,
+                    _ => None,
+                });
+                open.get_or_insert((other, goal.clone()));
+            }
+        }
+    }
+    // What every goal ruled out: the least of them, and nothing where one ruled out nothing.
+    let every = sizes.iter().copied().collect::<Option<Vec<u32>>>().and_then(|all| all.into_iter().min());
+    match open {
+        Some((Done::Bounded(Ok(Bounded::Unknown { why, .. })), goal)) => {
+            (Done::Bounded(Ok(Bounded::Unknown { why, checked: every })), goal)
+        }
+        Some((Done::Bounded(Ok(Bounded::Timeout { .. })), goal)) => {
+            (Done::Bounded(Ok(Bounded::Timeout { checked: every })), goal)
+        }
+        Some(open) => open,
+        None if dry => (Done::Translated, None),
+        None => match (opts.bound, every) {
+            (Some(_), Some(rows)) => (Done::Bounded(Ok(Bounded::NoModel { rows })), None),
+            _ => (Done::Outcome(Ok(Outcome::Equivalent)), None),
+        },
+    }
 }
 
 /// A case name as a file name.

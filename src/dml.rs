@@ -158,6 +158,9 @@
 //! installs exactly one per side, so a conjunction of two goals has to live inside a single query.
 //! It does, as a union tagged with which goal each block is — see [`two_goals`]:
 //!
+//! (A pair of two goals is also reduced once more for each of them, to the block that states it
+//! and nothing else: see "Each goal as a plan of its own", below.)
+//!
 //! ```text
 //!           SELECT 0 AS q_goal, <the new row> FROM t
 //! UNION ALL SELECT 1 AS q_goal, <the new row> FROM t WHERE <pred>
@@ -188,6 +191,22 @@
 //! the target, and so are `id` and `u.id`. Most `RETURNING`-bearing pairs agree under that folding;
 //! the rest either differ genuinely or carry the clause on one side only, and both are refused — the
 //! latter matching the guard `sqleq-fuzz` applies.
+//!
+//! ## Each goal as a plan of its own
+//!
+//! The union is one question, and a prover may find its two halves easier apart than together:
+//! one that splits a bag by cases has to rediscover that the tag separates the blocks before it
+//! can compare either. So where a pair has two goals, [`reduce`] says so ([`Reduced::goals`]), and
+//! the caller reduces the pair again for each ([`Select::Goal`]): block 0 alone, then block 1
+//! alone, the same projections over the same relation with no tag. Each is lowered as a pair of
+//! its own, through every check the union passes, and the plan of the union lists them
+//! ([`crate::ir::goals`]).
+//!
+//! The union's two queries are equivalent exactly where both goals' pairs are: its tag partitions
+//! it. So the union stays the plan's two queries, for every reader that knows nothing of the
+//! list, and a reader that does know answers the same question either way, block 1's stronger
+//! reading of `RETURNING` included. Nothing is weakened: a goal is refused wherever the union
+//! would be, and a goal that does not lower leaves the plan with no list at all.
 //!
 //! ## Both sides have to be the same kind of statement
 //!
@@ -250,9 +269,12 @@ use crate::types::coarse_class;
 /// nondeterministic and some inserts NULL into a NOT NULL column because we do not model `DEFAULT`.
 ///
 /// Returns, for each of the pair's two queries in order, where a reduced `UPDATE` or `INSERT`
-/// stores its outputs, for [`refuse_observed_stores`] to read once they are lowered. Empty for any
-/// other pair.
-pub fn reduce(cat: &Catalog, statements: &mut [Statement]) -> Result<[Stores; 2]> {
+/// stores its outputs, for [`refuse_observed_stores`] to read once they are lowered (empty for any
+/// other pair), and the names of the pair's goals where it has more than one ([`Reduced`]).
+///
+/// `which` says the query each statement is replaced by: the one that states the whole pair, or
+/// the one that states a single goal of it ([`Select`]).
+pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Result<Reduced> {
     let deletes: Vec<usize> =
         (0..statements.len()).filter(|&i| as_delete(&statements[i]).is_some()).collect();
     let updates: Vec<usize> =
@@ -265,6 +287,7 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement]) -> Result<[Stores; 2]
     // A `DELETE` stores nothing. Two kinds reduced at once leave four queries, which
     // `collect_queries` refuses.
     let mut stores = [Stores::default(), Stores::default()];
+    let mut goals: Vec<&'static str> = Vec::new();
 
     match deletes.len() {
         0 => {}
@@ -297,10 +320,11 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement]) -> Result<[Stores; 2]
             let (i, j) = (updates[0], updates[1]);
             target_not_shadowed(&statements[i], &update_at(statements, i).table)?;
             target_not_shadowed(&statements[j], &update_at(statements, j).table)?;
-            let (qa, qb, sa) = update_pair(cat, update_at(statements, i), update_at(statements, j))?;
+            let (qa, qb, sa, named) = update_pair(cat, update_at(statements, i), update_at(statements, j), which)?;
             install(&mut statements[i], qa)?;
             install(&mut statements[j], qb)?;
             stores = sa;
+            goals = named;
         }
         _ => return Err(unpaired(statements, "UPDATE")),
     }
@@ -316,8 +340,46 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement]) -> Result<[Stores; 2]
         }
         _ => return Err(unpaired(statements, "INSERT")),
     }
-    Ok(stores)
+    // Only a pair with more than one goal is ever asked for one of them, so a goal asked of any
+    // other pair is a caller's mistake, and a plan of the whole pair under a goal's name would be
+    // read as that goal's.
+    if let (Select::Goal(k), true) = (which, goals.is_empty()) {
+        return Err(unsupported(format!("internal: goal {k} of a pair that states one goal")));
+    }
+    Ok(Reduced { stores, goals })
 }
+
+/// Which query [`reduce`] replaces each statement by.
+///
+/// A pair may ask two questions at once: two `UPDATE … RETURNING` are equivalent where they leave
+/// the same table and return the same rows. [`Select::Joined`] is the one query per side that
+/// states them all (see the module docs, "Two goals"), and it is what every pair is first reduced
+/// to. [`Select::Goal`] is the query that states one of them alone, by its place in
+/// [`Reduced::goals`]: a prover is handed each as a problem of its own beside the joined one,
+/// which is the same question and often an easier one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Select {
+    Joined,
+    Goal(usize),
+}
+
+/// What [`reduce`] says of the pair it reduced.
+#[derive(Clone, Debug, Default)]
+pub struct Reduced {
+    /// For each of the pair's two queries in order, where a reduced `UPDATE` or `INSERT` stores
+    /// its outputs. Empty for any other pair.
+    pub stores: [Stores; 2],
+    /// The names of the pair's goals in order, where the pair states more than one: the queries
+    /// installed under [`Select::Joined`] are equivalent exactly where, for each of them, the
+    /// queries installed under its [`Select::Goal`] are. Empty for a pair of one goal, which the
+    /// joined queries are.
+    pub goals: Vec<&'static str>,
+}
+
+/// The goal of an `UPDATE` that every pair of them has: the table the statement leaves.
+pub const GOAL_ROWS: &str = "rows";
+/// The second goal of an `UPDATE … RETURNING`: the rows it matched, as it leaves them.
+pub const GOAL_RETURNING: &str = "returning";
 
 /// The refusal for a `kind` statement with no partner of its own kind. Two statements of two kinds
 /// are a pair Postgres runs and the reduction does not compare; any other number of statements is
@@ -1067,7 +1129,17 @@ fn may_read(e: &Expr, names: &[String], cols: Option<&[String]>) -> bool {
 
 /// Reduce a pair of `UPDATE`s to the pair of projections computing their final tables, and say
 /// which of their outputs each side's `SET` stores ([`Stores`]).
-fn update_pair(cat: &Catalog, a: &Update, b: &Update) -> Result<(Query, Query, [Stores; 2])> {
+///
+/// With a `RETURNING` on both sides the pair has two goals, [`GOAL_ROWS`] and [`GOAL_RETURNING`],
+/// which the last value names. `which` then picks the tagged union of both ([`two_goals`]) or one
+/// block of it alone: the same projection over the same relation, under the block's own filter and
+/// with no tag, since there is nothing to tell it from.
+fn update_pair(
+    cat: &Catalog,
+    a: &Update,
+    b: &Update,
+    which: Select,
+) -> Result<(Query, Query, [Stores; 2], Vec<&'static str>)> {
     let (ta, sets_a, pred_a) = set_map(cat, a)?;
     let (tb, sets_b, pred_b) = set_map(cat, b)?;
     let (pred_a, pred_b) = (pred_a.as_ref(), pred_b.as_ref());
@@ -1099,10 +1171,12 @@ fn update_pair(cat: &Catalog, a: &Update, b: &Update) -> Result<(Query, Query, [
     }
 
     let (pa, pb) = (project(&cols, &types, &sets_a, pred_a), project(&cols, &types, &sets_b, pred_b));
+    // The tag is there only in the union of the two goals: a goal by itself is one block of it.
+    let tagged = returning && which == Select::Joined;
     // One output per declared column, after the goal tag where there is one, and each column a side
     // assigns is stored there: in both blocks of `two_goals`, which share the projection.
     let stores = |sets: &[(String, &Expr)], pred: Option<&Expr>| Stores {
-        columns: returning
+        columns: tagged
             .then_some(None)
             .into_iter()
             .chain((0..t.n_declared).map(|k| sets.iter().any(|(c, _)| *c == cols[k]).then(|| Store::of(t, k))))
@@ -1113,9 +1187,20 @@ fn update_pair(cat: &Catalog, a: &Update, b: &Update) -> Result<(Query, Query, [
     let stored = [stores(&sets_a, pred_a), stores(&sets_b, pred_b)];
     // Without a `RETURNING` clause the final table is the whole observable and one goal says it all.
     if !returning {
-        return Ok((select(pa, ta.clone(), None), select(pb, tb.clone(), None), stored));
+        return Ok((select(pa, ta.clone(), None), select(pb, tb.clone(), None), stored, Vec::new()));
     }
-    Ok((two_goals(pa, ta, pred_a), two_goals(pb, tb, pred_b), stored))
+    let goals = vec![GOAL_ROWS, GOAL_RETURNING];
+    let (qa, qb) = match which {
+        Select::Joined => (two_goals(pa, ta, pred_a), two_goals(pb, tb, pred_b)),
+        // Block 0 of the union: the final table.
+        Select::Goal(0) => (select(pa, ta.clone(), None), select(pb, tb.clone(), None)),
+        // Block 1: the rows the `WHERE` matched, holding the values they end up with.
+        Select::Goal(1) => {
+            (select(pa, ta.clone(), pred_a.cloned()), select(pb, tb.clone(), pred_b.cloned()))
+        }
+        Select::Goal(k) => return Err(unsupported(format!("internal: goal {k} of an UPDATE, which has two"))),
+    };
+    Ok((qa, qb, stored, goals))
 }
 
 /// The catalog index of a DML target, as [`Catalog::resolve`] finds it: by its name as written, then
@@ -1731,15 +1816,25 @@ mod tests {
 
     /// Reduce a `;`-separated input and render whatever queries come out.
     fn reduced(cat: &Catalog, sql: &str) -> std::result::Result<Vec<String>, String> {
+        reduced_as(cat, sql, Select::Joined).map(|(queries, _)| queries)
+    }
+
+    /// [`reduced`], to the queries `which` asks for, with the names of the pair's goals.
+    fn reduced_as(
+        cat: &Catalog,
+        sql: &str,
+        which: Select,
+    ) -> std::result::Result<(Vec<String>, Vec<&'static str>), String> {
         let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
-        reduce(cat, &mut st).map_err(|e| e.to_string())?;
-        Ok(st
+        let said = reduce(cat, &mut st, which).map_err(|e| e.to_string())?;
+        let queries = st
             .iter()
             .filter_map(|s| match s {
                 Statement::Query(q) => Some(q.to_string()),
                 _ => None,
             })
-            .collect())
+            .collect();
+        Ok((queries, said.goals))
     }
 
     fn err(cat: &Catalog, sql: &str) -> String {
@@ -2022,6 +2117,44 @@ mod tests {
                  UNION ALL SELECT 1 AS q_goal, 1 AS a, b AS b FROM t",
             ]
         );
+    }
+
+    /// The two goals of an `UPDATE … RETURNING`, each by itself: the two blocks of the union the
+    /// test above reads, without the tag.
+    #[test]
+    fn each_goal_of_an_update_returning_is_one_block_of_the_union() {
+        let cat = catalog("t", &["a", "b"]);
+        let sql = "UPDATE t SET a = 1 WHERE b = 2 RETURNING a; UPDATE t SET a = 1 RETURNING a;";
+        let (_, goals) = reduced_as(&cat, sql, Select::Joined).unwrap();
+        assert_eq!(goals, [GOAL_ROWS, GOAL_RETURNING]);
+        assert_eq!(
+            reduced_as(&cat, sql, Select::Goal(0)).unwrap().0,
+            ["SELECT CASE WHEN b = 2 THEN 1 ELSE a END AS a, b AS b FROM t", "SELECT 1 AS a, b AS b FROM t"]
+        );
+        assert_eq!(
+            reduced_as(&cat, sql, Select::Goal(1)).unwrap().0,
+            [
+                "SELECT CASE WHEN b = 2 THEN 1 ELSE a END AS a, b AS b FROM t WHERE b = 2",
+                "SELECT 1 AS a, b AS b FROM t",
+            ]
+        );
+        // There is no third goal, and a plan of anything else under that name would be read as one.
+        assert!(reduced_as(&cat, sql, Select::Goal(2)).unwrap_err().contains("internal"));
+    }
+
+    /// A pair with one goal names none, and is never reduced to "a goal": a caller that asked
+    /// would be handed the whole pair under a goal's name.
+    #[test]
+    fn a_pair_of_one_goal_names_no_goals() {
+        let cat = catalog("t", &["a", "b"]);
+        for sql in [
+            "UPDATE t SET a = 1 WHERE b = 2; UPDATE t SET a = 1;",
+            "DELETE FROM t WHERE a = 1; DELETE FROM t WHERE 1 = a;",
+            "INSERT INTO t (a, b) VALUES (1, 2); INSERT INTO t (a, b) VALUES (1, 2);",
+        ] {
+            assert!(reduced_as(&cat, sql, Select::Joined).unwrap().1.is_empty(), "{sql}");
+            assert!(reduced_as(&cat, sql, Select::Goal(0)).unwrap_err().contains("internal"), "{sql}");
+        }
     }
 
     /// The asymmetry the module docs open with, as a test: two `UPDATE`s that leave the table

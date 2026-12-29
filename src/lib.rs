@@ -273,19 +273,39 @@ fn lower_inner(
     ddl_catalog: Option<catalog::Catalog>,
     source: CatalogSource,
 ) -> Result<Value> {
-    let (mut input, declared) = lower_pair(src, ddl_catalog, source)?;
+    let (mut input, declared, goals) = lower_pair(src, ddl_catalog.clone(), source, dml::Select::Joined)?;
     // 7. The constraints of the tables the plan holds that no prover reads off the keys and
     //    nullability: `CHECK` and `FOREIGN KEY`.
     attach_constraints(&mut input, &declared, source);
+    // 8. Where the pair asks more than one question, each as a plan of its own beside the plan of
+    //    them all (`dml`, "Each goal as a plan of its own"; [`ir::goals`]). The pair is lowered
+    //    again for each goal, through every step above, so a goal's plan is refused wherever the
+    //    pair's own would be. Each is a part of a plan that did lower, so each is expected to; if
+    //    one does not, the plan lists none, and says what it always said.
+    let plans: Result<Vec<Value>> = goals
+        .iter()
+        .enumerate()
+        .map(|(k, name)| {
+            let (mut plan, declared, _) = lower_pair(src, ddl_catalog.clone(), source, dml::Select::Goal(k))?;
+            attach_constraints(&mut plan, &declared, source);
+            Ok(json!({ "name": name, "role": "claim", "plan": plan }))
+        })
+        .collect();
+    if let (false, Ok(plans)) = (goals.is_empty(), plans) {
+        input["goals"] = json!(plans);
+    }
     Ok(input)
 }
 
-/// Steps 1-6 of [`lower_inner`]: the plan, and the declared catalog it was lowered against.
+/// Steps 1-6 of [`lower_inner`]: the plan, the declared catalog it was lowered against, and the
+/// names of the pair's goals where it has more than one ([`dml::Reduced::goals`]). `which` is the
+/// plan asked for: of the whole pair, or of one of those goals.
 fn lower_pair(
     src: &str,
     ddl_catalog: Option<catalog::Catalog>,
     source: CatalogSource,
-) -> Result<(Value, catalog::Catalog)> {
+    which: dml::Select,
+) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
     // In the SQLite dialect a slice is read only where no tie can change the rows it keeps, which
     // the audit of the plan asks of every slice the plan holds (`sqlite::check_plan`). A slice the
     // two queries end in alike is dropped from both before they are lowered, and the plan holds
@@ -295,9 +315,9 @@ fn lower_pair(
     // what the audit let through: a slice no tie can change is a function of the rows it reads.
     let sliced = || src.to_ascii_uppercase().contains("LIMIT");
     if dialect::current().pick(ByDialect { postgres: false, mysql: false, sqlite: true }) && sliced() {
-        sqlite::keeping_slices(|| lower_pair_once(src, ddl_catalog.clone(), source))?;
+        sqlite::keeping_slices(|| lower_pair_once(src, ddl_catalog.clone(), source, which))?;
     }
-    lower_pair_once(src, ddl_catalog, source)
+    lower_pair_once(src, ddl_catalog, source, which)
 }
 
 /// [`lower_pair`], of the pair as it is read once.
@@ -305,11 +325,12 @@ fn lower_pair_once(
     src: &str,
     ddl_catalog: Option<catalog::Catalog>,
     source: CatalogSource,
-) -> Result<(Value, catalog::Catalog)> {
+    which: dml::Select,
+) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
     // 1-2. Split out the `declare ... function` DSL lines, parse, build the declared catalog, reduce
     //      the DML, collect the two queries.
-    let (fns, declared, queries, seen, stores, unread, order) =
-        parse_input(src, ddl_catalog, source.seeds_declared())?;
+    let (fns, declared, queries, seen, stores, unread, order, goals) =
+        parse_input(src, ddl_catalog, source.seeds_declared(), which)?;
     // 3-5. Infer, apply what inference concluded, and lower.
     let (input, misaligned) = pipeline(queries, &fns, &declared, &stores, &order, source, Align::Check(&seen))?;
     // 6. The pair lowers, and the plan may not hold everything the queries compute: a call or an
@@ -324,7 +345,7 @@ fn lower_pair_once(
     if let Some(e) = misaligned {
         return Err(e);
     }
-    Ok((input, declared))
+    Ok((input, declared, goals))
 }
 
 /// The `CHECK`, `FOREIGN KEY` and nullable `UNIQUE` constraints of the tables in `input`'s schemas, as
@@ -594,7 +615,7 @@ fn check_violation(
         let said = e.to_string();
         format!("its condition is not lowered ({})", said.lines().next().unwrap_or_default())
     };
-    let (ir, _) = lower_pair(&sql, Some(declared.clone()), source).map_err(refused)?;
+    let (ir, _, _) = lower_pair(&sql, Some(declared.clone()), source, dml::Select::Joined).map_err(refused)?;
     let filter = (|| ir["queries"][0].get("project")?.get("source")?.get("filter"))();
     let scan = filter
         .and_then(|f| f.get("source")?.get("scan")?.as_u64())
@@ -1072,6 +1093,8 @@ fn lowers_with_split_params(
 /// Held as the refusal it is, for [`lower_inner`] to raise once the pair has otherwise lowered.
 ///
 /// And the `ORDER BY` each query ended in, before the rewrites that drop one ran ([`order::aside`]).
+///
+/// And the names of the pair's goals, where it has more than one ([`dml::Reduced::goals`]).
 type ParsedInput = (
     HashMap<String, FnDecl>,
     catalog::Catalog,
@@ -1080,6 +1103,7 @@ type ParsedInput = (
     [dml::Stores; 2],
     Option<FrontendError>,
     order::Aside,
+    Vec<&'static str>,
 );
 
 /// The head of [`parse_input`]: the `declare ... function` DSL lines split off, the rest parsed.
@@ -1904,10 +1928,14 @@ pub(crate) fn calls<T: sqlparser::ast::Visit>(node: &T, named: &dyn Fn(&str) -> 
 /// `CREATE TABLE`s are ignored. It is resolved *here* rather than by the caller because the DML
 /// reduction needs the catalog the pair will actually be lowered against, and it runs inside this
 /// function.
+///
+/// `which` is the query each statement of a pair of `UPDATE`s, `DELETE`s or `INSERT`s is reduced
+/// to: the one that states the whole pair, or one goal of it ([`dml::Select`]).
 fn parse_input(
     src: &str,
     ddl_catalog: Option<catalog::Catalog>,
     resolve: bool,
+    which: dml::Select,
 ) -> Result<ParsedInput> {
     // A pair in MySQL or in SQLite is read by its dialect's own reader, which admits and rewrites it
     // ([`mysql::read`], [`sqlite::read`]); the passes below then see a tree Postgres reads the same
@@ -1971,7 +1999,7 @@ fn parse_input(
     // A `DELETE`, an `UPDATE` or an `INSERT` returns no list: the query it is reduced to has no
     // final ordering, whatever `ORDER BY` its source ends in ([`order`]).
     let returns_rows = !statements.iter().any(dml::is_dml);
-    let stores = dml::reduce(&catalog, &mut statements)?;
+    let dml::Reduced { stores, goals } = dml::reduce(&catalog, &mut statements, which)?;
     // Then the normalizations, which are rewrites of a correct tree rather than repairs of a
     // wrong one — so each carries its equivalence argument and that argument's guards.
     //
@@ -2068,5 +2096,5 @@ fn parse_input(
     if dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
         catalog::add_system_columns(&mut catalog, &queries);
     }
-    Ok((fns, catalog, queries, seen, stores, unread, order))
+    Ok((fns, catalog, queries, seen, stores, unread, order, goals))
 }

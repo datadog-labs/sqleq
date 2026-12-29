@@ -1051,6 +1051,20 @@ what it is or refused:
   join.** `DELETE FROM t USING u WHERE p` deletes the rows `EXISTS (SELECT 1 FROM u WHERE p)` keeps,
   but when several `u` rows match, a `SET` or `RETURNING` reading `u` takes an unspecified one of
   them. Those are refused, and so is a bare `RETURNING *`, which reaches `u`'s columns.
+- **A pair that asks two questions is one claim, stated twice.** Two `UPDATE … RETURNING` are
+  compared on the table each leaves and on the rows each returns, the second as the rows its
+  `WHERE` matched at full width, which is no weaker than any list the two sides share
+  (`src/dml.rs`, "Two goals in one query"). The plan's two queries state both in one `UNION ALL`
+  whose constant tag keeps the two apart, and the plan's `goals` field states each as a plan of
+  its own (`ir::goals`): the union's queries are equivalent exactly where each goal's are, so the
+  list is neither a weaker nor a stronger claim than the plan it sits in. `sqleq-solver` and
+  `sqleq-cvc5` answer the list, goal by goal, and call the plan proved only where every goal is;
+  QED and the JVM bridge answer the union. Three things keep the list from saying more than the
+  union does. Each goal is lowered from the pair again, through every refusal and rewrite the
+  union passes, and a pair with a goal that does not lower has no list. A reader that knows the
+  field reads the list in full or refuses the plan (`goals:…`): a goal it skipped would be a
+  question nobody asked. And a goal's role is written out (`claim`), so that a later goal that
+  states an assumption cannot be read as a part of the claim by a build that does not know it.
 - **A quoted name keeps its case.** A name is folded as Postgres folds it: an unquoted one to lower
   case (ASCII only, as under a multibyte server encoding), a quoted one not at all. So a column
   declared `"A"` is not read by `A`, a table alias `"X"` is not `x`, a `WITH "T"` binding is not a

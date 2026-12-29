@@ -377,6 +377,13 @@ Mechanics worth knowing before reading a slow run:
   pass(es)` when that happened.
 - Setup is checked **before any case runs**: a missing binary, classpath or `javac` exits 2 with the
   fix rather than reporting `missing` for every row.
+- A plan may state its pair as a list of goals beside its two queries: an `UPDATE … RETURNING`
+  pair has two, the table left and the rows returned
+  ([SOUNDNESS.md](SOUNDNESS.md#shapes-that-look-like-something-simpler)). `sqleq-solver`
+  answers each goal as a problem of its own, in order, and the case is `proved` where every goal
+  is; otherwise the bucket is the first goal's that was not, and the driver's row names it
+  (`goal`). The JVM bridge and QED answer the plan's two queries, which state the same goals in
+  one `UNION ALL`.
 - `sqleq-solver` needs only its binary, which `cargo build --release` builds (the default `solver`
   feature): it compiles Z3 from source and links it in, so nothing is needed at run time (the first build needs
   cmake 3.26 or newer and a C++20 compiler whose standard library has `<format>`, such as GCC 13 or
@@ -453,7 +460,8 @@ many of the pairs whose two queries differ it proved.
 
 `--cvc5` encodes **the same lowered plan** as an SMT problem over cvc5's theory of bags of tuples
 (`--cvc5-semantics sets` for sets) and asks cvc5 for a model, after the frontend's pass, one
-`sqleq-cvc5` process per case, `-j` wide:
+`sqleq-cvc5` process per case, `-j` wide. A plan that lists its pair's goals is asked goal by
+goal within the case's time, as `sqleq-solver` is ([CVC5.md](CVC5.md#running-it)):
 
 ```
   cvc5 axis  — sqleq-cvc5 (bags), over the lowered IR; experimental
