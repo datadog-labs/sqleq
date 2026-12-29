@@ -79,7 +79,7 @@ reads looks exactly like one that holds.
 | `expect <axis>:` | `--bless` | what that axis said, as one word from the table below |
 | `binding:` | a person | `index` (the default), `gather`, `gather-generated` or `gather-computed`: how the truth binds `$N` across the two sides ([below](#the-gather-rule)) |
 | `cvc5-bound:` | `--bless` | beside an `expect cvc5-bounded:` pin, the bound it was answered at: `--expect pinned` asks the pair at that bound. A pin without it fails lint |
-| `catalog:` | a person | `declared` (the default), `inferred` or `inferred-seeded`. A pair that uses `$N` needs an inferred catalog: under the declared one the frontend refuses a bare placeholder. |
+| `catalog:` | a person | `declared` (the default), `inferred` or `inferred-seeded`. A pair that uses `$N` needs an inferred catalog: under the declared one the frontend refuses a bare placeholder. `sqleq-check` and `sqleq-frontend` both read it, so the file needs no `--catalog`, `--infer` or `--infer-seeded`. |
 | `dialect:` | a person | `postgres` (the default), `mysql` or `sqlite`: the SQL the pair is written in, and so the database its truth is a claim about. Every tool handed the file reads it, `sqleq-frontend`, `sqleq-fuzz file` and `sqleq-lean` included. The pairs written in MySQL are in [`tests/pairs-mysql`](../pairs-mysql/README.md), those in SQLite in [`tests/pairs-sqlite`](../pairs-sqlite/README.md). |
 | `id:`, `note:` | a benchmark suite | a pair taken from a benchmark suite keeps the suite's name for it and its remark; neither is read |
 | `origin:` | a person; required | why the pair is here — the defect, and the commit or PR that fixed it |

@@ -20,6 +20,13 @@
 //! on instead; see [`sqleq::CatalogSource`] for what each decides, and note that they also
 //! enable the cast rules and the `DECLARE` synthesis, which are not separable from it.
 //!
+//! A pair file may say which of the three it is to be lowered against, in a `-- catalog:` line of
+//! the comment block it opens with (`declared`, `inferred`, `inferred-seeded`), and then it is
+//! lowered against that one with no flag: the plan is the one `sqleq-check` has of the same file.
+//! The flags are for a file with no such line. A flag for another catalog than the line names is a
+//! usage error, exit 2, and so is a line that names none of the three
+//! ([`sqleq::check::inputs::single_file_catalog`]).
+//!
 //! `--ddl <file>` reads the schema from raw Postgres DDL instead. The input then holds the pair: a
 //! `CREATE TABLE` in it of a table the schema file declares is passed over, and any other statement
 //! before the pair's two refuses the pair, since the reader does not read it. It composes with the
@@ -64,7 +71,11 @@ const USAGE: &str = "usage: sqleq-frontend [--infer|--infer-seeded] [--ddl <sche
 Lowers a SQL pair to prover input. To check pairs end to end, run sqleq-check.
 
 The pair is read in the dialect its `-- dialect: <name>` header names, PostgreSQL without one.
---dialect is for a file that has no header: against a header that names another it is an error.";
+--dialect is for a file that has no header: against a header that names another it is an error.
+
+It is lowered against the catalog its `-- catalog: <name>` header names (declared, inferred or
+inferred-seeded), the declared one without one. --infer and --infer-seeded are for a file that
+has no such header: against a header that names another catalog they are an error.";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -79,13 +90,15 @@ fn main() -> ExitCode {
     // Only meaningful with `--sqlsolver`; see [`sqleq::sqlsolver::ir_job_from_input`].
     let ir = args.iter().any(|a| a == "--ir");
     args.retain(|a| a != "--ir");
-    let mut source = CatalogSource::Declared;
+    // The catalog the command line asks for, where it asks. A pair file has its own word on that
+    // (`-- catalog:`), which is read once the file is; a corpus has none.
+    let mut asked: Option<(&str, CatalogSource)> = None;
     for (flag, mode) in [
         ("--infer", CatalogSource::Inferred),
         ("--infer-seeded", CatalogSource::InferredSeeded),
     ] {
         if args.iter().any(|a| a == flag) {
-            source = mode;
+            asked = Some((flag, mode));
             args.retain(|a| a != flag);
         }
     }
@@ -153,6 +166,8 @@ fn main() -> ExitCode {
     }
 
     if let Some(csv) = csv_path {
+        // A corpus row has no header: the flag alone says what the rows are lowered against.
+        let source = asked.map_or(CatalogSource::Declared, |(_, c)| c);
         return run_csv(Path::new(&csv), outdir.as_deref(), report.as_deref(), limit, source);
     }
 
@@ -180,6 +195,17 @@ fn main() -> ExitCode {
     let flag = given.as_ref().map(|(name, d)| (name.as_str(), *d));
     let dialect = match sqleq::check::inputs::single_file(&src, Path::new(path), "--dialect", flag, Dialect::Postgres) {
         Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    // The pair's catalog: its header's, then the flag's, then the declared one. `sqleq-check` reads
+    // the same line and runs this binary with the flag it names, so the plan written for a file by
+    // hand is the plan `sqleq-check` judges, and a `$N` pair that says how it is to be read is read.
+    // With `--ddl` too: the header is the pair file's, whichever file the tables come from.
+    let source = match sqleq::check::inputs::single_file_catalog(&src, Path::new(path), asked) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(2);

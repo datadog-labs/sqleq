@@ -360,6 +360,18 @@ pub fn catalog_flags(name: &str) -> Option<&'static [&'static str]> {
     CATALOGS.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)
 }
 
+/// The catalog a `-- catalog:` value names, as the library has it: what `sqleq-frontend` lowers
+/// against when it reads the header itself ([`crate::check::inputs::single_file_catalog`]), where
+/// `sqleq-check` hands it [`catalog_flags`]. Every name of [`CATALOGS`] has one.
+pub fn catalog_source(name: &str) -> Option<crate::CatalogSource> {
+    match name {
+        "declared" => Some(crate::CatalogSource::Declared),
+        "inferred" => Some(crate::CatalogSource::Inferred),
+        "inferred-seeded" => Some(crate::CatalogSource::InferredSeeded),
+        _ => None,
+    }
+}
+
 pub const MARKER: &str = "!known-unsound";
 pub const TEXT_KEYS: [&str; 10] =
     ["truth", "binding", "catalog", "dialect", "cvc5-bound", "origin", "witness", "argument", "id", "note"];
@@ -1582,5 +1594,22 @@ mod tests {
         assert_eq!(directive("-- a:b"), None);
         assert_eq!(directive("--a: b"), None);
         assert_eq!(directive("-- truth:  equivalent"), Some(("truth", " equivalent")));
+    }
+
+    /// A catalog added to the table and not to the library's reading of it would be one
+    /// `sqleq-check` lowers and `sqleq-frontend` refuses, on the same header.
+    #[test]
+    fn every_catalog_a_header_may_name_is_one_the_library_lowers_against() {
+        let sources: Vec<_> = CATALOGS.iter().map(|(name, _)| catalog_source(name)).collect();
+        assert_eq!(
+            sources,
+            [
+                Some(crate::CatalogSource::Declared),
+                Some(crate::CatalogSource::Inferred),
+                Some(crate::CatalogSource::InferredSeeded)
+            ]
+        );
+        assert_eq!(catalog_source("guessed"), None);
+        assert_eq!(catalog_flags("guessed"), None);
     }
 }

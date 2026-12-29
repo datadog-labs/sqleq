@@ -399,6 +399,16 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **`--infer` and `--infer-seeded` against a pair file's `-- catalog:` header are a usage error**
+  (#519). `sqleq-frontend --infer` on a file headed `-- catalog: inferred-seeded` lowered it
+  against the inferred catalog without a word. It now exits 2 and names the header and the flag:
+  the two are statements about one file, and one of them is wrong. That holds for a header that
+  says `declared` too. A flag that agrees with the header changes nothing, a header that names
+  none of `declared`, `inferred` and `inferred-seeded` is the same usage error with or without a
+  flag, and a file with no such line is lowered as the flag says, as before. `sqleq-check
+  --catalog` is unchanged: it is the default for the files of a run that have no header, and the
+  frontend is handed the header's own flag.
+
 - **`--dialect` and `--engine` against a pair file's `-- dialect:` header are a usage error**
   (#509). `sqleq-frontend --dialect mysql` on a file headed `-- dialect: sqlite` lowered it as
   MySQL without a word, and `sqleq-fuzz file --engine postgres` ran it on Postgres. Both now exit
@@ -658,6 +668,19 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-frontend` reads a pair file's `-- catalog:` header** (#519). Only `sqleq-check` read
+  it, and turned it into `--infer` or `--infer-seeded` for the frontend. Run by hand on a file
+  headed `-- catalog: inferred`, the frontend lowered the pair against the declared catalog: a
+  pair with a `$1` was refused (`unsupported: literal Placeholder("$1")`) though the file said how
+  it is to be read, and a pair that lowers either way got the declared plan, with the keys and
+  the `NOT NULL`s the inferred catalog is not told, so a prover run on it could answer otherwise
+  than `sqleq-check` does for the same file: `SELECT id FROM staff` against `SELECT DISTINCT id
+  FROM staff` over `id INTEGER PRIMARY KEY` is proved from the first plan and not from the
+  second. The frontend now reads the line with the reader `sqleq-check` uses
+  (`check::inputs::header_catalog`) and lowers the pair against the catalog it names, with
+  `--ddl` too. A file with no such line is lowered as before: as the flag says, else against the
+  declared catalog. `--csv` reads no pair file and takes the flag alone. `sqleq-fuzz` and
+  `sqleq-lean` choose no catalog and are not affected.
 - **`sqleq-frontend`, `sqleq-fuzz file` and `sqleq-lean` read a pair file's `-- dialect:` header**
   (#509). Only `sqleq-check` read it, and turned it into `--dialect` and `--engine` for the tools
   it runs. Run by hand on a file headed `-- dialect: sqlite` or `-- dialect: mysql`, the frontend

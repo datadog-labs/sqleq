@@ -392,6 +392,10 @@ pub fn failed(who: &str, r: &crate::check::proc::Run, quiet: &str) -> String {
 ///
 /// `default` is `--catalog`'s choice, for a case whose header names none: a header always wins,
 /// because it states what that one pair needs.
+///
+/// The header is read by the reader `sqleq-frontend` reads it with
+/// ([`crate::check::inputs::header_catalog`]), so the flags named here never disagree with what
+/// the frontend makes of the file, which it refuses a flag against.
 pub fn catalog_flags(src: &Path, default: Option<&str>) -> Result<Vec<String>, String> {
     let named = |c: &str| {
         crate::check::suite::catalog_flags(c)
@@ -402,11 +406,9 @@ pub fn catalog_flags(src: &Path, default: Option<&str>) -> Result<Vec<String>, S
         return named(default.unwrap_or("declared"));
     }
     let text = std::fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let h = crate::check::suite::parse_header(&text);
-    if h.lines.contains_key("catalog") {
-        named(&h.catalog)
-    } else {
-        named(default.unwrap_or("declared"))
+    match crate::check::inputs::header_catalog(&text, src)? {
+        Some(name) => named(name),
+        None => named(default.unwrap_or("declared")),
     }
 }
 
