@@ -778,6 +778,45 @@ exactly the trials it ran without.
 The DuckDB and the MySQL engines bind no NULL yet: on them a parameter is always a value. The
 SQLite engine binds no parameter at all.
 
+### A `LIKE` parameter may be a pattern
+
+`c LIKE $1` links `$1` to the column `c`, as `c = $1` does, so the parameter is drawn from the
+values `c` holds, or from the column's type. None of those has a wildcard in it, and under a
+pattern with no wildcard `LIKE` is `=`:
+
+```sql
+SELECT id, body FROM idx WHERE id LIKE $1;
+SELECT id, body FROM idx WHERE id = $1;
+```
+
+Before #520 this pair had no counterexample at any seed or number of trials, and no prover proves
+it. (Matched against an expression, `lower(id) LIKE $1`, the parameter is linked to no column and
+has always been one of `%`, `%a%`, `a%`.)
+
+A last `--trials / 4` trials, from a stream of their own after every other block, draw the rows and
+the parameters as a literal trial does, and such a parameter, about half the time, as a pattern
+with a wildcard: `%`, `_`, or a string the column holds in that trial with `%` before it, after it
+or both. Each element of an array of patterns (`c LIKE ANY ($1)`) is drawn the same way. Nothing is
+escaped and no backslash is added, so a pattern raises no error the string it is made from would
+not.
+
+- **Which parameter**: the pattern of a `LIKE`, an `ILIKE` or a `SIMILAR TO` in either statement
+  (under parentheses or a cast to text, and whatever else the parameter is compared with), that
+  the pair links to a text column, where no cast makes it anything but text. On the Postgres
+  engine the type Postgres gives the parameter must fit text as well.
+- **Not for a pair whose parameters do not line up**, nor, on the Postgres engine, **under the
+  gather rule**.
+
+Like the NULL trials, these are not counted among the trials that ran: a pair can only gain a
+counterexample, and every trial before them draws exactly what it drew. One in which a statement
+raises is skipped and not reported, and on the Postgres engine one in which a statement does not
+finish in time ends them. They are not run where no trial before them ran both statements, nor, on
+the Postgres engine, once a special, a row, an extended or a NULL trial has run out of time. A pair
+with no such parameter runs exactly the trials it ran without.
+
+The Postgres and the DuckDB engines run these trials. The MySQL and the SQLite engines bind no
+parameter.
+
 ### The gather rule
 
 One shape of pair is bound another way: an `INSERT … VALUES` against an
@@ -988,7 +1027,9 @@ of its own is drawn as a string, which Postgres may reject. Every table gets `--
 trials, interleaved with those and drawn separately, give each table between 0 and `--rows` rows,
 mostly 0 or 1, which is where an aggregate over no rows, `EXISTS` or a scalar subquery tells two
 queries apart.
-Parameters are additionally biased toward a value the column really holds. A literal outside the
+Parameters are additionally biased toward a value the column really holds; the pattern of a
+`LIKE` on a column takes a wildcard in trials of its own
+([A `LIKE` parameter may be a pattern](#a-like-parameter-may-be-a-pattern)). A literal outside the
 domain, `status = 'active'` or `334 <= c`, would be satisfied by no generated row, so on the
 Postgres engine the literals the two statements compare a column with (in a comparison, a
 `BETWEEN`, an `IN` list or an `IS [NOT] DISTINCT FROM`) join that column's domain, an integer or a

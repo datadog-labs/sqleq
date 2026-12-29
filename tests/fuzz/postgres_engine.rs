@@ -1944,3 +1944,134 @@ CREATE FUNCTION slow(INT) RETURNS INT LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PER
     assert_errors(ddl, false, &[("SELECT 1 / count(*) FROM t WHERE false", "SELECT slow(1) FROM t", "division by zero")]);
     assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
 }
+
+// -- A pattern matched against a column (issue #520) ---------------------------------------------
+
+/// The pair's verdict at each of four seeds, on one cluster; nothing when no Postgres is there.
+fn verdicts_at_four_seeds(a: &str, b: &str, ddl: &str) -> Vec<Verdict> {
+    let Some(server) = server() else { return Vec::new() };
+    let mut client = server.worker(0).expect("connect");
+    (0..4).map(|seed| test_pair_pg(&mut client, a, b, ddl, Config { seed, ..CFG }).verdict).collect()
+}
+
+const IDX: &str = "CREATE TABLE idx (id text PRIMARY KEY, body text)";
+
+/// `c LIKE $1` links `$1` to `c` as `c = $1` does, so the parameter was a value of the column on
+/// every trial, and a value has no wildcard in it: `LIKE` was `=` at every seed and however many
+/// the trials. A last block of trials now gives such a parameter a pattern with one.
+#[test]
+fn a_pattern_matched_against_a_column_takes_a_wildcard() {
+    let items = "CREATE TABLE items (id int PRIMARY KEY, sku text NOT NULL, qty int NOT NULL)";
+    for (a, b, ddl) in [
+        ("SELECT id, body FROM idx WHERE id LIKE $1", "SELECT id, body FROM idx WHERE id = $1", IDX),
+        // In the other order, and on a column that is no key.
+        ("SELECT id, body FROM idx WHERE id = $1", "SELECT id, body FROM idx WHERE id LIKE $1", IDX),
+        ("SELECT id, body FROM idx WHERE body LIKE $1", "SELECT id, body FROM idx WHERE body = $1", IDX),
+        // Without regard to case on both sides, so that only a wildcard tells the two apart.
+        ("SELECT id FROM idx WHERE body ILIKE $1", "SELECT id FROM idx WHERE lower(body) = lower($1)", IDX),
+        // A cast to text is no cast of the pattern.
+        ("SELECT id FROM idx WHERE body LIKE $1::text", "SELECT id FROM idx WHERE body = $1", IDX),
+        // Each element of an array of patterns is drawn as one.
+        ("SELECT id FROM idx WHERE body LIKE ANY ($1)", "SELECT id FROM idx WHERE body = ANY ($1)", IDX),
+        // In a statement that writes.
+        ("DELETE FROM items WHERE sku LIKE $1", "DELETE FROM items WHERE sku = $1", items),
+        // Matched against an expression, where the parameter has always been a pattern.
+        ("SELECT id FROM idx WHERE lower(id) LIKE $1", "SELECT id FROM idx WHERE lower(id) = $1", IDX),
+    ] {
+        for (seed, v) in verdicts_at_four_seeds(a, b, ddl).into_iter().enumerate() {
+            let Verdict::NotEquivalent(w) = v else {
+                panic!("seed {seed}: {}\n  A: {a}\n  B: {b}", v.label());
+            };
+            let bound = w.split("$1=").nth(1).unwrap_or_default();
+            assert!(bound.contains('%') || bound.contains('_'), "seed {seed}: {w}\n  A: {a}\n  B: {b}");
+        }
+    }
+}
+
+/// The patterns are values for a parameter and nothing else: two sides that read the pattern alike
+/// agree under each of them, and a parameter that is no pattern takes none and is given no trial.
+#[test]
+fn a_pattern_is_drawn_for_a_pattern_only_and_refutes_no_pair_that_reads_it_alike() {
+    for (a, b, trials) in [
+        ("SELECT id FROM idx WHERE body LIKE $1", "SELECT id FROM idx WHERE body LIKE $1 AND true", CFG.trials / 4),
+        ("SELECT id FROM idx WHERE body LIKE $1", "SELECT id FROM idx WHERE body ~~ $1", CFG.trials / 4),
+        (
+            "SELECT id FROM idx WHERE body ILIKE $1",
+            "SELECT id FROM idx WHERE lower(body) LIKE lower($1)",
+            CFG.trials / 4,
+        ),
+        (
+            "SELECT id FROM idx WHERE body LIKE ANY ($1)",
+            "SELECT id FROM idx WHERE body LIKE ANY ($1::text[])",
+            CFG.trials / 4,
+        ),
+        // `$1` is compared with the column and matched against nothing: a wildcard in it would
+        // select every row on the second side.
+        (
+            "SELECT id FROM idx WHERE body = $1",
+            "SELECT id FROM idx WHERE body = $1 OR strpos($1, '%') > 0 OR strpos($1, '_') > 0",
+            0,
+        ),
+        // Matched against an expression, the parameter is linked to no column and has been a
+        // pattern on every trial.
+        ("SELECT id FROM idx WHERE lower(body) LIKE $1", "SELECT id FROM idx WHERE lower(body) LIKE $1 AND true", 0),
+        // A pattern that is something other than text before it is one is left alone.
+        (
+            "SELECT id FROM idx WHERE body LIKE $1::int::text",
+            "SELECT id FROM idx WHERE body LIKE $1::int::text AND true",
+            0,
+        ),
+    ] {
+        let Some(server) = server() else { return };
+        let mut client = server.worker(0).expect("connect");
+        for seed in 0..4 {
+            let o = test_pair_pg(&mut client, a, b, IDX, Config { seed, ..CFG });
+            assert_eq!(o.timing.pattern_trials, trials, "seed {seed}\n  A: {a}\n  B: {b}");
+            assert!(
+                matches!(o.verdict, Verdict::NoCounterexample),
+                "seed {seed}: {}\n  A: {a}\n  B: {b}",
+                o.verdict.label()
+            );
+        }
+    }
+}
+
+/// A pattern trial is one more trial after every other, from a stream of its own: the trials
+/// before it are what they were, so the pair's other counterexamples are the ones it had, and a
+/// trial that agrees is not one the pair is said to agree on.
+#[test]
+fn the_pattern_trials_come_after_every_other_and_count_toward_nothing() {
+    let Some(server) = server() else { return };
+    let mut client = server.worker(0).expect("connect");
+    // Refuted before any pattern trial, by the instance that refutes it without the `LIKE`.
+    let with = test_pair_pg(
+        &mut client,
+        "SELECT id FROM idx WHERE body LIKE $1",
+        "SELECT id FROM idx WHERE body LIKE $1 AND id <> 'a'",
+        IDX,
+        CFG,
+    );
+    let without = test_pair_pg(
+        &mut client,
+        "SELECT id FROM idx WHERE body = $1",
+        "SELECT id FROM idx WHERE body = $1 AND id <> 'a'",
+        IDX,
+        CFG,
+    );
+    assert_eq!(with.timing.pattern_trials, CFG.trials / 4);
+    assert_eq!(without.timing.pattern_trials, 0);
+    match (with.verdict, without.verdict) {
+        (Verdict::NotEquivalent(w), Verdict::NotEquivalent(v)) => assert_eq!(w, v),
+        (w, v) => panic!("{} / {}", w.label(), v.label()),
+    }
+    // Every pattern trial runs, after the trials the pair was given before there were any.
+    let o = test_pair_pg(
+        &mut client,
+        "SELECT id FROM idx WHERE body LIKE $1",
+        "SELECT id FROM idx WHERE body LIKE $1 AND true",
+        IDX,
+        CFG,
+    );
+    let given = o.timing.trials + o.timing.row_trials + o.timing.extended_trials + o.timing.null_trials;
+    assert_eq!(o.timing.trial_ms.len(), given + o.timing.pattern_trials);
+}
