@@ -283,24 +283,29 @@ pub fn claims_rows(axis: &str, binding: &str) -> &'static [&'static str] {
 
 /// Evidence for an `equivalent-unordered` truth, and for the portfolio's verdict of that name:
 /// [`evidence_equivalent`]'s words as they are said of a pair whose order the frontend does not
-/// show the same. cvc5's is left out as it is there.
+/// show the same.
 pub fn evidence_rows(axis: &str, binding: &str) -> &'static [&'static str] {
     if GATHERS.contains(&binding) {
         return &[];
     }
     match axis {
-        "qed" | "sqleq-solver" | "sqlsolver-jvm" => &PROVED_UNORDERED_WORDS,
+        "qed" | "sqleq-solver" | "sqlsolver-jvm" | "cvc5" => &PROVED_UNORDERED_WORDS,
         "frontend" => &FRONTEND_SAME_UNORDERED,
         _ => &[],
     }
 }
 
-/// Evidence for an equivalent truth: a claim that is not possibly vacuous, which `no-witness` is,
-/// and not experimental, which cvc5's is. The cvc5 axis is experimental: its bag reasoning lives in
-/// an unreleased branch of cvc5 and its proofs are not checked, so its `proved` is reported and is
-/// an alarm against a refutation ([`claims_equivalent`]), but it decides no portfolio verdict and
-/// stands for no pair's truth, until the bag work is in a cvc5 release and the axis has been
-/// cross-checked against sqleq-fuzz.
+/// Evidence for an equivalent truth: a prover's proof, the frontend finding the two sides one
+/// query, or Lean's proof under a gather binding. A claim that is possibly vacuous is not one,
+/// which `no-witness` is, and neither is a claim about something other than the pair: cvc5's
+/// `proved-sets` is about the set approximation, and cvc5-bounded's `proved-literal` is no prover's
+/// word (the search proves nothing, so a pair it alone answers has not been through a prover).
+///
+/// cvc5's proof under bags is evidence like sqleq-solver's and the QED prover's: it decides a
+/// `--portfolio` verdict and stands for a pinned pair's truth. What it rests on is said in
+/// docs/CVC5.md: sqleq's encoding of the plan, and the bag reasoning of a cvc5 built from a pinned
+/// commit of a branch no cvc5 release has yet, with no proof checked. Like every prover's, it is
+/// an alarm against a refutation ([`claims_equivalent`]).
 pub fn evidence_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
     if binding == GATHER_COMPUTED {
         return match axis {
@@ -315,7 +320,7 @@ pub fn evidence_equivalent(axis: &str, binding: &str) -> &'static [&'static str]
         };
     }
     match axis {
-        "qed" | "sqleq-solver" | "sqlsolver-jvm" => &PROVED_WORDS,
+        "qed" | "sqleq-solver" | "sqlsolver-jvm" | "cvc5" => &PROVED_WORDS,
         "frontend" => &FRONTEND_SAME,
         "lean" => &["proved-gather"],
         _ => &[],
@@ -1104,6 +1109,16 @@ mod tests {
         let none = Vec::<String>::new();
         assert_eq!(errors(&["-- truth: not-equivalent", "-- origin: x", "-- expect fuzz: counterexample"]), none);
         assert_eq!(errors(&["-- truth: equivalent", "-- origin: x", "-- expect qed: proved"]), none);
+        // cvc5's proof under bags is a prover's proof. The bounded search's literal word is not:
+        // the search proves nothing.
+        assert_eq!(errors(&["-- truth: equivalent", "-- origin: x", "-- expect cvc5: proved"]), none);
+        let bounded =
+            ["-- truth: equivalent", "-- origin: x", "-- expect cvc5-bounded: proved-literal", "-- cvc5-bound: 3"];
+        assert!(errors(&bounded).iter().any(|e| e.contains("an equivalent pair needs")));
+        // Under a gather binding the provers answer nothing, so a cvc5 pin there is no evidence.
+        let gathered =
+            ["-- truth: equivalent", "-- binding: gather", "-- origin: x", "-- expect cvc5: proved"];
+        assert!(errors(&gathered).iter().any(|e| e.contains("an equivalent pair needs `expect lean: proved-gather`")));
         assert_eq!(
             errors(&["-- truth: equivalent", "-- binding: gather", "-- origin: x", "-- expect lean: proved-gather"]),
             none
@@ -1280,6 +1295,7 @@ mod tests {
         for pin in [
             "-- expect qed: proved-unordered",
             "-- expect sqleq-solver: proved-literal-unordered",
+            "-- expect cvc5: proved-unordered",
             "-- expect frontend: reflexive-unordered",
             "-- expect frontend: emit-reflexive-unordered",
         ] {
@@ -1301,10 +1317,16 @@ mod tests {
                 "an equivalent-unordered pair needs a prover's `proved-unordered` pin",
                 vec!["-- truth: equivalent-unordered", "-- origin: x", "-- witness: w", "-- expect qed: no-proof"],
             ),
-            // cvc5's proof is evidence for no truth.
+            // The bounded search proves nothing, so its literal word is evidence for no truth.
             (
                 "an equivalent-unordered pair needs a prover's `proved-unordered` pin",
-                vec!["-- truth: equivalent-unordered", "-- origin: x", "-- witness: w", "-- expect cvc5: proved-unordered"],
+                vec![
+                    "-- truth: equivalent-unordered",
+                    "-- origin: x",
+                    "-- witness: w",
+                    "-- expect cvc5-bounded: proved-literal-unordered",
+                    "-- cvc5-bound: 3",
+                ],
             ),
             (
                 "needs `expect fuzz: counterexample-order` or a `witness:` saying how the two orders differ",

@@ -16,13 +16,28 @@ use serde_json::Value;
 struct Portfolio<'a> {
     f: &'a Fakes,
     env: Vec<(&'a str, String)>,
+    /// Ask the QED prover too (`--qed`): it is asked on request, and most cases here are about a
+    /// portfolio that holds it.
+    qed: bool,
+    /// Hand the run a sqleq-cvc5 (`--cvc5-bin`), which a portfolio whose backends are left to the
+    /// default then asks. Without it the run is given a `--bin-dir` that holds none, so what it
+    /// finds does not depend on what this machine has built.
+    cvc5: bool,
 }
 
 impl<'a> Portfolio<'a> {
     fn new(f: &'a Fakes) -> Portfolio<'a> {
-        let mut p = Portfolio { f, env: Vec::new() };
+        let mut p = Portfolio { f, env: Vec::new(), qed: true, cvc5: true };
         p.set("FAKE_ARGV", &f.argv_log.to_string_lossy());
         p.set("FAKE_QED", "no-proof").set("FAKE_SS", "NEQ").set("FAKE_FUZZ", "NO-COUNTEREXAMPLE");
+        p.set("FAKE_CVC5", "UNKNOWN");
+        p
+    }
+
+    /// The portfolio as it is when nothing is added to it: no `--qed`.
+    fn plain(f: &'a Fakes) -> Portfolio<'a> {
+        let mut p = Portfolio::new(f);
+        p.qed = false;
         p
     }
 
@@ -35,15 +50,27 @@ impl<'a> Portfolio<'a> {
     fn run(&self, extra: &[&str]) -> Ran {
         let f = self.f;
         let mut argv: Vec<String> = vec![s("--portfolio"), s("-j"), s("1")];
+        // A case that names its backends names them all: `--qed` would add one to the list.
+        if self.qed && !extra.contains(&"--axes") {
+            argv.push(s("--qed"));
+        }
         for (flag, bin) in [
             ("--frontend", &f.frontend),
             ("--prover", &f.prover),
             ("--sqleq-solver-bin", &f.solver),
             ("--fuzz-bin", &f.fuzz),
             ("--lean-bin", &f.lean),
-            ("--cvc5-bin", &f.cvc5),
         ] {
             argv.extend([s(flag), bin.to_string_lossy().into_owned()]);
+        }
+        if self.cvc5 {
+            argv.extend([s("--cvc5-bin"), f.cvc5.to_string_lossy().into_owned()]);
+        } else {
+            // Every other binary is named by its flag, so the directory only says where
+            // sqleq-cvc5 is not.
+            let none = f.path().join("no-cvc5");
+            std::fs::create_dir_all(&none).unwrap();
+            argv.extend([s("--bin-dir"), none.to_string_lossy().into_owned()]);
         }
         argv.extend(extra.iter().map(|x| s(x)));
         argv.push(f.case.to_string_lossy().into_owned());
@@ -238,10 +265,11 @@ fn the_reports_carry_the_verdict() {
     assert_eq!(ran.code, 0);
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     assert_eq!(v["meta"]["portfolio"]["counts"]["equivalent"], 1);
-    assert_eq!(strings(&v["meta"]["portfolio"]["backends"]), ["fuzz", "qed", "sqleq-solver"]);
+    assert_eq!(strings(&v["meta"]["portfolio"]["backends"]), ["fuzz", "qed", "sqleq-solver", "cvc5"]);
     let text = std::fs::read_to_string(&csv).unwrap();
     let header = text.lines().next().unwrap();
-    assert!(header.ends_with("p_verdict,p_by,p_pending,p_first_s,p_retried"), "{header}");
+    // The cvc5 axis's columns follow: this portfolio found a sqleq-cvc5 and asked it.
+    assert!(header.ends_with("p_verdict,p_by,p_pending,p_first_s,p_retried,c_bucket,c_verdict,c_ms,c_note"), "{header}");
     assert!(text.lines().nth(1).unwrap().contains(",equivalent,sqleq-solver,"), "{text}");
 
     // The cvc5 axis's columns come only with the axis, after the portfolio's.
@@ -458,16 +486,75 @@ fn a_cvc5_model_is_a_candidate_and_contradicts_a_proof() {
     assert_eq!(verdict(&case), "undecided");
     assert_eq!(case["c_bucket"], "no-proof");
 
-    // The axis is experimental: its proof alone decides nothing, and is reported.
-    p.set("FAKE_CVC5", "EQ");
-    let (ran, case) = p.case(&["--axes", "qed,cvc5", "--expect", "report-only"]);
+    // Its proof is a prover's: alone it decides the case, and the verdict says it rests on it.
+    p.set("FAKE_CVC5", "EQ").set("FAKE_CVC5_INEXACT", "");
+    let (ran, case) = p.case(&["--axes", "qed,cvc5", "--expect", "equivalent"]);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
-    assert_eq!(verdict(&case), "undecided");
-    assert!(strings(&case["portfolio"]["by"]).is_empty());
+    assert_eq!(verdict(&case), "equivalent");
+    assert_eq!(strings(&case["portfolio"]["by"]), ["cvc5"]);
     assert_eq!(case["c_bucket"], "proved");
 
-    // And it is no portfolio backend on its own.
-    let (ran, _) = p.case(&["--axes", "cvc5", "--expect", "report-only"]);
+    // So it is a portfolio backend on its own, and against a counterexample its proof is an alarm.
+    let (ran, case) = p.case(&["--axes", "cvc5", "--expect", "equivalent"]);
+    assert_eq!((ran.code, verdict(&case)), (0, "equivalent"), "{}{}", ran.out, ran.err);
+    p.set("FAKE_FUZZ", "NOT-EQUIVALENT");
+    let (ran, case) = p.case(&["--axes", "cvc5,fuzz", "--expect", "report-only"]);
+    assert_eq!((ran.code, verdict(&case)), (1, "alarm"), "{}{}", ran.out, ran.err);
+    assert_eq!(strings(&case["portfolio"]["by"]), ["fuzz", "cvc5"]);
+
+    // The bounded search is none: it proves nothing.
+    let (ran, _) = p.case(&["--axes", "cvc5-bounded", "--expect", "report-only"]);
     assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
-    assert!(ran.err.contains("cvc5 decides nothing on its own"), "{}", ran.err);
+    assert!(ran.err.contains("cvc5-bounded decides nothing on its own"), "{}", ran.err);
+}
+
+/// What a portfolio asks when nothing names its backends: the frontend, sqleq-solver and the
+/// fuzzer, and cvc5 when a sqleq-cvc5 is there. The QED prover is asked on request, so a run with
+/// none installed is no setup error.
+#[test]
+fn the_default_portfolio_asks_cvc5_when_it_is_found_and_no_qed_prover() {
+    let f = setup();
+    let meta = |p: &Portfolio, extra: &[&str]| -> (Ran, Value, Value) {
+        let (ran, case) = p.case(extra);
+        let out: Value =
+            serde_json::from_str(&std::fs::read_to_string(f.path().join("out.json")).unwrap()).unwrap();
+        (ran, case, out["meta"]["portfolio"].clone())
+    };
+    // A pair only cvc5 proves is `equivalent`, by cvc5, and passes the default policy.
+    let mut p = Portfolio::plain(&f);
+    p.set("FAKE_CVC5", "EQ").set("FAKE_QED", "proved");
+    let (ran, case, m) = meta(&p, &[]);
+    assert_eq!((ran.code, verdict(&case)), (0, "equivalent"), "{}{}", ran.out, ran.err);
+    assert_eq!(strings(&case["portfolio"]["by"]), ["cvc5"]);
+    assert_eq!(strings(&m["backends"]), ["fuzz", "sqleq-solver", "cvc5"], "no QED prover, however it would answer");
+    assert!(m.get("cvc5_not_found").is_none(), "{m}");
+    assert!(!ran.err.contains("was not found"), "{}", ran.err);
+    assert!(ran.out.contains("proved by     sqleq-solver alone 0 · cvc5 alone 1 · both 0"), "{}", ran.out);
+
+    // Where there is no sqleq-cvc5 the same run goes on without it, and says so: the pair is
+    // `undecided`, which the default policy fails.
+    p.cvc5 = false;
+    let (ran, case, m) = meta(&p, &[]);
+    assert_eq!((ran.code, verdict(&case)), (1, "undecided"), "{}{}", ran.out, ran.err);
+    assert_eq!(strings(&m["backends"]), ["fuzz", "sqleq-solver"]);
+    assert_eq!(m["cvc5_not_found"], true, "{m}");
+    assert!(ran.err.contains("note: sqleq-cvc5 was not found, so this portfolio runs without cvc5"), "{}", ran.err);
+    assert!(ran.out.contains("without       cvc5"), "{}", ran.out);
+
+    // Naming the axis makes the missing binary the setup error it is everywhere else, and a list
+    // of backends is exact: it asks no cvc5, and has nothing to say about one that is missing.
+    let (ran, _, _) = meta(&p, &["--cvc5"]);
+    assert_eq!(ran.code, 2, "{}{}", ran.out, ran.err);
+    let (ran, _, m) = meta(&p, &["--axes", "frontend,sqleq-solver,fuzz", "--expect", "report-only"]);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert!(m.get("cvc5_not_found").is_none() && !ran.err.contains("was not found"), "{m} {}", ran.err);
+    p.cvc5 = true;
+    let (_, _, m) = meta(&p, &["--axes", "frontend,sqleq-solver,fuzz", "--expect", "report-only"]);
+    assert_eq!(strings(&m["backends"]), ["fuzz", "sqleq-solver"], "a list is exact");
+
+    // `--qed` adds the prover beside them.
+    let (ran, case, m) = meta(&p, &["--qed"]);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert_eq!(strings(&m["backends"]), ["fuzz", "qed", "sqleq-solver", "cvc5"]);
+    assert_eq!(strings(&case["portfolio"]["by"]), ["qed", "cvc5"]);
 }

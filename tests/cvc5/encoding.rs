@@ -478,6 +478,72 @@ fn a_character_beyond_smt_libs_alphabet_is_refused() {
 }
 
 #[test]
+fn a_character_near_the_end_of_smt_libs_alphabet_is_refused() {
+    // cvc5's strings end at U+2FFFF and PostgreSQL's do not: `s >= U+2FFFF` and `s LIKE U+2FFFF%`
+    // under `C` were proved one predicate, which U+30000 tells apart, and so were two
+    // one-character strings above U+2FFFE proved one string. A literal stops at U+2FA1F, where
+    // the characters Unicode assigns in the plane end, 1,504 short of the alphabet's end.
+    let schemas = vec![table("s", &["VARCHAR"], &[true], &[])];
+    let e = |s: &str| pred("=", vec![col(0, "VARCHAR"), lit(s, "VARCHAR")]);
+    let once = |s: &str| filter(scan(0), e(s));
+    let twice = |s: &str| filter(scan(0), pred("AND", vec![e(s), e(s)]));
+    for (c, name) in [("\u{2FFFF}", "U+2FFFF"), ("\u{2FFFE}", "U+2FFFE"), ("\u{2FA20}", "U+2FA20")] {
+        for r in both(schemas.clone(), once(c), twice(c)) {
+            match r {
+                Err(Failure::Refused(Refusal::Unsupported(what))) => {
+                    assert!(what.contains(name) && what.contains("the last 1504"), "{what}")
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+    for r in both(schemas, once("\u{2FA1F}"), twice("\u{2FA1F}")) {
+        assert!(matches!(r, Ok(Outcome::Equivalent)), "{r:?}");
+    }
+}
+
+/// A `numeric` holds `NaN` and the infinities, which no real is, and their sum is not the reals':
+/// `-1 + NaN` is `NaN`, above every number, where `x + y < y` of every two reals with `x < 0`. So
+/// the question a proof answers folds a sum of reals by `numeric:+`, and the reals' own, asked
+/// where that one is not proved, gives a model or nothing.
+#[test]
+fn a_sum_over_a_numeric_is_not_the_reals_in_a_proof() {
+    let schemas = || vec![table("t", &["REAL", "INTEGER"], &[true, true], &[])];
+    let sum = |ty: &str, source: Value| group(source, vec![], vec![agg("SUM", "REAL", vec![col(0, ty)])]);
+    let values = |ty: &str, rows: &[&str]| {
+        let content: Vec<Value> = rows.iter().map(|v| json!([lit(v, ty)])).collect();
+        json!({ "values": { "schema": [ty], "content": content } })
+    };
+    // One sum over the same rows, filtered once or twice: nothing rests on what a sum is, and
+    // the first question is proved.
+    let positive = || pred(">", vec![col(1, "INTEGER"), lit("0", "INTEGER")]);
+    let a = sum("REAL", filter(scan(0), positive()));
+    let b = sum("REAL", filter(scan(0), pred("AND", vec![positive(), positive()])));
+    assert_eq!(run(Semantics::Bags, schemas(), a, b), Ok(Outcome::Equivalent));
+    // 1.5 + 2.5 is 4 by the reals' arithmetic, and by nothing `numeric:+` is known to have: no
+    // proof, though these two numbers are finite. It is what the encoding gives up for `NaN`.
+    let two = || sum("REAL", values("REAL", &["1.5", "2.5"]));
+    match run(Semantics::Bags, vec![], two(), values("REAL", &["4"])) {
+        Ok(Outcome::Unknown(why)) => {
+            assert!(why.contains("every number summed is finite") && why.contains("asked without it"), "{why}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // A model is a database of numbers, and a sum over numbers is the reals': it is exact.
+    let r = run(Semantics::Bags, vec![], two(), values("REAL", &["5"]));
+    assert!(matches!(r, Ok(Outcome::Different { exact: true, .. })), "{r:?}");
+    // A sum of integers has no `NaN` in it, and is proved by the integers' arithmetic.
+    let r = run(Semantics::Bags, vec![], sum("INTEGER", values("INTEGER", &["1", "2"])), values("REAL", &["3"]));
+    assert_eq!(r, Ok(Outcome::Equivalent));
+    // So it is with the integers an `AVG` sums as reals: `AVG` over 1 and 3 is `AVG` over 2 and 2,
+    // which only the sums being 4 shows. Over a REAL the same two are not proved.
+    let avg = |ty: &str, rows: &[&str]| group(values(ty, rows), vec![], vec![agg("AVG", "REAL", vec![col(0, ty)])]);
+    assert_eq!(run(Semantics::Bags, vec![], avg("INTEGER", &["1", "3"]), avg("INTEGER", &["2", "2"])), Ok(Outcome::Equivalent));
+    let r = run(Semantics::Bags, vec![], avg("REAL", &["1", "3"]), avg("REAL", &["2", "2"]));
+    assert!(matches!(&r, Ok(Outcome::Unknown(why)) if why.contains("every number summed is finite")), "{r:?}");
+}
+
+#[test]
 fn min_over_strings_is_the_default_collations_order_not_code_point() {
     // `MIN(b)` folds with `str_lt:default`, an uninterpreted order: under `en_US.utf8` `'a' < 'B'`,
     // under `C` `'B' < 'a'`, and no input says which the database runs. A native `b < 'x'`, which

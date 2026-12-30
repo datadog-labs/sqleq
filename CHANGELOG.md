@@ -427,6 +427,31 @@ the command line, the IR or the library's API.
 
 ### Changed
 
+- **A cvc5 proof decides a `--portfolio` verdict, and the default portfolio no longer asks the
+  QED prover.** Three things change together.
+  *A cvc5 `proved` under bags is a prover's proof.* A pair only cvc5 proves is `equivalent`
+  (`equivalent-unordered` for `proved-unordered`), the verdict's `by` names `cvc5`, and
+  `--expect equivalent` passes on it; before, it was `undecided`. A case on which cvc5 alone was
+  cut off is `timeout` and is re-run, where it was `undecided`. A cvc5 `proved` pin is evidence
+  for a pinned pair's truth, so such a pair needs no `argument:`. `proved-sets` still claims
+  nothing, a `model` still decides nothing alone, and the bounded search (`cvc5-bounded`) is
+  unchanged: experimental, no evidence, asked only by name. `docs/CVC5.md`, "What a proof counts
+  for", says what a cvc5 proof rests on: sqleq's encoding, and the bag reasoning of a cvc5 built
+  at a pinned commit of a branch no cvc5 release has yet, with no proof checked. Two readings of
+  that encoding gave false proofs and are closed with this change (under Fixed, below).
+  *A portfolio whose backends are left to the default asks cvc5 when `sqleq-cvc5` is found.* The
+  default is the frontend, sqleq-solver and sqleq-fuzz, and cvc5 beside them where the binary is
+  (`--cvc5-bin`, `--bin-dir`, `$SQLEQ_CVC5_BIN`, `PATH`, this checkout's build). Where it is
+  not, the run goes on without cvc5 and says so: a `note:` on stderr, a `without cvc5` line in
+  the summary, and `cvc5_not_found` in the JSON report's `meta.portfolio`. `--cvc5` and `cvc5` in
+  `--axes` still make a missing binary a setup error, and an `--axes` list is exact.
+  *The QED prover is asked on request.* `--portfolio` used to ask it by default, and stopped
+  with a setup error where no `qed-prover` was installed. `--qed`, or `qed` in `--axes`, asks it
+  as before, and its proof counts as before. A script that relied on the default now needs
+  `--qed`. The summary's `proved by` line counts cvc5 beside the other provers. Outside
+  `--portfolio` nothing changes: `--expect equivalent` reads sqleq-solver, and cvc5 and the QED
+  prover are second opinions.
+
 - **`--infer` and `--infer-seeded` against a pair file's `-- catalog:` header are a usage error**
   (#519). `sqleq-frontend --infer` on a file headed `-- catalog: inferred-seeded` lowered it
   against the inferred catalog without a word. It now exits 2 and names the header and the flag:
@@ -695,6 +720,30 @@ the command line, the IR or the library's API.
   two; no answer changes, and Z3 itself is still 5.4.1.
 
 ### Fixed
+
+- **cvc5: two false proofs, found before its proof was let decide a verdict.** Both were readings
+  `docs/CVC5.md` listed, and each let cvc5 prove a pair PostgreSQL 17 tells apart.
+  *A sum over a `numeric` was a sum of reals.* `x + y < y` holds of every two reals with `x < 0`,
+  and `-1 + 'NaN'` is `NaN`, which PostgreSQL orders above every number: `WHERE x < 0 AND y > 0
+  AND (SELECT SUM(v) FROM (SELECT x AS v UNION ALL SELECT y) u) < y` was proved equal to the
+  query without the last conjunct, which returns the row `(-1, 'NaN')` where the first does
+  not. The question a proof answers now folds a `SUM` or an `AVG` over a REAL by the
+  uninterpreted `numeric:+` that the binary `+` already is, and is asked first: `unsat` there is
+  the proof. Where it is not proved, the reals' question is asked, within what is left of the
+  time, for a model, which is a database of numbers as before; `unsat` of that one is
+  `no-proof`, with a note that says the queries agree where every number summed is finite. A
+  problem with no such sum, a sum of integers and the bounded search are asked once, as before.
+  The cost is the proofs that need the arithmetic of the sum (`SUM` over `VALUES (1.5), (2.5)`
+  against `4`), and the first question's time where a pair with such a sum is not proved.
+  *cvc5's alphabet ends at U+2FFFF, and PostgreSQL's does not.* `s >= U&'\+02FFFF'` and `s LIKE
+  U&'\+02FFFF%'` under `COLLATE "C"` were proved one predicate, which the string U+30000 tells
+  apart; and two one-character strings above U+2FFFE were proved one string. A string literal now
+  stops at U+2FA1F, where the characters Unicode assigns in that plane end: one with any of the
+  1,504 characters above it is `unsupported`, as one above U+2FFFF already was. A proof then
+  holds of every database with at most 1,504 distinct characters above the pair's own. Three
+  pins, `aggregates/numeric_sum_below_an_addend` and `literals/character_at_the_end_of_the_smt_lib_range`
+  and `literals/characters_above_the_last_but_one_of_the_smt_lib_range`; see `docs/CVC5.md`, "A
+  sum over a `numeric` is not the reals' in a proof" and "What the encoding approximates".
 
 - **`sqleq-fuzz`: a `LIKE` pattern matched against a column takes a wildcard** (#520). A parameter
   that is a `LIKE` pattern has patterns of its own to take (`%`, `%a%`, `a%`), and took them only

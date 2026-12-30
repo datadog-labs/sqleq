@@ -45,9 +45,10 @@
 //! refutation of the plan: an alarm against a proof over the same plan, but no verdict on its own,
 //! because the plan lacks the constraints the frontend does not carry and the encoding reads the
 //! IR's types its own way (`docs/CVC5.md`). sqleq-fuzz's executed counterexample remains the
-//! refutation of the pair, and the report keeps the two words apart. The axis is experimental: its
-//! proof decides nothing either -- no portfolio verdict, no exit code, no pinned pair's truth --
-//! and is reported, and an alarm against a counterexample, only.
+//! refutation of the pair, and the report keeps the two words apart. Its proof under bags is a
+//! prover's proof: it decides a `--portfolio` verdict and stands for a pinned pair's truth, and
+//! against a counterexample it is an alarm. Outside `--portfolio` it is a second opinion beside
+//! sqleq-solver, as the QED prover's is, and does not move the exit code.
 //!
 //! `--portfolio` asks every backend at once on each case instead, within that case's one deadline,
 //! and reports one combined verdict -- `equivalent`, Lean's weaker `equivalent-gather`,

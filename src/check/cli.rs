@@ -240,9 +240,10 @@ pub struct Args {
     /// Run every asked backend on each case at once, within the one --timeout, and report one
     /// combined verdict per case: equivalent, equivalent-gather, equivalent-gather-generated or
     /// equivalent-gather-computed (Lean's weaker claims), not-equivalent, alarm (a proof and a
-    /// counterexample), timeout or undecided. Asks frontend, qed, sqleq-solver and fuzz unless --axes says otherwise; --lean
-    /// adds Lean. The verdict decides the exit code, and an alarm always fails the run. Not with
-    /// --expect pinned or --sqlsolver-jvm.
+    /// counterexample), timeout or undecided. Asks frontend, sqleq-solver and fuzz, and cvc5 when
+    /// its binary (sqleq-cvc5) is found, unless --axes says otherwise; --qed adds the QED prover
+    /// and --lean adds Lean. The verdict decides the exit code, and an alarm always fails the run.
+    /// Not with --expect pinned or --sqlsolver-jvm.
     #[arg(long)]
     pub portfolio: bool,
 
@@ -334,7 +335,8 @@ pub struct Args {
     pub sqleq_solver: bool,
 
     /// Also ask the QED prover about every case that lowered, over the same Input JSON
-    /// sqleq-solver gets: a second opinion. Outside --portfolio and --expect pinned it never changes
+    /// sqleq-solver gets: a second opinion, asked only on request. Under --portfolio its proof
+    /// decides a verdict like any prover's. Outside --portfolio and --expect pinned it never changes
     /// the exit code while sqleq-solver is asked, unless its proof meets a fuzz counterexample (an
     /// alarm); with --axes leaving sqleq-solver out, the policy reads QED instead.
     #[arg(long)]
@@ -362,9 +364,10 @@ pub struct Args {
     /// an SMT problem over cvc5's bags (or sets) of tuples. Its `proved` is a proof under that
     /// encoding and its `model` a database on which the two encodings differ: a refutation of the
     /// plan, which is an alarm against a proof over the same plan but decides no verdict on its
-    /// own, since the plan lacks the constraints the frontend does not carry. The axis is
-    /// experimental, so its proof decides no verdict either: it is reported, and is an alarm
-    /// against a refutation. The same as adding `cvc5` to --axes. See docs/CVC5.md.
+    /// own, since the plan lacks the constraints the frontend does not carry. Under --portfolio
+    /// its proof decides a verdict like any prover's, and it is asked by default when the binary
+    /// is found; outside --portfolio it is a second opinion, and an alarm against a refutation.
+    /// The same as adding `cvc5` to --axes. See docs/CVC5.md.
     #[arg(long)]
     pub cvc5: bool,
 
@@ -436,14 +439,32 @@ pub fn sqlsolver_flag(args: &Args) -> Option<&'static str> {
     }
 }
 
+/// What `--portfolio` asks when `--axes` names nothing: the backends a build of this crate's
+/// default features has. The QED prover is asked on request (`--qed`), and cvc5 joins these when
+/// its binary is found ([`default_portfolio`], [`with_cvc5`]).
+pub const PORTFOLIO_DEFAULT: [&str; 3] = ["frontend", "sqleq-solver", "fuzz"];
+
+/// Whether the run is a portfolio whose backends the flags left to the default: the one case in
+/// which cvc5 is asked because it is there, not because it was named.
+pub fn default_portfolio(args: &Args) -> bool {
+    args.portfolio && args.axes.is_none()
+}
+
+/// `axes` with cvc5 among them, in canonical order.
+pub fn with_cvc5(axes: &[&'static str]) -> Vec<&'static str> {
+    suite::AXES.iter().copied().filter(|a| *a == "cvc5" || axes.contains(a)).collect()
+}
+
 /// The axes this run asks, in canonical order. By default the frontend and sqleq-solver, the
-/// prover, or the JVM fork in its place with `--sqlsolver-jvm`; `--portfolio` asks every backend
-/// that needs no extra toolchain. `--sqleq-solver` and `--sqlsolver-jvm` add the SQLSolver axis they
-/// name, `--qed` adds the QED prover, and `sqlsolver-rust`, sqleq-solver's axis before it was
-/// renamed, still names it. A prover is handed the frontend's plan, so asking one asks the frontend.
+/// prover, or the JVM fork in its place with `--sqlsolver-jvm`; `--portfolio` asks the frontend,
+/// sqleq-solver and sqleq-fuzz ([`PORTFOLIO_DEFAULT`]), and cvc5 beside them when `sqleq-cvc5` is
+/// found, which is the caller's to look up. `--sqleq-solver` and `--sqlsolver-jvm` add the
+/// SQLSolver axis they name, `--qed` adds the QED prover, and `sqlsolver-rust`, sqleq-solver's axis
+/// before it was renamed, still names it. A prover is handed the frontend's plan, so asking one asks
+/// the frontend.
 pub fn resolve_axes(args: &Args) -> Result<Vec<&'static str>, String> {
     let mut axes: Vec<String> = match &args.axes {
-        None if args.portfolio => ["frontend", "qed", "sqleq-solver", "fuzz"].map(String::from).to_vec(),
+        None if args.portfolio => PORTFOLIO_DEFAULT.map(String::from).to_vec(),
         None => vec!["frontend".into(), if args.sqlsolver_jvm { "sqlsolver-jvm" } else { "sqleq-solver" }.into()],
         Some(list) => {
             let named: Vec<String> = list
@@ -572,9 +593,23 @@ mod tests {
     #[test]
     fn a_portfolio_asks_every_light_backend_by_default() {
         let axes = |argv: &[&str]| resolve_axes(&parse(argv).unwrap()).unwrap();
-        assert_eq!(axes(&["--portfolio"]), ["frontend", "fuzz", "qed", "sqleq-solver"]);
-        assert_eq!(axes(&["--portfolio", "--lean"]), ["frontend", "fuzz", "qed", "sqleq-solver", "lean"]);
+        assert_eq!(axes(&["--portfolio"]), ["frontend", "fuzz", "sqleq-solver"]);
+        assert_eq!(axes(&["--portfolio", "--lean"]), ["frontend", "fuzz", "sqleq-solver", "lean"]);
+        // The QED prover is asked on request.
+        assert_eq!(axes(&["--portfolio", "--qed"]), ["frontend", "fuzz", "qed", "sqleq-solver"]);
         assert_eq!(axes(&["--portfolio", "--axes", "qed,fuzz"]), ["frontend", "fuzz", "qed"]);
+    }
+
+    #[test]
+    fn cvc5_joins_a_portfolio_whose_backends_were_left_to_the_default() {
+        let args = |argv: &[&str]| parse(argv).unwrap();
+        assert!(default_portfolio(&args(&["--portfolio"])));
+        assert!(default_portfolio(&args(&["--portfolio", "--lean", "--qed"])), "a flag that adds an axis names no list");
+        assert!(!default_portfolio(&args(&["--portfolio", "--axes", "frontend,sqleq-solver,fuzz"])), "a list is exact");
+        assert!(!default_portfolio(&args(&[])), "outside a portfolio cvc5 is asked by name");
+        // In canonical order, and once.
+        assert_eq!(with_cvc5(&["frontend", "fuzz", "sqleq-solver", "lean"]), ["frontend", "fuzz", "sqleq-solver", "cvc5", "lean"]);
+        assert_eq!(with_cvc5(&["frontend", "sqleq-solver", "cvc5"]), ["frontend", "sqleq-solver", "cvc5"]);
     }
 
     #[test]

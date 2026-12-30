@@ -165,10 +165,10 @@ pub fn verdict(observed: &HashMap<String, (String, String)>) -> (&'static str, V
             return (v, evidence, pending);
         }
     }
-    // A cvc5 timeout alone leaves the case undecided rather than timed out: neither cvc5 axis
-    // decides anything, so more time for one could only ever find an alarm, which is no reason to
-    // retry.
-    let deciding = pending.iter().any(|a| a != "cvc5" && a != "cvc5-bounded");
+    // The bounded search out of time alone leaves the case undecided rather than timed out: it
+    // decides nothing, so more time for it could only ever find an alarm, which is no reason to
+    // retry. cvc5 itself is a prover, and a prover cut off is a case cut off.
+    let deciding = pending.iter().any(|a| a != "cvc5-bounded");
     (if deciding { TIMEOUT } else { UNDECIDED }, Vec::new(), pending)
 }
 
@@ -541,30 +541,34 @@ mod tests {
             ("a proof beats a cut-off", vec![("qed", "proved"), ("sqleq-solver", "timeout")], EQUIVALENT),
             // cvc5's model refutes under the plan's reading only: alone it decides nothing (the
             // database may be one the DDL forbids), against a proof over the same plan it is an
-            // alarm. Its proof is a claim, so against a refutation it is an alarm too, but the axis
-            // is experimental and its proof is no evidence (`suite::evidence_equivalent`): alone it
-            // decides nothing either. Under set semantics its answers are about an approximation,
-            // and neither claim nor refute.
+            // alarm. Its proof is a prover's proof (`suite::evidence_equivalent`): alone it
+            // decides the case, and against a refutation it is an alarm. Under set semantics its
+            // answers are about an approximation, and neither claim nor refute.
             ("a cvc5 model", vec![("qed", "no-proof"), ("cvc5", "model"), ("fuzz", "no-counterexample")], UNDECIDED),
-            ("a cvc5 proof", vec![("qed", "no-proof"), ("cvc5", "proved"), ("fuzz", "no-counterexample")], UNDECIDED),
+            ("a cvc5 proof", vec![("sqleq-solver", "no-proof"), ("cvc5", "proved"), ("fuzz", "no-counterexample")], EQUIVALENT),
+            ("a cvc5 proof of two plans that are one", vec![("frontend", "emit-reflexive"), ("cvc5", "proved-literal")], EQUIVALENT),
+            ("a cvc5 proof beats a cut-off", vec![("cvc5", "proved"), ("sqleq-solver", "timeout")], EQUIVALENT),
             ("a proof and a cvc5 model", vec![("qed", "proved"), ("cvc5", "model")], ALARM),
             ("a cvc5 proof and a counterexample", vec![("cvc5", "proved"), ("fuzz", "counterexample")], ALARM),
             ("a cvc5 proof under sets", vec![("qed", "no-proof"), ("cvc5", "proved-sets"), ("fuzz", "no-counterexample")], UNDECIDED),
             ("a cvc5 proof under sets and a counterexample", vec![("cvc5", "proved-sets"), ("fuzz", "counterexample")], NOT_EQUIVALENT),
             ("a proof and a cvc5 model under sets", vec![("qed", "proved"), ("cvc5", "model-sets")], EQUIVALENT),
             ("cvc5 undecided", vec![("qed", "no-proof"), ("cvc5", "no-proof"), ("fuzz", "no-counterexample")], UNDECIDED),
-            // cvc5 out of time alone is no reason to call the case timed out, and retry it.
-            ("cvc5 timed out", vec![("qed", "no-proof"), ("cvc5", "timeout"), ("fuzz", "no-counterexample")], UNDECIDED),
+            // cvc5 is a prover: cut off, it leaves the case timed out like any other.
+            ("cvc5 timed out", vec![("sqleq-solver", "no-proof"), ("cvc5", "timeout"), ("fuzz", "no-counterexample")], TIMEOUT),
             ("qed timed out beside cvc5", vec![("qed", "timeout"), ("cvc5", "timeout"), ("fuzz", "no-counterexample")], TIMEOUT),
             // cvc5-bounded's model is cvc5's: an alarm against a proof, nothing alone. Its
-            // `no-model` claims nothing, and its timeout is no reason to retry either.
+            // `no-model` claims nothing, and its timeout alone is no reason to call the case timed
+            // out, and retry it: the search decides nothing.
             ("a bounded model", vec![("qed", "no-proof"), ("cvc5-bounded", "model"), ("fuzz", "no-counterexample")], UNDECIDED),
             ("a proof and a bounded model", vec![("sqleq-solver", "proved"), ("cvc5-bounded", "model")], ALARM),
             ("a cvc5 proof and a bounded model", vec![("cvc5", "proved"), ("cvc5-bounded", "model")], ALARM),
             ("no bounded model", vec![("qed", "no-proof"), ("cvc5-bounded", "no-model"), ("fuzz", "no-counterexample")], UNDECIDED),
             ("no bounded model and a counterexample", vec![("cvc5-bounded", "no-model"), ("fuzz", "counterexample")], NOT_EQUIVALENT),
             ("a bounded literal proof", vec![("cvc5-bounded", "proved-literal"), ("fuzz", "counterexample")], ALARM),
-            ("cvc5-bounded timed out", vec![("qed", "no-proof"), ("cvc5-bounded", "timeout"), ("cvc5", "timeout")], UNDECIDED),
+            ("cvc5-bounded timed out", vec![("qed", "no-proof"), ("cvc5-bounded", "timeout"), ("cvc5", "no-proof")], UNDECIDED),
+            ("cvc5-bounded timed out beside cvc5", vec![("cvc5-bounded", "timeout"), ("cvc5", "timeout")], TIMEOUT),
+            ("a bounded literal proof alone", vec![("cvc5-bounded", "proved-literal"), ("fuzz", "no-counterexample")], UNDECIDED),
         ];
         for (label, observed, want) in rows {
             assert_eq!(v(&observed).0, want, "{label}");
@@ -608,11 +612,12 @@ mod tests {
                 vec![("cvc5-bounded", "proved-literal-unordered"), ("fuzz", "counterexample")],
                 ALARM,
             ),
-            // cvc5's proof decides nothing here either, and the fuzz's word is no evidence.
+            // cvc5's proof of the rows decides as the other provers' does; the fuzz's word is no
+            // evidence.
             (
                 "a cvc5 proof of the rows",
-                vec![("qed", "no-proof"), ("cvc5", "proved-unordered"), ("fuzz", "no-counterexample-unordered")],
-                UNDECIDED,
+                vec![("sqleq-solver", "no-proof"), ("cvc5", "proved-unordered"), ("fuzz", "no-counterexample-unordered")],
+                EQUIVALENT_UNORDERED,
             ),
             ("no counterexample in the rows", vec![("qed", "no-proof"), ("fuzz", "no-counterexample-unordered")], UNDECIDED),
             ("nothing decisive, one cut off", vec![("qed", "timeout"), ("fuzz", "no-counterexample-unordered")], TIMEOUT),
@@ -667,6 +672,12 @@ mod tests {
             ["fuzz", "qed"],
             "an alarm names both sides"
         );
+        // A verdict that rests on cvc5 says so: alone, and beside another prover.
+        assert_eq!(
+            v(&[("sqleq-solver", "no-proof"), ("cvc5", "proved"), ("cvc5-bounded", "timeout")]),
+            (EQUIVALENT, vec!["cvc5".to_string()], vec!["cvc5-bounded".to_string()])
+        );
+        assert_eq!(v(&[("sqleq-solver", "proved"), ("cvc5", "proved")]).1, ["sqleq-solver", "cvc5"]);
     }
 
     #[test]
