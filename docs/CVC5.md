@@ -408,6 +408,12 @@ and says which constraint in `model_inexact`, and the harness files it as a cand
 of two tables one of which lacks a `CHECK` is still a `model` when that table is empty in it, and
 a table that lacks only a uniqueness may hold one row.
 
+One entry has no such number. A table the plan declares for the rows of `unnest` over parameters
+([SOUNDNESS.md](SOUNDNESS.md#the-rows-of-an-array-unnest-in-a-from)) is not held to the arrays
+those parameters are given, so its entry says 0 rows: a model of a plan that reads the table is a
+candidate whatever the table holds, an empty one included, since nothing says the parameter's
+array is empty where the table is.
+
 No proof reads `left_out`: a constraint left out only widens the databases a proof is about.
 A `model` is a database of the pair as far as the frontend read its DDL, and whether it refutes
 the pair is still for an engine to say.

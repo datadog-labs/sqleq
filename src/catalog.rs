@@ -347,6 +347,49 @@ impl Catalog {
         self.tables.iter().position(|t| t.path == path)
     }
 
+    /// Declare a table no DDL declares, for rows that are an array's (`unnest::rows`): a column
+    /// `ordinality`, a `bigint` that is the table's key, and one column of each of `types`, in
+    /// order. `name` is an identifier that needs no quotes. The columns' names are returned,
+    /// `ordinality` first. Declaring a name again with the same `untied` is the table it already
+    /// is; with another it is an error, since two relations would then be one table.
+    ///
+    /// Each type is read as a `CREATE TABLE` reads a column's, so the table is typed as one the
+    /// DDL declares with those columns would be. It is for a type Postgres predefines, written
+    /// so that it is that type whatever the DDL declares: this reads no domain of the DDL.
+    ///
+    /// `untied` goes with the table as something the plan does not hold its rows to, however few
+    /// they are ([`Stated::other`]): a model that reads the table is then a candidate.
+    pub(crate) fn declare_rows(
+        &mut self,
+        name: &str,
+        types: &[String],
+        untied: &str,
+    ) -> std::result::Result<Vec<String>, String> {
+        let columns: Vec<String> = std::iter::once("ordinality".to_string())
+            .chain((1..=types.len()).map(|j| format!("__sqleq_e{j}")))
+            .collect();
+        if let Some(i) = self.find(&[name.to_string()]) {
+            let t = &self.tables[i];
+            return match t.stated.other.iter().any(|(what, _)| what == untied) && t.cols.len() == columns.len() {
+                true => Ok(columns),
+                false => Err(format!("{name} is already another table")),
+            };
+        }
+        let declared: Vec<String> = columns[1..].iter().zip(types).map(|(c, t)| format!("{c} {t}")).collect();
+        let text = format!("CREATE TABLE {name} ({} BIGINT PRIMARY KEY, {})", columns[0], declared.join(", "));
+        let parsed = crate::parse::sql(&crate::DIALECT, &text).map_err(|e| e.to_string())?;
+        let mut made = scan_ddl(&parsed);
+        let (Some(mut table), true) = (made.tables.pop(), made.tables.is_empty()) else {
+            return Err(format!("no one table of {text}"));
+        };
+        if table.path != [name] || table.cols.len() != columns.len() {
+            return Err(format!("not the table of {text}"));
+        }
+        table.stated.other.push((untied.to_string(), 0));
+        self.tables.push(table);
+        Ok(columns)
+    }
+
     /// [`Catalog::find`] for a reference as written. Nothing for a name with a part that is not an
     /// identifier, since no declaration has one.
     pub fn find_name(&self, name: &ObjectName) -> Option<usize> {

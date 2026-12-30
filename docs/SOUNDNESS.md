@@ -141,7 +141,7 @@ two assumptions below, a false positive can only come from unfaithful lowering. 
 therefore **refuses** (returns an error) any construct it cannot lower faithfully — window
 functions (but for the one `RANK()` shape described below), `HAVING` it can't express, correlated columns it can't resolve,
 `LIKE ... ESCAPE`, set-returning functions (they expand one row into many, so modelling the call as
-a scalar understates cardinality; one shape is read, described below), `LATERAL` (but for the one form described below), `TABLESAMPLE`/`WITH ORDINALITY`, `FETCH ... WITH
+a scalar understates cardinality; one shape is read, described below), `LATERAL` (but for the one form described below), `TABLESAMPLE`/`WITH ORDINALITY` (but for `unnest` of closed arrays in a `FROM`, [below](#the-rows-of-an-array-unnest-in-a-from)), `FETCH ... WITH
 TIES`, a `WITH` it cannot inline (`RECURSIVE`, or one with a data-modifying binding, at any level),
 etc. — rather than emitting best-effort IR. It never panics or exits on bad input: a statement whose
 expressions or set operations nest more than 1,024 levels deep, which the parser builds with a loop
@@ -1425,6 +1425,95 @@ what it is or refused:
   A position at or after a `*` of the select list is refused, since it counts the columns the `*`
   expands to. `GROUP BY 2 - 1`, `GROUP BY +1` and `GROUP BY 1::int` are expressions, constant
   ones.
+
+### The rows of an array: `unnest` in a `FROM`
+
+A call of `unnest` in a `FROM` returns one row for each position of its longest array: the arrays'
+elements at that position, `NULL` where an array is shorter or is itself `NULL`, and with `WITH
+ORDINALITY` the position, a `bigint` from 1. Every other table function in a `FROM` is refused.
+This one is read where its arguments are *closed*: they name no column, so the call's rows are the
+same rows wherever the pair writes the call. `unnest::rows` writes the relation those rows are in
+the call's place before anything lowers the tree, in two cases.
+
+- **Every argument is an `ARRAY[..]` of constants and parameters.** The rows are known, and the
+  call is the `VALUES` list of them: row `i` holds element `i` of each array, `NULL` past the end
+  of a shorter one, and the position as a `bigint` constant where the call is `WITH ORDINALITY`.
+  An element is a literal, `$n`, a signed number, or a cast of one of these. A cast around a
+  constructor converts each element, as Postgres does: `unnest(ARRAY[1, 2]::text[])` is the rows
+  `(CAST(1 AS text))` and `(CAST(2 AS text))`.
+- **Every argument is a parameter cast to an array type, `$n::T[]`.** The rows are whatever the
+  parameter holds, so the call is a scan of a table the plan declares for it: a column
+  `ordinality`, a `bigint` that is the table's key and is never `NULL`, and one column of type
+  `T`, which may be `NULL`, for each array. The table is named by the call, its parameters and
+  their element types with each type spelled one way, so one call is one table on both sides and
+  wherever it is written, and another call is another table: another parameter, another element
+  type, another number of arrays. A type modifier is part of the name, since a cast to
+  `varchar(3)[]` truncates each element.
+
+`LATERAL` before such a call says nothing, the call naming no column, and is read as its absence.
+
+**Why the table is sound.** A proof holds over every table of the plan's schemas, and the rows
+the arrays really have are one such table: their positions are distinct and none is `NULL`, and
+their elements are of the stated type, since a cast that cannot make them so raises an error, and
+a run that raises one is outside the claim. An array of more dimensions is flattened by Postgres,
+and its elements in order are the rows. Nothing more is assumed of the table, and it is tied to
+nothing else in the plan:
+
+- not to another call that names one of the same parameters: `unnest($1::int[])` and
+  `unnest($1::int[], $2::text[])` are two tables, and so are `unnest($1::int[])` and
+  `unnest($1::bigint[])`;
+- not to any other expression over the parameter: `= ANY($1)` stays the uninterpreted symbol it
+  was, and `$1 IS NULL` says nothing of the table's rows;
+- and its positions are a key, not the numbers 1, 2, … without a gap.
+
+Each of these ties would only narrow the tables a proof is about, so leaving one out costs proofs
+and no soundness. `a = ANY($1::int[])` against `a IN (SELECT * FROM unnest($1::int[]))` in a
+filter is an equivalent pair the plan cannot decide
+(`tests/pairs/unnest/membership_in_the_array_against_its_rows.sql`), and the count of a call over
+two arrays against the greater of the two arrays' counts is another.
+
+**A model over the table is a candidate.** A table and a parameter that no database gives
+together make a model of the plan that is no database of the pair. The table's schema therefore
+says, in `left_out`, that the plan does not hold its rows to the arrays its parameters are given,
+with no number of rows that escapes it: a cvc5 model of a plan that reads such a table is not
+exact, whatever the table holds ([CVC5.md](CVC5.md#constraints-the-plan-lacks)). A model over a
+constructor's `VALUES` rows is a model like any other.
+
+**The parameters are still the statement's.** The plan of a call over parameters names none of
+them, and the two sides' parameter lists are compared as the statements wrote them
+([below](#the-parameter-assumption-n-on-one-side-is-n-on-the-other)): a call over `$1` and `$2`
+against a call over `$1` is refused as any two sides that take two lists are.
+
+**Names.** The rows go by the names Postgres gives them: the alias and the names its column list
+states; then, for a column the list does not reach, `unnest`, or the alias itself where the call
+has one array; and `ordinality` for the position. Without an alias the rows are `unnest`. A name
+Postgres gives two columns of one call (`unnest`, for each array of a call of several that the
+alias does not name) is ambiguous there and is no column here, so a statement that writes it is
+refused.
+
+**What stays refused.** A call with an argument that names a column (`unnest(t.tags)`), which is
+another array for each row; a call that mixes a constructor and a parameter, whose rows are
+neither known nor one table's; an array in any other spelling (a string cast to an array type, a
+function call, `NULL`), an empty `ARRAY[]` and a nested one; an element type that is not one
+Postgres predefines, written bare or through `pg_catalog` (a domain, an enumeration or a row type
+of the DDL is typed by the catalog's reading of that DDL, which the table's declaration does not
+have), and a type with a modifier written through `pg_catalog`, where a name can be another type
+(`pg_catalog.char` is the one-byte `"char"`); an alias that declares a column's type or names
+more columns than the call has, both errors in Postgres; a pair lowered against the catalog
+inferred from the queries alone (`--infer`), which declares no table, this one included; and a
+pair written in MySQL or SQLite. A set-returning call in a select list is not a `FROM` item and
+is refused as it was, but for [the shape above](#shapes-that-look-like-something-simpler) that
+asks only which values the call returns.
+
+An `INSERT` whose rows' order shows, through a column whose default is drawn for each row or an
+`ON CONFLICT`, is still refused from a query over a call, as from any source whose rows come in
+no stated order: the rule gives the call's rows and not the order Postgres returns them in. And a
+pair lowered under [the gather rule](#the-gather-rule-a-second-binding-for-a-caller-that-asks)
+has its `VALUES` rows where the call stood before this rule looks.
+
+The pairs are in `tests/pairs/unnest`: those the provers decide, near-misses none may prove
+(each difference replayed on Postgres 17 and 18), equivalent pairs the plan cannot decide for
+the ties above, and the refusals.
 
 ## A query that raises an error
 
