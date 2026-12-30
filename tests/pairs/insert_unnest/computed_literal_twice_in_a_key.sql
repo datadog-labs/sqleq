@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: no-witness-computed
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: the same literal in two rows of a key column: the kernel proves the pair, and the
 --   witness check finds no run of the VALUES side that succeeds, so it is not credited

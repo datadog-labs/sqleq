@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: a computed column's array and a plain column's, handed to unnest in the other order
 -- witness: $1 = 1, $2 = 2, $3 = -3, $4 = 4, $5 = 5, $6 = 6: A inserts (1, 2, 3) and (4, 5, 6); B is

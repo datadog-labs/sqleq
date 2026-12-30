@@ -50,6 +50,7 @@ mod dialect;
 mod dml;
 mod equality;
 mod error;
+pub mod gather;
 /// Selected on the shipping path by [`CatalogSource`], off by default.
 mod infer;
 mod keywords;
@@ -141,6 +142,7 @@ use sqlparser::parser::Parser;
 use catalog::{parse_declare, FnDecl};
 pub use dialect::{ByDialect, Dialect};
 pub use error::{FrontendError, Result};
+pub use gather::{gathering, Gathering};
 pub use order::{rows_alone, Order, Orderings, RowsAlone, SortKeys, Unordered};
 pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
 
@@ -327,10 +329,44 @@ fn lower_pair_once(
     source: CatalogSource,
     which: dml::Select,
 ) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
+    // A pair whose two halves want a row value and an array at one `$N` is refused, and, for a
+    // caller that asked ([`gathering`]), lowered under the gather rule where the rule binds it:
+    // the plan is of the pair the rule makes of it, and says so ([`ir::binding`]). Where it does
+    // not lower so, for whatever reason, the pair is refused as it was, with that reason after
+    // its own. The rule is stated of Postgres.
+    let postgres = dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false });
+    if !(gather::asked() && postgres) {
+        return lower_pair_under(src, ddl_catalog, source, which, false);
+    }
+    match lower_pair_under(src, ddl_catalog.clone(), source, which, false) {
+        Err(FrontendError::ParameterMisaligned(shape)) if shape.starts_with("shape:") => {
+            match lower_pair_under(src, ddl_catalog, source, which, true) {
+                Ok((mut input, declared, goals)) => {
+                    input["binding"] = json!(gather::NAME);
+                    Ok((input, declared, goals))
+                }
+                Err(why) => {
+                    Err(FrontendError::ParameterMisaligned(format!("{shape}; and under the gather rule, {why}")))
+                }
+            }
+        }
+        lowered => lowered,
+    }
+}
+
+/// [`lower_pair_once`], of the pair with `$N` bound alike on both sides, or, where `gathered`, of
+/// the pair the gather rule binds it to ([`gather`]).
+fn lower_pair_under(
+    src: &str,
+    ddl_catalog: Option<catalog::Catalog>,
+    source: CatalogSource,
+    which: dml::Select,
+    gathered: bool,
+) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
     // 1-2. Split out the `declare ... function` DSL lines, parse, build the declared catalog, reduce
     //      the DML, collect the two queries.
     let (fns, declared, queries, seen, stores, unread, order, goals) =
-        parse_input(src, ddl_catalog, source.seeds_declared(), which)?;
+        parse_input(src, ddl_catalog, source.seeds_declared(), which, gathered)?;
     // 3-5. Infer, apply what inference concluded, and lower.
     let (input, misaligned) = pipeline(queries, &fns, &declared, &stores, &order, source, Align::Check(&seen))?;
     // 6. The pair lowers, and the plan may not hold everything the queries compute: a call or an
@@ -1936,6 +1972,7 @@ fn parse_input(
     ddl_catalog: Option<catalog::Catalog>,
     resolve: bool,
     which: dml::Select,
+    gathered: bool,
 ) -> Result<ParsedInput> {
     // A pair in MySQL or in SQLite is read by its dialect's own reader, which admits and rewrites it
     // ([`mysql::read`], [`sqlite::read`]); the passes below then see a tree Postgres reads the same
@@ -1974,8 +2011,11 @@ fn parse_input(
     // Before the DML reduction, and so before every refusal in it: a pair whose two halves want a row
     // value and an array at the same `$N` is not a question the reduction's capability has anything to
     // say about. The other two alignment sub-reasons are raised *last* instead;
-    // `params::check_shape` argues the difference.
-    params::check_shape(&statements)?;
+    // `params::check_shape` argues the difference. Under the gather rule the pair is first made
+    // the one the rule binds it to, below, where the catalog is.
+    if !gathered {
+        params::check_shape(&statements)?;
+    }
     // The catalog next, because the DML reduction needs the target table's columns; and the reduction
     // before every rewrite below it, so that nothing downstream of here has to know DML exists.
     // Beside `--ddl` the pair file holds the pair, and a statement before its two is refused
@@ -1988,6 +2028,13 @@ fn parse_input(
     // not read, so nothing else the catalog says of it is asked.
     catalog.check_supported()?;
     catalog.check_case_collisions()?;
+    // The pair the gather rule binds this one to, in place of it ([`gather::bind`]): its `unnest`
+    // side reads the other side's `VALUES` rows. `$N` then means one thing in both, which the
+    // check the rule stood in for still asks of what the rule left.
+    if gathered {
+        gather::bind(&catalog, &mut statements).map_err(error::unsupported)?;
+        params::check_shape(&statements)?;
+    }
     // A function declared to return a row type of the DDL's returns a row, which is refused where a
     // plan carries one (`types::RECORD`). Its declaration names the type, and only the catalog says
     // the name is a row type.

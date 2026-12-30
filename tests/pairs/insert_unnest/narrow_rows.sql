@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: invalid-sql
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the Lean axis's fragment boundary: invalid SQL is reported, not proved
 -- witness: Postgres rejects A whatever its parameters (more target columns than expressions); B

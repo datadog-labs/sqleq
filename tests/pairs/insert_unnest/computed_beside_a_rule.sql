@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: a computed VALUES cell is read only beside a DDL that declares no rule. The rule's
 --   NEW.code_id is the cell again, evaluated after the row is in the table

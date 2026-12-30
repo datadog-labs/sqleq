@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather-computed
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: literal VALUES cells, against an unnest side that supplies an array for each
 

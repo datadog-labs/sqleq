@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: #311's check of sqleq-lean: a bare bit is bit(1), and an explicit cast to it truncates. sqleq-lean read
 --   the element type as the column's own and proved the pair

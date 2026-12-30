@@ -532,6 +532,48 @@ mod tests {
             ("no gather counterexample", vec![("lean", "unsupported"), ("fuzz", "no-counterexample-gather")], UNDECIDED),
             // Index binding is read first, and a proof under it is not contradicted by the gather rule.
             ("an index proof and a gather counterexample", vec![("qed", "proved"), ("fuzz", "counterexample-gather")], EQUIVALENT),
+            // A plan the frontend lowers under the gather rule: what the frontend and the provers
+            // say of it is a cross-check of the family. It decides nothing of a pair, alone or
+            // together...
+            (
+                "the provers' gather proofs",
+                vec![("frontend", "emit-gather"), ("sqleq-solver", "proved-gather"), ("cvc5", "proved-gather"), ("fuzz", "no-counterexample-gather")],
+                UNDECIDED,
+            ),
+            (
+                "one plan twice under the rule",
+                vec![("frontend", "emit-reflexive-gather"), ("sqleq-solver", "proved-literal-gather"), ("cvc5", "proved-literal-gather")],
+                UNDECIDED,
+            ),
+            ("a gather proof beside Lean's vacuous one", vec![("lean", "no-witness"), ("sqleq-solver", "proved-gather")], UNDECIDED),
+            ("a gather proof and Lean cut off", vec![("sqleq-solver", "proved-gather"), ("lean", "timeout")], TIMEOUT),
+            // ...and is a claim all the same: against a counterexample under the rule, and against
+            // a model of the plan, it is an alarm.
+            ("a gather proof and a gather counterexample", vec![("sqleq-solver", "proved-gather"), ("fuzz", "counterexample-gather")], ALARM),
+            ("a cvc5 gather proof and a gather counterexample", vec![("cvc5", "proved-literal-gather"), ("fuzz", "counterexample-gather")], ALARM),
+            (
+                "one plan twice under the rule and a gather counterexample",
+                vec![("frontend", "emit-reflexive-gather"), ("fuzz", "counterexample-gather")],
+                ALARM,
+            ),
+            (
+                "a bounded literal gather proof and a gather counterexample",
+                vec![("cvc5-bounded", "proved-literal-gather"), ("fuzz", "counterexample-gather")],
+                ALARM,
+            ),
+            ("a gather proof and a cvc5 model", vec![("sqleq-solver", "proved-gather"), ("cvc5", "model")], ALARM),
+            ("a cvc5 gather proof and a bounded model", vec![("cvc5", "proved-gather"), ("cvc5-bounded", "model")], ALARM),
+            ("one plan twice under the rule and a model", vec![("frontend", "emit-reflexive-gather"), ("cvc5-bounded", "model")], ALARM),
+            // A model of such a plan alone is a model: it decides nothing.
+            ("a cvc5 model of a plan under the rule", vec![("frontend", "emit-gather"), ("cvc5", "model"), ("lean", "unsupported")], UNDECIDED),
+            // A counterexample with `$N` bound alike is of another relation than the proof.
+            ("a gather proof and an index counterexample", vec![("sqleq-solver", "proved-gather"), ("fuzz", "counterexample")], NOT_EQUIVALENT),
+            // Beside Lean's proof the verdict is Lean's, as it is without them.
+            (
+                "lean and the provers under the rule",
+                vec![("lean", "proved-gather"), ("frontend", "emit-reflexive-gather"), ("sqleq-solver", "proved-literal-gather"), ("cvc5", "proved-gather")],
+                EQUIVALENT_GATHER,
+            ),
             // Possibly vacuous: a claim, not evidence.
             ("lean no-witness", vec![("lean", "no-witness"), ("fuzz", "no-counterexample")], UNDECIDED),
             ("nothing decisive, all done", vec![("qed", "no-proof"), ("fuzz", "no-counterexample")], UNDECIDED),
@@ -659,6 +701,38 @@ mod tests {
         // A counterexample in the order rests on the fuzzer alone, and an alarm on it names both.
         assert_eq!(v(&[("sqleq-solver", "proved-unordered"), ("fuzz", "counterexample-order")]).1, ["fuzz"]);
         assert_eq!(v(&[("sqleq-solver", "proved"), ("fuzz", "counterexample-order")]).1, ["fuzz", "sqleq-solver"]);
+    }
+
+    /// The provers' words for a plan lowered under the gather rule are no part of what a verdict
+    /// rests on, and are named in an alarm they are half of.
+    #[test]
+    fn a_gather_verdict_rests_on_lean_alone() {
+        let all = [
+            ("lean", "proved-gather"),
+            ("frontend", "emit-reflexive-gather"),
+            ("sqleq-solver", "proved-literal-gather"),
+            ("cvc5", "proved-literal-gather"),
+        ];
+        assert_eq!(v(&all), (EQUIVALENT_GATHER, vec!["lean".to_string()], Vec::new()));
+        let alarm = v(&[("sqleq-solver", "proved-gather"), ("cvc5", "proved-gather"), ("fuzz", "counterexample-gather")]);
+        assert_eq!(alarm, (ALARM, vec!["fuzz".to_string(), "sqleq-solver".to_string(), "cvc5".to_string()], Vec::new()));
+        // No word of theirs is evidence under any binding, and each is a claim under the three
+        // the gather rule has.
+        for axis in ["frontend", "sqleq-solver", "cvc5", "cvc5-bounded"] {
+            for b in suite::BINDINGS.iter().chain([&suite::IR]) {
+                for w in suite::evidence_equivalent(axis, b).iter().chain(suite::evidence_rows(axis, b)) {
+                    assert!(!w.ends_with("-gather"), "{axis} under {b}: {w} is evidence");
+                }
+            }
+            for b in suite::GATHERS {
+                assert!(suite::claims_rows(axis, b).iter().all(|w| w.ends_with("-gather")), "{axis} under {b}");
+                assert!(!suite::claims_rows(axis, b).is_empty(), "{axis} claims nothing under {b}");
+            }
+            assert!(suite::claims_rows(axis, INDEX).iter().all(|w| !w.ends_with("-gather")), "{axis} under index");
+        }
+        // The QED prover is not asked about such a plan, and has no word for one.
+        assert!(suite::words("qed").iter().all(|w| !w.ends_with("-gather")));
+        assert!(!suite::axis_bindings("qed").contains(&GATHER));
     }
 
     #[test]

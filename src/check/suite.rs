@@ -41,6 +41,12 @@
 //! with its own words for what it finds there. An answer can contradict a truth only when the axis
 //! and the pair use the same binding; under the other one it is an ordinary pin.
 //!
+//! The frontend and the provers that read its plan answer under the gather rule too, where the
+//! frontend lowers the pair under it ([`crate::gather`]): `emit-gather`, `proved-gather`. Each is
+//! a claim about the pair that rule binds, so it contradicts a `not-equivalent` truth stated
+//! under `gather`, and a counterexample sqleq-fuzz finds under it. None is evidence for a truth
+//! ([`evidence_equivalent`]): the family is Lean's to decide, and the provers cross-check it.
+//!
 //! This is the logic only; the harness runs the axes and calls it.
 
 use std::collections::HashMap;
@@ -101,13 +107,18 @@ pub const ALARM_BINDINGS: [&str; 5] = [INDEX, IR, GATHER, GATHER_GENERATED, GATH
 /// the gather rule relates them. sqleq-fuzz answers under `index`, and under `gather` for a pair of
 /// the gather rule's shape, which it runs with the `unnest` side's arrays built from the `VALUES`
 /// side's values; it refuses a generated or computed cell, so it never answers under
-/// `gather-generated` or `gather-computed`. Every other axis refuses such a pair, and answers under
-/// `index` and the plan's own reading, [`IR`].
+/// `gather-generated` or `gather-computed`. Every other axis answers under `index` and the plan's
+/// own reading, [`IR`]; and, but for the QED prover, which is not asked about such a plan, under
+/// the gather rule where the frontend lowers the pair under it, with words that say so
+/// ([`PROVED_GATHER_WORDS`]). A generated or computed cell is not lowered, so the pair such a
+/// word is of has none, and the three gather bindings are one relation on it: the word claims
+/// under each of them, as Lean's plain proof does.
 pub fn axis_bindings(axis: &str) -> &'static [&'static str] {
     match axis {
         "lean" => &GATHERS,
         "fuzz" => &[INDEX, GATHER],
-        a if AXES.contains(&a) => &[INDEX, IR],
+        "qed" => &[INDEX, IR],
+        a if AXES.contains(&a) => &[INDEX, IR, GATHER, GATHER_GENERATED, GATHER_COMPUTED],
         _ => &[],
     }
 }
@@ -119,6 +130,24 @@ pub const PROVED_WORDS: [&str; 2] = ["proved", "proved-literal"];
 pub const PROVED_UNORDERED_WORDS: [&str; 2] = ["proved-unordered", "proved-literal-unordered"];
 /// Every word of a prover that claims the two queries return the same rows.
 pub const PROVED_ROWS_WORDS: [&str; 4] = ["proved", "proved-literal", "proved-unordered", "proved-literal-unordered"];
+
+/// A prover's proof of a plan lowered under the gather rule
+/// ([`crate::check::case::Case::gathered`]): a proof of the pair that rule binds, in which the
+/// `unnest` side's arrays are the `VALUES` side's rows. Not one of [`PROVED_WORDS`], so it is a
+/// proof of no pair with `$N` bound alike, and evidence for none under any binding.
+pub const PROVED_GATHER_WORDS: [&str; 2] = ["proved-gather", "proved-literal-gather"];
+/// Every word of a prover that claims the plan's two queries return the same rows, whatever the
+/// plan is of: what a model of that plan contradicts ([`IR`]).
+pub const PROVED_PLAN_WORDS: [&str; 6] = [
+    "proved",
+    "proved-literal",
+    "proved-unordered",
+    "proved-literal-unordered",
+    "proved-gather",
+    "proved-literal-gather",
+];
+/// The frontend's finding that the pair the gather rule binds lowers to one plan twice.
+pub const FRONTEND_SAME_GATHER: [&str; 1] = ["emit-reflexive-gather"];
 
 /// The frontend's two ways of finding the sides one query: `emit-reflexive`, lowered to the same
 /// IR, and `reflexive`, refused but normalized to the same tree. Either settles the pair without a
@@ -141,6 +170,11 @@ pub fn words(axis: &str) -> &'static [&'static str] {
             "reflexive",
             "emit-reflexive-unordered",
             "reflexive-unordered",
+            // A plan lowered under the gather rule: `emit-gather` claims nothing of the pair, as
+            // `emit` does not, and `emit-reflexive-gather` that the pair the rule binds is one
+            // plan twice.
+            "emit-gather",
+            "emit-reflexive-gather",
             "refuse:parse",
             "refuse:unsupported",
             "refuse:schema",
@@ -174,11 +208,14 @@ pub fn words(axis: &str) -> &'static [&'static str] {
             "panic",
             "error",
         ],
+        // `-gather`: a proof of a plan lowered under the gather rule ([`PROVED_GATHER_WORDS`]).
         "sqleq-solver" => &[
             "proved",
             "proved-literal",
             "proved-unordered",
             "proved-literal-unordered",
+            "proved-gather",
+            "proved-literal-gather",
             "no-proof",
             "unsupported",
             "no-plan",
@@ -192,11 +229,14 @@ pub fn words(axis: &str) -> &'static [&'static str] {
         // the same plan may not, which is an alarm.
         // The pins are bags answers: `--expect pinned` refuses `--cvc5-semantics sets`, whose
         // `proved-sets` and `model-sets` are about an approximation and so are no pin's words.
+        // `-gather`: a proof of a plan lowered under the gather rule ([`PROVED_GATHER_WORDS`]).
         "cvc5" => &[
             "proved",
             "proved-literal",
             "proved-unordered",
             "proved-literal-unordered",
+            "proved-gather",
+            "proved-literal-gather",
             "model",
             "no-proof",
             "unsupported",
@@ -209,6 +249,7 @@ pub fn words(axis: &str) -> &'static [&'static str] {
         "cvc5-bounded" => &[
             "proved-literal",
             "proved-literal-unordered",
+            "proved-literal-gather",
             "model",
             "no-model",
             "unknown",
@@ -239,23 +280,43 @@ pub fn words(axis: &str) -> &'static [&'static str] {
 /// more than that, so it counts too. Under `gather` a generated answer claims less than the truth,
 /// so it does not. `gather-computed` is one step weaker again: every Lean proof counts under it,
 /// and a `*-computed` answer counts under nothing else.
+///
+/// Under each gather binding the frontend and the provers claim too, in the words they have for
+/// a plan the frontend lowers under the rule ([`PROVED_GATHER_WORDS`]): words of their own, which
+/// claim nothing under `index`. Such a plan is of a pair with no generated or computed cell, which
+/// the three bindings relate alike ([`axis_bindings`]).
 pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
-    if binding == GATHER_COMPUTED {
+    if GATHERS.contains(&binding) && axis != "lean" {
         return match axis {
-            "lean" => &[
-                "proved-gather-computed",
-                "no-witness-computed",
-                "proved-gather-generated",
-                "no-witness-generated",
-                "proved-gather",
-                "no-witness",
-            ],
+            "sqleq-solver" | "cvc5" => &PROVED_GATHER_WORDS,
+            "cvc5-bounded" => &["proved-literal-gather"],
+            "frontend" => &FRONTEND_SAME_GATHER,
             _ => &[],
         };
     }
+    if binding == GATHER_COMPUTED {
+        return &[
+            "proved-gather-computed",
+            "no-witness-computed",
+            "proved-gather-generated",
+            "no-witness-generated",
+            "proved-gather",
+            "no-witness",
+        ];
+    }
     if binding == GATHER_GENERATED {
+        return &["proved-gather-generated", "no-witness-generated", "proved-gather", "no-witness"];
+    }
+    if binding == GATHER {
+        return &["proved-gather", "no-witness"];
+    }
+    // Of the plan as it stands, whatever pair it is of.
+    if binding == IR {
         return match axis {
-            "lean" => &["proved-gather-generated", "no-witness-generated", "proved-gather", "no-witness"],
+            "qed" => &PROVED_WORDS,
+            "sqleq-solver" | "cvc5" => &["proved", "proved-literal", "proved-gather", "proved-literal-gather"],
+            "cvc5-bounded" => &["proved-literal", "proved-literal-gather"],
+            "frontend" => &["emit-reflexive", "reflexive", "emit-reflexive-gather"],
             _ => &[],
         };
     }
@@ -263,7 +324,6 @@ pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
         "qed" | "sqleq-solver" | "cvc5" => &PROVED_WORDS,
         "cvc5-bounded" => &["proved-literal"],
         "frontend" => &FRONTEND_SAME,
-        "lean" => &["proved-gather", "no-witness"],
         _ => &[],
     }
 }
@@ -276,6 +336,23 @@ pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
 pub fn claims_rows(axis: &str, binding: &str) -> &'static [&'static str] {
     if GATHERS.contains(&binding) {
         return claims_equivalent(axis, binding);
+    }
+    // A model is of the plan, so every proof of that plan is held against it, one of a plan
+    // lowered under the gather rule included.
+    if binding == IR {
+        return match axis {
+            "qed" => &PROVED_ROWS_WORDS,
+            "sqleq-solver" | "cvc5" => &PROVED_PLAN_WORDS,
+            "cvc5-bounded" => &["proved-literal", "proved-literal-unordered", "proved-literal-gather"],
+            "frontend" => &[
+                "emit-reflexive",
+                "reflexive",
+                "emit-reflexive-unordered",
+                "reflexive-unordered",
+                "emit-reflexive-gather",
+            ],
+            _ => &[],
+        };
     }
     match axis {
         "qed" | "sqleq-solver" | "cvc5" => &PROVED_ROWS_WORDS,
@@ -323,10 +400,17 @@ pub fn evidence_equivalent(axis: &str, binding: &str) -> &'static [&'static str]
             _ => &[],
         };
     }
+    // Under the gather rule only Lean's proof: what a prover or the frontend says of a plan
+    // lowered under the rule is a cross-check of the family, and decides nothing of a pair.
+    if binding == GATHER {
+        return match axis {
+            "lean" => &["proved-gather"],
+            _ => &[],
+        };
+    }
     match axis {
         "qed" | "sqleq-solver" | "cvc5" => &PROVED_WORDS,
         "frontend" => &FRONTEND_SAME,
-        "lean" => &["proved-gather"],
         _ => &[],
     }
 }
@@ -1134,10 +1218,30 @@ mod tests {
         let bounded =
             ["-- truth: equivalent", "-- origin: x", "-- expect cvc5-bounded: proved-literal", "-- cvc5-bound: 3"];
         assert!(errors(&bounded).iter().any(|e| e.contains("an equivalent pair needs")));
-        // Under a gather binding the provers answer nothing, so a cvc5 pin there is no evidence.
-        let gathered =
-            ["-- truth: equivalent", "-- binding: gather", "-- origin: x", "-- expect cvc5: proved"];
-        assert!(errors(&gathered).iter().any(|e| e.contains("an equivalent pair needs `expect lean: proved-gather`")));
+        // Under a gather binding a prover's word is a cross-check of the family and evidence for
+        // no pair: not its proof with `$N` bound alike, which is of another relation, and not
+        // its proof of the plan the frontend lowers under the rule either.
+        for pin in [
+            "-- expect cvc5: proved",
+            "-- expect cvc5: proved-gather",
+            "-- expect sqleq-solver: proved-literal-gather",
+            "-- expect frontend: emit-reflexive-gather",
+        ] {
+            let gathered = ["-- truth: equivalent", "-- binding: gather", "-- origin: x", pin];
+            let errs = errors(&gathered);
+            assert!(errs.iter().any(|e| e.contains("an equivalent pair needs `expect lean: proved-gather`")), "{pin}: {errs:?}");
+        }
+        // Beside Lean's proof it is an ordinary pin.
+        let both = [
+            "-- truth: equivalent",
+            "-- binding: gather",
+            "-- origin: x",
+            "-- expect frontend: emit-reflexive-gather",
+            "-- expect sqleq-solver: proved-literal-gather",
+            "-- expect cvc5: proved-gather",
+            "-- expect lean: proved-gather",
+        ];
+        assert_eq!(errors(&both), none);
         assert_eq!(
             errors(&["-- truth: equivalent", "-- binding: gather", "-- origin: x", "-- expect lean: proved-gather"]),
             none
@@ -1164,9 +1268,14 @@ mod tests {
 
     #[test]
     fn an_axis_under_the_other_binding_contradicts_nothing() {
-        // The provers refuse a gather pair, Lean has nothing to say about an index one, and each of
-        // sqleq-fuzz's counterexamples is about its own binding only.
+        // A prover's proof with `$N` bound alike says nothing of a gather pair, and its proof of a
+        // plan lowered under the gather rule nothing of an index one; Lean has nothing to say
+        // about an index pair, and each of sqleq-fuzz's counterexamples is about its own binding
+        // only.
         let none = Vec::<String>::new();
+        assert_eq!(errors(&with(&NEQ_OK, &["-- binding: gather", "-- expect sqleq-solver: proved"])), none);
+        assert_eq!(errors(&with(&NEQ_OK, &["-- expect sqleq-solver: proved-gather"])), none);
+        assert_eq!(errors(&with(&NEQ_OK, &["-- expect frontend: emit-reflexive-gather"])), none);
         assert_eq!(
             errors(&[
                 "-- truth: equivalent",
@@ -1266,7 +1375,38 @@ mod tests {
             ("lean false proof", with(&NEQ_OK, &["-- binding: gather"]), ("lean", "proved-gather"), INVARIANT),
             ("lean vacuous false proof", with(&NEQ_OK, &["-- binding: gather"]), ("lean", "no-witness"), INVARIANT),
             ("lean on an index pair", NEQ_OK.to_vec(), ("lean", "proved-gather"), UNPINNED),
+            // A proof with `$N` bound alike is of another relation than a gather truth...
             ("prover on a gather pair", with(&NEQ_OK, &["-- binding: gather"]), ("qed", "proved"), UNPINNED),
+            ("second prover on a gather pair", with(&NEQ_OK, &["-- binding: gather"]), ("sqleq-solver", "proved"), UNPINNED),
+            // ...and a proof of the plan the frontend lowers under the rule is of that truth's:
+            // false where the pair is not equivalent under it, whoever says it.
+            ("false gather proof", with(&NEQ_OK, &["-- binding: gather"]), ("sqleq-solver", "proved-gather"), INVARIANT),
+            ("false literal gather proof", with(&NEQ_OK, &["-- binding: gather"]), ("cvc5", "proved-literal-gather"), INVARIANT),
+            (
+                "false bounded literal gather proof",
+                with(&NEQ_OK, &["-- binding: gather"]),
+                ("cvc5-bounded", "proved-literal-gather"),
+                INVARIANT,
+            ),
+            ("one plan twice under the rule", with(&NEQ_OK, &["-- binding: gather"]), ("frontend", "emit-reflexive-gather"), INVARIANT),
+            ("two plans under the rule", with(&NEQ_OK, &["-- binding: gather"]), ("frontend", "emit-gather"), UNPINNED),
+            ("gather proof of an equivalent gather pair", with(&EQ_OK, &["-- binding: gather"]), ("cvc5", "proved-gather"), UNPINNED),
+            ("gather proof of an index pair", NEQ_OK.to_vec(), ("sqleq-solver", "proved-gather"), UNPINNED),
+            ("one plan twice under the rule, of an index pair", NEQ_OK.to_vec(), ("frontend", "emit-reflexive-gather"), UNPINNED),
+            // A plan lowered under the rule is of a pair with no generated or computed cell, which
+            // the weaker bindings relate as `gather` does.
+            (
+                "false gather proof of a gather-generated pair",
+                with(&NEQ_OK, &["-- binding: gather-generated"]),
+                ("sqleq-solver", "proved-gather"),
+                INVARIANT,
+            ),
+            (
+                "false gather proof of a gather-computed pair",
+                with(&NEQ_OK, &["-- binding: gather-computed"]),
+                ("cvc5", "proved-literal-gather"),
+                INVARIANT,
+            ),
             // sqleq-fuzz's two kinds of counterexample, each against the truth of its own binding only.
             ("fuzz on a gather pair", with(&EQ_OK, &["-- binding: gather"]), ("fuzz", "counterexample"), UNPINNED),
             ("false gather refutation", with(&EQ_OK, &["-- binding: gather"]), ("fuzz", "counterexample-gather"), INVARIANT),

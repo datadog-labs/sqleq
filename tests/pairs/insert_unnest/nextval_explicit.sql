@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather-generated
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: an explicit nextval in each VALUES row
 

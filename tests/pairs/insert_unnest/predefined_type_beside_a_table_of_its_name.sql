@@ -4,12 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: equivalent
--- expect frontend: refuse:parameter-misaligned
+-- expect frontend: emit-reflexive-gather
 -- expect fuzz: not-comparable
 -- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: proved-literal-gather
+-- expect cvc5: proved-literal-gather
 -- expect lean: proved-gather
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: #431: the control of row_type_column_through_a_schema.sql. Postgres looks an unqualified
 --   type name up in pg_catalog first, so beside a table named point a column written point is

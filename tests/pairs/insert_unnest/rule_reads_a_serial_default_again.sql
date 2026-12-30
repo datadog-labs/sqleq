@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: #431: the same rule beside a DEFAULT cell of a serial column: NEW.id is the column's
 --   default, drawn a second time

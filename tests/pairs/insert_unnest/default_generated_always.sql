@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: Postgres accepts DEFAULT in a GENERATED ALWAYS identity, but not an explicit value
 -- witness: $1 = 'x': A inserts (1, x); B is given A's generated id, [1], and is rejected (428C9:

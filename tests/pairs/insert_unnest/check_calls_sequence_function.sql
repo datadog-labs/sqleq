@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: a CHECK calls a function that reads the sequence the generated cells draw from (#178)
 -- witness: $1 = 'x', $2 = 'y': A inserts both rows; B, given ids [1, 2], fails with "currval of

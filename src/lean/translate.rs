@@ -392,11 +392,7 @@ fn witness_for(a: &Parts, table: &Table) -> (Witness, Option<usize>) {
 /// (`tyInt2 = 0`, …, `tyVarchar = 4`). [`Interner::new`] pins them to those ids.
 const PINNED_TYPES: [&str; 5] = ["int2", "int4", "int8", "text", "varchar"];
 
-/// `(element, column)` base types for which an unnest element may differ from its column's type: the
-/// element type holds every value of the column's type, and assigning it back gives the same value.
-/// The kernel checks the same list, `Sqleq.widens`, by id.
-const WIDENS: &[(&str, &str)] =
-    &[("int8", "int4"), ("int8", "int2"), ("int4", "int2"), ("text", "varchar"), ("varchar", "text")];
+use crate::gather::WIDENS;
 
 struct Interner(HashMap<String, u32>);
 

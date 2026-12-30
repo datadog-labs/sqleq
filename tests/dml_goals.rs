@@ -103,6 +103,22 @@ fn a_goal_list_is_read_in_full_or_refused() {
         ir::goals(&with(json!([{"name": "rows", "role": "claim", "plan": spark}]))),
         Err(TranslateError::UnknownDialect("spark".into()))
     );
+    // A goal lowered under another binding than the plan that lists it, either way round, and
+    // one under a binding this build has no reading of.
+    let mut gathered = goal("rows");
+    gathered["binding"] = json!("gather");
+    assert!(refused(json!([{"name": "rows", "role": "claim", "plan": gathered.clone()}])).contains("another binding"));
+    let mut bound = with(json!([{"name": "rows", "role": "claim", "plan": goal("rows")}]));
+    bound["binding"] = json!("gather");
+    assert!(matches!(ir::goals(&bound), Err(TranslateError::Goals(why)) if why.contains("another binding")));
+    bound["goals"][0]["plan"] = gathered;
+    assert_eq!(ir::goals(&bound).unwrap().unwrap().len(), 1);
+    let mut solved = goal("rows");
+    solved["binding"] = json!("solved");
+    assert_eq!(
+        ir::goals(&with(json!([{"name": "rows", "role": "claim", "plan": solved}]))),
+        Err(TranslateError::UnknownBinding("solved".into()))
+    );
     // The frontend's own list is read.
     assert_eq!(ir::goals(&whole).unwrap().unwrap().len(), 2);
 }

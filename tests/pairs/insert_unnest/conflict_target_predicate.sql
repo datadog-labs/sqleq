@@ -4,12 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: equivalent
--- expect frontend: refuse:parameter-misaligned
+-- expect frontend: emit-reflexive-gather
 -- expect fuzz: no-counterexample-gather
 -- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: proved-literal-gather
+-- expect cvc5: proved-literal-gather
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: an ON CONFLICT target sqlparser reads from 0.64 on (apache/datafusion-sqlparser-rs#2627). The
 --   Lean witness compares a target predicate with a partial index's only where both are IS [NOT] NULL

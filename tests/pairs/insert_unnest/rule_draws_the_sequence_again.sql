@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: #431: a rule on the target rewrites the INSERT, and its NEW.id is the cell's expression,
 --   not the value the row got. sqleq-lean proved the pair, since CREATE RULE parses and the target

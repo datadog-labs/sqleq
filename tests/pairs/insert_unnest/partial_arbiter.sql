@@ -4,12 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: equivalent
--- expect frontend: refuse:parameter-misaligned
+-- expect frontend: emit-reflexive-gather
 -- expect fuzz: no-counterexample-gather
 -- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: proved-literal-gather
+-- expect cvc5: proved-literal-gather
 -- expect lean: proved-gather
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: issue #212: a conflict target with a WHERE predicate, which infers a partial unique index as the
 --   arbiter, was refused by name. A predicate of IS [NOT] NULL tests is now compared with the index's

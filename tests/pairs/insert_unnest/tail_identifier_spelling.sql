@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the Lean axis compared the two sides' tails as written, so the same conflict clause and
 --   RETURNING spelled with other quoting or case was refused as a different tail

@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: #431: a target column of a composite type. sqleq-lean proved the pair: the column is no
 --   array, and pair[] against pair passes the comparison of element types

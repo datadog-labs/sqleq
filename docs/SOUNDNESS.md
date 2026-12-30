@@ -1723,6 +1723,12 @@ So the frontend assumes the identity mapping and reports the misalignments it ca
 * **`order`** — the same set on both sides, but some `$k` is compared against a disjoint set of base
   columns on the two sides. Read off inference's own attribution, not off the SQL text. **Best
   effort.**
+* **`shape`** — some `$k` is a cell of an `INSERT`'s `VALUES` row on one side and an array on the
+  other: an argument of `unnest`, or a parameter cast to an array type. Syntactic, and raised
+  before any other refusal: no value is both, so the pair is two questions under index binding,
+  whatever else the frontend could lower.
+  [The gather rule](#the-gather-rule-a-second-binding-for-a-caller-that-asks) below is the one
+  other reading it has of such a pair.
 
 `arity` is syntactic, so it has a verdict even on a pair type inference cannot get through — and
 there the two refusals are not independent. Identifying `$k` across two queries that number their
@@ -1810,6 +1816,89 @@ disjoint role sets). Both lose proofs; neither invents one.
 pair usually is non-equivalent under index binding. The benign rows above are the counterexample to
 that shortcut. Misalignment is evidence about the *question*, not about the answer, so it gets its
 own reason and its own bucket in every harness that reports refusals.
+
+### The gather rule: a second binding, for a caller that asks
+
+One family of pairs has no meaning under index binding at all:
+
+```sql
+INSERT INTO t (a, b) VALUES ($1, $2), ($3, $4);
+INSERT INTO t (a, b) SELECT u.a, u.b FROM unnest($1::int[], $2::text[]) AS u (a, b) WHERE u.a > 0;
+```
+
+`$1` is one value on the first side and an array on the second, so no value of `qp1` is what both
+statements run with, and the pair is refused (`parameter-misaligned`, sub-reason `shape`). The
+**gather rule** relates the two sides another way: the `unnest` side's array `$j` is column `j` of
+the `VALUES` rows, in row order. It is the binding the Lean axis proves under
+([`docs/LEAN.md`](LEAN.md)) and `sqleq-fuzz` tests under, and like index binding it is a fixed
+assumption about the caller and never one solved for from the pair: it is read off the `VALUES`
+rows and the arguments of the one call of `unnest`, and not off what the `unnest` side does with
+the rows.
+
+Asked to (`sqleq-frontend --gather`, `sqleq::gathering` in the library), the frontend lowers such a
+pair under the rule (`src/gather.rs`). It writes the `VALUES` rows where the call of `unnest`
+stands, each cell cast to the element type of its array, in the `VALUES` side's parameters:
+
+```sql
+INSERT INTO t (a, b) SELECT u.a, u.b FROM (VALUES ($1, $2), ($3, $4)) AS u (a, b) WHERE u.a > 0;
+```
+
+and lowers the pair that makes as it lowers any two `INSERT`s, under every rule above. The plan
+says `"binding": "gather"`. A pair the rule does not bind is refused as it was, with the reason
+after its own.
+
+**What a proof of such a plan says** is that the two statements store and return the same *given
+the arrays the rule gathers*. That is not the pair with `$N` bound alike, and nothing may read it
+as that:
+
+* **Only where asked.** A caller that does not ask gets the refusal it always got. A reader that
+  does not know the field would take a proof of the plan for a proof of the pair.
+* **Every reader of a plan reads the field or refuses the plan** (`ir::binding`): a name this build
+  has not is an error, and so is a field that is no name. `sqleq-solver` and `sqleq-cvc5` echo the
+  binding on each row they answer, and `sqleq-check` counts a proof, or a model, only from a row
+  that echoes the binding of the plan it handed over. The QED prover reads no such field, and is
+  not asked about such a plan.
+* **Words of their own.** On such a plan a prover's proof is `proved-gather` or
+  `proved-literal-gather`, and the frontend's words are `emit-gather` and `emit-reflexive-gather`.
+  None is `proved`, `emit` or `emit-reflexive`, under any policy.
+* **A cross-check, and evidence for nothing.** The provers' claim is of every database on which
+  both statements run without an error, as everywhere in this document; Lean's theorem is of every
+  run, an error included. The two are not one claim, so a prover's word under the rule decides no
+  `--portfolio` verdict and stands for no pinned truth: `equivalent-gather` rests on Lean's proof
+  alone. It is a claim all the same. Beside a `sqleq-fuzz` counterexample under the rule
+  (`counterexample-gather`) or a cvc5 model of the same plan it is an alarm, and on a pair pinned
+  not equivalent under a gather binding it fails the run as any false proof does.
+
+**What the rule binds** is `docs/LEAN.md`'s conditions, kept because each is where the two sides
+would otherwise treat one value in two ways:
+
+* *Cells.* A `VALUES` cell is `$n`, `$n` cast to its column's base type, or `NULL`. A cell that
+  generates or computes its value is not bound: Lean proves such a pair under a weaker claim
+  (`proved-gather-generated`, `proved-gather-computed`), in which the arrays carry what the cells
+  evaluated to, and that is not a relation between the two statements' parameters.
+* *Columns.* The `VALUES` side's column `j` is stored in the `j`-th column of its list, or without
+  a list in the table's `j`-th column as the DDL declares them: the reading of *which columns a
+  statement writes* that a pair of `INSERT`s gets [above](#shapes-that-look-like-something-simpler).
+* *Types.* Each argument of the call is `$j::T[]`, and `T` is the base type of the column the
+  `VALUES` side stores its column `j` in, or one that holds every value of it (`int8` for `int4`
+  and `int2`, `int4` for `int2`, `text` and `varchar` for each other). The array then holds the
+  cells' values exactly, and the element cast back to the column is the value the `VALUES` side
+  stores. No modifier on a cast, which truncates where an assignment raises; no column of an
+  array type, which `unnest` flattens, or of a row type, which it spreads over columns.
+* *Placement.* `$n` sits in column `(n − 1) mod k` of the `VALUES` rows, no number goes unused,
+  and neither statement has a parameter anywhere else: a `$N` in a tail is numbered for one side.
+  The arguments are `$1..$k` in order, in one call of `unnest` in a `FROM`, with no
+  `WITH ORDINALITY`.
+
+It is narrower than Lean's reader in what it asks of the `VALUES` side (no cast through a string
+type), and wider in one thing: the `unnest` side may be any query over the call,
+which is where a prover has something to prove. Where that side is `SELECT * FROM unnest(…)` and
+nothing else, the bound source is the `VALUES` list itself, whose rows come in the order written,
+as the rule says the arrays' do. Any other query over the call is a query, whose rows come in no
+stated order: under `ON CONFLICT`, or beside a column drawn for each row, such a pair stays refused
+by the rule on an `INSERT`'s order above.
+
+The rule is stated of PostgreSQL. A pair in another dialect is never lowered under it.
 
 ## A pair written in MySQL
 

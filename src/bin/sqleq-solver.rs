@@ -65,6 +65,10 @@ struct Row {
     /// answer is about the pair as that dialect reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     dialect: Option<&'static str>,
+    /// The binding the plan was lowered under, when it is not `$N` bound alike ([`ir::binding`]):
+    /// the answer is about the pair as that binding relates its two statements' parameters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<&'static str>,
     /// The goal the verdict is about, where the plan lists its goals and one of them was not
     /// answered `EQ`: every goal before it was.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,7 +225,18 @@ fn write_row(out: &mut std::fs::File, row: &Row) -> std::io::Result<()> {
 fn too_deep(name: String) -> (Row, bool) {
     let refused = Some(TranslateError::TooDeep.to_string());
     (
-        Row { name, verdict: "NOTRANS", ms: 0, killed: false, literal: None, refused, error: None, dialect: None, goal: None },
+        Row {
+            name,
+            verdict: "NOTRANS",
+            ms: 0,
+            killed: false,
+            literal: None,
+            refused,
+            error: None,
+            dialect: None,
+            binding: None,
+            goal: None,
+        },
         false,
     )
 }
@@ -243,6 +258,7 @@ fn run(name: String, job: serde_json::Value, dry: bool, cap: Duration, grace: Du
         refused: None,
         error: None,
         dialect,
+        binding: None,
         goal: None,
     };
 
@@ -260,7 +276,18 @@ fn run(name: String, job: serde_json::Value, dry: bool, cap: Duration, grace: Du
             return (Row { refused: Some(e.to_string()), ms: t0.elapsed().as_millis(), ..blank("NOTRANS", None) }, false)
         }
     };
-    let row = |verdict: &'static str| blank(verdict, dialect);
+    // Likewise under a binding this build does not know: what `EQ` would say of the pair is not
+    // known. One it knows is echoed on every row.
+    let binding = match ir::binding(&ir) {
+        Ok(b) => b.name(),
+        Err(e) => {
+            return (
+                Row { refused: Some(e.to_string()), ms: t0.elapsed().as_millis(), ..blank("NOTRANS", dialect) },
+                false,
+            )
+        }
+    };
+    let row = |verdict: &'static str| Row { binding, ..blank(verdict, dialect) };
     // The plans to answer: each goal's where the plan lists its pair's goals, in order and under
     // the goal's name, and otherwise the plan itself. A list this build does not read in full
     // leaves the pair unanswered: a pair is proved by every goal or by none.

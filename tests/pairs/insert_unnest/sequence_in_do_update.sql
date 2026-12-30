@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: the conflict clause reads the sequence the VALUES side's DEFAULT advances
 -- witness: $1 = 'x', each side run twice: A's second run draws id 2, conflicts on name and sets

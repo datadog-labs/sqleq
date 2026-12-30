@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the gather rule in sqleq-fuzz: text elements assigned to a uuid column
 -- witness: $1 = '00000000-0000-0000-0000-000000000001', $2 = 'x': A inserts the row; B is

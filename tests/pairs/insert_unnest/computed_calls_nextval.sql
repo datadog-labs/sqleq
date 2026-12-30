@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: a computed VALUES cell that calls nextval is refused, since the cell does more than
 --   compute its value

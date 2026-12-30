@@ -172,6 +172,11 @@ pub enum TranslateError {
     /// names a dialect this build has no reading of (see [`dialect`]). Its operators may mean what
     /// they do not mean here, so nothing is said about it.
     UnknownDialect(String),
+    /// Not part of `IrToRel`'s taxonomy: `unknown-binding:<name>` -- a plan whose `binding` field
+    /// names a relation between the two sides' parameters this build has no name for (see
+    /// [`binding`]). What a proof of it would say of the pair is then not known, so nothing is
+    /// said about it.
+    UnknownBinding(String),
     /// Not part of `IrToRel`'s taxonomy: `goals:<why>` -- a plan whose `goals` field is not a list
     /// this build reads in full (see [`goals`]). A reader that knows the field decides the pair by
     /// it, so a list it cannot read leaves the pair unanswered.
@@ -208,6 +213,7 @@ impl std::fmt::Display for TranslateError {
             TranslateError::ExtremumNotIdentity(ty) => write!(f, "extremum-not-identity:{ty}"),
             TranslateError::TooDeep => write!(f, "nesting-too-deep"),
             TranslateError::UnknownDialect(name) => write!(f, "unknown-dialect:{name}"),
+            TranslateError::UnknownBinding(name) => write!(f, "unknown-binding:{name}"),
             TranslateError::Goals(why) => write!(f, "goals:{why}"),
         }
     }
@@ -946,14 +952,58 @@ pub fn dialect(v: &Value) -> Result<crate::Dialect, TranslateError> {
     }
 }
 
+/// How the plan relates the parameters of the pair's two statements ([`binding`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Binding {
+    /// `$N` in one statement is `$N` in the other. Every plan that names no binding.
+    #[default]
+    Index,
+    /// The gather rule ([`crate::gather`]): the pair is an `INSERT … VALUES` against an `INSERT`
+    /// over `unnest` of parameters, and the plan is of the pair in which each array is a column of
+    /// the `VALUES` rows.
+    Gather,
+}
+
+impl Binding {
+    /// The name a plan's `binding` field has for it, where it has one: a plan under
+    /// [`Binding::Index`] has no such field.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Binding::Index => None,
+            Binding::Gather => Some(crate::gather::NAME),
+        }
+    }
+}
+
+/// The binding the plan `v` was lowered under: what its `binding` field names, and `$N` bound
+/// alike where it has none, which is every plan the frontend writes unasked.
+///
+/// The field changes nothing a prover does: the plan is of two queries over one set of
+/// parameters, as every plan is. It changes what a proof of the plan says of the *pair*. Under
+/// the gather rule the second statement's arrays are not the caller's own but the first
+/// statement's rows, so `EQ` is not "the pair is equivalent with `$N` bound alike". A prover
+/// therefore echoes the binding it read, so that whoever asked can tell the two answers apart, and
+/// refuses a name it has never heard of (`unknown-binding`).
+pub fn binding(v: &Value) -> Result<Binding, TranslateError> {
+    match v.get("binding") {
+        None => Ok(Binding::Index),
+        Some(name) if name.as_str() == Some(crate::gather::NAME) => Ok(Binding::Gather),
+        Some(name) => {
+            Err(TranslateError::UnknownBinding(name.as_str().map_or_else(|| name.to_string(), str::to_string)))
+        }
+    }
+}
+
 impl Input {
     /// Refuses a plan nested deeper than [`MAX_DEPTH`] (`nesting-too-deep`) before reading it, and
-    /// one lowered under a dialect this build does not know ([`dialect`]).
+    /// one lowered under a dialect or a binding this build does not know ([`dialect`],
+    /// [`binding`]).
     pub fn parse(v: &Value) -> Result<Input, TranslateError> {
         if depth(v, MAX_DEPTH) > MAX_DEPTH {
             return Err(TranslateError::TooDeep);
         }
         let dialect = dialect(v)?;
+        binding(v)?;
         let raw = v.get("schemas").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let mut schemas: Vec<Schema> =
             raw.iter().enumerate().map(|(i, s)| Schema::parse(s, i, raw.len())).collect::<Result<_, _>>()?;
@@ -1014,8 +1064,8 @@ pub const GOAL_NESTING: usize = 3;
 /// The list is read in full or not at all. One that is not a list of at least one goal, a goal
 /// without a name or a plan, a role other than `claim` (the only one this build knows: a later
 /// one may state an assumption, whose proof is not the pair's), and a goal lowered under another
-/// dialect than the plan's own are each refused (`goals:<why>`): a reader that skipped what it
-/// did not understand would call a pair proved on the goals it happened to read.
+/// dialect or another binding than the plan's own are each refused (`goals:<why>`): a reader that
+/// skipped what it did not understand would call a pair proved on the goals it happened to read.
 pub fn goals(v: &Value) -> Result<Option<Vec<Goal>>, TranslateError> {
     let Some(list) = v.get("goals") else { return Ok(None) };
     let refused = |why: String| TranslateError::Goals(why);
@@ -1024,6 +1074,7 @@ pub fn goals(v: &Value) -> Result<Option<Vec<Goal>>, TranslateError> {
         .filter(|l| !l.is_empty())
         .ok_or_else(|| refused("not a list of one goal or more".into()))?;
     let own = dialect(v)?;
+    let bound = binding(v)?;
     list.iter()
         .map(|g| {
             let name = g.get("name").and_then(Value::as_str).ok_or_else(|| refused("a goal without a name".into()))?;
@@ -1035,6 +1086,9 @@ pub fn goals(v: &Value) -> Result<Option<Vec<Goal>>, TranslateError> {
             let plan = g.get("plan").filter(|p| p.is_object()).ok_or_else(|| refused(format!("{name} has no plan")))?;
             if dialect(plan)? != own {
                 return Err(refused(format!("{name} is lowered under another dialect than the plan")));
+            }
+            if binding(plan)? != bound {
+                return Err(refused(format!("{name} is lowered under another binding than the plan")));
             }
             Ok(Goal { name: name.to_string(), plan: plan.clone() })
         })

@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: #300's review: an unquoted current_role in the target's predicate was read as the column of that
 --   name, the index was taken as the arbiter, and the pair was credited with a witness that does not exist

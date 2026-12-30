@@ -315,6 +315,28 @@ pg_dump's `CREATE UNIQUE INDEX … ON ONLY t` is read as the same index without 
 The model is used only for non-vacuity, so an error in it cannot make a proof false. It can only
 credit or withhold credit wrongly.
 
+## The rule outside this axis
+
+Two other axes answer under the gather rule. Neither's answer is a Lean proof.
+
+- **`sqleq-fuzz`** runs a pair of this shape with the `unnest` side's arrays built from the values
+  it draws for the `VALUES` side ([fuzz.md](fuzz.md#the-gather-rule)). Its `counterexample-gather`
+  refutes a pair under this rule, and beside a proof here it is an alarm.
+- **The frontend and the provers.** Asked to (`sqleq-frontend --gather`, as `sqleq-check` asks),
+  the frontend lowers a pair of this shape with the `VALUES` rows written where the call of
+  `unnest` stands, and `sqleq-solver` and cvc5 answer about that plan in words of their own
+  (`proved-gather`, `proved-literal-gather`). The conditions are the ones
+  [above](#what-a-proof-assumes) on cells, types and placement, read off the two statements
+  again by the frontend (`src/gather.rs`); a generated or a computed cell is not lowered. The
+  `unnest` side may be any query over the one call
+  (a projection, a filter, a join), which this axis does not read.
+
+  That claim is not the theorem above. It is of the databases on which both statements run
+  without an error, as every prover's claim is ([SOUNDNESS.md](SOUNDNESS.md#the-gather-rule-a-second-binding-for-a-caller-that-asks)),
+  where `EquivGather` is of every run, an error included. So it is a cross-check of the family:
+  an alarm beside a `counterexample-gather`, a false proof on a pair pinned not equivalent under
+  the rule, and no part of a verdict. `equivalent-gather` rests on a proof from this axis alone.
+
 ## Verdicts
 
 | verdict | meaning |

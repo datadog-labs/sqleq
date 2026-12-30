@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the Lean axis's fragment boundary: an explicit cast truncates where an assignment raises
 -- witness: $1 = 1, $2 = 'abcdefghij': A raises (too long for varchar(8)); B inserts 'abcdefgh'

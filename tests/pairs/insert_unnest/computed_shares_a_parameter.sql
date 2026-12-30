@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: a computed VALUES cell that reads a parameter a plain cell also writes is refused: with
 --   computed cells the parameters must be $1, $2, … in reading order, each once

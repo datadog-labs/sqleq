@@ -9,6 +9,29 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **The provers cross-check the gather family.** An `INSERT … VALUES` against an `INSERT` over
+  `unnest` of parameters has `$1` as a value on one side and an array on the other, and is
+  refused with `$N` bound alike. Under the gather rule, the binding Lean proves such a pair
+  under, the `unnest` side's array `$j` is column `j` of the `VALUES` rows. Asked to
+  (`sqleq-frontend --gather`, `sqleq::gathering()` in the library), the frontend now lowers the
+  pair under that rule: it writes the `VALUES` rows where the call of `unnest` stands and lowers
+  the result as any two `INSERT`s. The plan says `"binding": "gather"`. The rule's conditions are
+  `docs/LEAN.md`'s on plain cells (a parameter, a parameter cast to its column's type, `NULL`),
+  on types and on where each parameter sits; a generated or computed cell stays refused. The
+  `unnest` side may be any query over the one call, so a projection, a filter or a `WITH` around
+  it is now something `sqleq-solver` and cvc5 are asked about. `sqleq-check` asks for the rule on
+  every PostgreSQL pair and words each claim on such a plan by it: `proved-gather` and
+  `proved-literal-gather` from `sqleq-solver` and the cvc5 axes, `emit-gather` and
+  `emit-reflexive-gather` from the frontend. These are a cross-check and decide nothing: none
+  passes `--expect equivalent`, none is what a `--portfolio` verdict rests on, none is evidence
+  for a pinned truth. Each is a claim all the same: an alarm beside a `counterexample-gather` or
+  a cvc5 model of the plan, and a false proof on a pair pinned not equivalent under a gather
+  binding. A caller that does not ask gets the refusal it always got. A reader of a plan reads
+  `binding` or refuses the plan (`ir::binding`); `sqleq-solver` and `sqleq-cvc5` echo it on each
+  row, and `sqleq-check` counts a proof or a model only from a row that does; the QED prover is
+  not asked about such a plan. See "The gather rule: a second binding" in `docs/SOUNDNESS.md`.
+  The pairs under `tests/pairs/insert_unnest` are now headed `-- catalog: inferred-seeded`, so
+  that what each pins is the rule's answer and not the declared catalog's refusal of a `$N`.
 - **A pair of `INSERT`s is compared by its rows in order where their order shows.** Two things
   make the order of an `INSERT`'s rows part of what it does: a column both statements leave out
   whose default is drawn for each row in turn (a sequence, an identity column, a random value),

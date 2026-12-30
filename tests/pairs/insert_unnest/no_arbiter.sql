@@ -4,12 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: equivalent
--- expect frontend: refuse:parameter-misaligned
+-- expect frontend: emit-reflexive-gather
 -- expect fuzz: error
 -- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: proved-literal-gather
+-- expect cvc5: proved-literal-gather
 -- expect lean: no-witness
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: a proof that may be vacuous is not credited: no constraint backs the arbiter
 -- argument: both sides raise before reading a row, because no unique or exclusion constraint

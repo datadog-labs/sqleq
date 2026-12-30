@@ -49,6 +49,12 @@ pub const PROVED_UNORDERED: &str = "proved-unordered";
 /// `proved-literal`, likewise: two plans that are one, of two queries that order their rows in
 /// two ways.
 pub const PROVED_LITERAL_UNORDERED: &str = "proved-literal-unordered";
+/// `proved`, of a plan lowered under the gather rule ([`Case::gathered`]): a proof that the two
+/// statements store and return the same given the arrays the rule gathers, which is not a proof
+/// of the pair with `$N` bound alike and is evidence for no pair.
+pub const PROVED_GATHER: &str = "proved-gather";
+/// `proved-literal`, likewise: the pair the rule binds is two plans that are one.
+pub const PROVED_LITERAL_GATHER: &str = "proved-literal-gather";
 pub const NO_PROOF: &str = "no-proof";
 /// Our bridge could not build a plan from the IR.
 pub const UNSUPPORTED: &str = "unsupported";
@@ -56,11 +62,13 @@ pub const TIMEOUT: &str = "timeout";
 pub const ERROR: &str = "error";
 /// Never answered: the driver died, or no job was built.
 pub const MISSING: &str = "missing";
-pub const ORDER: [&str; 9] = [
+pub const ORDER: [&str; 11] = [
     PROVED,
     PROVED_LITERAL,
     PROVED_UNORDERED,
     PROVED_LITERAL_UNORDERED,
+    PROVED_GATHER,
+    PROVED_LITERAL_GATHER,
     NO_PROOF,
     UNSUPPORTED,
     TIMEOUT,
@@ -74,6 +82,16 @@ pub fn unordered(bucket: &'static str) -> &'static str {
     match bucket {
         PROVED => PROVED_UNORDERED,
         PROVED_LITERAL => PROVED_LITERAL_UNORDERED,
+        other => other,
+    }
+}
+
+/// `bucket` as it is said of a plan lowered under the gather rule: a proof becomes a proof of the
+/// pair that rule binds, and every other bucket is what it was.
+pub fn gathered(bucket: &'static str) -> &'static str {
+    match bucket {
+        PROVED => PROVED_GATHER,
+        PROVED_LITERAL => PROVED_LITERAL_GATHER,
         other => other,
     }
 }
@@ -134,7 +152,17 @@ pub fn attach(case: &mut Case, rec: &Value) {
         case.s_note = why;
         return;
     }
-    if case.unordered() {
+    // Nor is a proof this case's where the driver does not say it read the plan's binding.
+    if let Some(why) =
+        super::other_binding(rec, case.binding).filter(|_| matches!(bucket, PROVED | PROVED_LITERAL))
+    {
+        case.s_bucket = Some(ERROR.to_string());
+        case.s_note = why;
+        return;
+    }
+    if case.gathered() {
+        bucket = gathered(bucket);
+    } else if case.unordered() {
         bucket = unordered(bucket);
     }
     case.s_bucket = Some(bucket.to_string());
@@ -353,6 +381,50 @@ mod tests {
         let mut c = Case::new("x", "x");
         attach(&mut c, &json!({"verdict": "NOIR", "refused": "line one\nunknown table t"}));
         assert_eq!(c.s_note, "unknown table t");
+    }
+
+    /// On a plan lowered under the gather rule a proof is one of the pair that rule binds, where
+    /// the driver's row says it read the plan under the rule; where it does not, the proof is of
+    /// no pair this case knows. Every other bucket is what it is on any plan.
+    #[test]
+    fn a_proof_of_a_plan_lowered_under_the_gather_rule_is_of_the_pair_the_rule_binds() {
+        use crate::ir::Binding;
+        let gathered = || {
+            let mut c = Case::new("x", "x");
+            c.binding = Binding::Gather;
+            // The rule is stated of two INSERTs, which return no list: the binding words the proof.
+            c.order = Some(crate::Order::Unordered(crate::Unordered::Differs));
+            c
+        };
+        let rows = [
+            (json!({"verdict": "EQ", "binding": "gather"}), PROVED_GATHER),
+            (json!({"verdict": "EQ", "literal": true, "binding": "gather"}), PROVED_LITERAL_GATHER),
+            (json!({"verdict": "EQ", "killed": true, "binding": "gather"}), PROVED_GATHER),
+            (json!({"verdict": "NEQ", "binding": "gather"}), NO_PROOF),
+            (json!({"verdict": "NEQ"}), NO_PROOF),
+            (json!({"verdict": "UNKNOWN", "killed": true}), TIMEOUT),
+            (json!({"verdict": "NOIR", "binding": "gather"}), UNSUPPORTED),
+            // A row that echoes no binding, or another.
+            (json!({"verdict": "EQ"}), ERROR),
+            (json!({"verdict": "EQ", "literal": true}), ERROR),
+            (json!({"verdict": "EQ", "binding": "scatter"}), ERROR),
+            (json!({"verdict": "EQ", "binding": null}), ERROR),
+        ];
+        for (rec, want) in &rows {
+            let mut c = gathered();
+            attach(&mut c, rec);
+            assert_eq!(c.s_bucket.as_deref(), Some(*want), "{rec}");
+            assert!(!c.proved_by("sqleq-solver"), "{rec}");
+        }
+        // And a plan with `$N` bound alike, answered as one lowered under the rule.
+        let mut c = Case::new("x", "x");
+        attach(&mut c, &json!({"verdict": "EQ", "binding": "gather"}));
+        assert_eq!(c.s_bucket.as_deref(), Some(ERROR));
+        assert!(c.s_note.contains("under the gather rule") && c.s_note.contains("under `$N` bound alike"), "{}", c.s_note);
+        for bucket in [PROVED_GATHER, PROVED_LITERAL_GATHER] {
+            assert!(ORDER.contains(&bucket));
+            assert!(crate::check::suite::words("sqleq-solver").contains(&bucket));
+        }
     }
 
     /// On a pair whose two final orderings the frontend does not show the same, a proof is one of

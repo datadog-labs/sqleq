@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: a sequence-name parameter can name the sequence an omitted column's default draws from
 -- witness: $1 = $3 = 'item_seq', $2 = 'x', $4 = 'y': A interleaves the draws and inserts (1, 2, x)

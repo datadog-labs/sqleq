@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: issue #215: the negative side. The DDL declares a function named after the generator, so a default that
 --   calls it is that function, which may do anything, and stays refused

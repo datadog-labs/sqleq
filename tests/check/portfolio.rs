@@ -557,3 +557,94 @@ fn the_default_portfolio_asks_cvc5_when_it_is_found_and_no_qed_prover() {
     assert_eq!(strings(&m["backends"]), ["fuzz", "qed", "sqleq-solver", "cvc5"]);
     assert_eq!(strings(&case["portfolio"]["by"]), ["qed", "cvc5"]);
 }
+
+/// A pair the frontend lowers under the gather rule: what the provers say of its plan is a
+/// cross-check of the family and decides no verdict, alone or beside Lean's proof. It is a claim
+/// all the same, and an alarm against a counterexample under the rule or a model of the plan.
+#[test]
+fn a_proof_of_a_plan_lowered_under_the_gather_rule_decides_nothing_and_can_alarm() {
+    let f = setup();
+    let mut p = Portfolio::plain(&f);
+    p.set("FAKE_FE_BINDING", "gather").set("FAKE_SS", "EQ").set("FAKE_SS_BINDING", "gather");
+    p.set("FAKE_CVC5", "EQ").set("FAKE_CVC5_BINDING", "gather");
+    p.set("FAKE_FUZZ", "NO-COUNTEREXAMPLE-GATHER").set("FAKE_LEAN", "unsupported");
+    // Lean is no backend of a portfolio left to its default.
+    let all = ["--expect", "report-only", "--axes", "frontend,fuzz,sqleq-solver,cvc5,lean"];
+    let (ran, c) = p.case(&all);
+    assert_eq!((ran.code, verdict(&c)), (0, "undecided"), "{}{}", ran.out, ran.err);
+    assert_eq!(c["binding"], "gather", "{c}");
+    assert_eq!((c["s_bucket"].as_str(), c["c_bucket"].as_str()), (Some("proved-gather"), Some("proved-gather")), "{c}");
+    assert!(strings(&c["portfolio"]["by"]).is_empty(), "{c}");
+    // Not a failure to retry: every backend answered.
+    assert_eq!(c["portfolio"]["retried"], false, "{c}");
+    assert_eq!(p.run(&all[2..]).code, 1, "undecided is no pass");
+
+    // Lean's proof under the rule is the verdict, and rests on Lean alone.
+    p.set("FAKE_LEAN", "proved-gather");
+    let (ran, c) = p.case(&all);
+    assert_eq!((ran.code, verdict(&c)), (0, "equivalent-gather"), "{}{}", ran.out, ran.err);
+    assert_eq!(strings(&c["portfolio"]["by"]), ["lean"]);
+
+    // A counterexample under the rule contradicts every one of them.
+    p.set("FAKE_LEAN", "unsupported").set("FAKE_FUZZ", "NOT-EQUIVALENT-GATHER");
+    let (ran, c) = p.case(&all);
+    assert_eq!((ran.code, verdict(&c)), (1, "alarm"), "{}{}", ran.out, ran.err);
+    let mut by = strings(&c["portfolio"]["by"]);
+    by.sort();
+    assert_eq!(by, ["cvc5", "fuzz", "sqleq-solver"]);
+    // Without their proofs it is the fuzzer's refutation under the rule, as it ever was.
+    p.set("FAKE_SS", "NEQ").set("FAKE_CVC5", "UNKNOWN");
+    let (ran, c) = p.case(&all);
+    assert_eq!((ran.code, verdict(&c)), (0, "not-equivalent-gather"), "{}{}", ran.out, ran.err);
+
+    // A model of the plan against a proof of the plan is an alarm, whatever the plan is of.
+    p.set("FAKE_SS", "EQ").set("FAKE_CVC5", "NEQ").set("FAKE_FUZZ", "NO-COUNTEREXAMPLE-GATHER");
+    let (ran, c) = p.case(&all);
+    assert_eq!((ran.code, verdict(&c)), (1, "alarm"), "{}{}", ran.out, ran.err);
+    assert_eq!(c["c_bucket"], "model", "{c}");
+    // Alone it decides nothing.
+    p.set("FAKE_SS", "NEQ");
+    let (ran, c) = p.case(&all);
+    assert_eq!((ran.code, verdict(&c)), (0, "undecided"), "{}{}", ran.out, ran.err);
+
+    // A prover that does not echo the binding has claimed nothing of this plan: no alarm either.
+    p.set("FAKE_SS", "EQ").set("FAKE_SS_BINDING", "").set("FAKE_CVC5", "UNKNOWN");
+    p.set("FAKE_FUZZ", "NOT-EQUIVALENT-GATHER");
+    let (ran, c) = p.case(&[&all[..], &["--no-retry"]].concat());
+    assert_eq!((ran.code, verdict(&c)), (0, "not-equivalent-gather"), "{}{}", ran.out, ran.err);
+    assert_eq!(c["s_bucket"], "error", "{c}");
+}
+
+/// Two plans that are one settle a pair with `$N` bound alike, and settle nothing of a pair the
+/// plan is of only under the gather rule: the frontend's substitution is what made them one.
+#[test]
+fn one_plan_twice_under_the_gather_rule_is_not_equivalent() {
+    let f = setup();
+    let mut p = Portfolio::plain(&f);
+    p.set("FAKE_SS", "EQ").set("FAKE_CVC5", "EQ");
+    let plan = f.path().join("plan.json");
+    let out = f.path().join("plan-out.json");
+    let go = |p: &Portfolio, text: &str| {
+        std::fs::write(&plan, text).unwrap();
+        let mut argv: Vec<String> =
+            ["--portfolio", "-j", "1", "--expect", "report-only", "--axes", "frontend,sqleq-solver,cvc5"].iter().map(|x| s(x)).collect();
+        for (flag, bin) in
+            [("--frontend", &f.frontend), ("--sqleq-solver-bin", &f.solver), ("--cvc5-bin", &f.cvc5), ("--json", &out)]
+        {
+            argv.extend([s(flag), bin.to_string_lossy().into_owned()]);
+        }
+        argv.push(plan.to_string_lossy().into_owned());
+        let env: Vec<(&str, &str)> = p.env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let ran = run(f.path(), &argv, &env);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap_or_default()).unwrap_or(Value::Null);
+        (ran, v["cases"][0].clone())
+    };
+    let same = |binding: &str| format!(r#"{{"schemas": [], "queries": [{{"scan": 0}}, {{"scan": 0}}]{binding}}}"#);
+    let (ran, c) = go(&p, &same(""));
+    assert_eq!((ran.code, verdict(&c)), (0, "equivalent"), "{}{}", ran.out, ran.err);
+    p.set("FAKE_SS_BINDING", "gather").set("FAKE_CVC5_BINDING", "gather");
+    let (ran, c) = go(&p, &same(r#", "binding": "gather""#));
+    assert_eq!((ran.code, verdict(&c)), (0, "undecided"), "{}{}", ran.out, ran.err);
+    assert_eq!((c["s_bucket"].as_str(), c["c_bucket"].as_str()), (Some("proved-gather"), Some("proved-gather")), "{c}");
+    assert_eq!(c["trivial"], true, "the two plans are one\n{c}");
+}

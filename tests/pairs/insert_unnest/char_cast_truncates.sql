@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the gather rule in sqleq-fuzz: a bare char is char(1), and an explicit cast to it
 --   truncates

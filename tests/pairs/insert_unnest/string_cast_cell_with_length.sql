@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: a cast through a string type with a length truncates, so the cell is not its parameter
 -- witness: $1 = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', $2 = 1: A truncates to 'a0eebc99', which is

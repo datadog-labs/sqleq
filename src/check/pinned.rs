@@ -38,7 +38,14 @@ pub fn observe(case: &Case, axes: &[&str]) -> HashMap<String, (String, String)> 
     if axes.contains(&"frontend") {
         if case.lowered {
             // `emit` claims nothing of the pair; `emit-reflexive` claims its two plans are one.
-            let word = if case.trivial == Some(true) { case.claim("emit-reflexive") } else { "emit".to_string() };
+            // Under the gather rule both say which pair the plan is of: `emit-gather` claims
+            // nothing either, and is no `emit`, which a reader takes for a plan of the pair with
+            // `$N` bound alike.
+            let word = match (case.trivial == Some(true), case.gathered()) {
+                (true, _) => case.claim("emit-reflexive"),
+                (false, true) => case.claim("emit"),
+                (false, false) => "emit".to_string(),
+            };
             put("frontend", &word, "");
         } else if case.status == REFUSED && case.reflexive {
             // Refused, but the two sides normalize to one query: settled all the same, and the

@@ -123,6 +123,10 @@ struct Row {
     /// answer is about the pair as that dialect reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     dialect: Option<&'static str>,
+    /// The binding the plan was lowered under, when it is not `$N` bound alike ([`ir::binding`]):
+    /// the answer is about the pair as that binding relates its two statements' parameters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<&'static str>,
     /// Under `--bound`: the most rows a table the queries read held in the model (`NEQ`), the bound
     /// no model was found within (`BOUNDED`), or the last bound with none (`UNKNOWN`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -387,6 +391,7 @@ fn blank(name: String, verdict: &'static str, sem: Semantics) -> Row {
         model_inexact: None,
         counterexample: None,
         dialect: None,
+        binding: None,
         bound: None,
         goal: None,
     }
@@ -416,6 +421,17 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     // identical plans are equal.
     match ir::dialect(&ir) {
         Ok(d) => row.dialect = d.pick(sqleq::ByDialect { postgres: None, mysql: Some(d.name()), sqlite: Some(d.name()) }),
+        Err(e) => {
+            row.verdict = "NOTRANS";
+            row.refused = Some(e.to_string());
+            row.ms = t0.elapsed().as_millis();
+            return (row, false);
+        }
+    }
+    // Likewise under a binding this build does not know: what `EQ` would say of the pair is not
+    // known. One it knows is echoed on the row.
+    match ir::binding(&ir) {
+        Ok(b) => row.binding = b.name(),
         Err(e) => {
             row.verdict = "NOTRANS";
             row.refused = Some(e.to_string());
