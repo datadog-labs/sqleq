@@ -259,6 +259,14 @@ fn is_is_operator(e: &Expr) -> bool {
 ///   on the cast, where it is kept;
 /// * `CEIL(x)` and `FLOOR(x)`, which sqlparser parses into nodes of their own, as the calls
 ///   `ceil(x)` and `floor(x)`, and `ceiling(x)` as `ceil(x)`, which Postgres defines it to be;
+/// * `POSITION(a IN b)`, another node of sqlparser's own, as the call `strpos(b, a)`, and the quoted
+///   call `"position"(b, a)` as `strpos(b, a)` too (#528). Postgres's grammar reads the keyword form
+///   as the function `position(b, a)`, and over text that function and `strpos` are one: `pg_proc`
+///   gives both the `prosrc` `textpos`. Like the `ceiling` above, this takes an unqualified call of a
+///   built-in's name for the built-in. Over `bytea` and `bit` there is a `position` and no `strpos`,
+///   so a `strpos` there is no statement Postgres runs, and sharing the symbol equates nothing.
+///   Unquoted, `position(b, a)` is not Postgres, and `pg_catalog.position(b, a)` keeps the symbol
+///   its qualified name gives it;
 /// * `t.a[1]`, which sqlparser parses as a field `a` selected out of `t` and then subscripted, as
 ///   the column `t.a` subscripted. Postgres reads an unparenthesised `t.a` as a qualified column,
 ///   always; a field of a composite value is spelled `(t).a`.
@@ -315,6 +323,8 @@ impl VisitorMut for Desugar {
             }
             Expr::Ceil { expr, field } if plain(field) => Some(call1("ceil", (**expr).clone())),
             Expr::Floor { expr, field } if plain(field) => Some(call1("floor", (**expr).clone())),
+            // The operands swap: `POSITION(a IN b)` is `position(b, a)`.
+            Expr::Position { expr, r#in } => Some(call2("strpos", (**r#in).clone(), (**expr).clone())),
             Expr::CompoundFieldAccess { root, access_chain } => {
                 if let Expr::Identifier(r) = &**root {
                     let quals: Vec<Ident> = access_chain
@@ -333,9 +343,12 @@ impl VisitorMut for Desugar {
                 None
             }
             Expr::Function(f) => {
+                let two_arguments = matches!(&f.args, FunctionArguments::List(l) if l.args.len() == 2);
                 if let [ObjectNamePart::Identifier(id)] = f.name.0.as_mut_slice() {
                     if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("ceiling") {
                         *id = Ident::new("ceil");
+                    } else if id.quote_style == Some('"') && id.value == "position" && two_arguments {
+                        *id = Ident::new("strpos");
                     }
                 }
                 row_fields(f).map(Expr::Tuple)

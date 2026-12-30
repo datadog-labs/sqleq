@@ -100,6 +100,33 @@ fn ceil_and_floor_are_calls() {
 }
 
 #[test]
+fn position_is_the_call_strpos_with_its_operands_in_the_other_order() {
+    for src in [SEEDED, DECLARED] {
+        // `POSITION(a IN b)` is the function `position(b, a)` to Postgres's grammar, and over text
+        // that function is `strpos` (#528).
+        assert!(same("SELECT id FROM t WHERE position('a' in s) > 0", "SELECT id FROM t WHERE strpos(s, 'a') > 0", src));
+        assert!(same("SELECT id FROM t WHERE position(k in s) > 0", "SELECT id FROM t WHERE strpos(s, k) > 0", src));
+        assert!(same("SELECT position('a' in s) FROM t", "SELECT strpos(s, 'a') FROM t", src));
+        assert!(same(
+            "SELECT id FROM t WHERE position('a' in lower(s)) > 0",
+            "SELECT id FROM t WHERE strpos(lower(s), 'a') > 0",
+            src
+        ));
+        // The function's own name, which only quotes can spell.
+        assert!(same(r#"SELECT id FROM t WHERE "position"(s, 'a') > 0"#, "SELECT id FROM t WHERE strpos(s, 'a') > 0", src));
+        assert!(same(r#"SELECT id FROM t WHERE "position"(s, 'a') > 0"#, "SELECT id FROM t WHERE position('a' in s) > 0", src));
+        // The operands swap.
+        assert!(!same("SELECT id FROM t WHERE position(k in s) > 0", "SELECT id FROM t WHERE strpos(k, s) > 0", src));
+        // A qualified name keeps the symbol it has, and a name in another case is another function.
+        assert!(!same("SELECT id FROM t WHERE pg_catalog.position(s, 'a') > 0", "SELECT id FROM t WHERE strpos(s, 'a') > 0", src));
+        assert!(!same(r#"SELECT id FROM t WHERE "Position"(s, 'a') > 0"#, "SELECT id FROM t WHERE strpos(s, 'a') > 0", src));
+    }
+    // A parameter is typed as it is in the call.
+    assert!(same("SELECT id FROM t WHERE position($1 in s) > 0", "SELECT id FROM t WHERE strpos(s, $1) > 0", SEEDED));
+    assert!(same("SELECT id FROM t WHERE position(s in $1) > 0", "SELECT id FROM t WHERE strpos($1, s) > 0", SEEDED));
+}
+
+#[test]
 fn a_shared_conversion_reads_names_as_postgres_does() {
     // Unquoted names fold, so the two casts are one function and the pair cancels.
     assert!(same("SELECT max(a)::varchar(2) FROM t", "SELECT MAX(A)::varchar(2) FROM t", SEEDED));

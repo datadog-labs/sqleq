@@ -9,6 +9,15 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`POSITION(a IN b)` is read, as the call `strpos(b, a)`.** The frontend refused the keyword
+  form, which the parser reads as a node of its own (`unsupported: expr: Position { … }`). It is
+  now rewritten with the other special forms into the call it is to PostgreSQL's grammar,
+  `position(b, a)`, under the name of the function that is the same one over text, `strpos`. The
+  quoted call `"position"(b, a)` takes that name too, so `position('a' in s)`,
+  `"position"(s, 'a')` and `strpos(s, 'a')` are one plan. `pg_catalog.position(b, a)` keeps the
+  symbol of its qualified name, and the MySQL and SQLite dialects refuse the form as before.
+  (#528)
+
 - **A pair of `INSERT`s need not write one column list.** The `INSERT` reduction compared two
   sources only under one explicit list in one order, and refused the rest. It now compares the
   rows the two statements add over the columns either of them writes. Two lists over the same
