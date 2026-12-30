@@ -200,6 +200,15 @@ pub struct Stated {
     /// table that can break it: a unique index over part of the table or over an expression (2),
     /// a column of a domain with a constraint, a generated column, a trigger (1).
     pub other: Vec<(String, u64)>,
+    /// The generated columns the DDL shows, each with the columns its expression names
+    /// ([`generated_from`]). Postgres computes one anew from the row whenever the row is written,
+    /// so a value an `UPDATE` or an `INSERT` stores in a column named here is read again
+    /// ([`Table::generated_reading`]).
+    pub generated: Vec<(usize, Vec<usize>)>,
+    /// Whether a row of the table may have a generated column this DDL does not show: one of a
+    /// table that inherits from it, which may add columns of its own, or of a partition, which may
+    /// give a generated column of the partitioned table an expression of its own.
+    pub generated_unseen: bool,
 }
 
 /// A `FOREIGN KEY`: a row of the table whose `cols` are all non-NULL has, in the table at index
@@ -231,6 +240,23 @@ pub enum Omitted {
 }
 
 impl Table {
+    /// The generated column that reads column `k` of a row once the row is written, in words for a
+    /// refusal, or `None` where the DDL shows none ([`Stated::generated`]) and none may be hidden
+    /// ([`Stated::generated_unseen`]).
+    ///
+    /// Read where an `UPDATE` or an `INSERT` stores a value of a type whose `=` is not identity
+    /// (`dml::refuse_observed_stores`): the stored rows are compared by `=`, and a generated column
+    /// such as `n::text` is not a function of what `=` compares. Direction matters: a column
+    /// missed here is one whose `2.0` and `2.00` a proof calls one row while the table prints two.
+    pub fn generated_reading(&self, k: usize) -> Option<String> {
+        if let Some((g, _)) = self.stated.generated.iter().find(|(_, from)| from.contains(&k)) {
+            return Some(format!("the generated column {}", self.cols[*g].0));
+        }
+        self.stated
+            .generated_unseen
+            .then(|| "a generated column of a table that inherits from this one, or of a partition of it,".to_string())
+    }
+
     /// The keys a prover may be told about: those whose every column is `NOT NULL`.
     ///
     /// A key tells a prover that two rows agreeing on its columns are the same row. Postgres allows
@@ -1771,9 +1797,10 @@ impl Builder {
                     ColumnOption::ForeignKey(f) if f.characteristics.is_none_or(|c| c.enforced != Some(false)) => {
                         b.table.stated.references += 1
                     }
-                    ColumnOption::Generated { generation_expr: Some(_), .. } => {
+                    ColumnOption::Generated { generation_expr: Some(e), .. } => {
                         let what = format!("column {} is generated from the row's other columns", b.table.cols[idx].0);
                         b.table.stated.other.push((what, 1));
+                        b.table.stated.generated.push((idx, generated_from(e, &ct.columns)));
                     }
                     _ => {}
                 }
@@ -2367,6 +2394,10 @@ impl Building {
             let what = "a trigger or a rule on it, which may refuse a row or store another";
             table.stated.other.push((what.to_string(), 1));
         }
+        // A child table has the columns its own statement adds, and a partition may compute a
+        // generated column by another expression than the partitioned table's. A column of the
+        // partitioned table that is not generated is not generated in a partition either.
+        table.stated.generated_unseen = inherited || (partitioned && !table.stated.generated.is_empty());
         // The keys the provers read; the rest were kept for the foreign keys tied to them.
         keys.retain(|k| k.prover);
         // A table another inherits from is read with its children's rows, which a `NO INHERIT`
@@ -2621,6 +2652,43 @@ fn only_adds_facts(op: &AlterTableOperation) -> bool {
         AlterTableOperation::AddConstraint { .. }
             | AlterTableOperation::AlterColumn { op: AlterColumnOperation::SetNotNull, .. }
     ) || changes_nothing_read(op)
+}
+
+/// The columns, by their place among `columns`, that the generation expression `e` names. Every
+/// column where it names something that is none of them, or reads one in a way this does not
+/// follow (a qualified name, a subquery): Postgres takes neither in a generation expression, so
+/// nothing is known of a statement that has one.
+fn generated_from(e: &Expr, columns: &[ColumnDef]) -> Vec<usize> {
+    use std::ops::ControlFlow;
+    let mut named = Vec::new();
+    let all = visit_expressions(e, |x| {
+        let place = match x {
+            Expr::Identifier(c) => {
+                let c = crate::dml::fold_ident(c);
+                columns.iter().position(|d| crate::dml::fold_ident(&d.name) == c)
+            }
+            Expr::CompoundIdentifier(_)
+            | Expr::QualifiedWildcard(..)
+            | Expr::Wildcard(_)
+            | Expr::Subquery(_)
+            | Expr::Exists { .. } => None,
+            _ => return ControlFlow::Continue(()),
+        };
+        match place {
+            Some(k) => {
+                named.push(k);
+                ControlFlow::Continue(())
+            }
+            None => ControlFlow::Break(()),
+        }
+    })
+    .is_break();
+    if all {
+        return (0..columns.len()).collect();
+    }
+    named.sort_unstable();
+    named.dedup();
+    named
 }
 
 /// An `ALTER TABLE` operation that changes nothing the catalog reads: ownership, constraint

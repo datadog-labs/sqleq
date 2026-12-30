@@ -767,6 +767,34 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A value an `UPDATE` or an `INSERT` stores is no longer compared by `=` alone where the
+  statement or the table reads it again** (#534). The two sides' stored rows are compared by
+  `=`, under which `2.0` and `2.00` are one value, and a `RETURNING` list both sides share was
+  dropped as computed from those rows. So `UPDATE t SET n = 2.0 RETURNING n::text` and the same
+  with `2.00` lowered to one plan, which cvc5 proved, while the first returns `'2.0'` and the
+  second `'2.00'`; the same for an `INSERT`. A generated column reads the stored value the same
+  way: with `s text GENERATED ALWAYS AS (n::text) STORED`, `SET n = 2.0` and `SET n = 2.00`
+  leave two tables, and so do `SET n = 2.0 WHERE k = 1` and the same under `AND n IS DISTINCT
+  FROM 2.0` over a row that held `2.00`. A column that a `RETURNING` expression or a generated
+  column's expression names is now held to the rule a store through a cast to text is held to:
+  the value stored in it is read by its spelling (`q_exact_<type>`), so two literals are two
+  values and one parameter is one, and a pair that stores there a value read from a row is
+  refused (`a value of type numeric read by a RETURNING expression once it is stored in n,
+  …`). A table another inherits from, and a partitioned table with a generated
+  column, are taken to have a generated column over every column. Unchanged: a `RETURNING` item
+  that is a column or a `*`; a column of a type whose `=` is identity; a `numeric(p, s)`
+  column, which stores one spelling of each value; a `DELETE`. Two statements that store `2.0`
+  and `2.00` and return a function of the value (`n + 1`) are equivalent and no longer proved.
+  A foreign key that copies the value into another table is not followed yet (#536). See
+  `docs/SOUNDNESS.md`.
+
+- **`UPDATE … FROM u … RETURNING u` is refused** (#535). An `UPDATE … FROM` is compared as a
+  filter on its target, which is right where nothing it computes reads the `FROM` list, and a
+  `RETURNING` item naming a column of `u` was refused for that. One naming `u` itself, its whole
+  row, was not: two statements that join each target row to a different row of `u` and return
+  it were one plan, and `sqleq-solver` and cvc5 proved it. A bare name of a `FROM` relation is
+  now a read of it, in `RETURNING` and in `SET`.
+
 - **`sqleq-solver`: a proof no longer comes and goes with the number of a parameter.** `UPDATE t
   SET c = $2 WHERE id = $1` against the same statement with `AND c IS DISTINCT FROM $2` was proved
   for some numberings of the two parameters and not for others, and never without the `WHERE`,
