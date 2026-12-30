@@ -785,6 +785,24 @@ it: a `DISTINCT` keeps whichever of two equal values reaches it first, and a sub
 lowering drops can decide which. The reads decline the exception only where one was dropped; the
 stores decline it everywhere, which refuses more.
 
+A stored value is compared by `=`, and that is the claim only while nothing reads it again by more.
+Two things do: a `RETURNING` expression, which is dropped where the two sides share the list, and a
+generated column, which Postgres computes anew from the row. `UPDATE t SET n = 2.0 RETURNING
+n::text` returns `'2.0'` and the same with `2.00` returns `'2.00'`; with `s text GENERATED ALWAYS AS
+(n::text) STORED` the two leave two tables without a `RETURNING`. So a column that a `RETURNING`
+expression names, or that a generated column's expression names, is held to the rule above: the
+value stored in it is read through `q_exact_<type>` where its spelling fixes it, and the pair is
+refused where the value is read from a row. Which columns are read is taken from the syntax, towards
+reading: an item that is a column or a `*` hands values back and reads nothing; any other item reads
+the columns it names, and every column where it names the target itself (its whole row), holds a
+subquery, or names what the DDL does not declare. A table another inherits from, and a partitioned
+table with a generated column, are taken to have a generated column over every column: the child
+may add one, and a partition may compute it by an expression of its own. A `numeric(p, s)` column is
+exempt, since it holds one spelling of each value. The cost: two statements that store `2.0` and
+`2.00` and return `n + 1`, which are equivalent, are compared by the spellings and not proved. Not
+covered: a foreign key that copies the value into another table (`ON UPDATE CASCADE`), where a
+generated column or a trigger may read it (#536).
+
 The cost is those refusals: a pair whose two queries differ and that casts one of these values to
 text, extracts a `jsonb` field as text (`->>`, `#>>`), divides or averages a `numeric` column, adds
 an interval column to a date, or passes a column of a type the frontend does not know (a range of
@@ -1053,7 +1071,8 @@ what it is or refused:
 - **A join-delete or join-update is a semi-join only when nothing it assigns or returns reads the
   join.** `DELETE FROM t USING u WHERE p` deletes the rows `EXISTS (SELECT 1 FROM u WHERE p)` keeps,
   but when several `u` rows match, a `SET` or `RETURNING` reading `u` takes an unspecified one of
-  them. Those are refused, and so is a bare `RETURNING *`, which reaches `u`'s columns.
+  them. Those are refused, and so is a bare `RETURNING *`, which reaches `u`'s columns. Reading `u`
+  includes naming it: `RETURNING u` is its whole row, and so is `row_to_json(u)`.
 - **A pair that asks two questions is one claim, stated twice.** Two `UPDATE … RETURNING` are
   compared on the table each leaves and on the rows each returns, the second as the rows its
   `WHERE` matched at full width, which is no weaker than any list the two sides share

@@ -162,6 +162,48 @@
 //! for that reason only where a subquery's `ORDER BY` was dropped (`crate::emit`); this check
 //! declines it everywhere, which refuses more and does not depend on that test.
 //!
+//! ## A stored value read again
+//!
+//! The reductions compare what the two statements store as rows, by `=`, which is the claim: it
+//! makes `SET n = 2.0` and `SET n = 2.00` one statement. That holds while nothing reads the
+//! stored value again by more than `=`. Two things do (issue #534):
+//!
+//! * **A `RETURNING` expression.** A list the two sides share is dropped, on the argument that
+//!   it is computed from rows that are compared ([`same_returning`], "Two goals in one query"
+//!   below). They are compared by `=`, and `RETURNING n::text` hands back `'2.0'` from one of the
+//!   two statements above and `'2.00'` from the other.
+//! * **A generated column.** Postgres computes it anew from every row an `UPDATE` or an `INSERT`
+//!   writes, and the projection carries it as the value it had. With
+//!   `s text GENERATED ALWAYS AS (n::text) STORED` the two statements leave two tables. So does
+//!   `SET n = 2.0 WHERE k = 1` against the same under `AND n IS DISTINCT FROM 2.0`, over a row
+//!   that held `2.00`.
+//!
+//! A column that either reads is therefore held to what a cast not known to go by value is held
+//! to above ([`Store::reader`]): the value stored in it is read through `q_exact_<type>` where
+//! its spelling fixes it, so the two literals are two terms and one parameter is one, and the
+//! pair is refused where the value is read from a row, as `n::text` over a column is in a query.
+//!
+//! Which columns those are is read without lowering anything, and errs towards reading:
+//!
+//! * of a `RETURNING` list ([`Reread`]), every column an item names, unless the item is the
+//!   column itself or a `*`, which hand values back to be compared by `=`. An item that names
+//!   the target (its whole row), holds a subquery, or names what the catalog does not declare
+//!   reads every column. That an item is a function of the value after all, as `n + 1` is,
+//!   is not looked for: the pair is then compared by the spellings and may go unproved.
+//! * of a generated column, the columns its expression names
+//!   ([`Table::generated_reading`][crate::catalog::Table::generated_reading]), and every column
+//!   where one may be hidden: in a table that inherits from the target, which may add columns,
+//!   and in a partition, which may compute a generated column of the partitioned table by an
+//!   expression of its own.
+//!
+//! A `numeric(p, s)` column is exempt: Postgres rounds every value to the scale as it stores
+//! it, so the column holds one spelling of each value and a reader of it reads a function of
+//! what `=` compares. A `DELETE` stores nothing, and its `RETURNING` reads rows that were in the
+//! table, the same ones on both sides.
+//!
+//! Not followed: a foreign key that copies the stored value into another table
+//! (`ON UPDATE CASCADE`), where a generated column may read it (issue #536).
+//!
 //! ## Two goals in one query: the tagged `UNION ALL`
 //!
 //! [`collect_queries`][crate::catalog::collect_queries] wants exactly two queries and [`reduce`]
@@ -187,6 +229,8 @@
 //! width, not the `RETURNING` list applied to them. For any list `L` the two sides share,
 //! `matched_A = matched_B` implies `L(matched_A) = L(matched_B)`, so proving this goal proves the
 //! one that was asked — but not conversely, since `L` may drop the column that separates them.
+//! (The rows are equal by `=`, so this needs `L` to read a stored value by no more than that:
+//! see "A stored value read again", above.)
 //! The reduction is an iff everywhere else in this module; here it holds in one direction only, so
 //! a pair can be equivalent and unproved, never inequivalent and proved. What it buys is that
 //! nothing has to resolve the list, type it, or expand a `*`: the list is only ever *compared
@@ -298,6 +342,15 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
     // `collect_queries` refuses.
     let mut stores = [Stores::default(), Stores::default()];
     let mut goals: Vec<&'static str> = Vec::new();
+    // What each `RETURNING` reads again of the row its statement stores, read off the statements
+    // before they are replaced: of the kind reduced last, whose stores are the ones returned.
+    let returned: Vec<Reread> = if inserts.len() == 2 {
+        inserts.iter().map(|&i| Reread::of_insert(cat, insert_at(statements, i))).collect()
+    } else if updates.len() == 2 {
+        updates.iter().map(|&i| Reread::of_update(cat, update_at(statements, i))).collect()
+    } else {
+        Vec::new()
+    };
 
     match deletes.len() {
         0 => {}
@@ -356,6 +409,9 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
     // read as that goal's.
     if let (Select::Goal(k), true) = (which, goals.is_empty()) {
         return Err(unsupported(format!("internal: goal {k} of a pair that states one goal")));
+    }
+    for (stored, reads) in stores.iter_mut().zip(&returned) {
+        stored.returned(reads);
     }
     Ok(Reduced { stores, goals })
 }
@@ -1131,13 +1187,18 @@ fn from_is_a_filter(cat: &Catalog, u: &Update, from: &[TableWithJoins]) -> Resul
 }
 
 /// Whether `e` may read one of an `UPDATE`'s `FROM` relations, judged conservatively: a name
-/// qualified by one of `names`, a bare name in `cols` (any bare name when `cols` is unknown), a
-/// wildcard qualified by one of `names`, or a subquery, whose own scope this does not follow.
+/// qualified by one of `names`, one of `names` by itself (the relation's whole row), a bare name
+/// in `cols` (any bare name when `cols` is unknown), a wildcard qualified by one of `names`, or a
+/// subquery, whose own scope this does not follow.
 fn may_read(e: &Expr, names: &[String], cols: Option<&[String]>) -> bool {
     let from_name = |n: &ObjectName| n.0.last().and_then(|p| p.as_ident()).is_some_and(|q| names.contains(&fold_ident(q)));
     visit_expressions(e, |x| {
         let hit = match x {
-            Expr::Identifier(c) => cols.is_none_or(|cs| cs.contains(&fold_ident(c))),
+            // A relation's own name is its whole row: `RETURNING x`, `row_to_json(x)`.
+            Expr::Identifier(c) => {
+                let c = fold_ident(c);
+                names.contains(&c) || cols.is_none_or(|cs| cs.contains(&c))
+            }
             Expr::CompoundIdentifier(p) => p.len() >= 2 && names.contains(&fold_ident(&p[p.len() - 2])),
             Expr::QualifiedWildcard(n, _) => from_name(n),
             Expr::Subquery(_)
@@ -1701,7 +1762,9 @@ fn effective(mut source: Query, cells: &[Written], width: usize) -> Query {
 /// `RETURNING` needs no second goal here, unlike on an `UPDATE`. The returned bag is `π_L(σ(S))`,
 /// which the goal above already pins down when `L` is the same list on both sides — the same
 /// argument that lets a `DELETE` drop the clause, and it is `σ`'s row-determinacy that carries it
-/// over to an `INSERT`. So an identical list drops and a differing one is refused.
+/// over to an `INSERT`. So an identical list drops and a differing one is refused. The goal pins
+/// the rows down by `=`, so a column that an expression of `L` reads is held to its spelling
+/// (the module docs, "A stored value read again").
 ///
 /// Each column of the reduced query is stored in the column it stands for ([`Stores`]). `with`
 /// says, for each statement, whether it has a `WITH` of its own around the `INSERT`.
@@ -1816,6 +1879,97 @@ fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert, with: [bool; 2]) -> Result
     Ok((qa, qb, [stored.clone(), stored]))
 }
 
+/// What a `RETURNING` list reads of the row its statement stores by more than handing a column
+/// back as it is. See the module docs, "A stored value read again".
+///
+/// A list both sides share is never lowered ([`same_returning`]), so this is read off its syntax
+/// and errs towards reading: `*`, `q.*` and a column, under its own name or another, hand values
+/// back, and every name inside any other item is a column the item computes from. A name that is
+/// no column of the target -- the target's own, which is its whole row; anything the catalog does
+/// not declare for it -- a wildcard inside an expression and a subquery, whose scope this does
+/// not follow, read every column.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Reread {
+    all: bool,
+    columns: Vec<String>,
+}
+
+impl Reread {
+    fn of_update(cat: &Catalog, u: &Update) -> Reread {
+        let target = target_name(&u.table).ok().and_then(|n| find_target(cat, n));
+        Reread::of(u.returning.as_deref(), target_qual(&u.table).ok().as_deref(), target.map(|i| &cat.tables[i]))
+    }
+
+    fn of_insert(cat: &Catalog, i: &Insert) -> Reread {
+        let shape = insert_shape(i).ok();
+        let target = shape.as_ref().and_then(|p| find_target(cat, p.name));
+        Reread::of(i.returning.as_deref(), shape.as_ref().map(|p| p.qual.as_str()), target.map(|i| &cat.tables[i]))
+    }
+
+    /// `qual` is the name the target answers to and `t` the target, each `None` where the
+    /// statement is of a shape the reduction refuses; every name is then one that is not known.
+    fn of(items: Option<&[SelectItem]>, qual: Option<&str>, t: Option<&Table>) -> Reread {
+        let mut reads = Reread::default();
+        let plain = |o: &WildcardAdditionalOptions| *o == WildcardAdditionalOptions::default();
+        for item in items.into_iter().flatten() {
+            let e = match item {
+                SelectItem::Wildcard(o) if plain(o) => continue,
+                SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(_), o) if plain(o) => continue,
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => {
+                    reads.all = true;
+                    continue;
+                }
+            };
+            if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                continue;
+            }
+            let _ = visit_expressions(e, |x| {
+                match x {
+                    Expr::Identifier(c) => reads.name(&fold_ident(c), qual, t),
+                    Expr::CompoundIdentifier(p) => match p.as_slice() {
+                        [_, c] => reads.name(&fold_ident(c), None, t),
+                        _ => reads.all = true,
+                    },
+                    Expr::QualifiedWildcard(..)
+                    | Expr::Wildcard(_)
+                    | Expr::Subquery(_)
+                    | Expr::Exists { .. }
+                    | Expr::In { target: InTarget::Subquery(_) | InTarget::Table { .. }, .. } => reads.all = true,
+                    Expr::Function(f) => match &f.args {
+                        FunctionArguments::List(l) => {
+                            reads.all |= l.args.iter().any(|a| {
+                                !matches!(
+                                    a,
+                                    FunctionArg::Unnamed(FunctionArgExpr::Expr(_))
+                                        | FunctionArg::Named { arg: FunctionArgExpr::Expr(_), .. }
+                                        | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(_), .. }
+                                )
+                            })
+                        }
+                        FunctionArguments::Subquery(_) => reads.all = true,
+                        FunctionArguments::None => {}
+                    },
+                    _ => {}
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        reads
+    }
+
+    /// A name an item reads: a column of the target's, or something that is taken to read them
+    /// all. A system column holds nothing a statement stores.
+    fn name(&mut self, c: &str, qual: Option<&str>, t: Option<&Table>) {
+        let declared = t.is_some_and(|t| t.cols[..t.n_declared].iter().any(|(d, _)| d == c));
+        if declared && qual != Some(c) {
+            self.columns.push(c.to_string());
+        } else if declared || !SYSTEM_COLUMNS.contains(&c) {
+            self.all = true;
+        }
+    }
+}
+
 /// Where a reduced `UPDATE` or `INSERT` stores the outputs of the query it became, which is what
 /// [`refuse_observed_stores`] reads once that query is lowered. See the module docs.
 #[derive(Clone, Debug, Default)]
@@ -1835,6 +1989,16 @@ impl Stores {
     /// Whether the query is a reduced `INSERT` or `UPDATE`: some output of it is stored.
     pub(crate) fn stores_any(&self) -> bool {
         self.columns.iter().any(Option::is_some)
+    }
+
+    /// Note each stored column the statement's `RETURNING` reads again ([`Reread`]), where
+    /// nothing was known to already ([`Store::read_by`]).
+    fn returned(&mut self, reads: &Reread) {
+        for store in self.columns.iter_mut().flatten() {
+            if store.read_by.is_none() && (reads.all || reads.columns.contains(&store.name)) {
+                store.read_by = Some("a RETURNING expression".to_string());
+            }
+        }
     }
 
     /// Each expression of the reduced query `q` whose value the statement stores in a column, with
@@ -1903,6 +2067,17 @@ struct Store {
     /// The column's type as the catalog maps it, and as the DDL spells it.
     ty: String,
     declared: String,
+    /// What reads the stored value again by more than `=`, in words for a refusal: a generated
+    /// column ([`Table::generated_reading`]) or the statement's `RETURNING` list
+    /// ([`Stores::returned`]). `None` where nothing does. See the module docs, "A stored value
+    /// read again".
+    read_by: Option<String>,
+    /// Whether the column holds one spelling of each value, so that whatever reads a stored value
+    /// again reads a function of what `=` compares: a `numeric(p, s)`, whose scale Postgres rounds
+    /// every value to as it stores it ([`crate::types::Limit::Numeric`], read off a type known
+    /// exactly). A bare `numeric` keeps the scale it is given, and no other type whose `=` is not
+    /// identity is known to store one spelling.
+    one_spelling: bool,
 }
 
 impl Store {
@@ -1911,6 +2086,8 @@ impl Store {
             name: t.cols[k].0.clone(),
             ty: t.cols[k].1.clone(),
             declared: t.declared_types.get(k).cloned().unwrap_or_default(),
+            read_by: t.generated_reading(k),
+            one_spelling: matches!(t.limits.get(k), Some(Some(crate::types::Limit::Numeric { .. }))),
         }
     }
 
@@ -1934,11 +2111,23 @@ impl Store {
         let ty = if self.declared.is_empty() { &self.ty } else { &self.declared };
         format!("the assignment cast to {ty} that stores it in {}", self.name)
     }
+
+    /// What reads a value stored in this column by more than `=`, for a refusal's message: the
+    /// cast that stores it, where that is not known to go by value, and otherwise whatever reads
+    /// it once it is stored. `None` where the value is stored and compared and nothing else.
+    fn reader(&self) -> Option<String> {
+        if !crate::equality::stores_by_value(&self.ty, self.coerces()) {
+            return Some(self.cast());
+        }
+        let by = self.read_by.as_ref().filter(|_| !self.one_spelling)?;
+        Some(format!("{by} once it is stored in {}", self.name))
+    }
 }
 
 /// Refuse a pair whose reduced `UPDATE` or `INSERT` stores a value of a type whose `=` is not
 /// identity through an assignment cast not known to give equal results on values `=` calls equal,
-/// or read the value through `q_exact_<type>` where its spelling fixes it. See the module docs.
+/// or into a column that something reads again by more than `=` ([`Store::reader`]), or read the
+/// value through `q_exact_<type>` where its spelling fixes it. See the module docs.
 ///
 /// `stores` is what [`reduce`] returned, and `types` the output types of each lowered query. Runs
 /// on the lowered input, before [`equality::refuse_observed`][crate::equality::refuse_observed],
@@ -1958,10 +2147,8 @@ pub fn refuse_observed_stores(input: &mut Value, stores: &[Stores; 2], types: &[
             // operation's and a `VALUES` list's column takes its type from the first branch or row,
             // and one that would hide such a value under another type is refused in `lower`.
             let Some(class) = types.get(k).and_then(|t| coarse_class(t)) else { continue };
-            if crate::equality::stores_by_value(&store.ty, store.coerces()) {
-                continue;
-            }
-            stored_at(q, k, stored.guarded, &store.cast(), class)?;
+            let Some(reader) = store.reader() else { continue };
+            stored_at(q, k, stored.guarded, &reader, class)?;
         }
     }
     Ok(())
