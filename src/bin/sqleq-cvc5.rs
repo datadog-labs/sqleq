@@ -3,7 +3,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
-//! `sqleq-cvc5`: the cvc5 encoding behind `IrDriver`'s command line and I/O contract, so a harness
+//! `sqleq-cvc5`: the cvc5 encoding behind `sqleq-solver`'s command line and I/O contract, so a harness
 //! drives it exactly as it drives `sqleq-solver`.
 //!
 //! ```text
@@ -15,7 +15,7 @@
 //! Each job line is `{name, ir, ...}` -- the job `sqleq-frontend --sqlsolver` packages, or just a
 //! name and an `Input`; `schema` and the rest are ignored, since the encoding reads the plan's own
 //! `schemas`. Each result line, appended and flushed per row, is `{name, verdict, ms, killed,
-//! literal?, refused?, error?, model?, counterexample?, semantics}` in `IrDriver`'s vocabulary:
+//! literal?, refused?, error?, model?, counterexample?, semantics}` in `sqleq-solver`'s vocabulary:
 //! `EQ` for `unsat` (`literal: true` when the two IR trees are identical, tier 0, which is never a
 //! proof), `NEQ` for `sat` -- with the model's tables as `model`, one line of them as
 //! `counterexample`, and `model_exact`, true when the problem had no uninterpreted symbol and the
@@ -29,7 +29,7 @@
 //! `tlimit-per`, the budget of the one `check-sat`, and acts on it only while it searches: a check
 //! that is preprocessing, or deep in one step of a theory, runs on for seconds or for minutes
 //! (#514). So the driver does not wait for it: a row still running `--grace-ms` after the limit
-//! is written as `HANG` and the process exits with status 3 -- `IrDriver`'s self-halt, which a
+//! is written as `HANG` and the process exits with status 3 -- `sqleq-solver`'s self-halt, which a
 //! caller answers by resuming on a fresh process over the rows not yet written. The grace is
 //! 250 ms unless given. It is there for a cvc5 that is on its way back at the limit, not for an
 //! answer: every check seen to come back later than that came back `unknown`.

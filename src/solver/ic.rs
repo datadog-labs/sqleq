@@ -5,8 +5,8 @@
 
 //! Integrity constraints, and the rewrites that use them (SQLSolver's `QueryUExprICRewriter`).
 //!
-//! The constraints come from the IR's own schemas, which is exactly what Java sees: `IrDriver`
-//! parses a DDL that the emitter derives from `ir.schemas` alone (`src/sqlsolver.rs`), with `NOT
+//! The constraints come from the IR's own schemas, which is exactly what the original was given:
+//! a DDL that the emitter derives from `ir.schemas` alone (`src/sqlsolver.rs`), with `NOT
 //! NULL` for every non-nullable column and one `UNIQUE` per key group, dropping any group that has a
 //! nullable column. A unique key whose columns are all NOT NULL is what makes a table a *set*: no two
 //! rows share the key, so no row appears twice.

@@ -247,7 +247,7 @@ fn ss_one(
         format!("--timeout-ms={cap}"),
         format!("--grace-ms={margin}"),
     ]);
-    let r = crate::check::proc::run_limited(&argv, Some(&driver.cwd), &driver.env, Some(remaining), mem);
+    let r = crate::check::proc::run_limited(&argv, Some(&driver.cwd), &[], Some(remaining), mem);
     if let Some(row) = solver::answered(out).remove(name) {
         return SsAnswer::Row(row);
     }

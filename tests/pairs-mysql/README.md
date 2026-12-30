@@ -36,8 +36,8 @@ sqleq-check --expect pinned --axes frontend,cvc5,cvc5-bounded tests/pairs-mysql/
 pair written in MySQL is never run on Postgres, and a `sqleq-fuzz` built without the feature
 answers `error` here, not a verdict about another server.
 
-Two axes do not read MySQL and say so without being run: `lean` answers `unsupported`, and so does
-`sqlsolver-jvm`, whose fork parses the text of the pair as PostgreSQL. `--dialect` is refused with
+One axis does not read MySQL and says so without being run: `lean` answers `unsupported`.
+`--dialect` is refused with
 `--expect pinned`: a pin names its dialect in the file.
 
 ## Adding a pair

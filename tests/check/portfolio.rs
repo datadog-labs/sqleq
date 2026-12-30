@@ -316,7 +316,6 @@ fn what_a_portfolio_cannot_be_combined_with_is_a_setup_error() {
     for extra in [
         vec!["--expect", "pinned"],
         vec!["--expect", "pinned", "--bless"],
-        vec!["--sqlsolver-jvm"],
         vec!["--axes", "frontend"],
     ] {
         let ran = p.run(&extra);

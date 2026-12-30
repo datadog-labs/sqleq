@@ -15,8 +15,8 @@ the command line, the IR or the library's API.
   plan of its own beside them, in a `goals` field (`[{"name": "rows", "role": "claim", "plan":
   {…}}, {"name": "returning", …}]`): the same claim, since the tag partitions the union.
   `sqleq-solver` and `sqleq-cvc5` answer the list, goal by goal, and call the pair proved where
-  every goal is; the row of a pair that is not names the goal (`goal`). QED and the JVM bridge
-  answer the two queries as before. A list a driver does not read in full, with a goal it has no
+  every goal is; the row of a pair that is not names the goal (`goal`). QED
+  answers the two queries as before. A list a driver does not read in full, with a goal it has no
   plan of or a role it does not know, is refused (`goals:…`) and not skipped. cvc5 often runs
   out of time on one table split in two by a union, and answers the two halves within it. The
   list is also the form later goals (an assumption a rewrite rests on, a second table written)
@@ -343,8 +343,8 @@ the command line, the IR or the library's API.
   not a comment. The plan says `"dialect": "mysql"`; `sqleq-solver` and `sqleq-cvc5` repeat it in their answer, and
   `sqleq-check` takes no proof that names another dialect than its pair. `sqleq-check` runs
   `sqleq-fuzz --engine mysql` on a MySQL pair, and never the Postgres engine, and it takes a fuzz
-  answer only when its `engine:` line names the engine of the pair's dialect; the Lean axis and
-  the JVM fork answer `unsupported`. See
+  answer only when its `engine:` line names the engine of the pair's dialect; the Lean axis
+  answers `unsupported`. See
   [docs/SOUNDNESS.md](docs/SOUNDNESS.md#a-pair-written-in-mysql), and the pairs under
   [`tests/pairs-mysql`](tests/pairs-mysql/README.md).
 - **A `GROUP BY` position** (`GROUP BY 1`, `GROUP BY (1)`) is read, in both dialects, as the select
@@ -509,7 +509,7 @@ the command line, the IR or the library's API.
     own and the finding `not-compared`. `sqleq-frontend --order ignore` adds no key, and
     `sqleq-check --order ignore` passes it down.
   - **`sqleq-check`** puts the finding on every word that claims equivalence of an `unordered`
-    pair: `proved-unordered` and `proved-literal-unordered` (sqleq-solver, sqlsolver-jvm, cvc5,
+    pair: `proved-unordered` and `proved-literal-unordered` (sqleq-solver, cvc5,
     cvc5-bounded), the status `provable-unordered` (QED), `emit-reflexive-unordered` and
     `reflexive-unordered` (the frontend), `no-counterexample-unordered` (the fuzzer), and
     `equivalent-unordered` under `--portfolio`. Each still claims the same rows, so one beside a
@@ -704,6 +704,32 @@ the command line, the IR or the library's API.
   objects of two Z3 contexts to one call and read freed memory. `sqleq-solver` makes no context of
   its own, so each of its threads has the one the crate gives it and nothing of sqleq's could mix
   two; no answer changes, and Z3 itself is still 5.4.1.
+
+### Removed
+
+- **The JVM cross-check of `sqleq-solver` is gone.** `sqleq-check --sqlsolver-jvm` asked the
+  original SQLSolver in sqleq-solver's place, through a Java bridge in `tools/sqlsolver/` over a
+  fork of SQLSolver that is not published. It never decided a verdict, no CI job ran it, and it
+  has known false proofs, so it is removed and not replaced.
+  *What is gone.* The axis `sqlsolver-jvm`; the flags `--sqlsolver-jvm` and `--sqlsolver-tree`;
+  the variables `$SQLEQ_SQLSOLVER` and `$SQLEQ_SQLSOLVER_DEPS`, which nothing reads now;
+  `tools/sqlsolver/` (`IrDriver.java`, `IrToRel.java`); and the `expect sqlsolver-jvm` line of
+  every pinned pair and example that had one; and the licence rows of the two Java libraries the
+  bridge was compiled against (`guava`, `jackson-databind`). The rule "one SQLSolver per run" went
+  with it.
+  *What an old script or pair file sees.* Either flag is a usage error (exit 2).
+  `--axes …,sqlsolver-jvm` is `unknown axis sqlsolver-jvm` (exit 2). An `expect sqlsolver-jvm`
+  line in a pair file is a header error, "the axis `sqlsolver-jvm`, the JVM fork of the original
+  SQLSolver, was removed; delete the line", and the pair fails its run until the line is deleted.
+  *What is unchanged.* `sqleq-solver`, its answers and its pins; the job
+  `sqleq-frontend --sqlsolver --ir` packages, with its MySQL DDL and its refusal of a plan whose
+  tables share a name; `sqleq-solver`'s command line and result rows, which were the bridge
+  driver's; the axis name `sqlsolver-rust`, still read as `sqleq-solver`; and every other axis's
+  pins. In the reports the SQLSolver section is always the prover's (`Prover — sqleq-solver`),
+  the only second opinion is the QED prover's, and the JSON report's `meta.sqlsolver.impl` is
+  always `sqleq-solver`. A pair written in MySQL or SQLite has one axis that does not read it,
+  `lean`, where it had two. `docs/SQLSOLVER.md` keeps what is known of the original, its false
+  proofs among them, and says what the bridge was.
 
 ### Fixed
 

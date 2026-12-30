@@ -40,7 +40,7 @@ sqleq-check --expect pinned --axes frontend,cvc5 tests/pairs-sqlite/strings test
 pair written in SQLite is never run on Postgres, and a `sqleq-fuzz` built without the feature
 answers `error` here, not a verdict about another database.
 
-Two axes do not read SQLite and say so without being run: `lean` and `sqlsolver-jvm` answer
+One axis does not read SQLite and says so without being run: `lean` answers
 `unsupported`. `--dialect` is refused with `--expect pinned`: a pin names its dialect in the file.
 
 ## Adding a pair

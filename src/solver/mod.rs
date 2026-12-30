@@ -4,13 +4,13 @@
 // Copyright 2026-Present Datadog, Inc.
 
 //! A Rust rewrite of SQLSolver's equivalence-checking proof engine, and what the `sqleq-solver`
-//! axis asks; the original, driven as a JVM fork through `tools/sqlsolver/`, is kept as its backup
-//! cross-check. The binary, `sqleq-solver`, speaks `IrDriver`'s command line and job/result JSONL,
-//! so a harness drives either one the same way.
+//! axis asks. The binary, `sqleq-solver`, reads a file of jobs and writes a file of result rows
+//! (`src/bin/sqleq-solver.rs`): the command line and the JSONL of `IrDriver`, the bridge to the
+//! original that this repository carried until the JVM cross-check was removed.
 //!
 //! Deliberately excluded: SQLSolver's superoptimizer/rule-mining subsystem and all SQL-text
 //! parsing -- neither is reachable from the `Verification.verify(RelNode, RelNode, Schema)` entry
-//! point the JVM bridge calls, and our own frontend already produces the `Input` JSON this crate
+//! point the JVM bridge called, and our own frontend already produces the `Input` JSON this crate
 //! deserializes instead of SQL text.
 //!
 //! The pipeline, one module per stage: `ir` parses the `Input` JSON; `translate` turns each side
