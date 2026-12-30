@@ -279,6 +279,11 @@ path = "tests/solver/extremum_by_equality.rs"
 required-features = ["solver"]
 
 [[test]]
+name = "solver_goals"
+path = "tests/solver/goals.rs"
+required-features = ["solver"]
+
+[[test]]
 name = "solver_group_constant_keys"
 path = "tests/solver/group_constant_keys.rs"
 required-features = ["solver"]
@@ -321,6 +326,11 @@ required-features = ["lean"]
 [[test]]
 name = "cvc5_encoding"
 path = "tests/cvc5/encoding.rs"
+required-features = ["cvc5"]
+
+[[test]]
+name = "cvc5_goals"
+path = "tests/cvc5/goals.rs"
 required-features = ["cvc5"]
 
 # sqleq-solver's diagnostic and gate programs.

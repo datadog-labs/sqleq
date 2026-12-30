@@ -9,6 +9,20 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **A plan lists the goals of a pair that asks more than one question.** Two `UPDATE … RETURNING`
+  are compared on the table each leaves and on the rows each returns, and the plan stated both
+  in one `UNION ALL` under a tag. It still does, in its two `queries`, and now states each as a
+  plan of its own beside them, in a `goals` field (`[{"name": "rows", "role": "claim", "plan":
+  {…}}, {"name": "returning", …}]`): the same claim, since the tag partitions the union.
+  `sqleq-solver` and `sqleq-cvc5` answer the list, goal by goal, and call the pair proved where
+  every goal is; the row of a pair that is not names the goal (`goal`). QED and the JVM bridge
+  answer the two queries as before. A list a driver does not read in full, with a goal it has no
+  plan of or a role it does not know, is refused (`goals:…`) and not skipped. cvc5 often runs
+  out of time on one table split in two by a union, and answers the two halves within it. The
+  list is also the form later goals (an assumption a rewrite rests on, a second table written)
+  are stated in.
+  See `docs/SOUNDNESS.md`, "Shapes that look like something simpler", and `docs/CVC5.md`.
+
 - **The SQLite dialect reads a column outside the `GROUP BY` that the keys determine** (#484).
   SQLite takes such a column from one row of the group, so the query has one answer where every
   row of a group has the same value there. That is read where the column is equal to a key in

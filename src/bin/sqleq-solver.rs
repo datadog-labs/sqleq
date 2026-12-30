@@ -11,7 +11,7 @@
 //! ```
 //!
 //! Each job line is `{name, ir, schema, refusal?}`; each result line, appended and flushed per row,
-//! is `{name, verdict, ms, killed, literal?, refused?, error?}` with `IrDriver`'s vocabulary:
+//! is `{name, verdict, ms, killed, literal?, refused?, error?, goal?}` with `IrDriver`'s vocabulary:
 //! `NOIR` (the frontend built no IR), `EQ` (`literal: true` when the two IR trees are identical,
 //! tier 0, which is never a proof), `NEQ` (no proof found -- never a disproof), `UNKNOWN`,
 //! `NOTRANS` (the IR could not be translated), `ERROR`, `HANG`, and `TRANSLATED` under `--dry-run`.
@@ -28,6 +28,12 @@
 //! A plan nested deeper than [`ir::MAX_DEPTH`] is answered `NOTRANS` (`nesting-too-deep`) without
 //! being read, and the row's thread has a stack sized for every stage at that depth: a stack
 //! overflow cannot be caught, and it would abort the whole run.
+//!
+//! A plan that lists its pair's goals ([`ir::goals`]) is answered goal by goal, each plan of the
+//! list as a problem of its own, in order: `EQ` where every goal is (`literal: true` where each is
+//! by tier 0 or the prover says so), and otherwise the first other answer, with `goal` naming the
+//! goal it is about. The plan's own two queries state the same pair and are not read then. A list
+//! this build cannot read in full is `NOTRANS` (`goals:…`).
 
 use std::io::{BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
@@ -58,6 +64,10 @@ struct Row {
     /// answer is about the pair as that dialect reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     dialect: Option<&'static str>,
+    /// The goal the verdict is about, where the plan lists its goals and one of them was not
+    /// answered `EQ`: every goal before it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<String>,
 }
 
 /// The fields of a job line read before its plan is: the plan itself is skipped without recursing
@@ -150,8 +160,9 @@ fn main() -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        // The job object adds one level to its plan's.
-        if text_depth(&line) > ir::MAX_DEPTH + 1 {
+        // The job object adds one level to its plan's, and a plan that lists its goals holds each
+        // goal's plan a few levels down. Every plan is measured by itself when it is read.
+        if text_depth(&line) > ir::MAX_DEPTH + 1 + ir::GOAL_NESTING {
             let (row, _) = match serde_json::from_str::<Header>(&line) {
                 Ok(h) => too_deep(h.name.unwrap_or_else(|| "?".to_string())),
                 Err(e) => {
@@ -208,7 +219,10 @@ fn write_row(out: &mut std::fs::File, row: &Row) -> std::io::Result<()> {
 /// The row for a job whose plan is nested past [`ir::MAX_DEPTH`].
 fn too_deep(name: String) -> (Row, bool) {
     let refused = Some(TranslateError::TooDeep.to_string());
-    (Row { name, verdict: "NOTRANS", ms: 0, killed: false, literal: None, refused, error: None, dialect: None }, false)
+    (
+        Row { name, verdict: "NOTRANS", ms: 0, killed: false, literal: None, refused, error: None, dialect: None, goal: None },
+        false,
+    )
 }
 
 fn usage_error(arg: &str) -> ! {
@@ -228,6 +242,7 @@ fn run(name: String, job: serde_json::Value, dry: bool, cap: Duration, grace: Du
         refused: None,
         error: None,
         dialect,
+        goal: None,
     };
 
     let ir = job.get("ir").cloned().unwrap_or(serde_json::Value::Null);
@@ -245,25 +260,48 @@ fn run(name: String, job: serde_json::Value, dry: bool, cap: Duration, grace: Du
         }
     };
     let row = |verdict: &'static str| blank(verdict, dialect);
+    // The plans to answer: each goal's where the plan lists its pair's goals, in order and under
+    // the goal's name, and otherwise the plan itself. A list this build does not read in full
+    // leaves the pair unanswered: a pair is proved by every goal or by none.
+    let plans: Vec<(Option<String>, serde_json::Value)> = match ir::goals(&ir) {
+        Ok(Some(goals)) => goals.into_iter().map(|g| (Some(g.name), g.plan)).collect(),
+        Ok(None) => vec![(None, ir)],
+        Err(e) => return (Row { refused: Some(e.to_string()), ms: t0.elapsed().as_millis(), ..row("NOTRANS") }, false),
+    };
     // Tier 0 on the raw IR, before anything is parsed: two identical trees are equal whatever the
     // prover would say. Recorded as `literal` because a syntactic coincidence is not a proof.
-    if prove::identical_sides(&ir) {
+    if plans.iter().all(|(_, plan)| prove::identical_sides(plan)) {
         return (Row { literal: Some(true), ms: t0.elapsed().as_millis(), ..row("EQ") }, false);
     }
 
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().stack_size(WORKER_STACK).spawn(move || {
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-            if dry {
-                match Input::parse(&ir).and_then(|input| translate_input(&input).map(|_| ())) {
-                    Ok(()) => Outcome::Translated,
-                    Err(e) => Outcome::Verdict(Verdict::Refused(e)),
+            // Whether every goal so far is equal by its two trees, or by a proof that says no more.
+            let mut literal = true;
+            for (goal, plan) in plans {
+                // Tier 0 again, of this goal: the check above was of them all.
+                if prove::identical_sides(&plan) {
+                    continue;
                 }
-            } else {
-                Outcome::Verdict(match Input::parse(&ir) {
+                let verdict = match Input::parse(&plan) {
+                    Ok(input) if dry => match translate_input(&input) {
+                        Ok(_) => continue,
+                        Err(e) => Verdict::Refused(e),
+                    },
                     Ok(input) => prove::prove(&input),
                     Err(e) => Verdict::Refused(e),
-                })
+                };
+                match verdict {
+                    Verdict::Eq { literal: by_tree } => literal &= by_tree,
+                    // The pair is proved by every goal or not at all, so the first goal that is
+                    // not proved is the pair's answer, and the goals after it are not asked.
+                    other => return (Outcome::Verdict(other), goal),
+                }
+            }
+            match dry {
+                true => (Outcome::Translated, None),
+                false => (Outcome::Verdict(Verdict::Eq { literal }), None),
             }
         }))
         .unwrap_or_else(|payload| {
@@ -272,7 +310,7 @@ fn run(name: String, job: serde_json::Value, dry: bool, cap: Duration, grace: Du
                 .map(|s| s.to_string())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic payload".to_string());
-            Outcome::Panic(msg)
+            (Outcome::Panic(msg), None)
         });
         // The receiver is gone only when the row was abandoned; nothing is waiting for it then.
         let _ = tx.send(outcome);
@@ -287,6 +325,10 @@ fn run(name: String, job: serde_json::Value, dry: bool, cap: Duration, grace: Du
         Err(_) => (rx.recv_timeout(grace).ok(), true),
     };
     let ms = t0.elapsed().as_millis();
+    let (outcome, goal) = match outcome {
+        Some((outcome, goal)) => (Some(outcome), goal),
+        None => (None, None),
+    };
     let mut r = match outcome {
         None => return (Row { killed: true, ms, ..row("HANG") }, true),
         Some(Outcome::Translated) => row("TRANSLATED"),
@@ -301,5 +343,6 @@ fn run(name: String, job: serde_json::Value, dry: bool, cap: Duration, grace: Du
     };
     r.ms = ms;
     r.killed = killed;
+    r.goal = goal;
     (r, false)
 }

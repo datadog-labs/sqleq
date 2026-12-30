@@ -147,6 +147,17 @@ The binary speaks `IrDriver`'s contract -- `sqleq-cvc5 <jobs.jsonl> <results.jso
 `cvc5` binary) and `--plan FILE` (one `Input` JSON, the row on stdout) besides; `sqleq-cvc5 --help`
 is `src/main.rs`'s module doc.
 
+A plan may state its pair as a list of goals beside its two queries (`goals`, `src/ir.rs`): an
+`UPDATE … RETURNING` pair has two, the table left and the rows returned, which the two queries
+state in one `UNION ALL` under a tag. The binary answers the list and not the union, each goal
+as a problem of its own: cvc5 often runs out of time on one table split in two by a union, and
+less often on a half of it. The row is `EQ` where every goal is `unsat`. A model of one goal is a model of the plan,
+so the first one found is the row's, and the row's `goal` names the goal it is of; a goal that
+got no answer does not stop the ones after it from being asked. The goals share the row's time,
+each given an even part of what is left when it starts. On the bounded axis `BOUNDED` and its
+`bound` say what holds of every goal. A list the binary does not read in full is `NOTRANS`
+(`goals:…`), and `--smt2` writes one file a goal, `<name>.<goal>.smt2`.
+
 ### The buckets
 
 | bucket | the driver said | meaning |

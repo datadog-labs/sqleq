@@ -32,7 +32,7 @@ See [DESIGN.md](DESIGN.md) for why the frontend refuses what it cannot lower.
 | `src/verify.rs` | re-derives the de-Bruijn invariants on every lowering — a second net under the soundness argument |
 | `src/corpus.rs` | the corpus CSV reader and `--csv` batch driver: row *n* is case `pair{n:04}`, lowered against its own DDL; `sqleq-check --corpus` reads rows through it |
 | `src/sqlsolver.rs` | packages a lowered plan as the job both SQLSolver implementations read, `sqleq-solver` and the JVM fork, with the schema as MySQL DDL ([SQLSOLVER.md](SQLSOLVER.md)) |
-| `src/ir.rs` | the IR read back: the `Input` JSON as typed Rust, shape-checked, and tier 0 (`identical_sides`). `sqleq-solver` and `sqleq-cvc5` both read plans through it; no feature gates it |
+| `src/ir.rs` | the IR read back: the `Input` JSON as typed Rust, shape-checked, tier 0 (`identical_sides`), and the list of a pair's goals (`goals`). `sqleq-solver` and `sqleq-cvc5` both read plans through it; no feature gates it |
 
 | test | what |
 |---|---|
@@ -42,6 +42,7 @@ See [DESIGN.md](DESIGN.md) for why the frontend refuses what it cannot lower.
 | `tests/temporal.rs` | DATE/TIME/TIMESTAMP/TIMESTAMPTZ/INTERVAL kept apart in the IR, and every crossing between them named |
 | `tests/depth.rs` | long and deeply nested predicates stay within a prover's nesting limit |
 | `tests/reflexive.rs` | the reflexivity check: that it reaches past a lowering refusal, and never widens one into a proof |
+| `tests/dml_goals.rs` | a pair that asks two questions lists each as a plan of its own beside the plan of both, and the list is read in full or refused |
 | `tests/refusal_kinds.rs` | a refusal's kind against what Postgres makes of the input: `schema` where it rejects it, `unsupported` where it accepts it |
 | `tests/resolution.rs` | name resolution, metamorphically: seed queries and mutants that change what a name resolves to must not meet, and mutants that keep it must still lower |
 | `tests/mysql_dialect.rs` | a pair written in MySQL: the shared subset lowers to the plan PostgreSQL's spelling of it lowers to, what MySQL reads otherwise is stated or refused by name, and the dialect does not outlive its lowering |
@@ -103,7 +104,7 @@ in. What it rewrites, and where it deliberately differs from the original, is in
 | `src/solver/{normalize,ic,alpha}.rs` | normalization, integrity-constraint rewrites, and the alpha-equivalence decision |
 | `src/solver/{prove,setsolver}.rs` | the decision ladder, and the Z3 set solver as its last rung |
 | `src/solver/eval.rs` | a concrete evaluator, so tests can check a rewrite against data |
-| `tests/solver/` | the ladder end to end over hand-built IR, and the binary on plans past its depth bound |
+| `tests/solver/` | the ladder end to end over hand-built IR, and the binary on plans past its depth bound and on plans that list their goals |
 | `examples/solver/` | manual gates and diagnostics run over a job file: translation, the ladder, rung-3 statistics, normalization traces and checks. CI compiles them but runs none, since their inputs are not in the repository |
 
 ## The cvc5 axis (`src/cvc5/`)
@@ -121,6 +122,7 @@ compiling Z3, and answers in `IrDriver`'s row format with a `model` on `NEQ`.
 | `src/cvc5/translate.rs` | the encoding: sorts, tables and their constraints, each relational operator, expressions under three-valued logic, subqueries, and the model read back |
 | `build.rs` | with the `cvc5` feature, puts `CVC5_LIB_DIR` in the binary's rpath, when that directory exists |
 | `tests/cvc5/encoding.rs` | the encoding end to end over hand-built IR: proofs, exact and candidate models, refusals, and where bags and sets part |
+| `tests/cvc5/goals.rs` | the binary on plans that list their goals: a proof of every goal, a model of one, a list not read in full, and the bounded search |
 
 ## The refuting axis (`src/fuzz/`)
 

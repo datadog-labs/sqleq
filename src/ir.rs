@@ -167,6 +167,10 @@ pub enum TranslateError {
     /// names a dialect this build has no reading of (see [`dialect`]). Its operators may mean what
     /// they do not mean here, so nothing is said about it.
     UnknownDialect(String),
+    /// Not part of `IrToRel`'s taxonomy: `goals:<why>` -- a plan whose `goals` field is not a list
+    /// this build reads in full (see [`goals`]). A reader that knows the field decides the pair by
+    /// it, so a list it cannot read leaves the pair unanswered.
+    Goals(String),
 }
 
 impl std::fmt::Display for TranslateError {
@@ -199,6 +203,7 @@ impl std::fmt::Display for TranslateError {
             TranslateError::ExtremumNotIdentity(ty) => write!(f, "extremum-not-identity:{ty}"),
             TranslateError::TooDeep => write!(f, "nesting-too-deep"),
             TranslateError::UnknownDialect(name) => write!(f, "unknown-dialect:{name}"),
+            TranslateError::Goals(why) => write!(f, "goals:{why}"),
         }
     }
 }
@@ -974,6 +979,62 @@ impl Input {
 /// answered even when its shape would be refused.
 pub fn identical_sides(ir: &serde_json::Value) -> bool {
     matches!(ir.get("queries").and_then(|q| q.as_array()).map(Vec::as_slice), Some([a, b]) if a == b)
+}
+
+/// One goal of a pair that states more than one ([`goals`]): its name, and its plan, an `Input`
+/// of its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Goal {
+    pub name: String,
+    pub plan: Value,
+}
+
+/// How many levels a goal's plan sits below the plan that lists it: the list, the goal, and the
+/// plan under the goal's `plan` key.
+pub const GOAL_NESTING: usize = 3;
+
+/// The goals of the plan `v`, where it lists them, and `None` where it does not.
+///
+/// A pair may ask more than one question: an `UPDATE … RETURNING` is equivalent to another where
+/// the two leave the same table *and* return the same rows. The plan's two `queries` state the
+/// whole pair, as they always do, and a reader that knows nothing of this field answers it from
+/// them. The `goals` field states the same pair as a list of plans, each a complete `Input` of two
+/// queries, one for each question: `[{"name": "rows", "role": "claim", "plan": {…}}, …]`. The
+/// plan's two queries are equivalent exactly where every goal's two queries are: that is what the
+/// frontend lists, and a list is no weaker and no stronger a claim than the plan it sits in. A
+/// prover that reads the list answers each goal as a problem of its own, which is often easier
+/// than their conjunction in one query: the plan is proved where every goal is, and a database
+/// that tells one goal's two queries apart tells the plan's apart.
+///
+/// The list is read in full or not at all. One that is not a list of at least one goal, a goal
+/// without a name or a plan, a role other than `claim` (the only one this build knows: a later
+/// one may state an assumption, whose proof is not the pair's), and a goal lowered under another
+/// dialect than the plan's own are each refused (`goals:<why>`): a reader that skipped what it
+/// did not understand would call a pair proved on the goals it happened to read.
+pub fn goals(v: &Value) -> Result<Option<Vec<Goal>>, TranslateError> {
+    let Some(list) = v.get("goals") else { return Ok(None) };
+    let refused = |why: String| TranslateError::Goals(why);
+    let list = list
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| refused("not a list of one goal or more".into()))?;
+    let own = dialect(v)?;
+    list.iter()
+        .map(|g| {
+            let name = g.get("name").and_then(Value::as_str).ok_or_else(|| refused("a goal without a name".into()))?;
+            match g.get("role").and_then(Value::as_str) {
+                Some("claim") => {}
+                Some(role) => return Err(refused(format!("{name} has the role {role}, which this build does not read"))),
+                None => return Err(refused(format!("{name} has no role"))),
+            }
+            let plan = g.get("plan").filter(|p| p.is_object()).ok_or_else(|| refused(format!("{name} has no plan")))?;
+            if dialect(plan)? != own {
+                return Err(refused(format!("{name} is lowered under another dialect than the plan")));
+            }
+            Ok(Goal { name: name.to_string(), plan: plan.clone() })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 #[cfg(test)]
