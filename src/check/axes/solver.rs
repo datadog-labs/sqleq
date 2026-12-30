@@ -3,20 +3,17 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
-//! The SQLSolver axes: `sqleq-solver`, the default prover, and `sqlsolver-jvm`, its deprecated
-//! backup cross-check.
+//! The SQLSolver axis: `sqleq-solver`, the default prover.
 //!
 //! SQLSolver is an equivalence prover independent of the QED prover, not a variant of it.
-//! sqleq-solver rewrites its proof engine in Rust and reads our lowered `Input` directly; the
-//! original is reachable through the bridge in `tools/sqlsolver/`, which hands it the `Input` too.
-//! Either way the question asked here is literally the one the QED prover is asked, when it is.
-//! `docs/SQLSOLVER.md` describes both implementations and where they differ.
+//! sqleq-solver rewrites its proof engine in Rust and reads our lowered `Input` directly, so the
+//! question asked here is literally the one the QED prover is asked, when it is.
+//! `docs/SQLSOLVER.md` describes it and where it differs from the original.
 //!
-//! Three properties of that prover shape the code below, and together they are why this is one
+//! Two properties of that prover shape the code below, and together they are why this is one
 //! batched pass at the end rather than a call inside `run_case`:
 //!
-//! * the original is a JVM, so per-case startup would swamp the cases themselves;
-//! * `Verification.verify` can hang in a way interrupts do not reach, so the driver halts its own
+//! * a row can hang in a way its time limit does not reach, so the driver halts its own
 //!   process after writing the offending row and expects the harness to resume on a fresh one --
 //!   the loop in [`run_pass`];
 //! * its per-row cap is load-sensitive, so by default the rows go through one driver, sequentially,
@@ -297,10 +294,9 @@ fn run_slot(
         argv.push(todo_path.to_string_lossy().into_owned());
         argv.push(out_path.to_string_lossy().into_owned());
         argv.push(format!("--timeout-ms={timeout_ms}"));
-        let r = crate::check::proc::run_limited(&argv, Some(&driver.cwd), &driver.env, None, mem_bytes);
-        // Exit 3 is the driver taking its own process down because a row would not stop (the JVM's
-        // interrupt missed; sqleq-solver's grace period ran out). It writes the row first, so
-        // resuming always advances.
+        let r = crate::check::proc::run_limited(&argv, Some(&driver.cwd), &[], None, mem_bytes);
+        // Exit 3 is the driver taking its own process down because a row would not stop (its
+        // grace period ran out). It writes the row first, so resuming always advances.
         if r.rc == 3 {
             slot.halts += 1;
             continue;
@@ -325,21 +321,12 @@ fn run_slot(
                 continue;
             }
         }
-        // No row was answered and the process exited on its own: a classpath or native library
-        // problem, not a hard case. Report it rather than spinning.
+        // No row was answered and the process exited on its own: a problem with the binary, not
+        // a hard case. Report it rather than spinning.
         slot.stall = Some(Stalled { exit: r.rc, reason: tail(&r.err) });
         break;
     }
     slot
-}
-
-/// How the output names the second prover, from its driver's `imp`.
-pub fn name(imp: &str) -> &'static str {
-    if imp == "sqleq-solver" {
-        "sqleq-solver"
-    } else {
-        "the JVM SQLSolver"
-    }
 }
 
 #[cfg(test)]
@@ -348,7 +335,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn rows_bucket_like_the_jvm_drivers() {
+    fn rows_bucket_by_verdict() {
         let rows = [
             (json!({"verdict": "EQ", "literal": true}), PROVED_LITERAL),
             (json!({"verdict": "EQ", "killed": true}), PROVED),

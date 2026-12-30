@@ -521,9 +521,6 @@ pub struct Stage {
     pub catalog: Option<String>,
     /// `--qed-mem-gib`, in bytes.
     pub qed_mem: Option<u64>,
-    /// Whether the SQLSolver axis is the JVM fork. Its bridge reads a plan as PostgreSQL's and
-    /// echoes no dialect, so a plan lowered under another one is not packaged for it.
-    pub ss_jvm: bool,
     /// Whether the frontend's finding about the order of the two queries' rows is read onto the
     /// case ([`Case::order`]): not under `--order ignore`.
     pub ordered: bool,
@@ -579,12 +576,7 @@ pub fn run_case(item: &Item, st: &Stage) -> Case {
     // discounted from `case.wall` so a second-opinion run's timings stay comparable to one without
     // it.
     if let Some(job) = &job {
-        if st.ss_jvm && case.dialect.pick(ByDialect { postgres: false, mysql: true, sqlite: true }) {
-            case.s_bucket = Some(s(crate::check::axes::solver::UNSUPPORTED));
-            case.s_note = format!("the JVM fork reads PostgreSQL, and the pair is written in {}", case.dialect.name());
-        } else {
-            t0 += Duration::from_secs_f64(package(&mut case, &st.frontend, &wd.path, &json_name, job, st.timeout));
-        }
+        t0 += Duration::from_secs_f64(package(&mut case, &st.frontend, &wd.path, &json_name, job, st.timeout));
     }
 
     let Some(prover) = &st.prover else {

@@ -144,17 +144,12 @@ pub fn discover_lean(flag: Option<&str>, bin_dir: Option<&str>) -> Result<String
         .to_string())
 }
 
-/// How to run the SQLSolver axis's driver: the command up to its positional arguments, where to
-/// run it, and with what environment laid over ours. Both implementations take the same
-/// `<jobs> <results> --timeout-ms=N` and write the same rows, so everything after the command is
-/// shared.
+/// How to run sqleq-solver, the SQLSolver axis's driver: the command up to its positional
+/// arguments (`<jobs> <results> --timeout-ms=N`), and where to run it.
 #[derive(Clone, Debug)]
 pub struct SsDriver {
-    /// `sqleq-solver` or `jvm`.
-    pub imp: String,
     pub cmd: Vec<String>,
     pub cwd: PathBuf,
-    pub env: Vec<(String, String)>,
     /// What the header line names.
     pub location: String,
 }
@@ -178,10 +173,8 @@ pub fn discover_sqleq_solver(flag: Option<&str>, bin_dir: Option<&str>) -> Resul
         },
     };
     Ok(SsDriver {
-        imp: "sqleq-solver".into(),
         cmd: vec![found.clone()],
         cwd: repo().map_or_else(std::env::temp_dir, Path::to_path_buf),
-        env: Vec::new(),
         location: found,
     })
 }
@@ -296,100 +289,6 @@ pub fn discover_cvc5(flag: Option<&str>, bin_dir: Option<&str>, semantics: &str,
         return Err(format!("error: --cvc5-opt takes NAME=VALUE, not `{bad}`"));
     }
     Ok(Cvc5Driver { bin, semantics: semantics.to_string(), options: options.to_vec(), mem_bytes: None, bound: None })
-}
-
-/// The JVM driver (`tools/sqlsolver/IrDriver.java`) over the de-Calcited fork: the original
-/// SQLSolver, kept as a cross-check of sqleq-solver.
-pub fn discover_sqlsolver_jvm(tree_flag: Option<&str>) -> Result<SsDriver, String> {
-    let (cp, tree) = discover_sqlsolver(tree_flag)?;
-    let lib = path_str(&tree.join("lib"));
-    Ok(SsDriver {
-        imp: "jvm".into(),
-        cmd: vec!["java".into(), format!("-Djava.library.path={lib}"), "-cp".into(), cp, "IrDriver".into()],
-        cwd: tree.clone(),
-        env: vec![("LD_LIBRARY_PATH".into(), lib)],
-        location: path_str(&tree),
-    })
-}
-
-/// Resolve the fork as (classpath, working directory).
-///
-/// Override -> `$SQLEQ_SQLSOLVER`, and one of the two must say where: a default that resolves on
-/// one machine only fails as "no classes there" rather than as "you did not say where". There is
-/// no jar to run: the fork is compiled with javac into `build/classes-javac` and driven against
-/// `$SQLEQ_SQLSOLVER_DEPS`, the pristine fat jar exploded with `org/apache/calcite` removed, which
-/// is also what keeps the Calcite removal honest -- a surviving reference could not resolve.
-///
-/// The working directory is not incidental. `sqlsolver.properties` and `sqlsolver_data/` are read
-/// relative to the tree root, and the Z3 bindings are loaded from `lib/`, which needs both
-/// `-Djava.library.path` and `LD_LIBRARY_PATH`: one for the JVM's own lookup and one for the
-/// dependent `.so` the first one pulls in.
-pub fn discover_sqlsolver(tree_flag: Option<&str>) -> Result<(String, PathBuf), String> {
-    let root = tree_flag
-        .map(str::to_string)
-        .or_else(|| std::env::var("SQLEQ_SQLSOLVER").ok())
-        .filter(|r| !r.is_empty())
-        .ok_or("error: --sqlsolver-jvm needs the fork's location: pass --sqlsolver-tree DIR or set $SQLEQ_SQLSOLVER.")?;
-    let tree = PathBuf::from(root);
-    let classes = tree.join("build").join("classes-javac");
-    if !classes.is_dir() {
-        return Err(format!(
-            "error: no SQLSolver fork classes at {}.\n       Build the fork, or point --sqlsolver-tree / \
-             $SQLEQ_SQLSOLVER at a tree that has them.",
-            classes.display()
-        ));
-    }
-    let deps = std::env::var("SQLEQ_SQLSOLVER_DEPS").ok().filter(|d| !d.is_empty()).ok_or(
-        "error: set $SQLEQ_SQLSOLVER_DEPS to the exploded fat jar; the fork's classpath is not derivable from the tree.",
-    )?;
-    if !Path::new(&deps).is_dir() {
-        return Err(format!("error: no dependency directory at {deps}; set $SQLEQ_SQLSOLVER_DEPS to the exploded jar."));
-    }
-    if which("javac").is_none() || which("java").is_none() {
-        return Err("error: --sqlsolver-jvm needs a JDK on PATH (javac and java).".to_string());
-    }
-    let cp = format!("{deps}:{}", classes.display());
-    let driver = compile_driver(&cp)?;
-    Ok((format!("{cp}:{}", driver.display()), tree))
-}
-
-/// Rebuild the bridge driver when its sources are newer than its class, so a stale translator can
-/// never be paired with fresh jobs.
-///
-/// Staleness is keyed on the newest of `IrDriver.java` and `IrToRel.java` rather than on the entry
-/// point alone: `IrToRel` is the file that imports one Calcite or the other, so it is the one that
-/// actually differs between the pristine tree and the de-Calcited fork -- which is also why the
-/// output directory is `out-fork/` and is not shared with `out/`.
-fn compile_driver(cp: &str) -> Result<PathBuf, String> {
-    let Some(repo) = repo() else {
-        return Err("error: --sqlsolver-jvm compiles the bridge in tools/sqlsolver/, so it runs only from a \
-                    checkout of the sqleq repository"
-            .to_string());
-    };
-    let dir = repo.join("tools").join("sqlsolver");
-    let srcs: Vec<PathBuf> = ["IrDriver", "IrToRel"].iter().map(|n| dir.join(format!("{n}.java"))).collect();
-    let missing: Vec<String> = srcs.iter().filter(|f| !f.is_file()).map(|f| path_str(f)).collect();
-    if !missing.is_empty() {
-        return Err(format!("error: the bridge sources are missing: {}", missing.join(", ")));
-    }
-    let out = dir.join("out-fork");
-    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let newest_src = srcs.iter().filter_map(|s| mtime(s)).max();
-    if let (Some(cls), Some(src)) = (mtime(&out.join("IrDriver.class")), newest_src) {
-        if cls >= src {
-            return Ok(out);
-        }
-    }
-    std::fs::create_dir_all(&out).map_err(|e| format!("error: {}: {e}", out.display()))?;
-    let mut argv: Vec<String> =
-        ["javac", "--release", "17", "-proc:none", "-cp", cp, "-d"].iter().map(|s| s.to_string()).collect();
-    argv.push(path_str(&out));
-    argv.extend(srcs.iter().map(|s| path_str(s)));
-    let r = crate::check::proc::run(&argv, None, &[], None);
-    if r.rc != 0 {
-        return Err(format!("error: cannot compile the bridge driver:\n{}", r.err.trim()));
-    }
-    Ok(out)
 }
 
 /// The files each binary is built from, for [`stale_build`]: the manifest and lockfile, and the

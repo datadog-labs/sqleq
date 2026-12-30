@@ -3,10 +3,15 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
-//! Typed IR mirroring the `Input` JSON wire shape the JVM bridge (`tools/sqlsolver/IrToRel.java` in
-//! the public repo) consumes today, re-derived directly from three sources: `IrToRel.java` itself
-//! (read in full), `src/lib.rs`'s `emit()` (the emitting side's top-level constructor), and
-//! `src/verify.rs`'s `check_levels` (a second, independent reader of the same shape). All three agree.
+//! Typed IR mirroring the `Input` JSON wire shape, re-derived directly from three sources:
+//! `IrToRel.java` (read in full), `src/lib.rs`'s `emit()` (the emitting side's top-level
+//! constructor), and `src/verify.rs`'s `check_levels` (a second, independent reader of the same
+//! shape). All three agree.
+//!
+//! `IrToRel.java` and `IrDriver.java` were this repository's bridge to the original SQLSolver, a
+//! JVM, which sqleq-solver is ported from and was once cross-checked against (`tools/sqlsolver/`,
+//! removed with that cross-check; the files are in the repository's history). A note below that
+//! names one says where a rule of this port comes from.
 //!
 //! ## Two-stage design, deliberately
 //!
@@ -292,8 +297,8 @@ impl AggCall {
 /// A relation node: the 11 tags `IrToRel.rel()` dispatches on (`scan`/`distinct`/`filter`/
 /// `project`/`join`/`group`/`sort`/`values`/`union`/`except`/`intersect`). The bare `"singleton"`
 /// string the frontend lowers a `FROM`-less query over is read as what it stands for, a `values`
-/// of one row and no columns. `IrToRel.rel()` refuses it (`rel-not-object`, since it requires
-/// `r.isObject()`); the JVM fork is a cross-check of this port now, not a contract it must match.
+/// of one row and no columns. `IrToRel.rel()` refused it (`rel-not-object`, since it required
+/// `r.isObject()`); this port reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Relation {
     Scan(usize),

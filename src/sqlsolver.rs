@@ -3,18 +3,18 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
-//! Package a lowered plan as a verification job for SQLSolver -- the `sqleq-solver` axis, and the
-//! JVM fork behind `sqlsolver-jvm`.
+//! Package a lowered plan as a verification job for SQLSolver -- the `sqleq-solver` axis.
 //!
 //! SQLSolver (SIGMOD 2024, Apache 2.0) is an equivalence prover independent of QED. A job
 //! (`sqleq-frontend --sqlsolver --ir <input.json>`,
 //! [`ir_job_from_input`](crate::sqlsolver::ir_job_from_input)) is the lowered `Input` the QED prover
 //! gets, plus the schema it implies. It is what `sqleq-check` hands `sqleq-solver` (a Rust rewrite of
-//! SQLSolver's proof engine) or the JVM fork's `IrDriver`, so the QED prover and the SQLSolver axis
+//! SQLSolver's proof engine), so the QED prover and the SQLSolver axis
 //! read the same bytes. Nothing here lowers anything: the plan arrives already lowered.
 //!
-//! The schema is **MySQL-dialect DDL**, because the fork's `CalciteSupport` hardcodes
-//! `DB_TYPE = MySQL` and so parses it with a MySQL ANTLR grammar. It is derived from the plan's own
+//! The schema is **MySQL-dialect DDL**, because the original's `CalciteSupport` hardcodes
+//! `DB_TYPE = MySQL` and so parses it with a MySQL ANTLR grammar: the job was that prover's too,
+//! through a JVM bridge this repository no longer carries, and it keeps its shape. It is derived from the plan's own
 //! `schemas` rather than from a second parse of the pair's `CREATE TABLE`s, and printed by
 //! [`emit_mysql`](crate::sqlsolver::emit_mysql).
 //!
@@ -45,9 +45,7 @@ use crate::catalog::Catalog;
 /// One pair as the **plan-entry bridge** sees it: our lowered IR, and the schema as DDL.
 ///
 /// The shared-frontend direction (`docs/SQLSOLVER.md`, *The IR bridge*): this job carries the IR the
-/// qed axis already proved against, for `sqleq-solver` to prove from directly, or for a Java
-/// translator to turn into a Calcite `RelNode` and feed to the fork's
-/// `Verification.verify(RelNode, RelNode, Schema)`, which skips its SQL front end entirely.
+/// qed axis already proved against, for `sqleq-solver` to prove from directly.
 pub struct IrJob {
     pub name: String,
     /// The prover's `Input` JSON, or `None` when the plan cannot be packaged.
@@ -226,7 +224,7 @@ fn ident(name: &str) -> String {
 ///
 /// The temporal types are `int`, as they have always been here. Within one type that is exact (a
 /// date is a count of days, a timestamp a count of microseconds), and the IR never lets two temporal
-/// types meet except through a conversion, which `IrToRel` turns into an uninterpreted function. A
+/// types meet except through a conversion, which is an uninterpreted function. A
 /// real `date` or `datetime` column type would buy nothing and would lose the column: their set
 /// translators throw on any type outside a short numeric-and-string list.
 fn mysql_type(prover_type: &str) -> &'static str {

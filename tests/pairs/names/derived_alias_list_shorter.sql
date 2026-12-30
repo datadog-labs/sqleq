@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: proved
 -- expect sqleq-solver: proved
--- expect sqlsolver-jvm: proved
 -- expect cvc5: proved
 -- expect lean: unsupported
 -- origin: issue #183: an alias column list shorter than the derived table's output was refused

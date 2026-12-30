@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: proved
 -- expect sqleq-solver: proved
--- expect sqlsolver-jvm: proved
 -- expect cvc5: proved
 -- expect lean: unsupported
 -- origin: the equivalent shape beside the two temporal casts above, which must still lower and prove

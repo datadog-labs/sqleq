@@ -461,13 +461,11 @@ pub fn print_summary(c: Color, cases: &[Case], wall: f64, primary: Option<&str>)
 
 /// The SQLSolver axis, and the warnings that have to travel with it.
 ///
-/// With sqleq-solver as the run's prover (`primary`), it is the prover's own section: its buckets,
-/// what it proved, and, when the QED prover was asked too (`qed`), the QED prover as a second
-/// opinion set against it. With the QED prover as the run's prover, the SQLSolver (sqleq-solver, or
-/// the JVM fork) is the second opinion, set against QED's proofs. With neither, the JVM fork's proofs
-/// are counted on their own.
-pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, imp: &str, primary: Option<&str>, qed: bool) {
-    let who = solver::name(imp);
+/// sqleq-solver is the run's prover whenever it is asked (`primary`), so this is the prover's own
+/// section: its buckets, what it proved, and, when the QED prover was asked too (`qed`), the QED
+/// prover as a second opinion set against it.
+pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, primary: Option<&str>, qed: bool) {
+    let who = "sqleq-solver";
     let scored: Vec<&Case> = cases.iter().filter(|x| x.s_bucket.is_some()).collect();
     if scored.is_empty() {
         return;
@@ -476,15 +474,8 @@ pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, imp: &st
     for x in &scored {
         *counts.entry(x.s_bucket.as_deref().unwrap_or("")).or_default() += 1;
     }
-    let solver_primary = primary == Some("sqleq-solver");
     println!();
-    if solver_primary {
-        println!("{}{}", c.bold("  Prover"), c.dim(&format!("  — {who}, over the lowered IR")));
-    } else if qed {
-        println!("{}{}", c.bold("  Second opinion"), c.dim(&format!("  — {who}, over the same lowered IR")));
-    } else {
-        println!("{}{}", c.bold("  SQLSolver axis"), c.dim(&format!("  — {who}, over the lowered IR")));
-    }
+    println!("{}{}", c.bold("  Prover"), c.dim(&format!("  — {who}, over the lowered IR")));
     println!("{}", rule(c));
     for b in solver::ORDER {
         if let Some(n) = counts.get(b).filter(|n| **n > 0) {
@@ -512,37 +503,19 @@ pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, imp: &st
         }
         if let Some(st) = &stats.stalled {
             let reason = if st.reason.is_empty() { "no message" } else { &st.reason };
-            println!("{}", c.red(&format!("  stalled: IrDriver exited {} without answering a row — {reason}", st.exit)));
+            println!("{}", c.red(&format!("  stalled: sqleq-solver exited {} without answering a row — {reason}", st.exit)));
         }
     };
-    if solver_primary {
-        let proved = cases.iter().filter(|x| x.proved_by("sqleq-solver")).count();
-        let pct = if cases.is_empty() { 0.0 } else { 100.0 * proved as f64 / cases.len() as f64 };
-        println!("  {:<13} {proved}/{}  ({pct:.1}%)", c.bold("proved"), cases.len());
-        print_capability(c, cases, primary);
-        cost();
-        if qed {
-            println!();
-            println!("{}{}", c.bold("  Second opinion"), c.dim("  — the QED prover, over the same lowered IR"));
-            println!("{}", rule(c));
-            print_agreement(c, diff.len(), (who, &solver_proved), ("the QED prover", &qed_proved));
-        }
-    } else {
-        if qed {
-            print_agreement(c, diff.len(), ("the QED prover", &qed_proved), (who, &solver_proved));
-        } else if diff.is_empty() {
-            println!("  {:<13} n/a           {}", c.bold("proved"), c.dim("no pair here has two differing queries"));
-        } else {
-            let pct = 100.0 * solver_proved.len() as f64 / diff.len() as f64;
-            println!(
-                "  {:<13} {}/{}  ({pct:.1}%)   {}",
-                c.bold("proved"),
-                solver_proved.len(),
-                diff.len(),
-                c.dim("pairs whose two queries differ")
-            );
-        }
-        cost();
+    let proved = cases.iter().filter(|x| x.proved_by("sqleq-solver")).count();
+    let pct = if cases.is_empty() { 0.0 } else { 100.0 * proved as f64 / cases.len() as f64 };
+    println!("  {:<13} {proved}/{}  ({pct:.1}%)", c.bold("proved"), cases.len());
+    print_capability(c, cases, primary);
+    cost();
+    if qed {
+        println!();
+        println!("{}{}", c.bold("  Second opinion"), c.dim("  — the QED prover, over the same lowered IR"));
+        println!("{}", rule(c));
+        print_agreement(c, diff.len(), (who, &solver_proved), ("the QED prover", &qed_proved));
     }
     println!(
         "{}",

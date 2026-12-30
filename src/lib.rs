@@ -12,7 +12,7 @@
 //!
 //! The frontend parses a SQL equivalence pair, resolves names and types, and lowers it to the
 //! `Relation`/`Expr` JSON the IR-reading provers consume: `sqleq-solver` (a Rust rewrite of
-//! SQLSolver, and the default prover), or the JVM SQLSolver it is cross-checked against, through the
+//! SQLSolver, and the default prover), through the
 //! job files [`sqlsolver`] writes, and the QED prover directly. It replaces the legacy Python preprocessor +
 //! Java/Calcite parser with a single Rust frontend (see `docs/DESIGN.md`). The refuting axis,
 //! `sqleq-fuzz`, does not read IR at all — it runs the two queries against DuckDB and looks for a
@@ -78,7 +78,7 @@ mod scope;
 /// this crate's.
 pub mod split;
 /// Public because it is an entry point: the `--sqlsolver --ir` mode of the CLI turns a lowered plan
-/// into a job for a SQLSolver driver — `sqleq-solver`, or the JVM fork's.
+/// into a job for `sqleq-solver`.
 pub mod sqlsolver;
 mod types;
 mod verify;
@@ -949,7 +949,7 @@ fn emit(
             });
             // Which opaque columns have an identity `=` (`Table::opaque_identity`), for
             // `sqleq-solver`. Only where there is one, so that every other schema is emitted as it
-            // always was; and free for the qed axis and the JVM bridge, which read no such key.
+            // always was; and free for the qed axis, which reads no such key.
             if t.opaque_identity.iter().any(|&b| b) {
                 schema["opaque_identity"] = json!(t.opaque_identity);
             }
@@ -1002,7 +1002,7 @@ fn emit(
         verify::check_levels(&input)?;
         // The parameters whose `=` is identity, for `sqleq-solver`, read before the declared types the
         // columns carry are erased. Only where there is one, as `opaque_identity` is; free for the qed
-        // axis and the JVM bridge, which read no such key.
+        // axis, which reads no such key.
         let identity = param_types::identity_params(&input);
         if !identity.is_empty() {
             input["identity_params"] = json!(identity);

@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: proved !known-unsound
 -- expect cvc5: no-proof
 -- expect lean: unsupported
 -- catalog: inferred-seeded
@@ -18,7 +17,7 @@
 -- In a WHERE clause NULL and false both drop the row, so the same guard there is
 -- harmless (booleans/null_guard_in_where.sql); in the SELECT list it is a value.
 --
--- The JVM SQLSolver still proves this pair: it reads the projected boolean two-valued.
+-- The original SQLSolver proves this pair: it reads the projected boolean two-valued.
 -- sqleq-solver keeps NULL apart from false and does not.
 create table "t" ("id" INTEGER, "x" INTEGER, unique ("id"));
 SELECT "x" IS NOT NULL AND "x" <= 5 FROM "t" WHERE "id" = $1;

@@ -133,7 +133,7 @@ they sort by first, if any, and the rest is the proof's.
 ## The frontend refuses rather than guess
 
 The provers are taken to be sound: each proves only genuinely equivalent pairs **given faithful IR**
-(the JVM SQLSolver has known exceptions, listed in [SQLSOLVER.md](SQLSOLVER.md)). That is said of
+(the original SQLSolver, which `sqleq-check` no longer asks, has known exceptions, listed in [SQLSOLVER.md](SQLSOLVER.md)). That is said of
 `sqleq-solver`, of `sqleq-cvc5` under bags and of the QED prover, the three whose proof decides a
 `--portfolio` verdict; none of them has its proofs checked, and
 [CVC5.md](CVC5.md#what-a-proof-counts-for) says what a cvc5 proof rests on. So, short of the
@@ -347,8 +347,8 @@ that holds a transaction statement: it answers `error`.
 
 ### `CHECK` and `FOREIGN KEY` constraints
 
-The plan carries both, for `sqleq-cvc5` alone (`lib::attach_constraints`): `sqleq-solver`, the QED
-prover and the JVM bridge read none of it. Each shrinks the instances a cvc5 proof quantifies over,
+The plan carries both, for `sqleq-cvc5` alone (`lib::attach_constraints`): `sqleq-solver` and the QED
+prover read none of it. Each shrinks the instances a cvc5 proof quantifies over,
 so only what Postgres holds every row to after every statement is carried, and anything else is left
 out, which costs proofs and nothing more.
 
@@ -471,7 +471,7 @@ all interval arithmetic (an interval may count months, and months have no fixed 
 functions named after their operand types (`q_arith_add_date_integer`). So is every crossing between
 two types — the promotion in `d < ts`, an explicit cast, a literal cast such as `'2024-01-01'::date`
 (`q_conv_date_timestamp`) — and never a `CAST`, because a prover may erase a cast it considers
-trivial (the JVM SQLSolver erases every one). A function nobody interprets can only cost a proof; a
+trivial (the original SQLSolver erases every one). A function nobody interprets can only cost a proof; a
 prover that knows its Postgres meaning, infinities included, can interpret the name.
 
 For the same reason a truncation is compared as it stands. `ts::date = $1` and the range written out
@@ -1062,7 +1062,7 @@ what it is or refused:
   its own (`ir::goals`): the union's queries are equivalent exactly where each goal's are, so the
   list is neither a weaker nor a stronger claim than the plan it sits in. `sqleq-solver` and
   `sqleq-cvc5` answer the list, goal by goal, and call the plan proved only where every goal is;
-  QED and the JVM bridge answer the union. Three things keep the list from saying more than the
+  QED answers the union. Three things keep the list from saying more than the
   union does. Each goal is lowered from the pair again, through every refusal and rewrite the
   union passes, and a pair with a goal that does not lower has no list. A reader that knows the
   field reads the list in full or refuses the plan (`goals:…`): a goal it skipped would be a
@@ -1975,8 +1975,8 @@ a MySQL pair only from a row that says `mysql`: a build from before the field pr
 without knowing which SQL it is a plan of, and its proof is an `error`, not a proof. The QED
 prover is another project's binary and does not know the field; its proof of a MySQL plan rests on
 the names alone, as the first sentence of this paragraph has it. The Lean axis reads the pair file
-itself, as PostgreSQL, and the JVM fork's bridge echoes nothing, so neither is asked: on a pair
-written in MySQL both answer `unsupported`.
+itself, as PostgreSQL, so it is not asked: on a pair
+written in MySQL it answers `unsupported`.
 
 What is said above of errors holds here as well. MySQL fails on an integer past 64 bits where the
 plan's integers are unbounded, as PostgreSQL does past its own bound; a proof says the two sides
@@ -2730,7 +2730,7 @@ of no operator: a plan node has the name of a PostgreSQL operation only where SQ
 same over typed rows, which is what the two lists are for. `sqleq-solver` and `sqleq-cvc5` refuse
 a plan whose dialect they do not know and echo the one they read, and `sqleq-check` counts a proof
 of a SQLite pair only from a row that says `sqlite`. The QED prover does not know the field, and
-its proof rests on the names alone. The Lean axis and the JVM fork's bridge answer `unsupported`.
+its proof rests on the names alone. The Lean axis answers `unsupported`.
 
 `sqleq-cvc5` reads three things off the dialect. Every integer column is one of 64 bits, whatever
 its declared name. A string column has no length. And a string is over SQLite's alphabet as a

@@ -9,7 +9,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: proved
 -- expect sqleq-solver: proved
--- expect sqlsolver-jvm: no-plan
 -- expect cvc5: proved
 -- expect lean: unsupported
 -- origin: issue #174: the same COALESCE under NOT, inside an aggregate's CASE

@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample-gather
 -- expect qed: no-plan
 -- expect sqleq-solver: no-plan
--- expect sqlsolver-jvm: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
 -- binding: gather

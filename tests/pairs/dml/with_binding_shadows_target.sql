@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-plan
 -- expect sqleq-solver: no-plan
--- expect sqlsolver-jvm: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
 -- origin: a WITH binding named like the DML target was read as the target (4df30d8)

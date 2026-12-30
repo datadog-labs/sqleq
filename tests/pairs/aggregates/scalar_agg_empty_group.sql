@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: no-proof
 -- expect cvc5: model
 -- expect lean: unsupported
 -- origin: QED read an aggregate grouped by a key the filter pins to one value as a scalar aggregate

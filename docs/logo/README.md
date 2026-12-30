@@ -47,8 +47,8 @@ in a browser — there is no SVG renderer in this repo's toolchain, so it is the
 2. **Keep the turnstile.** Without it the mark is a hamburger icon.
 3. **The axis-coloured variant is retired.** Colouring the three bars for `qed`, `sqlsolver` and
    `fuzz` turned the mark into a legend for the portfolio, and a legend goes *wrong*, not merely
-   dated, once the portfolio grows. It has grown: the SQLSolver axis is now `sqleq-solver`, with
-   the JVM fork beside it as `sqlsolver-jvm`, and there is a Lean axis. The single-colour mark carries no
+   dated, once the portfolio grows. It has grown: the SQLSolver axis is now `sqleq-solver`,
+   and there are cvc5 and Lean axes. The single-colour mark carries no
    count, so use it everywhere. The coloured files are still generated, so the set stays
    reproducible, but they should not appear anywhere new.
 

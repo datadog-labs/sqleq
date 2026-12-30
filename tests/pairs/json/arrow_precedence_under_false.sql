@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: no-plan
 -- expect sqleq-solver: no-plan
--- expect sqlsolver-jvm: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
 -- origin: DuckDB binds ->> looser than AND, so sqleq-fuzz once ran a different predicate than Postgres
