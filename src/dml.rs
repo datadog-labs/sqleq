@@ -103,15 +103,25 @@
 //! ## `INSERT`
 //!
 //! ```text
-//! INSERT INTO T (c1, …, cm) S   ~>   S
+//! INSERT INTO T (c1, …, cm) S   ~>   σ(S), over the columns either statement writes
 //! ```
 //!
-//! The effect is `T := T ⊎ σ(S)`, where `σ` fills in every column the list omits, and bag addition
-//! is cancellative, so two `INSERT`s into one table leave equal tables iff `σ(S₁) = σ(S₂)`. With
-//! one column list on both sides that is `S₁ = S₂` — provided `σ` is a function of the row, which a
-//! `nextval()` default is not: it numbers rows by position. So an `INSERT` that omits a column
-//! whose default is not row-determined is refused, as are the shapes whose effect is not bag
-//! addition (`ON CONFLICT`, `DEFAULT VALUES`, …). The argument and its guards are on
+//! The effect is `T := T ⊎ σ(S)`, where `σ` puts each column of the source in the column the list
+//! names for it and fills in every column the list omits, and bag addition is cancellative, so two
+//! `INSERT`s into one table leave equal tables iff `σ_A(S_A) = σ_B(S_B)`. With one column list on
+//! both sides that is `S_A = S_B`, and the two sources are compared as they stand. With two lists
+//! each side's query is its source with the columns put in the DDL's order, and with a column for
+//! each one that side leaves out and the other writes, holding the value the DDL gives it: NULL,
+//! or the column's own default where that default written in a row stores the same value
+//! ([`Table::omitted`]: not a string a date or time type reads, which Postgres read when the DDL
+//! ran). A statement with no list writes the table's first columns, and a `VALUES` cell `DEFAULT`
+//! is the value the DDL gives its column.
+//!
+//! A column both sides leave out is not compared, which needs `σ` to be a function of the row
+//! there, and a `nextval()` default is not: it numbers rows by position. So an `INSERT` that omits
+//! a column whose default is not row-determined is refused, as is one that leaves out a column
+//! the other writes where the DDL states no one value for it, and so are the shapes whose effect
+//! is not bag addition (`ON CONFLICT`, `DEFAULT VALUES`, …). The argument and its guards are on
 //! [`insert_pair`]. `RETURNING` drops when both lists are the same, for the reason it drops on a
 //! `DELETE`.
 //!
@@ -232,13 +242,13 @@ use sqlparser::ast::{
     visit_expressions, visit_relations, CaseWhen, CastKind, Delete, Expr, InTarget, FromTable, FunctionArg, FunctionArgExpr,
     FunctionArguments, Ident, Insert, ObjectName, OnConflict, OnConflictAction, OnInsert, Query, SelectItem,
     SelectItemQualifiedWildcardKind,
-    SetExpr, Statement, TableFactor, TableObject, TableWithJoins, Update, UpdateTableFromKind,
-    Visit, Visitor, WildcardAdditionalOptions,
+    GroupByExpr, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableObject, TableWithJoins, Update,
+    UpdateTableFromKind, Visit, Visitor, WildcardAdditionalOptions,
 };
 
 use serde_json::Value;
 
-use crate::catalog::{obj_name, Catalog, Table, SYSTEM_COLUMNS};
+use crate::catalog::{obj_name, Catalog, Omitted, Table, SYSTEM_COLUMNS};
 use crate::error::{schema, unsupported, FrontendError, Result};
 use crate::types::coarse_class;
 
@@ -258,8 +268,8 @@ use crate::types::coarse_class;
 /// - `ON CONFLICT` on a side, much the largest bucket -- upsert is not bag addition.
 /// - one side spelled `VALUES` and the other `SELECT * FROM unnest(..)`, nearly as large.
 /// - `RETURNING` on a side, which is a second observable.
-/// - the two sides given different column lists, a handful.
-/// - a small remainder, and on that remainder the reduction applies.
+/// - a small remainder, and on that remainder the reduction applies: the two sources compared as
+///   they stand under one column list, or over the columns either side writes under two.
 ///
 /// The `unnest` bucket is the one that looks like the prize and is not: the two sides share a `$N`
 /// bound to n scalars on one side and to one array on the other, and the index binding contract has
@@ -333,7 +343,8 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
         0 => {}
         2 => {
             let (i, j) = (inserts[0], inserts[1]);
-            let (qa, qb, sa) = insert_pair(cat, insert_at(statements, i), insert_at(statements, j))?;
+            let with = [i, j].map(|k| matches!(&statements[k], Statement::Query(q) if q.with.is_some()));
+            let (qa, qb, sa) = insert_pair(cat, insert_at(statements, i), insert_at(statements, j), with)?;
             install(&mut statements[i], qa)?;
             install(&mut statements[j], qb)?;
             stores = sa;
@@ -401,26 +412,51 @@ fn unpaired(statements: &[Statement], kind: &str) -> FrontendError {
     }
 }
 
-/// Refuse a DML statement that uses the keyword `DEFAULT` as a value.
+/// Refuse a DML statement that uses the keyword `DEFAULT` as a value anywhere but in a cell of an
+/// `INSERT`'s `VALUES` rows.
 ///
 /// In `UPDATE t SET a = DEFAULT`, and in an `INSERT`'s `VALUES` row, `DEFAULT` stands for the
 /// column's default. sqlparser gives it there as a plain unquoted identifier, and lowering would
 /// resolve that as a column like any other: refused when the table has none of that name, but over a
-/// table with a column `"default"`, `SET a = DEFAULT` would lower like `SET a = "default"`. The
-/// reductions do not model a default, so the keyword is refused wherever it appears. `DEFAULT` is
-/// reserved in Postgres, so an unquoted one is never a column reference (the quoted `"default"`, and
-/// the qualified `t.default`, are), and refusing it costs no statement that reads a column.
+/// table with a column `"default"`, `SET a = DEFAULT` would lower like `SET a = "default"`.
+/// `DEFAULT` is reserved in Postgres, so an unquoted one is never a column reference (the quoted
+/// `"default"`, and the qualified `t.default`, are), and refusing it costs no statement that reads
+/// a column.
+///
+/// A cell of an `INSERT`'s `VALUES` rows is where the reduction reads the keyword: it is written
+/// out as the value the DDL gives the column ([`written_defaults`]). Everywhere else the keyword
+/// is refused: an `UPDATE`'s `SET`, whose reduction does not model a default, and any place
+/// Postgres does not take it in.
 fn no_default_keyword(st: &Statement) -> Result<()> {
-    let found = visit_expressions(st, |e| match e {
-        Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default") => {
-            ControlFlow::Break(())
+    let mut found = 0usize;
+    let _ = visit_expressions(st, |e| {
+        if is_default_keyword(e) {
+            found += 1;
         }
-        _ => ControlFlow::Continue(()),
+        ControlFlow::<()>::Continue(())
     });
-    if found.is_break() {
+    let cells = as_insert(st).and_then(|i| i.source.as_deref()).map_or(0, default_cells);
+    if found > cells {
         return Err(unsupported("DEFAULT as a value (a column default is not modelled)"));
     }
     Ok(())
+}
+
+/// Whether `e` is the keyword `DEFAULT`, as sqlparser gives it: an unquoted identifier.
+fn is_default_keyword(e: &Expr) -> bool {
+    matches!(e, Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default"))
+}
+
+/// How many cells of the `VALUES` rows an `INSERT`'s source is are the keyword `DEFAULT`. None
+/// where the source is anything else, or carries a clause of its own: Postgres takes the keyword
+/// only in the `VALUES` list an `INSERT` is given as it stands, and not under an `ORDER BY`, a
+/// `LIMIT` or a `WITH`, where the list is a query like any other.
+fn default_cells(source: &Query) -> usize {
+    let plain = source.with.is_none() && source.order_by.is_none() && source.limit_clause.is_none() && source.fetch.is_none();
+    match &*source.body {
+        SetExpr::Values(v) if plain => v.rows.iter().flat_map(|r| r.content.iter()).filter(|e| is_default_keyword(e)).count(),
+        _ => 0,
+    }
 }
 
 /// Whether `st` is a statement [`reduce`] reduces: a `DELETE`, an `UPDATE` or an `INSERT`.
@@ -1320,9 +1356,16 @@ fn two_goals(proj: Vec<SelectItem>, from: &TableWithJoins, pred: Option<&Expr>) 
     *q
 }
 
-/// The parts of an `INSERT` the reduction reads: the target's name, the qualifier a `RETURNING`
-/// item may name a column of the target with, the column list under [`fold_ident`], and the source.
-type InsertParts<'a> = (&'a ObjectName, String, Vec<String>, &'a Query);
+/// The parts of an `INSERT` the reduction reads.
+struct InsertParts<'a> {
+    /// The target's name.
+    name: &'a ObjectName,
+    /// The qualifier a `RETURNING` item may name a column of the target with.
+    qual: String,
+    /// The column list under [`fold_ident`], or `None` where the statement writes none.
+    columns: Option<Vec<String>>,
+    source: &'a Query,
+}
 
 /// Read an `INSERT` into its [`InsertParts`], refusing every shape the reduction does not model.
 ///
@@ -1390,77 +1433,290 @@ fn insert_shape(i: &Insert) -> Result<InsertParts<'_>> {
     let Some(source) = i.source.as_deref() else {
         return Err(unsupported("INSERT ... DEFAULT VALUES"));
     };
-    // Without a list the source's columns are matched to the declared prefix positionally, and how
-    // far along that prefix they reach is the source's arity — which for a `SELECT` source is not
-    // known here, and which is exactly what decides the set the guard in [`insert_pair`] checks.
-    // (Both sides being positional over one declared order is not the problem: the order cancels.)
-    if i.columns.is_empty() {
-        return Err(unsupported("INSERT without a column list"));
-    }
-    let mut cols: Vec<String> = Vec::new();
-    for c in &i.columns {
-        // Postgres does not allow a column of the insert list to be qualified, and a multi-part
-        // name here would name a column of something other than the target.
-        let [part] = c.0.as_slice() else {
-            return Err(unsupported("qualified INSERT column"));
-        };
-        let Some(id) = part.as_ident() else {
-            return Err(unsupported("INSERT column is not an identifier"));
-        };
-        let col = fold_ident(id);
-        // Postgres rejects a repeated target column; the guard below reads the list as a set, so
-        // it would not notice.
-        if cols.contains(&col) {
-            return Err(schema(format!("INSERT lists {col} twice")));
+    // Without a list the source's columns go to the table's first columns, in the order the DDL
+    // declares them and as many as the source has ([`insert_columns`]).
+    let columns = match i.columns.is_empty() {
+        true => None,
+        false => {
+            let mut cols: Vec<String> = Vec::new();
+            for c in &i.columns {
+                // Postgres does not allow a column of the insert list to be qualified, and a
+                // multi-part name here would name a column of something other than the target.
+                let [part] = c.0.as_slice() else {
+                    return Err(unsupported("qualified INSERT column"));
+                };
+                let Some(id) = part.as_ident() else {
+                    return Err(unsupported("INSERT column is not an identifier"));
+                };
+                let col = fold_ident(id);
+                // Postgres rejects a repeated target column, and every reader of the list below
+                // takes a column to be in it once.
+                if cols.contains(&col) {
+                    return Err(schema(format!("INSERT lists {col} twice")));
+                }
+                cols.push(col);
+            }
+            Some(cols)
         }
-        cols.push(col);
-    }
+    };
     // An alias hides the table's own name, exactly as in [`target_qual`].
     let qual = match &i.table_alias {
         Some(a) => fold_ident(&a.alias),
         None => name.0.last().and_then(|p| p.as_ident()).map(fold_ident).unwrap_or_default(),
     };
-    Ok((name, qual, cols, source))
+    Ok(InsertParts { name, qual, columns, source })
+}
+
+/// How many columns an `INSERT`'s source has, where its text says: the cells of a `VALUES` row,
+/// the items of a `SELECT` list, and for `SELECT * FROM u` the columns the DDL declares for `u`.
+/// `None` where it does not: a wildcard over anything else, or under a `WITH`, which may bind `u`
+/// to another relation (`with` says the statement has one of its own around the `INSERT`).
+fn source_width(cat: &Catalog, q: &Query, with: bool) -> Result<Option<usize>> {
+    body_width(cat, &q.body, with || q.with.is_some())
+}
+
+fn body_width(cat: &Catalog, body: &SetExpr, with: bool) -> Result<Option<usize>> {
+    match body {
+        SetExpr::Values(v) => {
+            let n = v.rows.first().map_or(0, |r| r.content.len());
+            // Postgres rejects it (`VALUES lists must all be the same length`).
+            if v.rows.iter().any(|r| r.content.len() != n) {
+                return Err(schema("VALUES rows of different lengths"));
+            }
+            Ok(Some(n))
+        }
+        SetExpr::Query(q) => source_width(cat, q, with),
+        // The branches of a set operation have one width, so either says it.
+        SetExpr::SetOperation { left, right, .. } => match body_width(cat, left, with)? {
+            Some(n) => Ok(Some(n)),
+            None => body_width(cat, right, with),
+        },
+        SetExpr::Select(s) => {
+            let mut n = 0;
+            for item in &s.projection {
+                match item {
+                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => n += 1,
+                    SelectItem::Wildcard(o) if !with && *o == WildcardAdditionalOptions::default() => {
+                        let [TableWithJoins { relation: TableFactor::Table { name, args: None, .. }, joins }] = s.from.as_slice()
+                        else {
+                            return Ok(None);
+                        };
+                        let (true, Some(i)) = (joins.is_empty(), find_target(cat, name)) else { return Ok(None) };
+                        n += cat.tables[i].n_declared;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(n))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The columns an `INSERT` writes, as places among the columns `declared` for its target `name`:
+/// the ones its list names, or without a list the table's first columns, as many as its source has.
+///
+/// The list is folded as Postgres folds a name by [`insert_shape`], and the catalog by
+/// `catalog::scan_ddl`. A listed column the catalog does not declare is refused rather than
+/// ignored: it is written by the statement and invisible to the guard in [`insert_pair`], which
+/// would then compute the omitted set wrongly. Without a list, which columns are written is the
+/// source's width, so a source whose width its text does not give ([`source_width`]) is refused.
+fn insert_columns(cat: &Catalog, p: &InsertParts, declared: &[(String, String)], with: bool, name: &str) -> Result<Vec<usize>> {
+    let width = source_width(cat, p.source, with)?;
+    match &p.columns {
+        Some(cols) => {
+            let places: Vec<usize> = cols
+                .iter()
+                .map(|c| {
+                    declared
+                        .iter()
+                        .position(|(d, _)| d == c)
+                        .ok_or_else(|| schema(format!("INSERT lists {c}, which {name} does not declare")))
+                })
+                .collect::<Result<_>>()?;
+            // Postgres rejects both (`INSERT has more target columns than expressions`, and the
+            // other way round).
+            match width {
+                Some(w) if w != places.len() => {
+                    Err(schema(format!("INSERT lists {} columns and its source has {w}", places.len())))
+                }
+                _ => Ok(places),
+            }
+        }
+        None => match width {
+            Some(w) if w > declared.len() => {
+                Err(schema(format!("INSERT has {w} expressions and {name} has {} columns", declared.len())))
+            }
+            Some(w) => Ok((0..w).collect()),
+            None => Err(unsupported("INSERT without a column list, from a source whose width its text does not give")),
+        },
+    }
+}
+
+/// `source` with each `DEFAULT` cell of its `VALUES` rows written out as the value the DDL gives
+/// the column the cell is stored in ([`Table::omitted`]); `list` is the column of each cell. A
+/// cell whose column has no one such value (a sequence, an identity column, a domain's default) is
+/// refused, as an `INSERT` that leaves the column out is where the other writes it.
+///
+/// [`no_default_keyword`] has refused the keyword anywhere else, so a source that is not a `VALUES`
+/// list holds none.
+fn written_defaults(source: &Query, list: &[usize], t: &Table) -> Result<Query> {
+    let mut source = source.clone();
+    let SetExpr::Values(v) = &mut *source.body else { return Ok(source) };
+    for row in &mut v.rows {
+        for (cell, k) in row.content.iter_mut().zip(list) {
+            if is_default_keyword(cell) {
+                *cell = omitted_value(t, *k).ok_or_else(|| {
+                    unsupported(format!(
+                        "DEFAULT for {}, whose default is not one value the DDL states",
+                        t.cols[*k].0
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(source)
+}
+
+/// The expression for what an `INSERT` that leaves column `k` of `t` out stores in it, where the
+/// DDL fixes one: `NULL`, or the column's own default as the DDL wrote it.
+fn omitted_value(t: &Table, k: usize) -> Option<Expr> {
+    match t.omitted.get(k)? {
+        Omitted::Null => Some(Expr::Value(sqlparser::ast::Value::Null.into())),
+        Omitted::Value(e) => Some((**e).clone()),
+        Omitted::Unknown => None,
+    }
+}
+
+/// What a row an `INSERT` adds holds in one column: the source's own column at a place, or the
+/// value the table gives a column the statement leaves out.
+enum Written {
+    Source(usize),
+    Omitted(Box<Expr>),
+}
+
+/// The query for the rows an `INSERT` adds over the columns `cells` describes, in their order:
+/// `source`, of `width` columns, with its columns put in that order and a column added for each
+/// one the statement leaves out.
+///
+/// A `VALUES` list and a `SELECT` of nothing but a list of expressions, a `FROM` and a `WHERE` are
+/// rewritten where they stand, cell by cell and item by item, which keeps each stored value where
+/// [`Stores::stored_values`] and [`refuse_observed_stores`] read it. Any other source keeps its
+/// own text, which may name its columns by place (`ORDER BY 2`) or have none to reorder (`*`, a
+/// set operation), and is read through a projection over it.
+fn effective(mut source: Query, cells: &[Written], width: usize) -> Query {
+    if cells.len() == width && cells.iter().enumerate().all(|(j, c)| matches!(c, Written::Source(k) if *k == j)) {
+        return source;
+    }
+    let bare = source.order_by.is_none() && source.limit_clause.is_none() && source.fetch.is_none();
+    match &mut *source.body {
+        SetExpr::Values(v) if bare => {
+            for row in &mut v.rows {
+                let old = std::mem::take(&mut row.content);
+                row.content = cells
+                    .iter()
+                    .map(|c| match c {
+                        Written::Source(j) => old[*j].clone(),
+                        Written::Omitted(e) => (**e).clone(),
+                    })
+                    .collect();
+            }
+            return source;
+        }
+        SetExpr::Select(s)
+            if bare
+                && s.distinct.is_none()
+                && s.having.is_none()
+                && matches!(&s.group_by, GroupByExpr::Expressions(es, ms) if es.is_empty() && ms.is_empty())
+                && s.projection.len() == width
+                && s.projection.iter().all(|i| matches!(i, SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. })) =>
+        {
+            let old = std::mem::take(&mut s.projection);
+            s.projection = cells
+                .iter()
+                .map(|c| match c {
+                    Written::Source(j) => old[*j].clone(),
+                    Written::Omitted(e) => SelectItem::UnnamedExpr((**e).clone()),
+                })
+                .collect();
+            return source;
+        }
+        _ => {}
+    }
+    // Names of this module's own: the derived table is the projection's whole scope, and a
+    // default reads no column.
+    let alias = Ident::new("sqleq_source");
+    let names: Vec<Ident> = (0..width).map(|j| Ident::new(format!("sqleq_c{j}"))).collect();
+    let projection = cells
+        .iter()
+        .map(|c| {
+            SelectItem::UnnamedExpr(match c {
+                Written::Source(j) => Expr::CompoundIdentifier(vec![alias.clone(), names[*j].clone()]),
+                Written::Omitted(e) => (**e).clone(),
+            })
+        })
+        .collect();
+    let relation = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(source),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: alias,
+            columns: names.into_iter().map(|name| TableAliasColumnDef { name, data_type: None }).collect(),
+            at: None,
+        }),
+        sample: None,
+    };
+    select(projection, TableWithJoins { relation, joins: Vec::new() }, None)
 }
 
 /// Reduce a pair of `INSERT`s to the pair of queries computing the bags they add.
 ///
 /// `INSERT INTO T (c1, …, cm) S` has effect `T := T ⊎ σ(S)`, where `σ` extends each row of the
 /// source with a value for every column the list omits. Bag addition is cancellative, so the two
-/// final tables agree iff `σ_A(S_A) = σ_B(S_B)` — and the reduced query is the source itself
-/// provided two things hold.
+/// final tables agree iff `σ_A(S_A) = σ_B(S_B)`, and the reduced queries compute those two bags
+/// over the columns either statement writes.
 ///
-/// The first is that the two column lists agree, which makes `σ` the same map on both sides. The
-/// second is that `σ` is a **function of the row**, which is what
+/// **A column both leave out** takes what `σ` gives it on both sides, and is left out of the
+/// comparison, provided `σ` is a **function of the row** there, which is what
 /// [`row_determined`][crate::catalog::Table::row_determined] records and what the guard below
 /// reads. `nextval()` is a function of *position*: without the guard,
 /// `INSERT INTO t (name) VALUES ('x'),('y')` and the same two rows written in the other order have
 /// equal source bags and leave different tables, so the reduction would prove a pair that is not
-/// equivalent. That is why the bit had to be added to the catalog before this arm could exist.
+/// equivalent.
+///
+/// **A column one side writes and the other leaves out** is compared: the side that leaves it
+/// out stores the value the DDL fixes for it ([`Table::omitted`]: NULL, or the column's own
+/// default where that default written in a row stores the same value), and its query is given
+/// that value as a column ([`effective`]).
+/// Where the DDL fixes none, the pair is refused. A `VALUES` cell that is the keyword `DEFAULT`
+/// is that same value ([`written_defaults`]).
+///
+/// **The columns written, and their order.** A statement's list says which column each of its
+/// source's columns is stored in; without a list they are the table's first columns
+/// ([`insert_columns`]). Two statements with one list, in one order, are compared by their sources
+/// as they stand. Otherwise each side's columns are put in the DDL's order ([`effective`]), so
+/// `(id, a) VALUES (1, 2)` and `(a, id) VALUES (2, 1)` add the same row.
 ///
 /// `RETURNING` needs no second goal here, unlike on an `UPDATE`. The returned bag is `π_L(σ(S))`,
-/// which the source-bag goal already pins down when `L` is the same list on both sides — the same
+/// which the goal above already pins down when `L` is the same list on both sides — the same
 /// argument that lets a `DELETE` drop the clause, and it is `σ`'s row-determinacy that carries it
 /// over to an `INSERT`. So an identical list drops and a differing one is refused.
 ///
-/// Each listed column stores the source's output in its position ([`Stores`]).
-fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert) -> Result<(Query, Query, [Stores; 2])> {
-    let (na, qa, ca, sa) = insert_shape(a)?;
-    let (nb, qb, cb, sb) = insert_shape(b)?;
+/// Each column of the reduced query is stored in the column it stands for ([`Stores`]). `with`
+/// says, for each statement, whether it has a `WITH` of its own around the `INSERT`.
+fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert, with: [bool; 2]) -> Result<(Query, Query, [Stores; 2])> {
+    let (pa, pb) = (insert_shape(a)?, insert_shape(b)?);
+    let (na, nb) = (pa.name, pb.name);
     let (name, other) = (crate::catalog::display_name(na), crate::catalog::display_name(nb));
     if !same_relation(na, nb) {
         return Err(unsupported(format!("the pair's two statements target {name} and {other}")));
-    }
-    // Content *and* order: the source bag is a bag of tuples, so two lists naming the same columns
-    // in two orders make `σ` two different maps.
-    if ca != cb {
-        return Err(unsupported("INSERT ... whose column lists differ"));
     }
     // The target is replaced by its source below, so it never reaches the pair-wide check that keeps
     // one bare name from being read through two qualifiers; ask it here, over the targets and the
     // relations both sources read.
     let mut names = vec![na.clone(), nb.clone()];
-    for src in [sa, sb] {
+    for src in [pa.source, pb.source] {
         let _ = visit_relations(src, |n| {
             names.push(n.clone());
             ControlFlow::<()>::Continue(())
@@ -1485,7 +1741,7 @@ fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert) -> Result<(Query, Query, [
             "the INSERT target {name} and a relation its source reads name one table under two spellings"
         )));
     }
-    for (items, q, n) in [(a.returning.as_deref(), &qa, na), (b.returning.as_deref(), &qb, nb)] {
+    for (items, q, n) in [(a.returning.as_deref(), &pa.qual, na), (b.returning.as_deref(), &pb.qual, nb)] {
         let target = TableFactor::Table {
             name: n.clone(),
             alias: None,
@@ -1502,7 +1758,7 @@ fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert) -> Result<(Query, Query, [
         let (_, cols) = scoped(cat, &target);
         resolve_returning(items, &[(q.clone(), cols)])?;
     }
-    same_returning(a.returning.as_deref(), b.returning.as_deref(), &qa, &qb, "INSERT")?;
+    same_returning(a.returning.as_deref(), b.returning.as_deref(), &pa.qual, &pb.qual, "INSERT")?;
 
     let idx = find_target(cat, na)
         .ok_or_else(|| schema(format!("no declared schema for INSERT target {name}")))?;
@@ -1519,27 +1775,45 @@ fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert) -> Result<(Query, Query, [
     // The declared prefix, for the reason [`update_pair`] gives: a system column is not written by
     // an `INSERT` and would look to the guard like an omitted one.
     let declared = &t.cols[..t.n_declared];
-    // Both sides are folded as Postgres folds a name: the list by `insert_shape`, the catalog by
-    // `catalog::scan_ddl`. A listed column the catalog does not declare is refused rather than
-    // ignored: it is written by the statement and invisible to the guard, which would then compute
-    // the omitted set wrongly.
-    for c in &ca {
-        if !declared.iter().any(|(d, _)| d == c) {
-            return Err(schema(format!("INSERT lists {c}, which {name} does not declare")));
-        }
-    }
+    let la = insert_columns(cat, &pa, declared, with[0], &name)?;
+    let lb = insert_columns(cat, &pb, declared, with[1], &name)?;
+    // A column neither side writes is not compared, so what it stores has to be a function of the
+    // row.
     for (k, (col, _)) in declared.iter().enumerate() {
-        if ca.contains(col) || t.row_determined[k] {
+        if la.contains(&k) || lb.contains(&k) || t.row_determined[k] {
             continue;
         }
         return Err(unsupported(format!(
             "INSERT omits {col}, whose default is not a function of the row"
         )));
     }
-    let columns: Vec<Option<Store>> =
-        ca.iter().map(|c| declared.iter().position(|(d, _)| d == c).map(|k| Store::of(t, k))).collect();
+    let (sa, sb) = (written_defaults(pa.source, &la, t)?, written_defaults(pb.source, &lb, t)?);
+    // One list in one order: the two sources are compared as they stand, column for column.
+    if la == lb {
+        let columns: Vec<Option<Store>> = la.iter().map(|k| Some(Store::of(t, *k))).collect();
+        let stored = Stores { columns, guarded: false, insert: true };
+        return Ok((sa, sb, [stored.clone(), stored]));
+    }
+    // Otherwise over the columns either side writes, in the DDL's order.
+    let written: Vec<usize> = (0..declared.len()).filter(|k| la.contains(k) || lb.contains(k)).collect();
+    let cells = |list: &[usize]| -> Result<Vec<Written>> {
+        written
+            .iter()
+            .map(|k| match list.iter().position(|c| c == k) {
+                Some(j) => Ok(Written::Source(j)),
+                None => omitted_value(t, *k).map(|e| Written::Omitted(Box::new(e))).ok_or_else(|| {
+                    unsupported(format!(
+                        "INSERT omits {}, which the other statement writes, and the DDL does not state one value it stores there",
+                        declared[*k].0
+                    ))
+                }),
+            })
+            .collect()
+    };
+    let (qa, qb) = (effective(sa, &cells(&la)?, la.len()), effective(sb, &cells(&lb)?, lb.len()));
+    let columns: Vec<Option<Store>> = written.iter().map(|k| Some(Store::of(t, *k))).collect();
     let stored = Stores { columns, guarded: false, insert: true };
-    Ok((sa.clone(), sb.clone(), [stored.clone(), stored]))
+    Ok((qa, qb, [stored.clone(), stored]))
 }
 
 /// Where a reduced `UPDATE` or `INSERT` stores the outputs of the query it became, which is what
@@ -1791,6 +2065,7 @@ mod tests {
                 nullable: vec![true; cols.len()],
                 opaque_identity: vec![false; cols.len()],
                 row_determined: cols.iter().map(|c| !vol.contains(c)).collect(),
+                omitted: cols.iter().map(|c| if vol.contains(c) { Omitted::Unknown } else { Omitted::Null }).collect(),
                 keys: Vec::new(),
                 primary_key: Vec::new(),
                 has_trigger: false,
@@ -2274,23 +2549,117 @@ mod tests {
         .is_ok());
     }
 
-    /// The source is a bag of *tuples*, so two lists over the same columns in two orders are two
-    /// different maps from it to the stored rows.
+    /// The source is a bag of *tuples*, and a list says which column each place of a tuple is
+    /// stored in. Two lists over the same columns in two orders are put in one order, the DDL's.
     #[test]
-    fn insert_column_lists_that_differ_in_content_or_order_are_refused() {
+    fn insert_column_lists_in_two_orders_are_put_in_the_ddls() {
         let cat = catalog("t", &["a", "b"]);
-        for sql in [
-            "INSERT INTO t (a, b) VALUES (1, 2); INSERT INTO t (b, a) VALUES (2, 1);",
-            "INSERT INTO t (a, b) VALUES (1, 2); INSERT INTO t (a) VALUES (1);",
+        assert_eq!(
+            reduced(&cat, "INSERT INTO t (a, b) VALUES (1, 2), (3, 4); INSERT INTO t (b, a) VALUES (2, 1), (4, 3);").unwrap(),
+            ["VALUES (1, 2), (3, 4)", "VALUES (1, 2), (3, 4)"]
+        );
+        assert_eq!(
+            reduced(
+                &cat,
+                "INSERT INTO t (b, a) SELECT x, y AS z FROM u WHERE x > 0;
+                 INSERT INTO t (a, b) SELECT y, x FROM u WHERE x > 0;",
+            )
+            .unwrap(),
+            ["SELECT y AS z, x FROM u WHERE x > 0", "SELECT y, x FROM u WHERE x > 0"]
+        );
+        // A source that may name its columns by place, or has none to move, keeps its text and is
+        // read through a projection.
+        assert_eq!(
+            reduced(
+                &cat,
+                "INSERT INTO t (b, a) SELECT x, y FROM u ORDER BY 1 LIMIT 3;
+                 INSERT INTO t (a, b) SELECT y, x FROM u ORDER BY 2 LIMIT 3;",
+            )
+            .unwrap(),
+            [
+                "SELECT sqleq_source.sqleq_c1, sqleq_source.sqleq_c0 FROM (SELECT x, y FROM u ORDER BY 1 LIMIT 3) AS sqleq_source (sqleq_c0, sqleq_c1)",
+                "SELECT y, x FROM u ORDER BY 2 LIMIT 3"
+            ]
+        );
+        // Case and quoting fold the way Postgres folds them, so these two are one list, and the
+        // sources are compared as they stand.
+        assert_eq!(
+            reduced(&cat, r#"INSERT INTO t (B, a) VALUES (1, 2); INSERT INTO t ("b", A) VALUES (1, 2);"#).unwrap(),
+            ["VALUES (1, 2)", "VALUES (1, 2)"]
+        );
+    }
+
+    /// A column one statement writes and the other leaves out is compared: the side that leaves
+    /// it out stores what the DDL gives the column, where it gives one value.
+    #[test]
+    fn a_column_one_insert_leaves_out_takes_the_value_the_ddl_gives_it() {
+        let cat = crate::pgddl::parse_provided_schema(
+            "CREATE TABLE t (a int, b int DEFAULT 7, c timestamptz DEFAULT now(), e int);
+             CREATE TABLE s (a int, d serial);
+             CREATE DOMAIN seven AS int DEFAULT 7;
+             CREATE TABLE w (a int, f seven);",
+        );
+        for (sql, queries) in [
+            ("INSERT INTO t (a, e) VALUES (1, 2); INSERT INTO t (a) VALUES (1);", ["VALUES (1, 2)", "VALUES (1, NULL)"]),
+            ("INSERT INTO t (a) VALUES (1); INSERT INTO t (b, a) VALUES (7, 1);", ["VALUES (1, 7)", "VALUES (1, 7)"]),
+            ("INSERT INTO t (c, a) VALUES ($1, 1); INSERT INTO t (a) SELECT x FROM u;", ["VALUES (1, $1)", "SELECT x, now() FROM u"]),
+            (
+                "INSERT INTO t (a, e) SELECT DISTINCT x, y FROM u; INSERT INTO t (a) SELECT DISTINCT x FROM u;",
+                [
+                    "SELECT DISTINCT x, y FROM u",
+                    "SELECT sqleq_source.sqleq_c0, NULL FROM (SELECT DISTINCT x FROM u) AS sqleq_source (sqleq_c0)",
+                ],
+            ),
         ] {
-            assert!(err(&cat, sql).contains("column lists differ"), "{sql}");
+            assert_eq!(reduced(&cat, sql).unwrap(), queries, "{sql}");
         }
-        // Case and quoting fold the way Postgres folds them, so these two are one list.
-        assert!(reduced(
-            &cat,
-            r#"INSERT INTO t (A, b) VALUES (1, 2); INSERT INTO t ("a", B) VALUES (1, 2);"#,
-        )
-        .is_ok());
+        // A sequence's next value and a domain's default are not one value the DDL states for the
+        // column.
+        for (sql, col) in [
+            ("INSERT INTO s (a, d) VALUES (1, 5); INSERT INTO s (a) VALUES (1);", "d"),
+            ("INSERT INTO w (a, f) VALUES (1, 7); INSERT INTO w (a) VALUES (1);", "f"),
+        ] {
+            assert_eq!(
+                err(&cat, sql),
+                format!(
+                    "unsupported: INSERT omits {col}, which the other statement writes, and the DDL does not state one value it stores there"
+                ),
+                "{sql}"
+            );
+        }
+        // A column both leave out is not compared, and is held to the rule it was.
+        assert!(err(&cat, "INSERT INTO s (a) VALUES (1); INSERT INTO s (a) VALUES (1);")
+            .contains("INSERT omits d, whose default is not a function of the row"));
+        assert!(reduced(&cat, "INSERT INTO w (a) VALUES (1); INSERT INTO w (a) VALUES (1);").is_ok());
+    }
+
+    /// A `VALUES` cell that is the keyword `DEFAULT` is the value the DDL gives its column.
+    #[test]
+    fn a_default_cell_is_the_value_the_ddl_gives_its_column() {
+        let cat = crate::pgddl::parse_provided_schema("CREATE TABLE t (a int, b int DEFAULT 7, d serial);");
+        assert_eq!(
+            reduced(
+                &cat,
+                "INSERT INTO t (a, b, d) VALUES (DEFAULT, default, 3), (1, 2, 3);
+                 INSERT INTO t (d, b, a) VALUES (3, DEFAULT, NULL), (3, 2, 1);",
+            )
+            .unwrap(),
+            ["VALUES (NULL, 7, 3), (1, 2, 3)", "VALUES (NULL, 7, 3), (1, 2, 3)"]
+        );
+        assert_eq!(
+            err(&cat, "INSERT INTO t (a, d) VALUES (1, DEFAULT); INSERT INTO t (a, d) VALUES (1, DEFAULT);"),
+            "unsupported: DEFAULT for d, whose default is not one value the DDL states"
+        );
+        // Anywhere but a cell of the statement's own `VALUES` rows the keyword is refused: Postgres
+        // takes it nowhere else in an `INSERT`.
+        for sql in [
+            "INSERT INTO t (a, b, d) SELECT 1, DEFAULT, 3; INSERT INTO t (a, b, d) SELECT 1, 7, 3;",
+            "INSERT INTO t (a, b, d) VALUES (1, 1 + DEFAULT, 3); INSERT INTO t (a, b, d) VALUES (1, 8, 3);",
+            "INSERT INTO t (a, b, d) VALUES (1, DEFAULT, 3) ORDER BY 1; INSERT INTO t (a, b, d) VALUES (1, 7, 3);",
+            "INSERT INTO t (a, b, d) SELECT * FROM (VALUES (1, DEFAULT, 3)) v; INSERT INTO t (a, b, d) VALUES (1, 7, 3);",
+        ] {
+            assert_eq!(err(&cat, sql), "unsupported: DEFAULT as a value (a column default is not modelled)", "{sql}");
+        }
     }
 
     /// Unlike an `UPDATE`, an `INSERT` needs no second goal: the returned bag is a projection of
@@ -2335,13 +2704,50 @@ mod tests {
         .contains("ON CONFLICT"));
     }
 
+    /// Without a list the source's columns are stored in the table's first columns, as many as
+    /// the source has, which its text must say.
     #[test]
-    fn an_insert_without_a_column_list_or_without_a_source_is_refused() {
-        let cat = catalog("t", &["a", "b"]);
-        assert_eq!(
-            err(&cat, "INSERT INTO t VALUES (1, 2); INSERT INTO t VALUES (1, 2);"),
-            "unsupported: INSERT without a column list"
-        );
+    fn an_insert_without_a_column_list_writes_the_tables_first_columns() {
+        let cat = with_v(&["x", "y"]);
+        for (sql, queries) in [
+            ("INSERT INTO t VALUES (1, 2); INSERT INTO t (b, a) VALUES (2, 1);", ["VALUES (1, 2)", "VALUES (1, 2)"]),
+            ("INSERT INTO t VALUES (1); INSERT INTO t (a) VALUES (1);", ["VALUES (1)", "VALUES (1)"]),
+            ("INSERT INTO t SELECT x, y FROM v; INSERT INTO t (a, b) SELECT x, y FROM v;", ["SELECT x, y FROM v", "SELECT x, y FROM v"]),
+            ("INSERT INTO t SELECT * FROM v; INSERT INTO t (a, b) SELECT * FROM v;", ["SELECT * FROM v", "SELECT * FROM v"]),
+            (
+                "INSERT INTO t SELECT * FROM v; INSERT INTO t (b, a) SELECT y, x FROM v;",
+                [
+                    "SELECT * FROM v",
+                    "SELECT x, y FROM v",
+                ],
+            ),
+        ] {
+            assert_eq!(reduced(&cat, sql).unwrap(), queries, "{sql}");
+        }
+        // The width of a wildcard is read off the DDL only for one table, and under no `WITH`,
+        // which may give the name to another relation.
+        for sql in [
+            "INSERT INTO t SELECT * FROM v JOIN v w ON true; INSERT INTO t SELECT * FROM v JOIN v w ON true;",
+            "INSERT INTO t SELECT * FROM nowhere; INSERT INTO t SELECT * FROM nowhere;",
+            "INSERT INTO t WITH v AS (SELECT 1) SELECT * FROM v; INSERT INTO t (a) SELECT 1;",
+            "WITH v AS (SELECT 1) INSERT INTO t SELECT * FROM v; INSERT INTO t (a) SELECT 1;",
+        ] {
+            assert_eq!(
+                err(&cat, sql),
+                "unsupported: INSERT without a column list, from a source whose width its text does not give",
+                "{sql}"
+            );
+        }
+        // Postgres rejects a source wider than the table, a list that is not as long as its
+        // source, and `VALUES` rows of two lengths.
+        for (sql, why) in [
+            ("INSERT INTO t VALUES (1, 2, 3); INSERT INTO t VALUES (1, 2, 3);", "INSERT has 3 expressions and t has 2 columns"),
+            ("INSERT INTO t (a) VALUES (1, 2); INSERT INTO t (a) VALUES (1, 2);", "INSERT lists 1 columns and its source has 2"),
+            ("INSERT INTO t (a, b) SELECT x FROM v; INSERT INTO t (a, b) SELECT x FROM v;", "INSERT lists 2 columns and its source has 1"),
+            ("INSERT INTO t VALUES (1, 2), (3); INSERT INTO t VALUES (1, 2), (3);", "VALUES rows of different lengths"),
+        ] {
+            assert!(err(&cat, sql).contains(why), "{sql}: {}", err(&cat, sql));
+        }
         assert_eq!(
             err(&cat, "INSERT INTO t DEFAULT VALUES; INSERT INTO t DEFAULT VALUES;"),
             "unsupported: INSERT ... DEFAULT VALUES"

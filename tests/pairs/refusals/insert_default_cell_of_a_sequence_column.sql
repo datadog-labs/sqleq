@@ -10,9 +10,9 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
--- origin: a pair of INSERTs whose column lists differ is refused, not lowered (docs/SOUNDNESS.md);
---   a pin for each documented refusal (#68)
--- witness: t = {}: A adds (1, 2), B adds (2, 1)
-create table "t" ("id" INTEGER, "a" INTEGER);
-INSERT INTO t (id, a) VALUES (1, 2);
-INSERT INTO t (a, id) VALUES (1, 2);
+-- origin: a VALUES cell DEFAULT is read only where the DDL states one value for its column, which
+--   a sequence's next value is not (docs/SOUNDNESS.md)
+-- witness: t = {}, the sequence fresh: A adds (1, 1) and (2, 2), B adds (1, 2) and (2, 1)
+create table "t" ("id" SERIAL, "a" INTEGER);
+INSERT INTO t (id, a) VALUES (DEFAULT, 1), (DEFAULT, 2);
+INSERT INTO t (id, a) VALUES (DEFAULT, 2), (DEFAULT, 1);

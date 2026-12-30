@@ -9,6 +9,26 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **A pair of `INSERT`s need not write one column list.** The `INSERT` reduction compared two
+  sources only under one explicit list in one order, and refused the rest. It now compares the
+  rows the two statements add over the columns either of them writes. Two lists over the same
+  columns in two orders are put in the DDL's order, so `(id, a) VALUES (1, 2)` and `(a, id) VALUES
+  (2, 1)` are the same row. A statement with no list writes the table's first columns, as many
+  as its source has, where its text says how many (a `VALUES` row, a list of expressions,
+  `SELECT *` from one declared table). A column one side writes and the other leaves out is
+  compared with the value the DDL gives it on the side that leaves it out: NULL, or the column's
+  own default where that default written in the row stores the same value, which the catalog
+  now keeps (`Table::omitted`): a number, a boolean, a clock function, or a string for a type
+  whose input reads nothing but the string. A string default of a date or time type is not one:
+  Postgres reads it when the DDL runs, so `DEFAULT 'now'` for a timestamp column is the time the
+  table was made. A `VALUES` cell `DEFAULT` is that same value. Where the DDL states no such
+  value for the column (also a sequence, an identity or generated column, a domain's default)
+  the pair is refused, and so is a column both sides leave out whose default is not a function
+  of the row, as before. A list that is not
+  as long as its source, a source wider than the table, and `VALUES` rows of two lengths, which
+  Postgres rejects, are refused as `schema` errors; they were lowered before. See
+  [SOUNDNESS.md](docs/SOUNDNESS.md), "An `INSERT` is compared by the bag it adds".
+
 - **A plan lists the goals of a pair that asks more than one question.** Two `UPDATE … RETURNING`
   are compared on the table each leaves and on the rows each returns, and the plan stated both
   in one `UNION ALL` under a tag. It still does, in its two `queries`, and now states each as a

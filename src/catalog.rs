@@ -127,6 +127,16 @@ pub struct Table {
     /// (see `column_default`), or one whose domain's default is one of those — and `false` for a
     /// catalog built without DDL to read.
     pub row_determined: Vec<bool>,
+    /// Parallel to `cols`: the value an `INSERT` that omits the column stores in it, where the
+    /// DDL fixes one ([`Omitted`]). [`Table::row_determined`] says only that the value is the same
+    /// for every row of a statement; this says which value. Read where the two `INSERT`s of a
+    /// pair list different columns, so that one writes a column the other leaves to its default,
+    /// and where a `VALUES` cell is the keyword `DEFAULT` (`dml::insert_pair`).
+    ///
+    /// The direction that matters is [`Table::row_determined`]'s: a value given here is compared
+    /// with what the other side writes, so one that is not what Postgres stores licenses a proof.
+    /// Anything not read off the column's own declaration is [`Omitted::Unknown`].
+    pub omitted: Vec<Omitted>,
     /// How many of `cols` the DDL declared. The rest are the system columns
     /// [`add_system_columns`] appended, and the split matters because `cols` means two things:
     ///
@@ -200,6 +210,24 @@ pub struct Reference {
     pub cols: Vec<usize>,
     pub table: usize,
     pub to: Vec<usize>,
+}
+
+/// What an `INSERT` that omits a column stores in it ([`Table::omitted`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Omitted {
+    /// NULL: the column has no default of its own, and its type is no domain that could give it
+    /// one.
+    Null,
+    /// The column's own default, where the same expression written out in the row stores the same
+    /// value (`stated_default`): a number, a boolean or NULL, a string read as a type whose input
+    /// reads nothing but the string, or a clock function. Postgres stores either through the
+    /// assignment cast to the column's type.
+    Value(Box<Expr>),
+    /// Not known here: a default that is not the same for every row (a sequence, a generator), one
+    /// Postgres read when the DDL ran (`'now'` for a timestamp column is the time the table was
+    /// made), an identity or a generated column, a domain's default, or a catalog built without
+    /// DDL.
+    Unknown,
 }
 
 impl Table {
@@ -798,6 +826,18 @@ impl Domains {
         false
     }
 
+    /// Whether a column declared as `dt`, with no default of its own, may take one from its type:
+    /// `dt` names a domain the DDL creates, or one a statement the reader could not parse may have
+    /// created or altered. Which default that is, is not read ([`Omitted::Unknown`]).
+    pub fn may_default(&self, dt: &DataType) -> bool {
+        let DataType::Custom(name, _) = dt else { return false };
+        let key = domain_key(name);
+        self.any_altered
+            || self.creations.contains_key(&key)
+            || self.altered.contains(&key)
+            || self.constrained.contains(&key)
+    }
+
     /// Whether a column declared as `dt`, with no default of its own, may take a default that is not
     /// the same for every row of a statement: one of a domain it names, followed through a domain
     /// over a domain and through every creation of a name.
@@ -1180,6 +1220,9 @@ struct Building {
     /// Parallel to `cols`: whether the column's domain may give it a default that is not the same for
     /// every row of a statement ([`Domains::volatile_default`]).
     domain_default: Vec<bool>,
+    /// Parallel to `cols`: whether the column's type names a domain, which may give it a default
+    /// of any kind ([`Domains::may_default`]).
+    domain_may_default: Vec<bool>,
     keys: Vec<Key>,
     /// The `CHECK`s [`Table::checks`] keeps.
     checks: Vec<sqlparser::ast::Expr>,
@@ -1192,13 +1235,18 @@ struct Building {
 }
 
 /// What an `INSERT` that omits a column stores in it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 enum ColumnDefault {
     /// No default of the column's own: NULL, or its domain's default.
     Absent,
-    /// A default of its own, and whether it is the same for every row of a statement
-    /// ([`stable_default`]). A `SERIAL` is a `nextval()` default.
-    Own(bool),
+    /// A default of its own. A `SERIAL` is a `nextval()` default.
+    Own {
+        /// Whether it is the same for every row of a statement ([`stable_default`]).
+        stable: bool,
+        /// Its expression, where that expression written in a row stores what the default stores
+        /// ([`stated_default`]).
+        stated: Option<Box<Expr>>,
+    },
     /// An identity column, or a generated one.
     Generated,
 }
@@ -1653,6 +1701,7 @@ impl Builder {
                 primary_key: Vec::new(),
                 has_trigger: false,
                 row_determined: Vec::new(),
+                omitted: Vec::new(),
                 n_declared: ct.columns.len(),
                 collations: Vec::new(),
                 checks: Vec::new(),
@@ -1662,6 +1711,7 @@ impl Builder {
             not_null: Vec::new(),
             defaults: Vec::new(),
             domain_default: Vec::new(),
+            domain_may_default: Vec::new(),
             keys: Vec::new(),
             checks: Vec::new(),
             references: Vec::new(),
@@ -1699,8 +1749,9 @@ impl Builder {
             }
             b.table.collations.push(collation);
             b.not_null.push(implies_not_null(c));
-            b.defaults.push(column_default(c));
+            b.defaults.push(column_default(c, &b.table.declared_types[idx]));
             b.domain_default.push(self.domains.volatile_default(&c.data_type));
+            b.domain_may_default.push(self.domains.may_default(&c.data_type));
             if self.domains.constrains(&c.data_type) {
                 let what = format!("column {} is of a domain that may hold it to a constraint", b.table.cols[idx].0);
                 b.table.stated.other.push((what, 1));
@@ -1920,7 +1971,7 @@ impl Builder {
                         // Postgres refuses both on an identity or a generated column, which keeps
                         // what it had.
                         AlterColumnOperation::SetDefault { value } if t.defaults[c] != ColumnDefault::Generated => {
-                            t.defaults[c] = ColumnDefault::Own(stable_default(value))
+                            t.defaults[c] = own_default(value, &t.table.declared_types[c])
                         }
                         AlterColumnOperation::DropDefault if t.defaults[c] != ColumnDefault::Generated => {
                             t.defaults[c] = ColumnDefault::Absent
@@ -2007,7 +2058,7 @@ impl Builder {
                     self.unread_partitions(i);
                     let Some(t) = self.table(i) else { continue };
                     match t.table.cols.iter().position(|(c, _)| *c == col) {
-                        Some(c) => t.defaults[c] = ColumnDefault::Own(false),
+                        Some(c) => t.defaults[c] = ColumnDefault::Own { stable: false, stated: None },
                         None => self.unread(i),
                     }
                 }
@@ -2290,8 +2341,18 @@ impl Building {
     }
 
     fn finish(self) -> Table {
-        let Building { mut table, not_null, defaults, domain_default, mut keys, inherited, checks, partitioned, .. } =
-            self;
+        let Building {
+            mut table,
+            not_null,
+            defaults,
+            domain_default,
+            domain_may_default,
+            mut keys,
+            inherited,
+            checks,
+            partitioned,
+            ..
+        } = self;
         // What holds the rows to something and is no constraint of the table's own ([`Stated`]).
         if inherited {
             let what = "another table inherits from it: its rows are that table's too, and none of its own \
@@ -2318,8 +2379,17 @@ impl Building {
             .zip(&domain_default)
             .map(|(d, from_domain)| match d {
                 ColumnDefault::Absent => !from_domain,
-                ColumnDefault::Own(stable) => *stable,
+                ColumnDefault::Own { stable, .. } => *stable,
                 ColumnDefault::Generated => false,
+            })
+            .collect();
+        table.omitted = defaults
+            .into_iter()
+            .zip(domain_may_default)
+            .map(|(d, from_domain)| match d {
+                ColumnDefault::Absent if !from_domain => Omitted::Null,
+                ColumnDefault::Own { stated: Some(e), .. } => Omitted::Value(e),
+                ColumnDefault::Absent | ColumnDefault::Own { .. } | ColumnDefault::Generated => Omitted::Unknown,
             })
             .collect();
         // Two spellings of one key are one key. Order-preserving, so the emitted schema is stable.
@@ -2614,7 +2684,7 @@ fn implies_not_null(c: &ColumnDef) -> bool {
 ///
 /// See [`Table::row_determined`] for what reads it and why the direction of the answer is the
 /// soundness question: anything not recognised here as the same for every row is not.
-fn column_default(c: &ColumnDef) -> ColumnDefault {
+fn column_default(c: &ColumnDef, declared: &str) -> ColumnDefault {
     // `GENERATED ... AS IDENTITY` is a sequence. `GENERATED ... AS (expr) STORED` really is a
     // function of the row, but nothing in the corpus needs the distinction and refusing both keeps
     // the rule one line long.
@@ -2626,15 +2696,20 @@ fn column_default(c: &ColumnDef) -> ColumnDefault {
     // Postgres reads the name quoted or not (`"serial"` is one), so the quotes are dropped.
     let ty = c.data_type.to_string().replace('"', "").to_lowercase();
     if matches!(ty.as_str(), "serial" | "serial2" | "serial4" | "serial8" | "smallserial" | "bigserial") {
-        return ColumnDefault::Own(false);
+        return ColumnDefault::Own { stable: false, stated: None };
     }
     match c.options.iter().find_map(|o| match &o.option {
         ColumnOption::Default(e) => Some(e),
         _ => None,
     }) {
-        Some(e) => ColumnDefault::Own(stable_default(e)),
+        Some(e) => own_default(e, declared),
         None => ColumnDefault::Absent,
     }
+}
+
+/// The default `e` of a column whose type the DDL spells `declared`.
+fn own_default(e: &Expr, declared: &str) -> ColumnDefault {
+    ColumnDefault::Own { stable: stable_default(e), stated: stated_default(e, declared).then(|| Box::new(e.clone())) }
 }
 
 /// A `DEFAULT` expression that takes the same value for every row of one statement.
@@ -2667,6 +2742,64 @@ fn stable_default(e: &Expr) -> bool {
                 )
         }
         _ => false,
+    }
+}
+
+/// A `DEFAULT` expression that, written in a row of an `INSERT` in the default's place, stores the
+/// value the default stores ([`Omitted::Value`]). `declared` is the column's type as the DDL
+/// spells it.
+///
+/// More than [`stable_default`] asks, because Postgres reads part of a default when the DDL runs
+/// and the rest when a row is stored. A string literal is read as the type it is coerced to --
+/// the type a cast over it names, and without one the column's -- by that type's input function,
+/// when the statement is parsed: the `CREATE TABLE` for a default, the `INSERT` for a cell. So
+/// `DEFAULT 'now'` for a timestamp column is the time the table was made, `'today'` for a date
+/// column the day it was made, and a time without a zone is read in the zone of the session that
+/// made the table. Such a string is the same value in both places only where the input reads
+/// nothing but the string ([`input_reads_the_string_alone`]). Everything else of the expression is
+/// evaluated when the row is stored, in both places: a number, a boolean and NULL are themselves,
+/// a cast of a value that has a type is a function call, a clock function reads the statement's
+/// clock, and the assignment to the column's type is applied to the result.
+fn stated_default(e: &Expr, declared: &str) -> bool {
+    use sqlparser::ast::{UnaryOperator, Value};
+    let plain = input_reads_the_string_alone;
+    let string = |v: &Value| {
+        matches!(v, Value::SingleQuotedString(_) | Value::DollarQuotedString(_) | Value::EscapedStringLiteral(_))
+    };
+    // A literal that is a value of a type as written, or a sign over one.
+    fn typed(e: &Expr) -> bool {
+        match e {
+            Expr::Value(v) => matches!(v.value, Value::Number(..) | Value::Boolean(_) | Value::Null),
+            Expr::UnaryOp { op: UnaryOperator::Plus | UnaryOperator::Minus, expr } => typed(expr),
+            _ => false,
+        }
+    }
+    match e {
+        Expr::Value(v) if string(&v.value) => plain(declared),
+        Expr::Cast { expr, data_type, .. } => match &**expr {
+            Expr::Value(v) if string(&v.value) => plain(&data_type.to_string()),
+            // The cast of a typed value is evaluated with the row, whatever its target.
+            inner => stated_default(inner, declared),
+        },
+        Expr::Function(_) => stable_default(e),
+        _ => typed(e),
+    }
+}
+
+/// Whether the input function of the type spelled `ty` reads nothing but the string it is given:
+/// no clock, no setting of the session, no name of the catalog. An allowlist, because the direction
+/// that matters is the other one: an integer, a numeric, a float, a string, a boolean, `json`,
+/// `jsonb` and `uuid`, and an array of one of them, whose input reads each element as its type does.
+/// A date or a time of any kind is not one (`'now'`, `'today'`, a time zone, `DateStyle`), nor is a
+/// range or a row over one, `money` (the locale), or a type that names an object (`regclass`).
+fn input_reads_the_string_alone(ty: &str) -> bool {
+    use crate::types::{scalar_class, Scalar};
+    let name = crate::infer::canon_type_name(ty);
+    let element = name.trim_end_matches("[]").trim_end();
+    match scalar_class(element) {
+        Some(Scalar::Int | Scalar::Numeric | Scalar::Float | Scalar::Str | Scalar::Bool) => true,
+        Some(Scalar::Binary | Scalar::Oid) => false,
+        None => matches!(element, "json" | "jsonb" | "uuid"),
     }
 }
 
@@ -2721,6 +2854,7 @@ pub fn add_system_columns(cat: &mut Catalog, queries: &[Query]) {
             // A system column is never written, so no `INSERT` can omit it; the value is the
             // conservative one either way.
             t.row_determined.push(false);
+            t.omitted.push(Omitted::Unknown);
             t.collations.push(Collation::Default);
         }
     }
@@ -2822,6 +2956,72 @@ mod tests {
 
     fn path(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// What an `INSERT` that omits a column stores in it is given only where the default written
+    /// in the row would store the same: a string that a date or a time type reads is read when
+    /// the DDL runs (`'now'` is the time the table was made), so it is not.
+    #[test]
+    fn an_omitted_columns_value_is_given_where_the_row_would_store_the_same() {
+        let omitted = |column: &str| {
+            let c = cat(&format!("CREATE TABLE t (id INTEGER, a {column});"));
+            let t = c.tables.iter().find(|t| t.name == "t").expect("t is read");
+            (t.omitted[1].clone(), t.row_determined[1])
+        };
+        for column in [
+            "INTEGER DEFAULT 7",
+            "INTEGER DEFAULT -7",
+            "INTEGER DEFAULT '7'",
+            "NUMERIC(8,2) DEFAULT 7.555",
+            "TEXT DEFAULT 'now'",
+            "VARCHAR(8) DEFAULT 'x'::text",
+            "BOOLEAN DEFAULT true",
+            "TEXT DEFAULT NULL",
+            "TEXT DEFAULT 7",
+            "JSONB DEFAULT '{}'::jsonb",
+            "JSONB DEFAULT '{}'",
+            "TEXT[] DEFAULT '{}'",
+            "UUID DEFAULT '00000000-0000-0000-0000-000000000000'",
+            "DOUBLE PRECISION DEFAULT '0.5'",
+            "TIMESTAMPTZ DEFAULT now()",
+            "DATE DEFAULT CURRENT_DATE",
+            "DATE DEFAULT now()::date",
+            "TIMESTAMPTZ DEFAULT NULL::timestamptz",
+        ] {
+            let (value, row_determined) = omitted(column);
+            assert!(matches!(value, Omitted::Value(_)), "{column}: {value:?}");
+            assert!(row_determined, "{column}");
+        }
+        // The same for every row of a statement, and not what the row would store.
+        for column in [
+            "TIMESTAMPTZ DEFAULT 'now'",
+            "TIMESTAMP DEFAULT '2020-01-01 00:00:00'",
+            "DATE DEFAULT 'today'",
+            "DATE DEFAULT '2020-01-01'::date",
+            "TEXT DEFAULT 'now'::timestamptz",
+            "TIMESTAMPTZ[] DEFAULT '{now}'",
+            "INTERVAL DEFAULT '1 day'",
+            "TEXT DEFAULT -'7'",
+            "BYTEA DEFAULT 'x'",
+            "CHAR(3) DEFAULT 'x'",
+        ] {
+            let (value, row_determined) = omitted(column);
+            assert_eq!(value, Omitted::Unknown, "{column}");
+            assert!(row_determined, "{column}");
+        }
+        // Not the same for every row.
+        for column in ["SERIAL", "UUID DEFAULT gen_random_uuid()", "INTEGER GENERATED ALWAYS AS IDENTITY"] {
+            assert_eq!(omitted(column), (Omitted::Unknown, false), "{column}");
+        }
+        assert_eq!(omitted("INTEGER"), (Omitted::Null, true));
+        // A later statement sets, or drops, the default.
+        let altered = |alter: &str| {
+            let c = cat(&format!("CREATE TABLE t (id INTEGER, a DATE DEFAULT now());\nALTER TABLE t ALTER COLUMN a {alter};"));
+            c.tables.iter().find(|t| t.name == "t").expect("t is read").omitted[1].clone()
+        };
+        assert_eq!(altered("SET DEFAULT 'today'"), Omitted::Unknown);
+        assert!(matches!(altered("SET DEFAULT CURRENT_DATE"), Omitted::Value(_)));
+        assert_eq!(altered("DROP DEFAULT"), Omitted::Null);
     }
 
     /// An `ALTER TABLE` operation [`unsupported_ddl`] has no arm for is asked by its first words.
