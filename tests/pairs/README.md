@@ -23,7 +23,8 @@ Those under `unnest/` are the pairs of the rule that reads `unnest` of closed ar
 its rows ([SOUNDNESS.md](../../docs/SOUNDNESS.md#the-rows-of-an-array-unnest-in-a-from)): pairs the
 provers decide, near-misses none may prove, equivalent pairs the plan cannot decide because it
 ties a call's table to `= ANY` over the call's array and to nothing else, and the calls that stay
-refused.
+refused. The `listed_*` pairs are those of a call that is an item of a select list, which is read
+as the same call in that `SELECT`'s `FROM`.
 
 ## Running them
 

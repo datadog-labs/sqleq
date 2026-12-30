@@ -1354,7 +1354,7 @@ fn sole_projection(q: &Query) -> Option<&Expr> {
 }
 
 /// The argument of a call that is nothing but a function applied to one positional argument.
-fn sole_plain_arg(f: &Function) -> Option<&Expr> {
+pub(crate) fn sole_plain_arg(f: &Function) -> Option<&Expr> {
     if f.uses_odbc_syntax
         || f.filter.is_some()
         || f.over.is_some()

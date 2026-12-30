@@ -553,6 +553,38 @@ pub fn is_dml(st: &Statement) -> bool {
     as_delete(st).is_some() || as_update(st).is_some() || as_insert(st).is_some()
 }
 
+/// The expressions a DML statement returns and assigns, as it is written: its `RETURNING` list,
+/// its `SET`, and the `SET` of its `ON CONFLICT DO UPDATE`. Empty for any other statement.
+///
+/// These are lists of the statement and no query's, and Postgres accepts no set-returning call in
+/// one (`set-returning functions are not allowed in RETURNING`). [`reduce`] writes them as the
+/// list of a `SELECT`, where Postgres does accept such a call and returns a row for each of its
+/// rows. So whether one holds such a call is asked of the statement as written, before the
+/// reduction (`lower::set_returning_call_of`): after it, the call is where `unnest::lift` reads
+/// one.
+pub(crate) fn listed(st: &Statement) -> Vec<&Expr> {
+    let (returning, assignments, on) = if let Some(d) = as_delete(st) {
+        (d.returning.as_deref(), &[][..], None)
+    } else if let Some(u) = as_update(st) {
+        (u.returning.as_deref(), u.assignments.as_slice(), None)
+    } else if let Some(i) = as_insert(st) {
+        (i.returning.as_deref(), i.assignments.as_slice(), i.on.as_ref())
+    } else {
+        return Vec::new();
+    };
+    let returned = returning.unwrap_or_default().iter().filter_map(|item| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+        _ => None,
+    });
+    let arbitrated = match on {
+        Some(OnInsert::OnConflict(OnConflict { action: OnConflictAction::DoUpdate(update), .. })) => {
+            update.assignments.as_slice()
+        }
+        _ => &[][..],
+    };
+    returned.chain(assignments.iter().chain(arbitrated).map(|a| &a.value)).collect()
+}
+
 /// The `DELETE` a statement is, if it is one.
 ///
 /// Two shapes reach here. A bare `DELETE` is a [`Statement::Delete`]; one under a `WITH` is a

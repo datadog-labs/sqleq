@@ -9,6 +9,18 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`unnest` of closed arrays in a select list is read as the call in the `FROM`.** `SELECT a,
+  unnest($1::int[]) FROM t` and `INSERT INTO t (a, b) SELECT unnest($1::int[]),
+  unnest($2::text[])`, the other spelling of a batch statement over arrays, were refused
+  (`set-returning function UNNEST in scalar position`). The calls of a select list return their
+  rows side by side, for each row of the `SELECT`, which over arrays that name no column is that
+  row joined with the rows of one call of `unnest` over all the arrays. The calls are now moved
+  into the `SELECT`'s `FROM` as that one call, where the rule below reads it, in a `SELECT` that
+  computes its list row by row: Postgres expands the calls after grouping, aggregates and window
+  functions, so a `SELECT` with any of those is refused as it was, and so are `DISTINCT ON`, a
+  bare `*` beside the call, a call inside an expression or in an `ORDER BY`, and a call in a
+  `RETURNING` or a `SET`, where Postgres accepts none. See "The rows of an array" in
+  `docs/SOUNDNESS.md`; the pairs are `tests/pairs/unnest/listed_*`.
 - **`= ANY` over a parameter's array is membership in the rows of `unnest` of it.** `WHERE id =
   ANY($1::bigint[])` and `WHERE id IN (SELECT * FROM unnest($1::bigint[]))` are one statement
   under two spellings, and were a pair no prover could decide: the first asked a symbol of the
@@ -34,8 +46,7 @@ the command line, the IR or the library's API.
   `NULL`. `WITH ORDINALITY` is read in both. A cvc5 model of a plan that reads a parameter's
   table is a candidate, since the plan does not hold the table to the parameter (`left_out`).
   PostgreSQL only, and under a declared or seeded catalog; an array that names a column, a call
-  that mixes the two kinds, an element type the DDL declares and a call in a select list stay
-  refused. See "The rows of an array" in `docs/SOUNDNESS.md`; the pairs are in
+  that mixes the two kinds and an element type the DDL declares stay refused. See "The rows of an array" in `docs/SOUNDNESS.md`; the pairs are in
   `tests/pairs/unnest`.
 - **The provers cross-check the gather family.** An `INSERT … VALUES` against an `INSERT` over
   `unnest` of parameters has `$1` as a value on one side and an array on the other, and is

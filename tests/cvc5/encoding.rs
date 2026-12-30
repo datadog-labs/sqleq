@@ -1342,6 +1342,35 @@ fn a_model_that_may_break_a_constraint_the_plan_lacks_is_a_candidate() {
 }
 
 #[test]
+fn a_model_over_a_table_no_number_of_rows_escapes_is_a_candidate_when_the_table_is_empty() {
+    // The rows of `unnest($1)` are a table the plan does not hold to the array `$1` is given: its
+    // entry says no rows, and a model in which the table is empty is as little a database of the
+    // pair as one in which it is not. `SELECT id FROM s` against `SELECT s.id FROM s, t` part on
+    // an `s` of one row where `t` is empty, and at one row a table nowhere else.
+    let s = table("s", &["INTEGER"], &[true], &[]);
+    let mut t = table("t", &["INTEGER"], &[true], &[]);
+    let what = "the rows of unnest($1::int4[]), which the plan does not hold to the arrays its parameters are given";
+    t["left_out"] = json!([{ "what": what, "rows": 0 }]);
+    let schemas = vec![s, t];
+    let ids = project(scan(0), vec![col(0, "INTEGER")]);
+    let crossed = project(join(scan(0), scan(1), "INNER", lit("true", "BOOLEAN")), vec![col(0, "INTEGER")]);
+    let input = Input::parse(&json!({ "schemas": schemas.clone(), "queries": [ids.clone(), crossed.clone()] })).expect("well-formed");
+    assert_eq!(input.schemas[1].left_out[0].rows, 0);
+    match bounded(schemas.clone(), ids.clone(), crossed.clone(), 3) {
+        Ok(Bounded::Different { model, exact: false, rows: 1 }) => {
+            assert!(model.tables[1].rows.is_empty(), "{}", model.summary());
+            assert_eq!(model.left_out, [format!("t: {what}")], "{}", model.summary())
+        }
+        other => panic!("{other:?}"),
+    }
+    // Unbounded, whatever the table holds.
+    match run(Semantics::Bags, schemas, ids, crossed) {
+        Ok(Outcome::Different { model, exact: false }) => assert_eq!(model.left_out.len(), 1, "{}", model.summary()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn a_constraint_the_plan_carries_and_nothing_reads_is_one_it_lacks() {
     // The IR reader passes over an entry it cannot read, and the encoder a CHECK it cannot encode:
     // each widens the databases, and each is a constraint a model's rows may break (#462).

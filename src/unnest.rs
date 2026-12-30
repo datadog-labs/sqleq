@@ -3,7 +3,8 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
-//! The rows of an array: `unnest` of closed arrays in a `FROM`, read as a relation.
+//! The rows of an array: `unnest` of closed arrays in a `FROM`, read as a relation, and in a
+//! select list, read as the call in the `FROM`.
 //!
 //! ```sql
 //! SELECT id FROM t WHERE (a, b) IN (SELECT * FROM unnest($1::int[], $2::text[]));
@@ -52,6 +53,20 @@
 //! array really has the two keep the same rows. Anywhere else, and in a pair no `FROM` of which
 //! calls `unnest` over that one array, `= ANY($n)` stays the symbol of the parameter it was.
 //!
+//! # A call that is an item of a select list
+//!
+//! ```sql
+//! INSERT INTO t (id, b) SELECT unnest($1::bigint[]), unnest($2::text[]);
+//! INSERT INTO t (id, b) SELECT * FROM unnest($1::bigint[], $2::text[]);
+//! ```
+//!
+//! Postgres returns each row of a `SELECT` once for each row the set-returning calls of its list
+//! return, side by side. Over closed arrays that is the row joined with the rows of one call of
+//! `unnest` over all the arrays, so [`lift`] moves the calls of a list into that `SELECT`'s
+//! `FROM` as that one call, where [`rows`] reads it. Only in a `SELECT` that computes its list
+//! row by row ([`row_by_row`]): Postgres expands the calls after grouping and aggregates, where a
+//! product in the `FROM` would be grouped and counted with the rows.
+//!
 //! # What is left refused
 //!
 //! An argument that names a column (`unnest(t.tags)`), a call that mixes the two kinds of
@@ -60,16 +75,20 @@
 //! predefines, written bare or through `pg_catalog`: a domain, an enumeration or a row type of
 //! the DDL is typed by the catalog's reading of that DDL, which the table here does not have.
 //! A type with a modifier is read only where it is written bare.
-//! A set-returning call in a select list is not a `FROM` item and is not read here either.
+//! A call in a select list that [`lift`] does not move (in an expression, in a grouped or
+//! aggregated `SELECT`, beside a bare `*`) is no `FROM` item, and stays the set-returning call in
+//! an expression that the lowering refuses.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    ArrayElemTypeDef, BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, InTarget, Query,
-    SetExpr, Statement, TableAlias, TableFactor, UnaryOperator, Value, VisitMut, VisitorMut,
+    ArrayElemTypeDef, BinaryOperator, CastKind, DataType, Distinct, Expr, FunctionArg, FunctionArgExpr, GroupByExpr,
+    Ident, InTarget, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
+    UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, FnDecl};
 use crate::error::{unsupported, FrontendError, Result};
 use crate::gather::type_key;
 
@@ -439,6 +458,198 @@ impl VisitorMut for Link<'_> {
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         crate::normalize::each_tested_leaf(e, &mut |leaf| member(self.cat, leaf));
         ControlFlow::Continue(())
+    }
+}
+
+/// A select item that is nothing but a call of `unnest` over one array the rewrite reads
+/// ([`arg`]), alone or under an alias: the array, and the name the item's column goes by, which
+/// Postgres gives as `unnest` where the statement gives none.
+fn listed(item: &SelectItem) -> Option<(&Expr, Ident)> {
+    let (e, name) = match item {
+        SelectItem::UnnamedExpr(e) => (e, Ident::new("unnest")),
+        SelectItem::ExprWithAlias { expr, alias } => (expr, alias.clone()),
+        _ => return None,
+    };
+    let Expr::Function(f) = strip(e) else { return None };
+    if !crate::catalog::obj_name(&f.name).eq_ignore_ascii_case("unnest") {
+        return None;
+    }
+    let array = crate::normalize::sole_plain_arg(f)?;
+    arg(array).map(|_| (array, name))
+}
+
+/// Stops at a call that is computed over the rows of a query level: an aggregate, a window
+/// function. One under a subquery is found too, since an aggregate there can be an outer
+/// `SELECT`'s.
+struct LevelCall<'a>(&'a HashMap<String, FnDecl>);
+
+impl Visitor for LevelCall<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        match e {
+            Expr::Function(f) if crate::lower::reads_a_query_level(self.0, f) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// Whether `s` computes its list for each row of its `FROM` that its `WHERE` keeps, one for one:
+/// it does not group, and nothing in its list or its `WHERE` is computed over the rows of a query
+/// level (an aggregate, a window function). Postgres expands the set-returning calls of a list
+/// after grouping, aggregates and window functions, and before `DISTINCT`, `ORDER BY` and
+/// `LIMIT`; in such a `SELECT` that is straight after the `FROM` and the `WHERE`.
+///
+/// Every clause is asked, and one this does not know says no: `DISTINCT ON` among them, which
+/// picks among rows.
+fn row_by_row(fns: &HashMap<String, FnDecl>, s: &Select) -> bool {
+    let plain = matches!(s.distinct, None | Some(Distinct::Distinct))
+        && s.top.is_none()
+        && s.into.is_none()
+        && s.prewhere.is_none()
+        && s.having.is_none()
+        && s.qualify.is_none()
+        && s.exclude.is_none()
+        && s.select_modifiers.is_none()
+        && s.value_table_mode.is_none()
+        && s.lateral_views.is_empty()
+        && s.connect_by.is_empty()
+        && s.cluster_by.is_empty()
+        && s.distribute_by.is_empty()
+        && s.sort_by.is_empty()
+        && s.named_window.is_empty()
+        && s.optimizer_hints.is_empty()
+        && matches!(&s.group_by, GroupByExpr::Expressions(es, mods) if es.is_empty() && mods.is_empty());
+    let mut level = LevelCall(fns);
+    plain
+        && s.projection.iter().all(|item| item.visit(&mut level).is_continue())
+        && s.selection.iter().all(|e| e.visit(&mut level).is_continue())
+}
+
+/// The alias of a call [`lift`] moves into a `FROM`, and the prefix of its columns' names. No
+/// identifier of the input begins with `__sqleq_`.
+const LIFTED: &str = "__sqleq_srf";
+
+/// `unnest(a1, .., ak)` as a `FROM` item under the alias `LIFTED_n` and the columns its `names`,
+/// for `arrays` a1 to ak.
+fn lifted(arrays: Vec<Expr>, alias: &str, names: &[String]) -> Option<TableWithJoins> {
+    let holes = vec!["NULL"; arrays.len()].join(", ");
+    let text = format!("SELECT 1 FROM unnest({holes}) AS {alias} ({})", names.join(", "));
+    let mut parsed = crate::parse::sql(&crate::DIALECT, &text).ok()?;
+    let Some(Statement::Query(q)) = parsed.pop() else { return None };
+    let SetExpr::Select(mut select) = *q.body else { return None };
+    let mut item = select.from.pop().filter(|twj| twj.joins.is_empty() && select.from.is_empty())?;
+    match &mut item.relation {
+        TableFactor::UNNEST { array_exprs, .. } if array_exprs.len() == arrays.len() => *array_exprs = arrays,
+        TableFactor::Function { args, .. } if args.len() == arrays.len() => {
+            *args = arrays.into_iter().map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e))).collect();
+        }
+        _ => return None,
+    }
+    Some(item)
+}
+
+/// Move the calls of `unnest` in the list of `s` into its `FROM`, where they are items of the
+/// list by themselves, over closed arrays, and `s` computes its list row by row ([`row_by_row`]).
+/// `n` numbers the calls moved, for their aliases.
+fn lift_select(fns: &HashMap<String, FnDecl>, s: &mut Select, n: &mut usize) {
+    let picked: Vec<(usize, Expr, Ident, bool)> = s
+        .projection
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let (array, name) = listed(item)?;
+            Some((i, array.clone(), name, matches!(arg(array)?, Arg::Param(..))))
+        })
+        .collect();
+    // Parameters or constructors, and not both: a call that mixes them is no relation here.
+    let one_kind = picked.iter().all(|p| p.3) || picked.iter().all(|p| !p.3);
+    // A bare `*` would read the call's columns with the `FROM`'s.
+    let star = s.projection.iter().any(|item| matches!(item, SelectItem::Wildcard(_)));
+    if picked.is_empty() || !one_kind || star || !row_by_row(fns, s) {
+        return;
+    }
+    *n += 1;
+    let alias = format!("{LIFTED}_{n}");
+    let names: Vec<String> = (1..=picked.len()).map(|j| format!("{alias}_{j}")).collect();
+    let arrays = picked.iter().map(|p| p.1.clone()).collect();
+    let Some(item) = lifted(arrays, &alias, &names) else { return };
+    s.from.push(item);
+    for ((i, _, name, _), column) in picked.into_iter().zip(names) {
+        let expr = Expr::CompoundIdentifier(vec![Ident::new(alias.clone()), Ident::new(column)]);
+        s.projection[i] = SelectItem::ExprWithAlias { expr, alias: name };
+    }
+}
+
+struct Lift<'a> {
+    fns: &'a HashMap<String, FnDecl>,
+    n: usize,
+    /// For each query the walk is inside, the innermost last: whether its body is a query in
+    /// parentheses whose `SELECT`s it keeps the walk from ([`Lift::pre_visit_query`]).
+    kept: Vec<bool>,
+}
+
+impl Lift<'_> {
+    /// The `SELECT`s `body` is made of, through its set operations. A query in parentheses is a
+    /// [`Query`] the walk reaches in its own right.
+    fn body(&mut self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(s) => lift_select(self.fns, s, &mut self.n),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.body(left);
+                self.body(right);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl VisitorMut for Lift<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        // An aggregate in the `ORDER BY` makes the `SELECT` it orders an aggregated one, as one
+        // in its list does: `SELECT unnest($1) FROM t ORDER BY count(*)` is one group, expanded.
+        // A window function there is computed before the calls are expanded, as one in the list
+        // is. And `(SELECT ..) ORDER BY k` is that `SELECT` ordered by k, so a query in
+        // parentheses that is the body of a query with such a key is kept as it is. So is any
+        // other query that is straight under that one (in its `WITH`, in a key), which the walk
+        // does not tell from its body and which only refuses more.
+        let kept = self.kept.last().copied().unwrap_or(false) || q.order_by.visit(&mut LevelCall(self.fns)).is_break();
+        if !kept {
+            self.body(&mut q.body);
+        }
+        self.kept.push(kept && matches!(*q.body, SetExpr::Query(_)));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.kept.pop();
+        ControlFlow::Continue(())
+    }
+}
+
+/// Write each call of `unnest` over closed arrays that is an item of a select list as a call in
+/// that `SELECT`'s `FROM`, where [`rows`] reads it: `SELECT a, unnest($1::int[]) FROM t` as
+/// `SELECT a, u.x AS unnest FROM t, unnest($1::int[]) AS u (x)`.
+///
+/// Postgres computes a list that holds set-returning calls once for each row its `SELECT` has
+/// before the list, and returns for that row as many rows as the longest call does: the calls'
+/// values side by side, `NULL` where a call has run out, and the other items again in each. Over
+/// arrays that name no column the calls return the same rows for every row of the `SELECT`, and
+/// those are the rows of one call of `unnest` over all the arrays. So the list's rows are the
+/// product of the `SELECT`'s rows with that call's, which is the call as one more item of the
+/// `FROM`, where the `SELECT` computes its list row by row ([`row_by_row`]) and no key of its
+/// query's `ORDER BY` holds an aggregate or a window function, the `ORDER BY` written after the
+/// parentheses the `SELECT` is in being its own: a grouped or aggregated `SELECT` groups first
+/// and expands after, and a product would be grouped with it.
+///
+/// Only an item that is the call itself is moved, under the name it had (`unnest` where the
+/// statement gives none). A call in an expression of the list, in an `ORDER BY` or anywhere else
+/// stays, and the pair is refused for it as before, as it is for a call beside it that is moved.
+pub(crate) fn lift(fns: &HashMap<String, FnDecl>, queries: &mut [Query]) {
+    for q in queries.iter_mut() {
+        let _ = VisitMut::visit(q, &mut Lift { fns, n: 0, kept: Vec::new() });
     }
 }
 
