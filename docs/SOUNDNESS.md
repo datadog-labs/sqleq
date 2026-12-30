@@ -133,7 +133,10 @@ they sort by first, if any, and the rest is the proof's.
 ## The frontend refuses rather than guess
 
 The provers are taken to be sound: each proves only genuinely equivalent pairs **given faithful IR**
-(the JVM SQLSolver has known exceptions, listed in [SQLSOLVER.md](SQLSOLVER.md)). So, short of the
+(the JVM SQLSolver has known exceptions, listed in [SQLSOLVER.md](SQLSOLVER.md)). That is said of
+`sqleq-solver`, of `sqleq-cvc5` under bags and of the QED prover, the three whose proof decides a
+`--portfolio` verdict; none of them has its proofs checked, and
+[CVC5.md](CVC5.md#what-a-proof-counts-for) says what a cvc5 proof rests on. So, short of the
 two assumptions below, a false positive can only come from unfaithful lowering. The frontend
 therefore **refuses** (returns an error) any construct it cannot lower faithfully — window
 functions (but for the one `RANK()` shape described below), `HAVING` it can't express, correlated columns it can't resolve,

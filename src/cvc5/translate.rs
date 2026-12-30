@@ -43,8 +43,10 @@
 //! `POSIX` collations alone, and an uninterpreted order everywhere else: see `less`), and the
 //! opaque `VARBINARY` and `INTERVAL` are uninterpreted sorts whose `=` is identity, which
 //! Postgres's is not (`'1 day' = '24 hours'`). A cvc5 string's characters end at U+2FFFF, where
-//! SMT-LIB's alphabet does, and Postgres's run to U+10FFFF, so a proof may also rest on there
-//! being no character above U+2FFFF (see `string`). A proof holds under these readings; a model is
+//! SMT-LIB's alphabet does, and Postgres's run to U+10FFFF: a literal stops short of that end,
+//! so that no pair spells its way to it (see `string`). A sum over a REAL is the reals' own in
+//! the question a model answers, and `numeric`'s, which has `NaN` and the infinities, in the
+//! one a proof does (see `solve`). A proof holds under these readings; a model is
 //! a database under them, and a query may compute over it a value Postgres has not got (a sum
 //! past its integer's range, say). The harness therefore calls a `sat` answer a `model`, not a
 //! `counterexample`. What a row of a table holds is not left to these readings. A model with a
@@ -316,25 +318,69 @@ impl Held {
 /// asserted with the rest.
 ///
 /// A model that breaks all three is asked about three times more at most.
+///
+/// A `SUM` or an `AVG` over reals is asked about in two ways. A `numeric` holds `NaN`,
+/// `Infinity` and `-Infinity`, which no real is, and their sum is not the reals': with
+/// `x < 0 < y`, the sum of `x` and `y` is below `y` for every two reals, and is `NaN`, above
+/// every number, when `y` is `NaN` or the two are the two infinities. cvc5, adding reals, proved
+/// a filter by that sum redundant, which Postgres does not find it. So the question a proof
+/// answers folds such a sum by `numeric:+`, the uninterpreted function the binary operator
+/// already is ([`Encoder::arithmetic`]), and it is asked first. `unsat` there is a proof: all
+/// the encoding then knows of a `numeric` is its `=`, its order and the numbers the pair spells,
+/// and every database with a `NaN` or an infinity is, read with those as numbers above and
+/// below all its others, a database of reals on which each of them holds as it does in
+/// Postgres. A model there is over that function, a candidate at most, and is not kept: where
+/// the first question is not proved, the reals' own is asked, within what is left of the time,
+/// since a database of numbers is a database and its sums are the reals'. A model of it is the
+/// answer, held to what the engine holds as any other. `unsat` of it is none: the queries agree
+/// where every number summed is finite, and that is all that is known, unless the tables are by
+/// then held to more than the first question held them to, in which case that one is asked once
+/// more, so held. A problem with no such sum is asked once, as it always was, and so is each
+/// size of bounded model finding, whose `unsat` is no proof either way: there the sum is the
+/// reals' throughout.
 fn solve(input: &Input, opts: &Options, sizes: Option<&[u32]>, held: &mut Held) -> R<Outcome> {
     let t0 = std::time::Instant::now();
     let mut asked = false;
     // The value past its column's precision that the last model held: see `Hold::Numbers`.
     let mut past = None;
+    // Whether this question folds a sum of reals by `numeric:+`: the one a proof answers.
+    let mut numeric_sums = sizes.is_none();
+    // What the tables were held to when that question was last not proved, with what cvc5 said
+    // of it; and what they were held to when the reals' question was last `unsat`.
+    let mut unproved: Option<(Held, String)> = None;
+    let mut real_proof: Option<Held> = None;
     loop {
         let mut o = opts.clone();
         if let (true, Some(ms)) = (asked, opts.timeout_ms) {
             let left = ms.saturating_sub(t0.elapsed().as_millis() as u64);
             if left == 0 {
-                return Ok(Outcome::Unknown("TIMEOUT".into()));
+                return Ok(Outcome::Unknown(match real_proof {
+                    Some(_) => format!("{REAL_SUM}; no time was left to ask without it"),
+                    None => "TIMEOUT".into(),
+                }));
             }
             o.timeout_ms = Some(left);
         }
         let mut e = Encoder::new(&o)?;
         e.sizes = sizes.map(<[u32]>::to_vec).unwrap_or_default();
         e.held = *held;
+        e.numeric_sums = numeric_sums;
         let answer = e.check(input)?;
         asked = true;
+        // Not proved without the reals' arithmetic of a sum: the reals' question is next, for a
+        // model. If that one was `unsat` already, held as this one is, no more is known.
+        if e.abstracted_sums && !matches!(answer, Outcome::Equivalent | Outcome::Incomparable(_)) {
+            let said = match &answer {
+                Outcome::Unknown(why) => format!("cvc5 says {why}"),
+                _ => "cvc5 has a model".to_string(),
+            };
+            if real_proof == Some(*held) {
+                return Ok(Outcome::Unknown(format!("{REAL_SUM}; asked without it, {said}")));
+            }
+            unproved = Some((*held, said));
+            numeric_sums = false;
+            continue;
+        }
         match e.unheld.take() {
             Some((hold, what)) if !held.has(hold) => {
                 held.add(hold);
@@ -350,11 +396,28 @@ fn solve(input: &Input, opts: &Options, sizes: Option<&[u32]>, held: &mut Held) 
                      apart with {what}: past its precision, where the column holds NaN alone"
                 )));
             }
+            // `unsat` by the reals' arithmetic of a sum, which `numeric`'s is not: no proof. The
+            // other question was not proved, if it was asked of tables held as these are; of
+            // tables held to more, it is asked now.
+            None if sizes.is_none() && e.real_sums && matches!(answer, Outcome::Equivalent) => match &unproved {
+                Some((at, said)) if at == held => {
+                    return Ok(Outcome::Unknown(format!("{REAL_SUM}; asked without it, {said}")));
+                }
+                _ => {
+                    real_proof = Some(*held);
+                    numeric_sums = true;
+                }
+            },
             // Held to it already, and the model breaks it all the same: the answer says so.
             _ => return Ok(answer),
         }
     }
 }
+
+/// What is known of a pair that is `unsat` only while its sums of `numeric` values are sums of
+/// reals: see [`solve`].
+const REAL_SUM: &str = "the queries agree where every number summed is finite, and the proof rests on the \
+                        arithmetic of the sum, which a NaN or two opposite infinities among the numbers do not obey";
 
 /// What bounded model finding said of a pair: a model with at most `rows` rows in each table the
 /// queries read, none up to the bound, or no answer for some sizes.
@@ -601,9 +664,24 @@ struct Encoder {
     /// How many subqueries enclose the one being translated: its variables are named apart from
     /// the enclosing rows', which its lambdas would otherwise capture.
     depth: usize,
+    /// Whether a `SUM` over reals is folded by the uninterpreted `numeric:+` and not by the
+    /// reals' own addition: the question a proof answers ([`solve`]).
+    numeric_sums: bool,
+    /// Whether a `SUM` or an `AVG` of this problem was so folded, and whether one added reals by
+    /// the reals' own addition, which is not `numeric`'s at `NaN` and the infinities: `unsat` is
+    /// then no proof ([`solve`]).
+    abstracted_sums: bool,
+    real_sums: bool,
 }
 
 const LOGIC: &str = "HO_ALL";
+
+/// The last character a string literal may hold ([`Encoder::string`]): U+2FA1F, the end of the
+/// last block Unicode assigns in plane 2. Above it the plane is unassigned up to its two
+/// noncharacters, and SMT-LIB's alphabet ends with the plane.
+const LAST_LITERAL: u32 = 0x2FA1F;
+/// How many characters of SMT-LIB's alphabet lie above [`LAST_LITERAL`].
+const HEADROOM: u32 = 0x2FFFF - LAST_LITERAL;
 
 impl Encoder {
     fn new(opts: &Options) -> R<Encoder> {
@@ -656,6 +734,9 @@ impl Encoder {
             sizes: Vec::new(),
             outer: Vec::new(),
             depth: 0,
+            numeric_sums: false,
+            abstracted_sums: false,
+            real_sums: false,
         })
     }
 
@@ -2517,7 +2598,10 @@ impl Encoder {
                 at += slots[j].len();
                 continue;
             }
-            let (e, i) = self.aggregate_step(call, arg, &accs, &slots[j])?;
+            // Integers summed as reals, as an `AVG` over an integer column sums them: every one
+            // of them is a number, so the reals' sum is theirs ([`Self::fold_step`]).
+            let integers = args[j].is_some_and(|i| x_sorts[i as usize] == int);
+            let (e, i) = self.aggregate_step(call, arg, &accs, &slots[j], integers)?;
             elements.extend(e);
             initial.extend(i);
             at += slots[j].len();
@@ -2545,7 +2629,14 @@ impl Encoder {
     /// `arg` (`None` for `COUNT(*)`), with `accs` the running values. SQL aggregates skip null
     /// inputs, and SUM/MIN/MAX over no non-null value are null, so those seed with null and treat a
     /// null accumulator as "nothing seen yet"; COUNT starts at zero and never returns null.
-    fn aggregate_step(&mut self, call: &AggCall, arg: Option<Term>, accs: &[Term], sorts: &[Sort]) -> R<(Vec<Term>, Vec<Term>)> {
+    fn aggregate_step(
+        &mut self,
+        call: &AggCall,
+        arg: Option<Term>,
+        accs: &[Term],
+        sorts: &[Sort],
+        integers: bool,
+    ) -> R<(Vec<Term>, Vec<Term>)> {
         let one = self.tm.mk_integer(1);
         let zero = self.tm.mk_integer(0);
         let acc = accs[0].clone();
@@ -2566,7 +2657,7 @@ impl Encoder {
             }
             "SUM" | "MIN" | "MAX" => {
                 let a = arg.ok_or_else(|| unsupported(format!("{} without an argument", call.operator)))?;
-                let step = self.fold_step(&call.operator, a, acc)?;
+                let step = self.fold_step(&call.operator, a, acc, integers)?;
                 let seed = self.null(sorts[0].clone())?;
                 Ok((vec![step], vec![seed]))
             }
@@ -2580,7 +2671,7 @@ impl Encoder {
             }
             "AVG" => {
                 let a = arg.ok_or_else(|| unsupported("AVG without an argument"))?;
-                let sum = self.fold_step("SUM", a.clone(), acc)?;
+                let sum = self.fold_step("SUM", a.clone(), acc, integers)?;
                 let count_acc = accs[1].clone();
                 let v = self.val(count_acc.clone())?;
                 let more = self.tm.mk_term(Kind::Add, &[v, one])?;
@@ -2597,7 +2688,7 @@ impl Encoder {
 
     /// `acc` after a row with argument `arg`: a null row leaves it alone, the first non-null row
     /// seeds it, and a later one combines.
-    fn fold_step(&mut self, op: &str, arg: Term, acc: Term) -> R<Term> {
+    fn fold_step(&mut self, op: &str, arg: Term, acc: Term, integers: bool) -> R<Term> {
         let va = self.val(arg.clone())?;
         let vb = self.val(acc.clone())?;
         let combined = match op {
@@ -2612,7 +2703,22 @@ impl Encoder {
                         arg.sort().nullable_element_sort()?
                     )));
                 }
-                let s = self.tm.mk_term(Kind::Add, &[va, vb])?;
+                // Over the reals the sum is the reals' own, which `numeric`'s is at every number
+                // and not at `NaN` or the infinities: the question a proof answers has
+                // `numeric:+` in its place, as the binary operator is ([`solve`]). Integers read
+                // as reals (`integers`) are numbers all, and their sum is the reals' in both.
+                let sort = va.sort();
+                let numeric = sort.is_real() && !integers;
+                let s = if numeric && self.numeric_sums {
+                    self.abstracted_sums = true;
+                    let f = self.fun("numeric:+", &[sort.clone(), sort.clone()], sort)?;
+                    let mut v = vec![va, vb];
+                    v.sort();
+                    self.apply(f, &v)?
+                } else {
+                    self.real_sums |= numeric;
+                    self.tm.mk_term(Kind::Add, &[va, vb])?
+                };
                 self.some(s)?
             }
             "MIN" => {
@@ -3249,10 +3355,18 @@ impl Encoder {
     /// (`Cvc5AbstractTranslator.mkString` does the same.) SMT-LIB's alphabet ends at U+2FFFF, and
     /// cvc5 keeps a `\u{30000}` as the nine characters of its spelling, which would make the
     /// literal for U+30000 itself and the literal for that spelling one string; a character above
-    /// U+2FFFF is refused. The bound holds of the database too: no string cvc5 models has a
-    /// character above U+2FFFF, so `s COLLATE "C" >= '\u{2FFFF}'` and `s LIKE '\u{2FFFF}%'` are
-    /// one predicate here and two in Postgres. That is an approximation of the kind the module
-    /// doc lists, and the axis being experimental, a proof that rests on it decides nothing.
+    /// U+2FFFF is refused.
+    ///
+    /// SOUNDNESS: the bound holds of the database too. No string cvc5 models has a character
+    /// above U+2FFFF, and Postgres's run to U+10FFFF, so a literal at the end of the alphabet
+    /// lets a proof rest on the end: `s COLLATE "C" >= '\u{2FFFF}'` and `s LIKE '\u{2FFFF}%'` are
+    /// one predicate here and two in Postgres, which has `'\u{30000}'`, and cvc5 proved them
+    /// one. A literal therefore stops at [`LAST_LITERAL`], and the characters above it are
+    /// refused with those above U+2FFFF. Above every character a pair spells the alphabet then
+    /// has [`HEADROOM`] more, which the encoding tells apart by their order and their identity
+    /// alone, as Postgres does the ones it has there: a proof holds of every database with no
+    /// more distinct characters above the pair's own than that, and to rest on there being no
+    /// more a proof would have to count them.
     fn string(&mut self, s: &str) -> R<Term> {
         let mut escaped = String::with_capacity(s.len());
         for c in s.chars() {
@@ -3260,6 +3374,12 @@ impl Encoder {
                 escaped.push(c);
             } else if c as u32 > 0x2FFFF {
                 return Err(unsupported(format!("a string with the character U+{:X}, beyond SMT-LIB's U+2FFFF", c as u32)));
+            } else if c as u32 > LAST_LITERAL {
+                return Err(unsupported(format!(
+                    "a string with the character U+{:X}, among the last {HEADROOM} of SMT-LIB's alphabet, which \
+                     ends at U+2FFFF where the engine's does not",
+                    c as u32
+                )));
             } else {
                 escaped.push_str(&format!("\\u{{{:x}}}", c as u32));
             }

@@ -224,8 +224,10 @@ fn median(mut xs: Vec<f64>) -> Option<f64> {
     Some(if n % 2 == 1 { xs[n / 2] } else { (xs[n / 2 - 1] + xs[n / 2]) / 2.0 })
 }
 
-/// The combined verdicts, and what they rest on.
-pub fn print_portfolio(c: Color, cases: &[Case], backends: &[&str], deadline: f64, retried: usize) {
+/// The combined verdicts, and what they rest on. `cvc5_not_found`: the backends were left to the
+/// default and no sqleq-cvc5 was there to ask, which the summary says, since a pair only cvc5
+/// proves is `undecided` in such a run.
+pub fn print_portfolio(c: Color, cases: &[Case], backends: &[&str], deadline: f64, retried: usize, cvc5_not_found: bool) {
     let outcomes: Vec<(&Case, &portfolio::Outcome)> =
         cases.iter().filter_map(|x| x.portfolio.as_ref().map(|o| (x, o))).collect();
     if outcomes.is_empty() {
@@ -270,23 +272,23 @@ pub fn print_portfolio(c: Color, cases: &[Case], backends: &[&str], deadline: f6
         let has = |o: &portfolio::Outcome, a: &str| o.by.iter().any(|b| b == a);
         let n = |f: &dyn Fn(&portfolio::Outcome) -> bool| eq.iter().filter(|o| f(o)).count();
         // Only the provers that ran: a count for one that was not asked would read as one that
-        // proved nothing.
+        // proved nothing. cvc5 is one of them: its proof is what an `equivalent` can rest on.
+        let provers: Vec<&str> = PORTFOLIO_PROVERS.into_iter().filter(|p| backends.contains(p)).collect();
+        let rests_on = |o: &portfolio::Outcome| provers.iter().filter(|p| has(o, p)).count();
         let mut parts = Vec::new();
-        match (backends.contains(&"qed"), backends.contains(&"sqleq-solver")) {
-            (true, true) => {
-                let qed = n(&|o| has(o, "qed") && !has(o, "sqleq-solver"));
-                let ss = n(&|o| has(o, "sqleq-solver") && !has(o, "qed"));
-                let both = n(&|o| has(o, "qed") && has(o, "sqleq-solver"));
-                parts.push(format!("qed alone {qed} · sqleq-solver alone {ss} · both {both}"));
+        match provers.as_slice() {
+            [] => {}
+            [p] => parts.push(format!("{p} {}", n(&|o| has(o, p)))),
+            _ => {
+                let mut alone: Vec<String> =
+                    provers.iter().map(|p| format!("{p} alone {}", n(&|o| has(o, p) && rests_on(o) == 1))).collect();
+                let several = if provers.len() == 2 { "both" } else { "more than one" };
+                alone.push(format!("{several} {}", n(&|o| rests_on(o) > 1)));
+                parts.push(alone.join(" · "));
             }
-            (true, false) => parts.push(format!("qed {}", n(&|o| has(o, "qed")))),
-            (false, true) => parts.push(format!("sqleq-solver {}", n(&|o| has(o, "sqleq-solver")))),
-            (false, false) => {}
         }
-        // No cvc5 count: the axis is experimental, so its proof is never what an `equivalent`
-        // rests on, and the count would always be 0. Its own section reports what it proved.
         // Settled with no prover: the frontend found the two sides one query.
-        let refl = n(&|o| !has(o, "qed") && !has(o, "sqleq-solver"));
+        let refl = n(&|o| !PORTFOLIO_PROVERS.iter().any(|p| has(o, p)));
         if refl > 0 {
             parts.push(format!("reflexivity alone {refl}"));
         }
@@ -319,6 +321,9 @@ pub fn print_portfolio(c: Color, cases: &[Case], backends: &[&str], deadline: f6
     if retried > 0 {
         let won = outcomes.iter().filter(|(_, o)| o.retried).count();
         println!("  {:<13} {retried} case(s) re-run serially, {won} decided by it", c.dim("retried"));
+    }
+    if cvc5_not_found {
+        println!("  {:<13} {}", c.dim("without"), c.yellow("cvc5 — sqleq-cvc5 was not found (docs/CVC5.md)"));
     }
     for (x, o) in outcomes.iter().filter(|(_, o)| o.verdict == portfolio::ALARM) {
         println!("{}", c.red(&format!("  ALARM  {}  — {}", x.name, alarm_words(x, &o.by))));
@@ -676,6 +681,9 @@ pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64) {
     );
 }
 
+/// The provers whose proof a portfolio's `equivalent` can rest on, in the report's order.
+const PORTFOLIO_PROVERS: [&str; 3] = ["qed", "sqleq-solver", "cvc5"];
+
 pub fn print_cvc5(c: Color, cases: &[Case], stats: &cvc5::Stats, driver: &str) {
     let scored: Vec<&Case> = cases.iter().filter(|x| x.c_bucket.is_some()).collect();
     if scored.is_empty() {
@@ -686,7 +694,7 @@ pub fn print_cvc5(c: Color, cases: &[Case], stats: &cvc5::Stats, driver: &str) {
         *counts.entry(x.c_bucket.as_deref().unwrap_or("")).or_default() += 1;
     }
     println!();
-    println!("{}{}", c.bold("  cvc5 axis"), c.dim(&format!("  — {driver}, over the lowered IR; experimental")));
+    println!("{}{}", c.bold("  cvc5 axis"), c.dim(&format!("  — {driver}, over the lowered IR")));
     println!("{}", rule(c));
     for b in cvc5::ORDER {
         if let Some(n) = counts.get(b).filter(|n| **n > 0) {
@@ -703,7 +711,7 @@ pub fn print_cvc5(c: Color, cases: &[Case], stats: &cvc5::Stats, driver: &str) {
             "  {:<13} {n}/{}  ({pct:.1}%)   {}",
             c.bold("cvc5 proved"),
             diff.len(),
-            c.dim("pairs whose two queries differ; decides no verdict")
+            c.dim("pairs whose two queries differ")
         );
     }
     for x in scored.iter().filter(|x| x.c_bucket.as_deref() == Some(cvc5::MODEL)) {
@@ -943,13 +951,17 @@ pub struct VerdictCounts {
 pub struct PortfolioMeta {
     pub deadline_s: f64,
     pub backends: Vec<String>,
+    /// The backends were left to the default, and cvc5 is not among them because no sqleq-cvc5
+    /// was found. Absent when cvc5 was asked, or when `--axes` chose the backends.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cvc5_not_found: bool,
     pub counts: VerdictCounts,
     pub alarms: Vec<String>,
     pub retried: usize,
 }
 
 impl PortfolioMeta {
-    pub fn of(cases: &[Case], backends: &[&str], deadline_s: f64, retried: usize) -> PortfolioMeta {
+    pub fn of(cases: &[Case], backends: &[&str], deadline_s: f64, retried: usize, cvc5_not_found: bool) -> PortfolioMeta {
         let mut counts = VerdictCounts::default();
         let mut alarms = Vec::new();
         for x in cases {
@@ -970,7 +982,14 @@ impl PortfolioMeta {
                 _ => counts.undecided += 1,
             }
         }
-        PortfolioMeta { deadline_s, backends: backends.iter().map(|b| b.to_string()).collect(), counts, alarms, retried }
+        PortfolioMeta {
+            deadline_s,
+            backends: backends.iter().map(|b| b.to_string()).collect(),
+            cvc5_not_found,
+            counts,
+            alarms,
+            retried,
+        }
     }
 }
 

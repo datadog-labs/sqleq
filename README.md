@@ -6,8 +6,8 @@ Turns query rewrites, optimizer changes, and migrations into something you verif
 
 ```
                               ┌─▶ sqleq-frontend ──▶ IR ───┬─▶ sqleq-solver ──▶ proof?
-                              │   parse·resolve·type·lower ├─▶ qed-prover ────▶ proof? (optional)
-                              │                            └─▶ sqleq-cvc5 ────▶ proof? model? (experimental)
+                              │   parse·resolve·type·lower ├─▶ sqleq-cvc5 ────▶ proof? model?
+                              │                            └─▶ qed-prover ────▶ proof? (on request)
 SQL pair + DDL ─▶ sqleq-check ┼─▶ sqleq-fuzz ──▶ generated tables in Postgres ▶ counterexample?
                               └─▶ sqleq-lean ──▶ Lean kernel ─────────────────▶ proof? (INSERTs)
 ```
@@ -25,7 +25,7 @@ The prover is **`sqleq-solver`**, a Rust rewrite of
 [SQLSolver](https://github.com/SJTU-IPADS/SQLSolver)'s proof engine that reads the frontend's IR and
 builds with Cargo alone, Z3 included (compiled from source); the default `--expect equivalent`
 policy reads its proofs. The [QED](https://github.com/qed-solver/prover) prover, an external binary
-that reads the same IR, is optional: `--qed` asks it as a second opinion, reported beside
+that reads the same IR, is optional and asked only on request: `--qed` asks it as a second opinion, reported beside
 sqleq-solver's and never changing the exit code, and in a portfolio its proof counts like any other.
 The original Java SQLSolver can be asked in sqleq-solver's place (`--sqlsolver-jvm`), as a backup
 cross-check that is being retired, but it needs a fork that is not published. See
@@ -36,12 +36,14 @@ cross-check that is being retired, but it needs a fork that is not published. Se
 cvc5 for a model. Asked with `--cvc5`, its `proved` is a proof under that encoding and its `model`
 a database on which the two encodings differ -- a refutation of the plan, which is an alarm against
 a proof over the same plan, though not of the pair: the plan lacks the constraints the frontend does
-not carry, and `sqleq-fuzz`'s executed counterexample remains the refutation. The axis is
-**experimental**: it links a cvc5 library you build from an unreleased branch, and its proofs are
-not checked, so they are reported and raise alarms but decide no verdict. With `--cvc5-bounded`,
+not carry, and `sqleq-fuzz`'s executed counterexample remains the refutation. In a portfolio its
+proof decides the verdict as sqleq-solver's does, and a portfolio asks it whenever the binary is
+found; outside one it is a second opinion. It links a cvc5 library you build from a pinned commit
+of a branch no cvc5 release has yet, and its proofs are not checked: [`docs/CVC5.md`](docs/CVC5.md#what-a-proof-counts-for)
+says what a cvc5 proof rests on. With `--cvc5-bounded`,
 the same binary looks for a small database instead: every table the queries read a bag of 0 to
 `--cvc5-bound` symbolic rows (default 3), the smaller first. Its `model` is the same refutation of the plan, and
-its `no-model` (none that small) is no proof. See [`docs/CVC5.md`](docs/CVC5.md).
+its `no-model` (none that small) is no proof; the search is experimental and decides nothing. See [`docs/CVC5.md`](docs/CVC5.md).
 
 The **Lean axis** (`sqleq-lean`) covers one class of `INSERT` pair the other axes cannot even state:
 `INSERT … VALUES` against `INSERT … SELECT * FROM unnest(…)`, where a parameter is a scalar on one
@@ -131,12 +133,21 @@ The second is proved, on every instance the schema admits. (Output is cut here: 
 naming the binary it found for each backend and the axes it asks, and `…` stands for the summary and
 per-axis tables.)
 
-**Adding the QED prover (optional).** It is not vendored here; see [Building](#building) for
-getting it with Nix. Once it is on `PATH`, drop `--axes`: by default a portfolio asks the frontend,
-`sqleq-solver`, the QED prover and `sqleq-fuzz` (`--lean` adds the Lean axis).
+**The default portfolio.** Drop `--axes`, and a portfolio asks the frontend, `sqleq-solver` and
+`sqleq-fuzz`, and `sqleq-cvc5` beside them when that binary is found (it builds from a checkout
+only, see [Building](#building); a run that finds none says so and goes on without it). `--lean`
+adds the Lean axis.
 
 ```sh
 $CHECK --portfolio --expect report-only -v examples/
+```
+
+**Adding the QED prover (optional).** It is not vendored here; see [Building](#building) for
+getting it with Nix. Once it is on `PATH`, `--qed` adds it to a portfolio, or to a plain run as a
+second opinion.
+
+```sh
+$CHECK --portfolio --qed --expect report-only -v examples/
 ```
 
 ```
@@ -287,8 +298,9 @@ $CHECK --qed rewrites/
 # Name the axes to ask: frontend, fuzz, qed, sqleq-solver, sqlsolver-jvm, cvc5, cvc5-bounded, lean.
 $CHECK --axes frontend,sqleq-solver,qed --expect report-only rewrites/
 
-# The frontend, sqleq-solver, the QED prover and sqleq-fuzz at once on each pair, one combined
-# verdict per pair, under a shared 60-second deadline (--cvc5 and --lean add their axes).
+# The frontend, sqleq-solver and sqleq-fuzz at once on each pair, and sqleq-cvc5 when it is
+# found: one combined verdict per pair, under a shared 60-second deadline (--qed and --lean add
+# their axes).
 $CHECK --portfolio -t 60 rewrites/
 
 # A corpus CSV (rows of query A, query B, DDL) instead of files, each row against its own DDL,
@@ -376,7 +388,7 @@ needs no feature: it runs each backend as a subprocess.
   not through the solver, so `--no-default-features --features cvc5` compiles no Z3. See
   [`docs/CVC5.md`](docs/CVC5.md).
 
-The QED prover, which `--qed` and the default portfolio ask, is external (the upstream
+The QED prover, which `--qed` asks, is external (the upstream
 [`qed-solver`](https://github.com/qed-solver/prover) project) and is not vendored here. It needs the native `z3` and `cvc5` solvers, and its Nix flake
 bundles them, so Nix is the most reliable way to get a working prover without installing solvers
 yourself:
@@ -400,7 +412,7 @@ and failing those the newest Nix-built `qed-prover` it can find.
 | [`docs/VALIDATION.md`](docs/VALIDATION.md) | how the tool is validated, and the defects that validation has caught |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | why the frontend is built this way |
 | [`docs/SQLSOLVER.md`](docs/SQLSOLVER.md) | `sqleq-solver`, the default prover, on the IR the QED prover reads too, and the Java SQLSolver that cross-checks it |
-| [`docs/CVC5.md`](docs/CVC5.md) | `sqleq-cvc5`, experimental: the same IR as an SMT problem over cvc5's bags or sets of tuples, its proofs and its models |
+| [`docs/CVC5.md`](docs/CVC5.md) | `sqleq-cvc5`: the same IR as an SMT problem over cvc5's bags or sets of tuples, its proofs, what they rest on, and its models |
 | [`docs/LEAN.md`](docs/LEAN.md) | the Lean axis: which `INSERT` pairs it proves, and under what rule |
 | [`docs/INTERNALS.md`](docs/INTERNALS.md) | module map, for reading or changing the code |
 | [`tests/pairs/README.md`](tests/pairs/README.md) | the pinned pairs: known truths, every axis's answer, and how to add one |
