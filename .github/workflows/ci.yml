@@ -804,9 +804,12 @@ jobs:
       # The ceiling: a runner saw 17 timeouts when it was set, the 16 pairs with no cvc5 pin and
       # one pinned pair, and the slower pinned pairs come and go by one or two between machines.
       # Raise it with the number of pairs that carry no cvc5 pin, not to make a slow run pass.
+      # It went from 25 to 27 with two such pairs of tests/pairs/setops, 22 in all: a `CASE`
+      # against the `UNION ALL` of its branches, which sqleq-solver decides and cvc5 does not in a
+      # minute.
       - name: pinned pairs (cvc5)
         env:
-          MAX_TIMEOUTS: "25"
+          MAX_TIMEOUTS: "27"
         run: |
           set -uo pipefail
           test -x target/debug/sqleq-cvc5

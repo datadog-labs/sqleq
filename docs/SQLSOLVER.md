@@ -212,11 +212,33 @@ What it rewrites, in the order the ladder runs it:
   so the claim is pointwise; a different number of tables, or a predicate that changes how often a
   row counts, is not matched and not proved. A term that is 0 on every database matches 0. Such a
   term is a sum or product whose 0/1 factors Z3 shows cannot hold together, given its tables, as
-  in a contradictory range. Two sums of terms of different lengths are first rid of such summands. Its encoding (`smt`, shared with the set solver) also
+  in a contradictory range. Two sums of terms of different lengths are first rid of such summands.
+
+  Two sums of terms that do not match one to one are compared row by row, where every summand is
+  a sum over the same rows: a `CASE` against the `UNION ALL` of its branches, one split of a table
+  against another, a table against its split. Each summand is renamed to the first one's vars (a
+  summand that reads a table twice has no one such renaming, and is not compared), their factors
+  that are not 0/1 must then be the same in every summand, and Z3 is asked whether the two sides
+  count the same at every row, `ctx ⇒ Σ_i [A_i] = Σ_j [B_j]` over the integers. A branch that
+  drops a row, counts one twice or returns another value leaves the two sums apart at that row.
+  The normalizer writes some summands without their sum, and those are read back as one first. A
+  condition on a column the query returns is a condition on the output row, and stands outside the
+  sum: `c · Σ_x b` is `Σ_x c · b`. A branch that returns whole rows of a table has the output row
+  for its row and no sum at all: `t(out) · b` is `Σ_x t(x) · [x = out] · b`. The second is the
+  form of the rows an `UPDATE` leaves, so an `UPDATE` stated as one `CASE` over the table is
+  proved against the rows it writes under `UNION ALL` with the rows it leaves.
+
+  Its encoding (`smt`, shared with the set solver) also
   reads `CASE`, `COALESCE` and NULL sentinels as selections, with the exclusivity of their guards a
   proof obligation; gives every row its table's NOT NULL columns and the BOOLEAN domain; and pairs
-  aggregates and scalar subqueries across the sides by the same matching. It gives up five seconds
-  into a pair's ladder, both attempts together.
+  aggregates and scalar subqueries across the sides by the same matching. A guard of a selection
+  may be a sum of 0/1 terms, as the nullness of a `CASE` over a nullable column is (one summand
+  per branch that yields NULL): it is read as "one of them holds", under the obligation that no
+  two do. Read as the uninterpreted sum it was before, two sides were equal only where they listed
+  its summands in one order, and the normalizer orders terms by the names in them, so an `UPDATE`
+  against the same one guarded by `col IS DISTINCT FROM $n` was proved for one `n` and not for
+  another. A question that fails with such a guard read is asked once more without that reading.
+  The rung gives up five seconds into a pair's ladder, both attempts together.
 * **Row slices**, where the IR settles them, not through the original's `OrderbySupport`. A literal
   `LIMIT` of one or more over a query that cannot return two rows keeps every row (`card`): a table
   whose NOT NULL unique key a conjunct of the `WHERE` or of an inner join's `ON` holds to one value

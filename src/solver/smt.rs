@@ -57,6 +57,14 @@
 //!   caller must prove alongside its goal. A product of guards and one value is that value where
 //!   the guards hold and `0` elsewhere, exactly as `eval` reads it. And a multiplicity used as a
 //!   value (a predicate in a boolean output column) is the integer constant it is.
+//!
+//!   A guard may itself be a sum of 0/1 terms, which [`Encoder::with_sum_guards`] reads: the
+//!   nullness of a `CASE` over a nullable column has one summand per branch that yields NULL. Such
+//!   a guard is "one of its summands holds", and that no two hold at once is one more obligation.
+//!   Without that reading a branch with such a factor is no selection, and the sum it sits in is an
+//!   uninterpreted function of its summands in the order the normalizer left them. That order
+//!   follows the names in the terms, a parameter's number among them, so two sides that say one
+//!   thing were proved under one numbering of the parameters and not under another.
 //! * **Value-position sums** (aggregates, scalar subqueries): the caller names each one's class
 //!   and the columns it reads; a sum is then an uninterpreted function of those columns, shared by
 //!   every sum of its class.
@@ -141,6 +149,10 @@ pub struct Encoder {
     vars: HashMap<(Option<Side>, u32), Vec<Dynamic>>,
     funcs: HashMap<String, FuncDecl>,
     interpret: bool,
+    /// Whether a selection's guard may be a sum of 0/1 terms ([`Encoder::with_sum_guards`]), and
+    /// whether one was read.
+    sum_guards: bool,
+    read_sum_guard: bool,
     facts: Facts,
     value_sums: ValueSums,
     obligations: Vec<Bool>,
@@ -166,6 +178,8 @@ impl Encoder {
             vars: HashMap::new(),
             funcs: HashMap::new(),
             interpret: false,
+            sum_guards: false,
+            read_sum_guard: false,
             facts: Facts::default(),
             value_sums: HashMap::new(),
             obligations: Vec::new(),
@@ -179,6 +193,20 @@ impl Encoder {
     pub fn interpreting(mut self) -> Self {
         self.interpret = true;
         self
+    }
+
+    /// Read a sum of 0/1 terms as a guard of a selection too (see the module doc), under the
+    /// obligation that its summands exclude each other. An obligation that does not hold fails the
+    /// caller's claim, so a caller that reads them asks again without them where the claim fails
+    /// and one was read ([`Encoder::read_sum_guard`]).
+    pub fn with_sum_guards(mut self) -> Self {
+        self.sum_guards = true;
+        self
+    }
+
+    /// Whether a selection was read through a guard that is a sum ([`Encoder::with_sum_guards`]).
+    pub fn read_sum_guard(&self) -> bool {
+        self.read_sum_guard
     }
 
     pub fn with_facts(mut self, facts: Facts) -> Self {
@@ -366,12 +394,14 @@ impl Encoder {
     /// A sum or product read as a selection (see the module doc), or `None` when `t` is not one.
     /// The outer `Option` is whether it is a selection, the inner whether it encodes.
     fn selection(&mut self, t: &UTerm, side: Side, widths: &HashMap<u32, usize>) -> Option<Option<Dynamic>> {
+        let sum_guards = self.sum_guards;
         let branch = |t: &UTerm| -> Option<(Vec<UTerm>, Option<UTerm>)> {
             let factors: Vec<UTerm> = match t {
                 UTerm::Mul(fs) => fs.iter().map(|f| (**f).clone()).collect(),
                 other => vec![other.clone()],
             };
-            let (guards, values): (Vec<UTerm>, Vec<UTerm>) = factors.into_iter().partition(is_zero_one);
+            let (guards, values): (Vec<UTerm>, Vec<UTerm>) =
+                factors.into_iter().partition(|f| is_zero_one(f) || (sum_guards && is_sum_guard(f)));
             (!guards.is_empty() && values.len() <= 1).then(|| (guards, values.into_iter().next()))
         };
         let branches: Vec<(Vec<UTerm>, Option<UTerm>)> = match t {
@@ -383,7 +413,7 @@ impl Encoder {
             let mut guards = Vec::with_capacity(branches.len());
             let mut values = Vec::with_capacity(branches.len());
             for (g, v) in &branches {
-                let parts: Vec<Bool> = g.iter().map(|f| enc.set(f, side, widths)).collect::<Option<_>>()?;
+                let parts: Vec<Bool> = g.iter().map(|f| enc.guard(f, side, widths)).collect::<Option<_>>()?;
                 guards.push(Bool::and(&parts));
                 values.push(match v {
                     Some(v) => enc.value(v, side, widths)?,
@@ -402,6 +432,32 @@ impl Encoder {
             Some(out)
         };
         Some(encode(self))
+    }
+
+    /// A guard of a selection, as whether it is 1: a 0/1 term as [`Encoder::set`] reads it, and a
+    /// sum of guards ([`is_sum_guard`]) as "one of its summands is", under the obligation that no
+    /// two of them are at once. With that the sum is 0 or 1, which is all a guard is read for.
+    fn guard(&mut self, t: &UTerm, side: Side, widths: &HashMap<u32, usize>) -> Option<Bool> {
+        if is_zero_one(t) {
+            return self.set(t, side, widths);
+        }
+        match t {
+            UTerm::Add(ts) => {
+                let parts: Vec<Bool> = ts.iter().map(|c| self.guard(c, side, widths)).collect::<Option<_>>()?;
+                for i in 0..parts.len() {
+                    for j in i + 1..parts.len() {
+                        self.obligations.push(Bool::and(&[&parts[i], &parts[j]]).not());
+                    }
+                }
+                self.read_sum_guard = true;
+                Some(Bool::or(&parts))
+            }
+            UTerm::Mul(fs) => {
+                let parts: Vec<Bool> = fs.iter().map(|f| self.guard(f, side, widths)).collect::<Option<_>>()?;
+                Some(Bool::and(&parts))
+            }
+            _ => self.set(t, side, widths),
+        }
     }
 
     fn apply_val(&mut self, name: String, args: &[UTerm], side: Side, widths: &HashMap<u32, usize>) -> Option<Dynamic> {
@@ -470,6 +526,18 @@ impl Encoder {
             PredKind::Gt(_) => rel(self, "lt", &vb, &va),
             PredKind::Ge(_) => rel(self, "lt", &va, &vb).map(|lt| lt.not()),
         }
+    }
+}
+
+/// A sum of 0/1 terms, or a product with such a sum among its 0/1 factors, down to any depth: a
+/// multiplicity with no value in it, which is 0 or 1 wherever the summands of each sum exclude
+/// each other. The translator writes one for the nullness of a `CASE` (`translate::case_value`):
+/// one guard per branch that yields NULL, and the branches exclude each other.
+fn is_sum_guard(t: &UTerm) -> bool {
+    match t {
+        UTerm::Add(ts) => ts.iter().all(|c| is_zero_one(c) || is_sum_guard(c)),
+        UTerm::Mul(fs) => fs.iter().all(|f| is_zero_one(f) || is_sum_guard(f)),
+        _ => false,
     }
 }
 
