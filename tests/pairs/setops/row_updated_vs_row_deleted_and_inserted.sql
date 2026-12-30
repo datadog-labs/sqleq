@@ -9,6 +9,7 @@
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect cvc5: no-proof
+-- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: the near miss of update_as_case_vs_rows_written_and_rows_left.sql: the rows written are
 --   replaced by one row that reads no table, which a prover that compares the two sides row by

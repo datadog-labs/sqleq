@@ -9,6 +9,7 @@
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect cvc5: model
+-- expect lean: unsupported
 -- origin: a table against a split of it whose two halves share rows: a prover that compares the
 --   two sides row by row must count the row both halves keep twice
 -- witness: t = {(7, 1)}: A returns one row and B two, since 1 > 0 and 1 <= 1

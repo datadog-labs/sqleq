@@ -9,6 +9,7 @@
 -- expect qed: proved
 -- expect sqleq-solver: proved
 -- expect cvc5: proved
+-- expect lean: unsupported
 -- origin: a pair of two goals, each of which takes a proof: the table the two leave and the rows
 --   they return, answered one by one by a prover that reads the plan's list of them
 -- argument: in a WHERE, x IN (subquery) holds exactly where some row of the subquery equals x,

@@ -8,6 +8,7 @@
 -- expect fuzz: no-counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: proved
+-- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: an UPDATE stated as one CASE over the table against the rows it writes beside the rows
 --   it leaves. The second branch returns whole rows, which sqleq-solver's normalizer writes with

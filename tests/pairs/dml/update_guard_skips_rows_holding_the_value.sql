@@ -9,6 +9,7 @@
 -- expect qed: proved
 -- expect sqleq-solver: proved
 -- expect cvc5: proved
+-- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: sqleq-solver proved this pair under some numberings of its two parameters and not under
 --   others: the nullness of the guarded side's CASE is a sum of 0/1 terms, which made the stored

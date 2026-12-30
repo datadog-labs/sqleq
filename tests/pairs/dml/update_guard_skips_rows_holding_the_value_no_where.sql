@@ -9,6 +9,7 @@
 -- expect qed: proved
 -- expect sqleq-solver: proved
 -- expect cvc5: proved
+-- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: the pair of update_guard_skips_rows_holding_the_value.sql without a WHERE, which
 --   sqleq-solver proved under no numbering while "c" may be NULL: one side stores $1 as it is
