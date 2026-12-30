@@ -201,8 +201,21 @@
 //! what `=` compares. A `DELETE` stores nothing, and its `RETURNING` reads rows that were in the
 //! table, the same ones on both sides.
 //!
-//! Not followed: a foreign key that copies the stored value into another table
-//! (`ON UPDATE CASCADE`), where a generated column may read it (issue #536).
+//! Two more readers are not in the statement or in the row at all:
+//!
+//! * **A foreign key that acts on update (issue #536).** Postgres takes a referenced key to have
+//!   changed when its bytes have, so storing `2.00` over `2.0` runs the action and storing `2.0`
+//!   does not. `ON UPDATE SET NULL` and `SET DEFAULT` then leave the rows that referred to it
+//!   with another key, and `ON UPDATE CASCADE` writes the new key into them as it is spelled,
+//!   where a generated column or a trigger may read it. That table is not compared. So a column
+//!   such a key references is held to the same rule in an `UPDATE`
+//!   ([`Table::followed_on_update`][crate::catalog::Table::followed_on_update]), whatever the
+//!   other table holds; an `INSERT` changes no key. `NO ACTION` and `RESTRICT` write nothing.
+//! * **A partition key that is an expression (issue #539).** `PARTITION BY LIST ((n::text))` puts
+//!   `2.0` and `2.00` in two partitions, and the rows are compared as the partitioned table's.
+//!   Every column of a partitioned table is held to the rule, in an `UPDATE` and in an `INSERT`,
+//!   where any partition key in the DDL is more than plain columns
+//!   ([`Table::routed_reading`][crate::catalog::Table::routed_reading]).
 //!
 //! ## Two goals in one query: the tagged `UNION ALL`
 //!
@@ -1276,7 +1289,7 @@ fn update_pair(
         columns: tagged
             .then_some(None)
             .into_iter()
-            .chain((0..t.n_declared).map(|k| sets.iter().any(|(c, _)| *c == cols[k]).then(|| Store::of(t, k))))
+            .chain((0..t.n_declared).map(|k| sets.iter().any(|(c, _)| *c == cols[k]).then(|| Store::of(t, k).updated(t, k))))
             .collect(),
         guarded: pred.is_some(),
         insert: false,
@@ -2068,8 +2081,9 @@ struct Store {
     ty: String,
     declared: String,
     /// What reads the stored value again by more than `=`, in words for a refusal: a generated
-    /// column ([`Table::generated_reading`]) or the statement's `RETURNING` list
-    /// ([`Stores::returned`]). `None` where nothing does. See the module docs, "A stored value
+    /// column ([`Table::generated_reading`]), a partition key ([`Table::routed_reading`]), the
+    /// statement's `RETURNING` list ([`Stores::returned`]), or a foreign key's action on update
+    /// ([`Store::updated`]). `None` where nothing does. See the module docs, "A stored value
     /// read again".
     read_by: Option<String>,
     /// Whether the column holds one spelling of each value, so that whatever reads a stored value
@@ -2086,9 +2100,18 @@ impl Store {
             name: t.cols[k].0.clone(),
             ty: t.cols[k].1.clone(),
             declared: t.declared_types.get(k).cloned().unwrap_or_default(),
-            read_by: t.generated_reading(k),
+            read_by: t.generated_reading(k).or_else(|| t.routed_reading()),
             one_spelling: matches!(t.limits.get(k), Some(Some(crate::types::Limit::Numeric { .. }))),
         }
+    }
+
+    /// The store an `UPDATE` makes: one a foreign key may follow into another table
+    /// ([`Table::followed_on_update`]), which an `INSERT`'s is not.
+    fn updated(mut self, t: &Table, k: usize) -> Store {
+        if self.read_by.is_none() && t.followed_on_update(k) {
+            self.read_by = Some("a foreign key's action ON UPDATE in another table,".to_string());
+        }
+        self
     }
 
     /// Whether the column's declared type coerces an interval stored in it by a modifier, which does

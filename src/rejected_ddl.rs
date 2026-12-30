@@ -93,6 +93,16 @@ pub fn head(sql: &str) -> [Option<String>; 2] {
     [words.next(), words.next()]
 }
 
+/// The words of `sql`, a statement the parser rejected, upper-cased and one blank apart, its
+/// comments left out: what a phrase is looked up in where no reader knows the clause it is in
+/// (`catalog::Elsewhere`). `None` for text that does not tokenize, which may say anything.
+pub(crate) fn words(sql: &str) -> Option<String> {
+    let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+    let words: Vec<String> =
+        toks.iter().filter(|t| !matches!(t, Token::Whitespace(_))).map(|t| t.to_string().to_ascii_uppercase()).collect();
+    Some(words.join(" "))
+}
+
 /// The losses `sql`, a statement the parser rejected, may have caused.
 pub fn read(sql: &str) -> Vec<Rejection> {
     let toks: Vec<Token> = match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() {

@@ -14,10 +14,14 @@
 //! the stored value through `q_exact_<type>`, a function of its spelling, or stores it where
 //! nothing reads it again. They do not run a prover; they pin the lowering.
 //!
+//! Two more readers are outside the statement and the row: a foreign key that acts when an
+//! `UPDATE` changes the key it references (issue #536), and a partition key that is an expression
+//! (issue #539).
+//!
 //! The last test is issue #535: the whole row of an `UPDATE`'s `FROM` relation in `RETURNING`.
 
 use serde_json::Value;
-use sqleq::{lower_with, CatalogSource, FrontendError};
+use sqleq::{lower_with, lower_with_ddl, CatalogSource, FrontendError};
 
 const DDL: &str = r#"
 create table "t" ("id" INTEGER PRIMARY KEY, "s" TEXT, "n" NUMERIC, "m" NUMERIC, "n2" NUMERIC(10,2),
@@ -30,6 +34,24 @@ create table "child" ("s" TEXT GENERATED ALWAYS AS (n::text) STORED) INHERITS (p
 create table "parts" ("k" INTEGER, "n" NUMERIC, "s" TEXT GENERATED ALWAYS AS ('x') STORED) PARTITION BY LIST (k);
 create table "plain_parts" ("k" INTEGER, "n" NUMERIC) PARTITION BY LIST (k);
 create table "d" ("k" INTEGER, "n" NUMERIC DEFAULT 2.0);
+create table "kp" ("n" NUMERIC PRIMARY KEY, "u" NUMERIC UNIQUE, "m" NUMERIC);
+create table "kc" ("n" NUMERIC REFERENCES kp (n) ON UPDATE CASCADE, "s" TEXT GENERATED ALWAYS AS (n::text) STORED);
+create table "kq" ("n" NUMERIC PRIMARY KEY, "u" NUMERIC UNIQUE, "m" NUMERIC);
+create table "kd" ("n" NUMERIC REFERENCES kq ON UPDATE CASCADE ON DELETE CASCADE);
+create table "kr" ("n" NUMERIC PRIMARY KEY, "u" NUMERIC UNIQUE, "m" NUMERIC);
+create table "ke" ("a" NUMERIC, FOREIGN KEY (a) REFERENCES kr (u) ON UPDATE CASCADE);
+create table "ks" ("n" NUMERIC PRIMARY KEY, "u" NUMERIC UNIQUE, "m" NUMERIC);
+create table "kf" ("a" NUMERIC);
+ALTER TABLE kf ADD CONSTRAINT kf_a FOREIGN KEY (a) REFERENCES ks (u) ON UPDATE CASCADE;
+create table "kt" ("n" NUMERIC PRIMARY KEY, "u" NUMERIC UNIQUE);
+create table "kg" ("a" NUMERIC REFERENCES kt (n) ON DELETE CASCADE ON UPDATE SET NULL, "b" NUMERIC REFERENCES kt (u));
+create table "kv" ("n" NUMERIC PRIMARY KEY, "u" NUMERIC UNIQUE, "w" NUMERIC UNIQUE, "m" NUMERIC);
+create table "kh" ("a" NUMERIC DEFAULT 7 REFERENCES kv (n) ON UPDATE SET DEFAULT,
+    "b" NUMERIC REFERENCES kv (u) ON UPDATE RESTRICT ON DELETE SET NULL,
+    "c" NUMERIC REFERENCES kv (w) ON UPDATE NO ACTION ON DELETE SET DEFAULT);
+create table "fp" ("k" INTEGER, "n" NUMERIC, "m" NUMERIC, PRIMARY KEY (k, n)) PARTITION BY LIST (k);
+create table "fp1" PARTITION OF fp FOR VALUES IN (1);
+create table "fr" ("k" INTEGER, "a" NUMERIC, FOREIGN KEY (k, a) REFERENCES fp1 (k, n) ON UPDATE SET NULL);
 create table "x" ("k" INTEGER PRIMARY KEY, "v" INTEGER);
 create table "y" ("k" INTEGER, "k2" INTEGER, "a" INTEGER);
 "#;
@@ -274,6 +296,140 @@ fn a_generated_column_the_ddl_does_not_show_reads_every_column() {
     told_apart(r#"UPDATE parts SET n = 2.0"#, r#"UPDATE parts SET n = 2.00"#);
     // A partitioned table with no generated column has none in a partition either.
     by_value(r#"UPDATE plain_parts SET n = 2.0"#, r#"UPDATE plain_parts SET n = 2.00"#);
+}
+
+#[test]
+fn a_key_a_foreign_key_follows_on_update_is_read_again() {
+    // Issue #536. Over kp = {(1, ..)}, kc = {(1, '1')}: A leaves (3.0, '3.0') in kc and B
+    // (3.00, '3.00').
+    told_apart(r#"UPDATE kp SET n = 3.0 WHERE n = 1"#, r#"UPDATE kp SET n = 3.00 WHERE n = 1"#);
+    refused(
+        r#"UPDATE kp SET n = u WHERE u = m"#,
+        r#"UPDATE kp SET n = m WHERE u = m"#,
+        "numeric",
+        "a foreign key's action ON UPDATE in another table,",
+    );
+    // A column the key does not reference is followed nowhere, and an INSERT changes no key.
+    by_value(r#"UPDATE kp SET u = 3.0 WHERE n = 1"#, r#"UPDATE kp SET u = 3.00 WHERE n = 1"#);
+    by_value(r#"UPDATE kp SET m = 3.0 WHERE n = 1"#, r#"UPDATE kp SET m = 3.00 WHERE n = 1"#);
+    by_value(r#"INSERT INTO kp (n) VALUES (3.0)"#, r#"INSERT INTO kp (n) VALUES (3.00)"#);
+    // A key that names the table alone references its primary key.
+    told_apart(r#"UPDATE kq SET n = 3.0 WHERE n = 1"#, r#"UPDATE kq SET n = 3.00 WHERE n = 1"#);
+    by_value(r#"UPDATE kq SET u = 3.0 WHERE n = 1"#, r#"UPDATE kq SET u = 3.00 WHERE n = 1"#);
+    // A table constraint, and one a later ALTER TABLE adds, each to a UNIQUE column.
+    for parent in ["kr", "ks"] {
+        told_apart(
+            &format!("UPDATE {parent} SET u = 3.0 WHERE n = 1"),
+            &format!("UPDATE {parent} SET u = 3.00 WHERE n = 1"),
+        );
+        by_value(
+            &format!("UPDATE {parent} SET n = 3.0 WHERE n = 1"),
+            &format!("UPDATE {parent} SET n = 3.00 WHERE n = 1"),
+        );
+    }
+}
+
+#[test]
+fn set_null_and_set_default_act_on_a_key_whose_spelling_changes() {
+    // Postgres takes the referenced key to have changed when its bytes have. Over kt = {(3.0, ..)},
+    // kg = {(3.0, ..)}: A stores 3.0 over 3.0 and leaves kg alone, B stores 3.00 and nulls kg.a.
+    told_apart(r#"UPDATE kt SET n = 3.0 WHERE n = 3"#, r#"UPDATE kt SET n = 3.00 WHERE n = 3"#);
+    // So the guard is no longer free: A nulls kg.a over a row that held 3.0, and B leaves the row.
+    // Each side stores 3.00 by its spelling, which nothing equates with the value the row held.
+    let guarded = lowers(
+        r#"UPDATE kt SET n = 3.00 WHERE n = 3"#,
+        r#"UPDATE kt SET n = 3.00 WHERE n = 3 AND n IS DISTINCT FROM 3.00"#,
+    );
+    let [a, b] = exact_terms(&guarded);
+    assert!(!a.is_empty() && !b.is_empty(), "{guarded}");
+    told_apart(r#"UPDATE kv SET n = 3.0 WHERE n = 3"#, r#"UPDATE kv SET n = 3.00 WHERE n = 3"#);
+    // A key with no action on update, or one that only refuses, writes nothing: `kg.b`, and in
+    // `kh` RESTRICT and NO ACTION, whatever they do ON DELETE.
+    by_value(r#"UPDATE kt SET u = 3.0 WHERE n = 1"#, r#"UPDATE kt SET u = 3.00 WHERE n = 1"#);
+    by_value(r#"UPDATE kv SET u = 3.0 WHERE n = 1"#, r#"UPDATE kv SET u = 3.00 WHERE n = 1"#);
+    by_value(r#"UPDATE kv SET w = 3.0 WHERE n = 1"#, r#"UPDATE kv SET w = 3.00 WHERE n = 1"#);
+    by_value(r#"UPDATE kv SET m = 3.0 WHERE n = 1"#, r#"UPDATE kv SET m = 3.00 WHERE n = 1"#);
+}
+
+#[test]
+fn a_key_that_references_a_partition_is_followed_from_the_partitioned_table() {
+    // `fr` references the partition `fp1`, whose rows an UPDATE of `fp` writes. The key names the
+    // columns the two tables share.
+    told_apart(r#"UPDATE fp SET n = 3.0 WHERE k = 1"#, r#"UPDATE fp SET n = 3.00 WHERE k = 1"#);
+    by_value(r#"UPDATE fp SET m = 3.0 WHERE k = 1"#, r#"UPDATE fp SET m = 3.00 WHERE k = 1"#);
+    // A table of no family is not followed from a key on another table's columns of those names.
+    by_value(r#"UPDATE kp SET u = 3.0 WHERE n = 1"#, r#"UPDATE kp SET u = 3.00 WHERE n = 1"#);
+}
+
+/// The `q_exact_` terms of each side of `src` lowered against `ddl`.
+fn exact_terms_under(ddl: &str, src: &str) -> [Vec<String>; 2] {
+    match lower_with_ddl(src, ddl, CatalogSource::Declared) {
+        Ok(v) => exact_terms(&v),
+        Err(e) => panic!("{e}\n{ddl}\n{src}"),
+    }
+}
+
+#[test]
+fn an_action_in_a_statement_that_is_not_read_follows_every_column() {
+    // The parser rejects the last statement, so which key it states is not known: any column of
+    // any table may be the one it follows.
+    let ddl = "CREATE TABLE public.kp (n numeric NOT NULL, m numeric);\n\
+               CREATE TABLE public.kc (n numeric);\n\
+               ALTER TABLE ONLY public.kc ADD CONSTRAINT kc_n_fkey FOREIGN KEY (n) REFERENCES public.kp(n) \
+               on  update\n cascade WITHOUT OVERLAPS PERIOD;";
+    let src = "UPDATE kp SET m = 3.0 WHERE n = 1;\nUPDATE kp SET m = 3.00 WHERE n = 1;";
+    for action in ["on  update\n cascade", "ON UPDATE SET NULL", "on update set\tdefault"] {
+        let [a, b] = exact_terms_under(&ddl.replace("on  update\n cascade", action), src);
+        assert!(!a.is_empty() && a != b, "{action}: {a:?} {b:?}");
+    }
+    // Without the phrase, the same statement follows nothing.
+    for action in ["ON DELETE CASCADE", "ON UPDATE RESTRICT ON DELETE SET NULL", "ON UPDATE NO ACTION"] {
+        let [a, b] = exact_terms_under(&ddl.replace("on  update\n cascade", action), src);
+        assert!(a.is_empty() && b.is_empty(), "{action}: {a:?} {b:?}");
+    }
+}
+
+#[test]
+fn a_partition_key_that_is_an_expression_reads_every_column() {
+    // Issue #539. `PARTITION BY LIST ((n::text))` puts 2.0 and 2.00 in two partitions.
+    let update = "UPDATE pt SET n = 2.0 WHERE k = 1;\nUPDATE pt SET n = 2.00 WHERE k = 1;";
+    let other = "UPDATE pt SET m = 2.0 WHERE k = 1;\nUPDATE pt SET m = 2.00 WHERE k = 1;";
+    let insert = "INSERT INTO pt (k, n) VALUES (1, 2.0);\nINSERT INTO pt (k, n) VALUES (1, 2.00);";
+    let table = |key: &str| format!("CREATE TABLE pt (k integer, n numeric, m numeric, s text) PARTITION BY {key};");
+    for key in ["LIST ((n::text))", "RANGE (k, (n::text))", "LIST (scale(n))", "LIST (s COLLATE \"C\")"] {
+        for src in [update, other, insert] {
+            let [a, b] = exact_terms_under(&table(key), src);
+            assert!(!a.is_empty() && a != b, "{key}: {a:?} {b:?}\n{src}");
+        }
+    }
+    let r = lower_with_ddl(
+        "UPDATE pt SET n = n WHERE n = m;\nUPDATE pt SET n = m WHERE n = m;",
+        &table("LIST ((n::text))"),
+        CatalogSource::Declared,
+    );
+    let want = "a value of type numeric read by a partition key that is an expression, of the table or of a \
+                partition of it, once it is stored in n";
+    assert!(matches!(&r, Err(FrontendError::Unsupported(m)) if m.contains(want)), "{r:?}");
+    // A key of plain columns puts a row where its values say.
+    for key in ["LIST (k)", "RANGE (k, n)", "HASH (n)", "RANGE (n)"] {
+        for src in [update, other, insert] {
+            let [a, b] = exact_terms_under(&table(key), src);
+            assert!(a.is_empty() && b.is_empty(), "{key}: {a:?} {b:?}\n{src}");
+        }
+    }
+    // The key of a partition's own partitions counts, and so does one the parser did not read.
+    // A table that is not partitioned has no partition to put a row in.
+    let below = "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10) PARTITION BY LIST ((n::text));\n\
+                 CREATE TABLE flat (k integer, n numeric, m numeric);";
+    let unread = "CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20) partition  by LIST (n numeric_ops);\n\
+                  CREATE TABLE flat (k integer, n numeric, m numeric);";
+    for more in [below, unread] {
+        let ddl = format!("{}\n{more}", table("RANGE (k)"));
+        let [a, b] = exact_terms_under(&ddl, update);
+        assert!(!a.is_empty() && a != b, "{more}: {a:?} {b:?}");
+        let [a, b] = exact_terms_under(&ddl, &update.replace("pt", "flat"));
+        assert!(a.is_empty() && b.is_empty(), "{more}: {a:?} {b:?}");
+    }
 }
 
 #[test]

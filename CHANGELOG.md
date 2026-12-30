@@ -794,8 +794,40 @@ the command line, the IR or the library's API.
   that is a column or a `*`; a column of a type whose `=` is identity; a `numeric(p, s)`
   column, which stores one spelling of each value; a `DELETE`. Two statements that store `2.0`
   and `2.00` and return a function of the value (`n + 1`) are equivalent and no longer proved.
-  A foreign key that copies the value into another table is not followed yet (#536). See
-  `docs/SOUNDNESS.md`.
+  See `docs/SOUNDNESS.md`.
+
+- **An `UPDATE` of a key that a foreign key acts on holds the new key to its spelling** (#536).
+  The pair was compared on the updated table alone, where `3.0` and `3.00` are one key.
+  PostgreSQL takes a referenced key to have changed when its bytes have: `UPDATE p SET n = 3.00
+  WHERE n = 3` over a row that holds `3.0` runs the key's action, and the same with `3.0` does
+  not. The two were one plan, which cvc5 proved, and under `c (n numeric REFERENCES p (n) ON
+  UPDATE SET NULL)` one leaves `c` a NULL; `SET DEFAULT` leaves the default, and `CASCADE`
+  writes the new key as it is spelled, where a generated column may print it. The catalog now
+  reads which columns a key with one of those three actions references (`Stated::followed`),
+  and an `UPDATE` that stores a value of a type whose `=` is not identity in one reads it by its
+  spelling, or is refused where the value is read from a row. A key that references a partition
+  or a table that inherits is followed from the partitioned table or the parent too, and a
+  statement that says such an action and is not read counts for every column of every table.
+  Unchanged: a key of a type whose `=` is identity (an integer, a `uuid`, text), a
+  `numeric(p, s)` key, an `INSERT`, `ON UPDATE NO ACTION` and `RESTRICT`, and every `ON DELETE`
+  action.
+
+- **A row stored under a partition key that is an expression is held to its spelling** (#539).
+  `PARTITION BY LIST ((n::text))` puts `2.0` and `2.00` in two partitions, and two statements
+  that store the one and the other were compared as the rows of the partitioned table and
+  proved by cvc5. Where any partition key in the DDL is more than plain columns, every column of
+  a partitioned table now counts as read again (`Stated::routed`), in an `UPDATE` and in an
+  `INSERT`. A key of plain columns (`RANGE (n)`, `HASH (n)`) is unchanged.
+
+- **DML on a table is refused for a trigger or rule on a partition of it, on a table that
+  inherits from it, or on the table it is a partition of** (#540). The mark that keeps DML on a
+  triggered table out of the reductions was set on the table the trigger names alone. A
+  statement on a partitioned table runs its partitions' triggers, and one on a table those of
+  the tables that inherit from it: with a `BEFORE UPDATE` trigger on the partition `pt_a` that
+  counts updates, `UPDATE pt SET n = 1` and the same under `WHERE n IS DISTINCT FROM 1` were
+  proved by sqleq-solver and cvc5, and leave different rows. The mark now reaches every table
+  that `INHERITS`, `PARTITION OF`, `ATTACH PARTITION` or `ALTER TABLE … INHERIT` ties to the
+  named one, and every table where such a statement is not read.
 
 - **`UPDATE … FROM u … RETURNING u` is refused** (#535). An `UPDATE … FROM` is compared as a
   filter on its target, which is right where nothing it computes reads the `FROM` list, and a

@@ -799,9 +799,30 @@ subquery, or names what the DDL does not declare. A table another inherits from,
 table with a generated column, are taken to have a generated column over every column: the child
 may add one, and a partition may compute it by an expression of its own. A `numeric(p, s)` column is
 exempt, since it holds one spelling of each value. The cost: two statements that store `2.0` and
-`2.00` and return `n + 1`, which are equivalent, are compared by the spellings and not proved. Not
-covered: a foreign key that copies the value into another table (`ON UPDATE CASCADE`), where a
-generated column or a trigger may read it (#536).
+`2.00` and return `n + 1`, which are equivalent, are compared by the spellings and not proved.
+
+Two more readers are outside the statement and the row. **A foreign key that acts on update**
+(#536): PostgreSQL takes a referenced key to have changed when its bytes have, so an `UPDATE` that
+stores `3.00` over `3.0` runs the action and one that stores `3.0` does not. `ON UPDATE SET NULL` and
+`SET DEFAULT` then leave the rows that referred to the key with another one: with `c (n numeric
+REFERENCES p (n) ON UPDATE SET NULL)` over `p = {(3.0)}`, `c = {(3.0)}`, `UPDATE p SET n = 3.0` leaves
+`c` as it was and `UPDATE p SET n = 3.00` leaves it a NULL. `ON UPDATE CASCADE` writes the new key
+into those rows as it is spelled, where a generated column or a trigger may read it. That table is
+not compared, so a column that such a key references is held to the same rule in an `UPDATE`,
+whatever the other table holds. `NO ACTION` and `RESTRICT` write nothing, and an `INSERT` changes no
+key. The keys are read off the whole DDL, by the referenced table's last name and whatever became of
+the key later; one that names the table alone references its primary key, and every column where
+the reader has none. A key that references a partition, or a table that inherits, is followed from
+the partitioned table or the parent as well, by the columns' names, since an `UPDATE` of either
+writes the other's rows. A statement that says such an action where the reader does not look, or
+that the parser rejected, counts for every column of every table.
+
+**A partition key that is an expression** (#539): `PARTITION BY LIST ((n::text))` puts `2.0` and
+`2.00` in two partitions, and the rows are compared as the partitioned table's. A key of plain columns
+goes by their values. Where any partition key in the DDL is more than plain columns, or is in a
+statement the parser rejected, every column of a partitioned table is held to the rule, in an
+`UPDATE` and in an `INSERT`: the key may be a partition's own, which is not followed from the
+partitioned table.
 
 The cost is those refusals: a pair whose two queries differ and that casts one of these values to
 text, extracts a `jsonb` field as text (`->>`, `#>>`), divides or averages a `numeric` column, adds
@@ -1254,7 +1275,14 @@ what it is or refused:
   `DO INSTEAD` runs another statement. So a `DELETE`, `UPDATE` or `INSERT` on a table a trigger or rule
   names is refused; a query reading the table is not. A rule `ON SELECT` makes the table a view, and
   the catalog leaves it unread. Raw DDL's `CREATE RULE`, which sqlparser does not parse, is read off
-  its head for the table it names.
+  its head for the table it names. The table a statement names is not the only one whose triggers
+  it runs (#540): a statement on a partitioned table writes its partitions' rows and runs their
+  triggers, one on a table runs those of the tables that inherit from it, and one on a partition
+  runs the partitioned table's, which every partition gets. So a trigger or rule on a table counts
+  for every table that `INHERITS`, `PARTITION OF`, `ATTACH PARTITION` or `ALTER TABLE … INHERIT`
+  ties to it, in either direction and through any number of them, by the tables' last names; and
+  where a statement that ties two tables is one the parser rejected, a trigger on any table counts
+  for all of them.
 - **`USING` merges columns.** `SELECT *` over `JOIN … USING (k)` has one `k` where the `ON` form has
   two, so it is refused. After a `RIGHT` or `FULL` join has merged `k`, the merged column is a
   coalesce of both sides, so a further `USING (k)` is refused rather than compared with one of them.
