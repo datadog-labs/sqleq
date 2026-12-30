@@ -6,7 +6,6 @@
 -- truth: not-equivalent
 -- expect frontend: emit
 -- expect fuzz: counterexample
--- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect lean: unsupported
 -- origin: issue #47: FROM a, b RIGHT JOIN c ON p is lowered as (a CROSS JOIN b) RIGHT JOIN c;

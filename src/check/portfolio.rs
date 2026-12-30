@@ -6,9 +6,9 @@
 //! Portfolio solving: every backend at once on each case, under one deadline, and one verdict.
 //!
 //! `--portfolio` starts sqleq-fuzz and Lean on a case the moment it is picked up, beside the
-//! frontend, and the QED prover, sqleq-solver, cvc5 and cvc5-bounded as soon as the frontend has
-//! lowered and packaged the pair. Every one of them gets whatever is left of the case's `--timeout`, and what is still
-//! running when it passes is killed with its process group. No backend is stopped because another
+//! frontend, and sqleq-solver, cvc5 and cvc5-bounded as soon as the frontend has lowered and
+//! packaged the pair. Every one of them gets whatever is left of the case's `--timeout`, and what
+//! is still running when it passes is killed with its process group. No backend is stopped because another
 //! answered: a proof and a counterexample on the same pair is a soundness alarm in one of them, and
 //! a run that stopped at the first answer could not see it.
 //!
@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::ByDialect;
 use crate::check::axes::{cvc5, fuzz, lean, solver};
-use crate::check::case::{self, Case, Workdir, ERROR, LOWERED, PANIC, TIMEOUT as CASE_TIMEOUT};
+use crate::check::case::{self, Case, Workdir, ERROR, LOWERED, TIMEOUT as CASE_TIMEOUT};
 use crate::check::discover::{Cvc5Driver, SsDriver};
 use crate::check::inputs::{first_row_name, CorpusRow, Item};
 use crate::check::suite::{self, ALARM_BINDINGS, AXES, GATHER, GATHER_COMPUTED, GATHER_GENERATED, INDEX};
@@ -184,7 +184,6 @@ pub fn alarm(case: &Case, axes: &[&str]) -> Option<Vec<String>> {
 pub struct Ctx<'a> {
     pub axes: &'a [&'static str],
     pub frontend: Option<&'a str>,
-    pub prover: Option<&'a str>,
     pub ss: Option<&'a SsDriver>,
     /// `--sqleq-solver-timeout`: a cap within the deadline, when one was given.
     pub ss_cap_ms: Option<u64>,
@@ -198,12 +197,10 @@ pub struct Ctx<'a> {
     pub fuzz_seed: u64,
     pub lean: Option<&'a str>,
     pub timeout: f64,
-    pub smt_timeout_ms: Option<u64>,
     pub keep_dir: Option<&'a Path>,
     /// `--catalog`.
     pub catalog: Option<&'a str>,
-    /// `--qed-mem-gib` and `--sqleq-solver-mem-gib`, in bytes.
-    pub qed_mem: Option<u64>,
+    /// `--sqleq-solver-mem-gib`, in bytes.
     pub ss_mem: Option<u64>,
     /// Whether the order of the two queries' rows is read: not under `--order ignore`
     /// ([`crate::check::case::lower`], [`fuzz::fuzz_args`]).
@@ -375,7 +372,7 @@ pub fn run_case(item: &Item, ctx: &Ctx) -> Case {
                 };
                 done.insert("frontend".into(), since(t0));
                 if let Some(json) = json {
-                    // The SQLSolver axis's job, packaged from the very plan the QED prover reads.
+                    // The SQLSolver axis's job, packaged from the very plan every axis reads.
                     let ss = ctx.ss.and_then(|d| {
                         let job = workdir.join("ss.job.jsonl");
                         let out = workdir.join("ss.results.jsonl");
@@ -412,18 +409,7 @@ pub fn run_case(item: &Item, ctx: &Ctx) -> Case {
                             (d, s.spawn(move || (cvc5::cvc5_one(d, &name, &job, &out, ctx.cvc5_cap_ms, left(deadline)), since(t0))))
                         })
                         .collect();
-                    match ctx.prover {
-                        Some(p) => {
-                            if left(deadline) > 0.0 {
-                                case::prove(&mut case, &workdir, &json, p, left(deadline), ctx.smt_timeout_ms, ctx.qed_mem);
-                            } else {
-                                case.status = CASE_TIMEOUT.into();
-                                case.message = "prover timed out".into();
-                            }
-                            done.insert("qed".into(), since(t0));
-                        }
-                        None => case.status = LOWERED.into(),
-                    }
+                    case.status = LOWERED.into();
                     for (d, h) in cv {
                         if let Ok((answer, t)) = h.join() {
                             cvc5::settle(&mut case, answer, d);
@@ -484,8 +470,7 @@ pub fn worth_retrying(case: &Case) -> bool {
     match o.verdict.as_str() {
         TIMEOUT => true,
         UNDECIDED => {
-            case.status == PANIC
-                || case.status == ERROR
+            case.status == ERROR
                 || matches!(case.s_bucket.as_deref(), Some(solver::ERROR) | Some(solver::MISSING))
         }
         _ => false,
@@ -507,17 +492,17 @@ mod tests {
     #[test]
     fn verdict_rows() {
         let rows: Vec<Row> = vec![
-            ("a proof", vec![("frontend", "emit"), ("qed", "proved"), ("fuzz", "no-counterexample")], EQUIVALENT),
-            ("the second prover's proof", vec![("qed", "no-proof"), ("sqleq-solver", "proved")], EQUIVALENT),
-            ("reflexive is still a proof", vec![("frontend", "emit-reflexive"), ("qed", "proved-literal")], EQUIVALENT),
+            ("a proof", vec![("frontend", "emit"), ("sqleq-solver", "proved"), ("fuzz", "no-counterexample")], EQUIVALENT),
+            ("the second prover's proof", vec![("sqleq-solver", "no-proof"), ("cvc5", "proved")], EQUIVALENT),
+            ("reflexive is still a proof", vec![("frontend", "emit-reflexive"), ("sqleq-solver", "proved-literal")], EQUIVALENT),
             // Settled by reflexivity although the frontend refused it: no plan, and no prover needed.
-            ("refused, but reflexive", vec![("frontend", "reflexive"), ("qed", "no-plan"), ("fuzz", "no-counterexample")], EQUIVALENT),
+            ("refused, but reflexive", vec![("frontend", "reflexive"), ("sqleq-solver", "no-plan"), ("fuzz", "no-counterexample")], EQUIVALENT),
             ("reflexive and a counterexample", vec![("frontend", "reflexive"), ("fuzz", "counterexample")], ALARM),
             // Identical IR settles the pair even when the prover fails on it.
-            ("lowered alike, prover timed out", vec![("frontend", "emit-reflexive"), ("qed", "timeout")], EQUIVALENT),
-            ("a plain refusal decides nothing", vec![("frontend", "refuse:unsupported"), ("qed", "no-plan")], UNDECIDED),
-            ("a counterexample", vec![("qed", "no-proof"), ("fuzz", "counterexample")], NOT_EQUIVALENT),
-            ("a proof and a counterexample", vec![("qed", "proved"), ("fuzz", "counterexample")], ALARM),
+            ("lowered alike, prover timed out", vec![("frontend", "emit-reflexive"), ("sqleq-solver", "timeout")], EQUIVALENT),
+            ("a plain refusal decides nothing", vec![("frontend", "refuse:unsupported"), ("sqleq-solver", "no-plan")], UNDECIDED),
+            ("a counterexample", vec![("sqleq-solver", "no-proof"), ("fuzz", "counterexample")], NOT_EQUIVALENT),
+            ("a proof and a counterexample", vec![("sqleq-solver", "proved"), ("fuzz", "counterexample")], ALARM),
             ("a literal proof and a counterexample", vec![("sqleq-solver", "proved-literal"), ("fuzz", "counterexample")], ALARM),
             // Different bindings: the Lean proof relates the parameters by the gather rule.
             ("lean and fuzz", vec![("lean", "proved-gather"), ("fuzz", "counterexample")], NOT_EQUIVALENT),
@@ -531,7 +516,7 @@ mod tests {
             ("a gather counterexample", vec![("lean", "unsupported"), ("fuzz", "counterexample-gather")], NOT_EQUIVALENT_GATHER),
             ("no gather counterexample", vec![("lean", "unsupported"), ("fuzz", "no-counterexample-gather")], UNDECIDED),
             // Index binding is read first, and a proof under it is not contradicted by the gather rule.
-            ("an index proof and a gather counterexample", vec![("qed", "proved"), ("fuzz", "counterexample-gather")], EQUIVALENT),
+            ("an index proof and a gather counterexample", vec![("sqleq-solver", "proved"), ("fuzz", "counterexample-gather")], EQUIVALENT),
             // A plan the frontend lowers under the gather rule: what the frontend and the provers
             // say of it is a cross-check of the family. It decides nothing of a pair, alone or
             // together...
@@ -576,39 +561,39 @@ mod tests {
             ),
             // Possibly vacuous: a claim, not evidence.
             ("lean no-witness", vec![("lean", "no-witness"), ("fuzz", "no-counterexample")], UNDECIDED),
-            ("nothing decisive, all done", vec![("qed", "no-proof"), ("fuzz", "no-counterexample")], UNDECIDED),
-            ("nothing decisive, one cut off", vec![("qed", "timeout"), ("fuzz", "no-counterexample")], TIMEOUT),
-            ("the frontend cut off", vec![("frontend", "timeout"), ("qed", "no-plan"), ("fuzz", "no-counterexample")], TIMEOUT),
-            ("a refusal", vec![("frontend", "refuse:unsupported"), ("qed", "no-plan"), ("fuzz", "error")], UNDECIDED),
-            ("a proof beats a cut-off", vec![("qed", "proved"), ("sqleq-solver", "timeout")], EQUIVALENT),
+            ("nothing decisive, all done", vec![("sqleq-solver", "no-proof"), ("fuzz", "no-counterexample")], UNDECIDED),
+            ("nothing decisive, one cut off", vec![("sqleq-solver", "timeout"), ("fuzz", "no-counterexample")], TIMEOUT),
+            ("the frontend cut off", vec![("frontend", "timeout"), ("sqleq-solver", "no-plan"), ("fuzz", "no-counterexample")], TIMEOUT),
+            ("a refusal", vec![("frontend", "refuse:unsupported"), ("sqleq-solver", "no-plan"), ("fuzz", "error")], UNDECIDED),
+            ("a proof beats a cut-off", vec![("sqleq-solver", "proved"), ("cvc5", "timeout")], EQUIVALENT),
             // cvc5's model refutes under the plan's reading only: alone it decides nothing (the
             // database may be one the DDL forbids), against a proof over the same plan it is an
             // alarm. Its proof is a prover's proof (`suite::evidence_equivalent`): alone it
             // decides the case, and against a refutation it is an alarm. Under set semantics its
             // answers are about an approximation, and neither claim nor refute.
-            ("a cvc5 model", vec![("qed", "no-proof"), ("cvc5", "model"), ("fuzz", "no-counterexample")], UNDECIDED),
+            ("a cvc5 model", vec![("sqleq-solver", "no-proof"), ("cvc5", "model"), ("fuzz", "no-counterexample")], UNDECIDED),
             ("a cvc5 proof", vec![("sqleq-solver", "no-proof"), ("cvc5", "proved"), ("fuzz", "no-counterexample")], EQUIVALENT),
             ("a cvc5 proof of two plans that are one", vec![("frontend", "emit-reflexive"), ("cvc5", "proved-literal")], EQUIVALENT),
             ("a cvc5 proof beats a cut-off", vec![("cvc5", "proved"), ("sqleq-solver", "timeout")], EQUIVALENT),
-            ("a proof and a cvc5 model", vec![("qed", "proved"), ("cvc5", "model")], ALARM),
+            ("a proof and a cvc5 model", vec![("sqleq-solver", "proved"), ("cvc5", "model")], ALARM),
             ("a cvc5 proof and a counterexample", vec![("cvc5", "proved"), ("fuzz", "counterexample")], ALARM),
-            ("a cvc5 proof under sets", vec![("qed", "no-proof"), ("cvc5", "proved-sets"), ("fuzz", "no-counterexample")], UNDECIDED),
+            ("a cvc5 proof under sets", vec![("sqleq-solver", "no-proof"), ("cvc5", "proved-sets"), ("fuzz", "no-counterexample")], UNDECIDED),
             ("a cvc5 proof under sets and a counterexample", vec![("cvc5", "proved-sets"), ("fuzz", "counterexample")], NOT_EQUIVALENT),
-            ("a proof and a cvc5 model under sets", vec![("qed", "proved"), ("cvc5", "model-sets")], EQUIVALENT),
-            ("cvc5 undecided", vec![("qed", "no-proof"), ("cvc5", "no-proof"), ("fuzz", "no-counterexample")], UNDECIDED),
+            ("a proof and a cvc5 model under sets", vec![("sqleq-solver", "proved"), ("cvc5", "model-sets")], EQUIVALENT),
+            ("cvc5 undecided", vec![("sqleq-solver", "no-proof"), ("cvc5", "no-proof"), ("fuzz", "no-counterexample")], UNDECIDED),
             // cvc5 is a prover: cut off, it leaves the case timed out like any other.
             ("cvc5 timed out", vec![("sqleq-solver", "no-proof"), ("cvc5", "timeout"), ("fuzz", "no-counterexample")], TIMEOUT),
-            ("qed timed out beside cvc5", vec![("qed", "timeout"), ("cvc5", "timeout"), ("fuzz", "no-counterexample")], TIMEOUT),
+            ("sqleq-solver timed out beside cvc5", vec![("sqleq-solver", "timeout"), ("cvc5", "timeout"), ("fuzz", "no-counterexample")], TIMEOUT),
             // cvc5-bounded's model is cvc5's: an alarm against a proof, nothing alone. Its
             // `no-model` claims nothing, and its timeout alone is no reason to call the case timed
             // out, and retry it: the search decides nothing.
-            ("a bounded model", vec![("qed", "no-proof"), ("cvc5-bounded", "model"), ("fuzz", "no-counterexample")], UNDECIDED),
+            ("a bounded model", vec![("sqleq-solver", "no-proof"), ("cvc5-bounded", "model"), ("fuzz", "no-counterexample")], UNDECIDED),
             ("a proof and a bounded model", vec![("sqleq-solver", "proved"), ("cvc5-bounded", "model")], ALARM),
             ("a cvc5 proof and a bounded model", vec![("cvc5", "proved"), ("cvc5-bounded", "model")], ALARM),
-            ("no bounded model", vec![("qed", "no-proof"), ("cvc5-bounded", "no-model"), ("fuzz", "no-counterexample")], UNDECIDED),
+            ("no bounded model", vec![("sqleq-solver", "no-proof"), ("cvc5-bounded", "no-model"), ("fuzz", "no-counterexample")], UNDECIDED),
             ("no bounded model and a counterexample", vec![("cvc5-bounded", "no-model"), ("fuzz", "counterexample")], NOT_EQUIVALENT),
             ("a bounded literal proof", vec![("cvc5-bounded", "proved-literal"), ("fuzz", "counterexample")], ALARM),
-            ("cvc5-bounded timed out", vec![("qed", "no-proof"), ("cvc5-bounded", "timeout"), ("cvc5", "no-proof")], UNDECIDED),
+            ("cvc5-bounded timed out", vec![("sqleq-solver", "no-proof"), ("cvc5-bounded", "timeout"), ("cvc5", "no-proof")], UNDECIDED),
             ("cvc5-bounded timed out beside cvc5", vec![("cvc5-bounded", "timeout"), ("cvc5", "timeout")], TIMEOUT),
             ("a bounded literal proof alone", vec![("cvc5-bounded", "proved-literal"), ("fuzz", "no-counterexample")], UNDECIDED),
         ];
@@ -627,20 +612,20 @@ mod tests {
                 vec![("frontend", "emit"), ("sqleq-solver", "proved-unordered"), ("fuzz", "no-counterexample-unordered")],
                 EQUIVALENT_UNORDERED,
             ),
-            ("the second prover's", vec![("qed", "no-proof"), ("sqleq-solver", "proved-unordered")], EQUIVALENT_UNORDERED),
+            ("the second prover's", vec![("sqleq-solver", "no-proof"), ("cvc5", "proved-unordered")], EQUIVALENT_UNORDERED),
             (
                 "two plans that are one",
-                vec![("frontend", "emit-reflexive-unordered"), ("qed", "proved-literal-unordered")],
+                vec![("frontend", "emit-reflexive-unordered"), ("sqleq-solver", "proved-literal-unordered")],
                 EQUIVALENT_UNORDERED,
             ),
             (
                 "refused, and one query but for its order",
-                vec![("frontend", "reflexive-unordered"), ("qed", "no-plan"), ("fuzz", "no-counterexample-unordered")],
+                vec![("frontend", "reflexive-unordered"), ("sqleq-solver", "no-plan"), ("fuzz", "no-counterexample-unordered")],
                 EQUIVALENT_UNORDERED,
             ),
-            ("lowered alike, prover timed out", vec![("frontend", "emit-reflexive-unordered"), ("qed", "timeout")], EQUIVALENT_UNORDERED),
+            ("lowered alike, prover timed out", vec![("frontend", "emit-reflexive-unordered"), ("sqleq-solver", "timeout")], EQUIVALENT_UNORDERED),
             // The rows are still claimed, so a counterexample in them is still an alarm.
-            ("a proof of the rows and a counterexample", vec![("qed", "proved-unordered"), ("fuzz", "counterexample")], ALARM),
+            ("a proof of the rows and a counterexample", vec![("sqleq-solver", "proved-unordered"), ("fuzz", "counterexample")], ALARM),
             (
                 "a literal proof of the rows and a counterexample",
                 vec![("sqleq-solver", "proved-literal-unordered"), ("fuzz", "counterexample")],
@@ -661,9 +646,9 @@ mod tests {
                 vec![("sqleq-solver", "no-proof"), ("cvc5", "proved-unordered"), ("fuzz", "no-counterexample-unordered")],
                 EQUIVALENT_UNORDERED,
             ),
-            ("no counterexample in the rows", vec![("qed", "no-proof"), ("fuzz", "no-counterexample-unordered")], UNDECIDED),
-            ("nothing decisive, one cut off", vec![("qed", "timeout"), ("fuzz", "no-counterexample-unordered")], TIMEOUT),
-            ("a proof of the rows beats a cut-off", vec![("qed", "proved-unordered"), ("sqleq-solver", "timeout")], EQUIVALENT_UNORDERED),
+            ("no counterexample in the rows", vec![("sqleq-solver", "no-proof"), ("fuzz", "no-counterexample-unordered")], UNDECIDED),
+            ("nothing decisive, one cut off", vec![("sqleq-solver", "timeout"), ("fuzz", "no-counterexample-unordered")], TIMEOUT),
+            ("a proof of the rows beats a cut-off", vec![("sqleq-solver", "proved-unordered"), ("cvc5", "timeout")], EQUIVALENT_UNORDERED),
             // The same rows as two lists, on an instance: the difference a proof of the rows
             // leaves open, and no contradiction of it.
             (
@@ -676,11 +661,11 @@ mod tests {
                 vec![("frontend", "reflexive-unordered"), ("fuzz", "counterexample-order")],
                 NOT_EQUIVALENT,
             ),
-            ("a counterexample in the order alone", vec![("qed", "no-proof"), ("fuzz", "counterexample-order")], NOT_EQUIVALENT),
-            ("and a prover cut off", vec![("qed", "timeout"), ("fuzz", "counterexample-order")], NOT_EQUIVALENT),
+            ("a counterexample in the order alone", vec![("sqleq-solver", "no-proof"), ("fuzz", "counterexample-order")], NOT_EQUIVALENT),
+            ("and a prover cut off", vec![("sqleq-solver", "timeout"), ("fuzz", "counterexample-order")], NOT_EQUIVALENT),
             // Against a proof of the order it is a contradiction: the frontend showed the two
             // orders the same, or a prover's word was not given its `-unordered`.
-            ("a plain proof and a counterexample in the order", vec![("qed", "proved"), ("fuzz", "counterexample-order")], ALARM),
+            ("a plain proof and a counterexample in the order", vec![("sqleq-solver", "proved"), ("fuzz", "counterexample-order")], ALARM),
             (
                 "a literal proof and a counterexample in the order",
                 vec![("sqleq-solver", "proved-literal"), ("fuzz", "counterexample-order")],
@@ -730,20 +715,17 @@ mod tests {
             }
             assert!(suite::claims_rows(axis, INDEX).iter().all(|w| !w.ends_with("-gather")), "{axis} under index");
         }
-        // The QED prover is not asked about such a plan, and has no word for one.
-        assert!(suite::words("qed").iter().all(|w| !w.ends_with("-gather")));
-        assert!(!suite::axis_bindings("qed").contains(&GATHER));
     }
 
     #[test]
     fn verdicts_say_what_they_rest_on_and_what_was_cut_off() {
         assert_eq!(
-            v(&[("qed", "proved"), ("sqleq-solver", "proved"), ("fuzz", "timeout")]),
-            (EQUIVALENT, vec!["qed".to_string(), "sqleq-solver".to_string()], vec!["fuzz".to_string()])
+            v(&[("sqleq-solver", "proved"), ("cvc5", "proved"), ("fuzz", "timeout")]),
+            (EQUIVALENT, vec!["sqleq-solver".to_string(), "cvc5".to_string()], vec!["fuzz".to_string()])
         );
         assert_eq!(
-            v(&[("qed", "proved"), ("sqleq-solver", "no-proof"), ("fuzz", "counterexample")]).1,
-            ["fuzz", "qed"],
+            v(&[("cvc5", "proved"), ("sqleq-solver", "no-proof"), ("fuzz", "counterexample")]).1,
+            ["fuzz", "cvc5"],
             "an alarm names both sides"
         );
         // A verdict that rests on cvc5 says so: alone, and beside another prover.

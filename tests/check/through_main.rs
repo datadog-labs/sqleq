@@ -464,6 +464,29 @@ fn the_catalog_flag_is_the_default_and_a_header_wins() {
     }
 }
 
+/// A pair file from before the QED prover's axis went: its `expect qed` line fails the run, and
+/// the message says what the line was and what to do with it. Nothing is asked about the pair.
+#[test]
+fn a_pin_of_the_qed_prover_says_the_axis_was_removed() {
+    let f = Fakes::new();
+    let r = Run { f: &f, ss: "EQ", fuzz: "NO-COUNTEREXAMPLE" };
+    for line in ["-- expect qed: proved", "-- expect qed: no-proof", "-- expect qed: proved !known-unsound"] {
+        let text = pair(&EQ_OK, &["-- expect frontend: emit", line, "-- expect sqleq-solver: proved"]);
+        std::fs::write(&f.case, &text).unwrap();
+        for extra in [&[][..], &["--bless"][..]] {
+            let ran = r.main(extra, FE_SS);
+            assert_ne!(ran.code, 0, "{line} {extra:?}: {}{}", ran.out, ran.err);
+            let all = format!("{}{}", ran.out, ran.err);
+            assert!(all.contains("the axis `qed`, the QED prover, was removed; delete the line"), "{line} {extra:?}: {all}");
+            assert_eq!(read(&f.case), text, "{line} {extra:?}: the file is left as it was");
+        }
+    }
+    // Without the line the same pair passes.
+    std::fs::write(&f.case, pair(&EQ_OK, &["-- expect frontend: emit", "-- expect sqleq-solver: proved"])).unwrap();
+    let ran = r.main(&[], FE_SS);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+}
+
 #[test]
 fn fuzz_alone_needs_no_frontend() {
     let f = Fakes::new();
@@ -489,6 +512,13 @@ fn setup_errors_exit_2() {
         // The JVM fork of the original SQLSolver is gone, its axis and its switch.
         (vec!["--expect", "pinned", "--axes", "sqleq-solver,sqlsolver-jvm"], &f.case),
         (vec!["--sqlsolver-jvm"], &f.case),
+        // So is the QED prover: its axis and each of its switches.
+        (vec!["--expect", "pinned", "--axes", "frontend,qed"], &f.case),
+        (vec!["--qed"], &f.case),
+        (vec!["--prover", &nope], &f.case),
+        (vec!["--smt-timeout", "1000"], &f.case),
+        (vec!["--retry-smt-timeout", "1000"], &f.case),
+        (vec!["--qed-mem-gib", "1"], &f.case),
         (vec!["--expect", "equivalent", "--axes", "frontend"], &f.case),
         (vec!["--expect", "report-only", "--bless"], &f.case),
         (vec!["--expect", "pinned", "--axes", "frontend"], &plan),
@@ -871,77 +901,6 @@ fn a_plan_handed_in_is_read_in_the_dialect_it_names() {
     assert_eq!((case.get("dialect"), case["s_bucket"].as_str()), (None, Some("proved")), "{case}");
 }
 
-/// QED reads a REAL `+` as the real numbers' addition, and a PostgreSQL `numeric` has `NaN` (#234):
-/// it is asked about a copy of the plan in which that arithmetic is a function, and its answer is
-/// the case's, under the case's own name. A MySQL plan, whose REAL is a `DECIMAL`, and a plan with
-/// no such arithmetic are handed over as they are.
-#[test]
-fn qed_is_asked_about_numeric_arithmetic_as_a_function() {
-    let f = Fakes::new();
-    let plan = f.path().join("plan.json");
-    let seen = f.path().join("seen.json");
-    let keep = f.path().join("kept");
-    let run_plan = |text: &str| {
-        std::fs::write(&plan, text).unwrap();
-        let _ = std::fs::remove_file(&seen);
-        let out = f.path().join("plan-report.json");
-        let argv: Vec<String> = [
-            "--expect",
-            "report-only",
-            "--axes",
-            "frontend,qed",
-            "-j",
-            "1",
-            "--no-retry",
-            "--frontend",
-            &f.frontend.to_string_lossy(),
-            "--prover",
-            &f.prover.to_string_lossy(),
-            "--keep",
-            &keep.to_string_lossy(),
-            "--json",
-            &out.to_string_lossy(),
-            &plan.to_string_lossy(),
-        ]
-        .iter()
-        .map(|x| s(x))
-        .collect();
-        let ran = run(f.path(), &argv, &[("FAKE_QED", "proved"), ("FAKE_QED_SEEN", &seen.to_string_lossy())]);
-        assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
-        let v: serde_json::Value = serde_json::from_str(&read(&out)).unwrap();
-        v["cases"][0].clone()
-    };
-    // The one case's directory under `--keep`.
-    let kept = |name: &str| std::fs::read_dir(&keep).unwrap().next().unwrap().unwrap().path().join(name);
-    let sum = |dialect: &str| {
-        format!(
-            r#"{{"schemas": [], "queries": [{{"filter": {{"condition": {{"operator": ">", "operand": [{{"operator": "+", "operand": [{{"column": 1, "type": "REAL"}}, {{"column": 0, "type": "INTEGER"}}], "type": "REAL"}}, {{"column": 1, "type": "REAL"}}], "type": "BOOLEAN"}}, "source": {{"scan": 0}}}}}}, {{"scan": 0}}]{dialect}}}"#
-        )
-    };
-
-    // `amt + n > amt`: the prover sees a function of the two, the integer first by its text.
-    let case = run_plan(&sum(""));
-    assert_eq!(case["status"], "provable", "{case}");
-    let asked = read(&seen);
-    assert!(asked.contains("q_arith_add_integer_real") && !asked.contains(r#""+""#), "{asked}");
-    assert!(asked.contains(r#""operator":">""#), "the comparison is still QED's to read: {asked}");
-    // The kept directory has the plan as it was lowered, the copy QED read, and one answer.
-    assert_eq!(read(&kept("plan.json")), sum(""));
-    assert_eq!(read(&kept("plan.qed.json")), asked);
-    assert!(kept("plan.result").exists() && !kept("plan.qed.result").exists());
-
-    // MySQL's `DECIMAL` has no such value, and its plan is QED's as it is written.
-    let case = run_plan(&sum(r#", "dialect": "mysql""#));
-    assert_eq!((case["status"].as_str(), case["dialect"].as_str()), (Some("provable"), Some("mysql")), "{case}");
-    assert_eq!(read(&seen), sum(r#", "dialect": "mysql""#));
-    assert!(!kept("plan.qed.json").exists());
-
-    // Integer arithmetic is QED's own.
-    let ints = sum("").replace("REAL", "INTEGER");
-    assert_eq!(run_plan(&ints)["status"], "provable");
-    assert_eq!(read(&seen), ints);
-}
-
 /// sqleq-lean reads the pair file itself, as PostgreSQL: a pair written in MySQL is not handed to
 /// it, and its answer there is `unsupported`.
 #[test]
@@ -1267,16 +1226,14 @@ fn a_proof_under_the_gather_rule_is_pinned_as_one_and_is_evidence_for_no_truth()
 
 /// A `.json` plan names the binding it was lowered under, and is read as it says. A plan under a
 /// binding this build has no name for is handed to no prover: what a proof of it would say of the
-/// pair is not known. The QED prover reads no binding, and is not asked about a plan that names one.
+/// pair is not known.
 #[test]
 fn a_plan_handed_in_is_read_under_the_binding_it_names() {
     let f = Fakes::new();
     let log = f.argv_log.to_string_lossy().into_owned();
     let plan = f.path().join("plan.json");
-    let seen = f.path().join("seen.json");
     let run_plan = |text: &str, axes: &str, env: &[(&str, &str)]| {
         std::fs::write(&plan, text).unwrap();
-        let _ = std::fs::remove_file(&seen);
         let out = f.path().join("plan-report.json");
         let argv: Vec<String> = [
             "--expect",
@@ -1290,8 +1247,6 @@ fn a_plan_handed_in_is_read_under_the_binding_it_names() {
             &f.frontend.to_string_lossy(),
             "--sqleq-solver-bin",
             &f.solver.to_string_lossy(),
-            "--prover",
-            &f.prover.to_string_lossy(),
             "--json",
             &out.to_string_lossy(),
             &plan.to_string_lossy(),
@@ -1299,9 +1254,7 @@ fn a_plan_handed_in_is_read_under_the_binding_it_names() {
         .iter()
         .map(|x| s(x))
         .collect();
-        let seen = seen.to_string_lossy().into_owned();
-        let mut all =
-            vec![("FAKE_ARGV", log.as_str()), ("FAKE_SS", "EQ"), ("FAKE_QED", "proved"), ("FAKE_QED_SEEN", seen.as_str())];
+        let mut all = vec![("FAKE_ARGV", log.as_str()), ("FAKE_SS", "EQ")];
         all.extend_from_slice(env);
         let ran = run(f.path(), &argv, &all);
         assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
@@ -1325,13 +1278,4 @@ fn a_plan_handed_in_is_read_under_the_binding_it_names() {
     let plain = r#"{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]}"#;
     let case = run_plan(plain, FE_SS, &[]);
     assert_eq!((case.get("binding"), case["s_bucket"].as_str()), (None, Some("proved")), "{case}");
-
-    // The QED prover is handed the plan with `$N` bound alike, and not the one lowered under the rule.
-    let case = run_plan(plain, "frontend,qed", &[]);
-    assert_eq!(case["status"], "provable", "{case}");
-    assert!(seen.exists(), "QED was not asked about a plain plan");
-    let case = run_plan(bound, "frontend,qed", &[]);
-    assert_eq!(case["status"], "lowered", "{case}");
-    assert!(case["qed_unasked"].as_str().unwrap_or("").contains("the gather rule"), "{case}");
-    assert!(!seen.exists(), "QED was asked about a plan lowered under the gather rule");
 }

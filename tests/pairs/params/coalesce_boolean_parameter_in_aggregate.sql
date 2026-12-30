@@ -7,7 +7,6 @@
 -- catalog: inferred-seeded
 -- expect frontend: emit
 -- expect fuzz: no-counterexample
--- expect qed: proved
 -- expect sqleq-solver: proved
 -- expect cvc5: proved
 -- expect lean: unsupported

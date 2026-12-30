@@ -30,7 +30,7 @@ impl<'a> Run<'a> {
         std::fs::write(&corpus, CORPUS).unwrap();
         let mut r = Run { f, corpus, env: Vec::new() };
         r.set("FAKE_ARGV", &f.argv_log.to_string_lossy());
-        r.set("FAKE_QED", "proved").set("FAKE_SS", "NEQ").set("FAKE_FUZZ", "NO-COUNTEREXAMPLE");
+        r.set("FAKE_SS", "NEQ").set("FAKE_FUZZ", "NO-COUNTEREXAMPLE");
         r
     }
 
@@ -45,7 +45,6 @@ impl<'a> Run<'a> {
         let mut a = Vec::new();
         for (flag, bin) in [
             ("--frontend", &f.frontend),
-            ("--prover", &f.prover),
             ("--sqleq-solver-bin", &f.solver),
             ("--fuzz-bin", &f.fuzz),
             ("--lean-bin", &f.lean),
@@ -95,11 +94,11 @@ fn rows_are_named_by_their_index_and_reach_every_axis_as_rows() {
     let mut r = Run::new(&f);
     let fuzz_argv = f.path().join("fuzz.argv");
     r.set("FAKE_FUZZ_ARGV", &fuzz_argv.to_string_lossy()).set("FAKE_LEAN", "unsupported");
-    let (ran, cases) = r.cases(&["--axes", "frontend,qed,fuzz,lean"]);
+    let (ran, cases) = r.cases(&["--axes", "frontend,fuzz,lean"]);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
     assert_eq!(names(&cases), [row(0), row(2), row(3)], "row 1 is no pair, and still uses up its number");
     for c in &cases {
-        assert_eq!(c["status"], "provable", "{c}");
+        assert_eq!(c["status"], "lowered", "{c}");
         assert_eq!(c["f_verdict"], "no-counterexample");
         assert_eq!(c["l_raw"]["generated"], true, "the Lean record is kept whole");
     }
@@ -188,11 +187,11 @@ fn the_portfolio_credits_a_reflexive_row() {
     let f = Fakes::new();
     let mut r = Run::new(&f);
     r.set("FAKE_FE_STATUS", "reflexive");
-    let (_, cases) = r.cases(&["--portfolio", "--axes", "frontend,qed"]);
+    let (_, cases) = r.cases(&["--portfolio", "--axes", "frontend,sqleq-solver"]);
     assert_eq!(cases[0]["portfolio"]["verdict"], "equivalent", "{}", cases[0]);
     assert_eq!(cases[0]["portfolio"]["by"], serde_json::json!(["frontend"]));
     r.set("FAKE_FE_STATUS", "refuse");
-    let (_, cases) = r.cases(&["--portfolio", "--axes", "frontend,qed"]);
+    let (_, cases) = r.cases(&["--portfolio", "--axes", "frontend,sqleq-solver"]);
     assert_eq!(cases[0]["portfolio"]["verdict"], "undecided", "{}", cases[0]);
 }
 
@@ -225,20 +224,20 @@ fn jsonl_streams_every_case_and_resume_skips_the_ones_it_holds() {
     let j = jsonl.to_string_lossy().into_owned();
     // A torn last line, as a killed run leaves it, is not a case.
     std::fs::write(&jsonl, format!("{{\"name\": \"{}\"}}\n{{\"name\": \"pai", row(0))).unwrap();
-    let (ran, cases) = r.cases(&["--axes", "frontend,qed", "--jsonl", &j, "--resume"]);
+    let (ran, cases) = r.cases(&["--axes", "frontend", "--jsonl", &j, "--resume"]);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
     assert_eq!(names(&cases), [row(2), row(3)], "row 0 was already there");
     let lines = std::fs::read_to_string(&jsonl).unwrap();
     let written: Vec<Value> = lines.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     assert_eq!(written.len(), 3);
-    assert_eq!(written[2]["status"], "provable", "each line is the whole case");
+    assert_eq!(written[2]["status"], "lowered", "each line is the whole case");
 
     let calls = argv_lines(&f).len();
-    let (_, cases) = r.cases(&["--axes", "frontend,qed", "--jsonl", &j, "--resume"]);
+    let (_, cases) = r.cases(&["--axes", "frontend", "--jsonl", &j, "--resume"]);
     assert!(cases.is_empty() && argv_lines(&f).len() == calls, "nothing left to run");
 
     // Without --resume the file starts over.
-    r.cases(&["--axes", "frontend,qed", "--jsonl", &j]);
+    r.cases(&["--axes", "frontend", "--jsonl", &j]);
     assert_eq!(std::fs::read_to_string(&jsonl).unwrap().lines().count(), 3);
 }
 
@@ -247,7 +246,7 @@ fn a_case_goes_to_jsonl_only_after_its_last_axis() {
     let f = Fakes::new();
     let r = Run::new(&f);
     let jsonl = f.path().join("run.jsonl");
-    r.cases(&["--axes", "frontend,qed,sqleq-solver,fuzz", "--jsonl", &jsonl.to_string_lossy()]);
+    r.cases(&["--axes", "frontend,sqleq-solver,fuzz", "--jsonl", &jsonl.to_string_lossy()]);
     let written: Vec<Value> =
         std::fs::read_to_string(&jsonl).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     assert_eq!(written.len(), 3, "once each");
@@ -281,14 +280,14 @@ fn bin_dir_supplies_every_backend_and_a_missing_one_is_an_error() {
 fn the_retry_pass_has_its_own_budget() {
     let f = Fakes::new();
     let mut r = Run::new(&f);
-    r.set("FAKE_QED_SLEEP", "2");
+    r.set("FAKE_FE_SLEEP", "2");
     let only = f.path().join("only.txt");
     std::fs::write(&only, format!("{}\n", row(0))).unwrap();
     let o = only.to_string_lossy().into_owned();
-    let (_, cases) = r.cases(&["--axes", "frontend,qed", "--only", &o, "-t", "1"]);
+    let (_, cases) = r.cases(&["--axes", "frontend", "--only", &o, "-t", "1"]);
     assert_eq!(cases[0]["status"], "timeout", "the first tier's budget is 1s, and so is the retry's");
-    let (ran, cases) = r.cases(&["--axes", "frontend,qed", "--only", &o, "-t", "1", "--retry-timeout", "10"]);
-    assert_eq!(cases[0]["status"], "provable", "the second tier has 10s: {}", ran.out);
+    let (ran, cases) = r.cases(&["--axes", "frontend", "--only", &o, "-t", "1", "--retry-timeout", "10"]);
+    assert_eq!(cases[0]["status"], "lowered", "the second tier has 10s: {}", ran.out);
     assert!(ran.out.contains("10s each"), "{}", ran.out);
 }
 
@@ -359,28 +358,14 @@ fn a_fuzz_caveat_is_kept_in_the_record_and_named_in_the_report() {
 }
 
 #[test]
-fn the_prover_runs_under_its_memory_cap() {
+fn the_solver_runs_under_its_memory_cap() {
     let f = Fakes::new();
     let mut r = Run::new(&f);
     let lim = f.path().join("ulimit");
     r.set("FAKE_ULIMIT", &lim.to_string_lossy());
-    r.cases(&["--axes", "frontend,qed", "--qed-mem-gib", "1"]);
+    r.cases(&["--axes", "frontend,sqleq-solver", "--sqleq-solver-mem-gib", "1"]);
     let seen = std::fs::read_to_string(&lim).unwrap();
     assert!(!seen.is_empty() && seen.lines().all(|l| l == "1048576"), "{seen}");
-}
-
-#[test]
-fn a_crashed_prover_leaves_its_exit_code() {
-    let f = Fakes::new();
-    let mut r = Run::new(&f);
-    r.set("FAKE_QED_SIGNAL", "SEGV");
-    let (_, cases) = r.cases(&["--axes", "frontend,qed", "--no-retry"]);
-    let c = &cases[0];
-    assert_eq!((c["status"].as_str(), c["q_rc"].as_i64()), (Some("panic"), Some(-11)), "{c}");
-    assert!(c["q_tail"].as_str().is_some_and(|t| t.contains("--- stderr ---")));
-    r.set("FAKE_QED_SIGNAL", "");
-    let (_, cases) = r.cases(&["--axes", "frontend,qed"]);
-    assert!(cases[0].get("q_rc").is_none(), "only a crash carries one");
 }
 
 #[test]

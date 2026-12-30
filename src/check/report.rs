@@ -11,9 +11,7 @@ use serde::Serialize;
 
 use crate::check::axes::{cvc5, fuzz, lean, solver};
 use crate::check::portfolio;
-use crate::check::case::{
-    Case, LOWERED, PANIC, PROVABLE, PROVABLE_UNORDERED, REFUSED, STATUS_ORDER, TIMEOUT, UNPROVABLE,
-};
+use crate::check::case::{Case, LOWERED, REFUSED, STATUS_ORDER, TIMEOUT};
 use crate::check::pinned::Pinned;
 use crate::check::suite::{self, Judgement};
 
@@ -53,43 +51,26 @@ fn rule(c: Color) -> String {
 
 pub fn fmt_status(c: Color, status: &str) -> String {
     let glyph = match status {
-        PROVABLE => "✓",
-        // The same rows, proved; the same order, not shown.
-        PROVABLE_UNORDERED => "≈",
-        UNPROVABLE => "✗",
         TIMEOUT => "⏱",
         REFUSED => "⚠",
-        PANIC => "💥",
         LOWERED => "·",
         _ => "?",
     };
     let s = format!("{glyph} {status}");
     match status {
-        PROVABLE => c.green(&s),
-        PROVABLE_UNORDERED | UNPROVABLE | TIMEOUT | REFUSED => c.yellow(&s),
+        TIMEOUT | REFUSED => c.yellow(&s),
         LOWERED => c.dim(&s),
         _ => c.red(&s),
     }
 }
 
 pub fn print_case_line(c: Color, case: &Case, name_w: usize) {
-    let mut extra = Vec::new();
-    if case.complete_fragment {
-        extra.push("complete-frag".to_string());
-    }
-    if case.smt_timed_out {
-        extra.push(c.yellow("smt-timeout"));
-    }
-    if case.nontrivial_perms {
-        extra.push("perm".to_string());
-    }
-    let tag = if extra.is_empty() { String::new() } else { format!("  {}", c.dim(&extra.join(" "))) };
     // Show the last non-empty line -- for a refusal that is the frontend's own one-line reason,
     // which is the useful part.
     let last = suite::splitlines(&case.message).into_iter().map(str::trim).rfind(|l| !l.is_empty());
     let msg = last.map(|l| format!("  {}", c.dim(&format!("— {l}")))).unwrap_or_default();
     println!(
-        "  {:<22} {:<name_w$}  {}{tag}{msg}",
+        "  {:<22} {:<name_w$}  {}{msg}",
         fmt_status(c, &case.status),
         case.name,
         c.dim(&format!("{:6.2}s", case.wall))
@@ -163,8 +144,8 @@ fn print_portfolio_line(c: Color, case: &Case, o: &portfolio::Outcome, name_w: u
     );
 }
 
-/// What each axis an alarm rests on said, in the order `by` names them: `qed: proved, fuzz:
-/// counterexample`.
+/// What each axis an alarm rests on said, in the order `by` names them: `sqleq-solver: proved,
+/// fuzz: counterexample`.
 fn alarm_words(case: &Case, by: &[String]) -> String {
     let said = crate::check::pinned::observe(case, &crate::check::suite::AXES);
     let words: Vec<String> = by.iter().filter_map(|a| said.get(a).map(|(w, _)| format!("{a}: {w}"))).collect();
@@ -248,7 +229,7 @@ pub fn print_portfolio(c: Color, cases: &[Case], backends: &[&str], deadline: f6
         }
     }
     println!("{}", rule(c));
-    // The qed axis's `capability` footing, pairs whose two queries differ, less the refused pairs
+    // The provers' `capability` footing, pairs whose two queries differ, less the refused pairs
     // the frontend found reflexive: here those are `equivalent`, and their two sides are one query,
     // so counting them would turn a difference in text alone into capability.
     let differ: Vec<&portfolio::Outcome> = outcomes
@@ -331,7 +312,7 @@ pub fn print_portfolio(c: Color, cases: &[Case], backends: &[&str], deadline: f6
     println!(
         "{}",
         c.dim(
-            "  note  `equivalent` is a proof under index binding, the claim `provable` makes; the\n        \
+            "  note  `equivalent` is a proof under index binding, the claim `proved` makes; the\n        \
              gather verdicts are the Lean axis's weaker claims. `timeout` and `undecided` say only\n        \
              that no backend decided the pair in time -- neither is `not-equivalent`."
         )
@@ -423,12 +404,10 @@ fn print_capability(c: Color, cases: &[Case], prover: Option<&str>) {
     println!("{}", c.dim(&format!("  {:<13} {detail}", "")));
 }
 
-/// The frontend's statuses (and the QED prover's, when asked), the proved line when the QED prover
-/// is the run's prover (`primary`), and the run's timing. sqleq-solver's proved line is in its own
-/// section ([`print_sqlsolver`]).
-pub fn print_summary(c: Color, cases: &[Case], wall: f64, primary: Option<&str>) {
+/// The frontend's statuses and the run's timing. sqleq-solver's proved line is in its own section
+/// ([`print_sqlsolver`]).
+pub fn print_summary(c: Color, cases: &[Case], wall: f64) {
     let count = |s: &str| cases.iter().filter(|x| x.status == s).count();
-    let total = cases.len();
     println!();
     println!("{}", c.bold("  Summary"));
     println!("{}", rule(c));
@@ -450,15 +429,6 @@ pub fn print_summary(c: Color, cases: &[Case], wall: f64, primary: Option<&str>)
         }
     }
     println!("{}", rule(c));
-    // Without the qed axis as the run's prover these statuses are not its verdicts, and a
-    // `proved 0/N` line would read as a prover that failed everything.
-    if primary == Some("qed") {
-        let provable = count(PROVABLE);
-        let pct = if total > 0 { 100.0 * provable as f64 / total as f64 } else { 0.0 };
-        println!("  {:<13} {provable}/{total}  ({pct:.1}%)", c.bold("proved"));
-        print_capability(c, cases, primary);
-    }
-    print_unordered_note(c, count(PROVABLE_UNORDERED), PROVABLE_UNORDERED);
     println!("  {:<13} {wall:.2}s", c.dim("wall time"));
     if !cases.is_empty() {
         let avg = cases.iter().map(|x| x.wall).sum::<f64>() / cases.len() as f64;
@@ -477,9 +447,8 @@ pub fn print_summary(c: Color, cases: &[Case], wall: f64, primary: Option<&str>)
 /// The SQLSolver axis, and the warnings that have to travel with it.
 ///
 /// sqleq-solver is the run's prover whenever it is asked (`primary`), so this is the prover's own
-/// section: its buckets, what it proved, and, when the QED prover was asked too (`qed`), the QED
-/// prover as a second opinion set against it.
-pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, primary: Option<&str>, qed: bool) {
+/// section: its buckets and what it proved.
+pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, primary: Option<&str>) {
     let who = "sqleq-solver";
     let scored: Vec<&Case> = cases.iter().filter(|x| x.s_bucket.is_some()).collect();
     if scored.is_empty() {
@@ -499,15 +468,7 @@ pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, primary:
     }
     println!("{}", rule(c));
 
-    // These cells stand on the same footing as `capability`: pairs whose two queries actually
-    // differ, and real proofs only. A pair that reaches either prover as `x` against `x` was
-    // answered by neither -- their `proved-literal` is this harness's `trivial` seen from the
-    // other side -- so counting it would inflate both columns and the agreement between them.
-    let diff: Vec<&&Case> = scored.iter().filter(|x| x.trivial == Some(false)).collect();
-    let qed_proved: BTreeSet<&str> = diff.iter().filter(|x| x.status == PROVABLE).map(|x| x.name.as_str()).collect();
-    let solver_proved: BTreeSet<&str> =
-        diff.iter().filter(|x| x.s_bucket.as_deref() == Some(solver::PROVED)).map(|x| x.name.as_str()).collect();
-    // This axis's own cost, printed inside its section, before any second opinion's table.
+    // This axis's own cost, printed inside its section.
     let cost = || {
         if let Some(w) = stats.wall_s {
             let mut detail = format!("{w:.2}s over {} row(s)", stats.answered.unwrap_or(0));
@@ -526,12 +487,6 @@ pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, primary:
     println!("  {:<13} {proved}/{}  ({pct:.1}%)", c.bold("proved"), cases.len());
     print_capability(c, cases, primary);
     cost();
-    if qed {
-        println!();
-        println!("{}{}", c.bold("  Second opinion"), c.dim("  — the QED prover, over the same lowered IR"));
-        println!("{}", rule(c));
-        print_agreement(c, diff.len(), (who, &solver_proved), ("the QED prover", &qed_proved));
-    }
     println!(
         "{}",
         c.dim(
@@ -543,47 +498,10 @@ pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, primary:
     print_unordered_note(c, unordered.iter().filter_map(|b| counts.get(b)).sum(), solver::PROVED_UNORDERED);
     let gathered = [solver::PROVED_GATHER, solver::PROVED_LITERAL_GATHER];
     print_gather_note(c, gathered.iter().filter_map(|b| counts.get(b)).sum(), solver::PROVED_GATHER);
-    if qed {
-        println!(
-            "{}",
-            c.dim(
-                "        Both opinions come through this repo's frontend, so where they\n        agree they \
-                 corroborate the provers, not the lowering."
-            )
-        );
-    }
-}
-
-/// The run's prover (`first`) set against the second opinion (`second`) over the `of` pairs that
-/// differ: what both proved, what each proved alone, and the second's own proofs by name, which is
-/// what asking it adds.
-fn print_agreement(c: Color, of: usize, first: (&str, &BTreeSet<&str>), second: (&str, &BTreeSet<&str>)) {
-    let (first_name, ours) = first;
-    let (second_name, theirs) = second;
-    let both = ours.intersection(theirs).count();
-    let only_first = ours.difference(theirs).count();
-    let only_second: Vec<&str> = theirs.difference(ours).copied().collect();
-    let union = ours.union(theirs).count();
-    println!("  {:<22} {:>5}", "of pairs that differ", of);
-    println!("  {:<22} {both:>5}", "both provers");
-    println!("  {:<22} {only_first:>5}", format!("only {first_name}"));
-    println!(
-        "  {:<22} {}   {}",
-        format!("only {second_name}"),
-        c.bold(&format!("{:>5}", only_second.len())),
-        c.dim("what the second opinion adds")
-    );
-    for name in only_second.iter().take(10) {
-        println!("{}", c.dim(&format!("  {:<22}       {name}", "")));
-    }
-    if only_second.len() > 10 {
-        println!("{}", c.dim(&format!("  {:<22}       … and {} more", "", only_second.len() - 10)));
-    }
-    println!("  {:<22} {:>5}", "neither", of - union);
 }
 
 /// A case's line from the SQLSolver axis, when sqleq-solver is the run's prover: its bucket where
-/// the frontend pass's line has the QED prover's status.
+/// the frontend pass's line has the frontend's status.
 pub fn print_solver_line(c: Color, case: &Case, name_w: usize) {
     let bucket = case.s_bucket.as_deref().unwrap_or("");
     let glyph = match bucket {
@@ -675,7 +593,7 @@ pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64) {
 }
 
 /// The provers whose proof a portfolio's `equivalent` can rest on, in the report's order.
-const PORTFOLIO_PROVERS: [&str; 3] = ["qed", "sqleq-solver", "cvc5"];
+const PORTFOLIO_PROVERS: [&str; 2] = ["sqleq-solver", "cvc5"];
 
 pub fn print_cvc5(c: Color, cases: &[Case], stats: &cvc5::Stats, driver: &str) {
     let scored: Vec<&Case> = cases.iter().filter(|x| x.c_bucket.is_some()).collect();
@@ -794,7 +712,7 @@ pub fn print_lean(c: Color, cases: &[Case], stats: &lean::Stats) {
         "{}",
         c.dim(
             "  note  `proved-gather` is proved under the gather rule: the unnest\n        side's array $j is column \
-             j of the VALUES rows. It is not the\n        same-$N claim `provable` makes. \
+             j of the VALUES rows. It is not the\n        same-$N claim `proved` makes. \
              `proved-gather-generated` is\n        weaker still: the arrays also carry the values the VALUES \
              side's\n        generated cells (DEFAULT, now()) evaluated to, and under\n        \
              `proved-gather-computed` what its computed cells did. See docs/LEAN.md."
@@ -1005,15 +923,13 @@ pub enum Finding {
 #[derive(Serialize)]
 pub struct Meta {
     pub axes: Vec<String>,
-    /// Whose verdict `--expect equivalent` and the `triviality` counts read: `sqleq-solver`, `qed`,
-    /// or `portfolio` (the combined verdict). Absent when no prover was asked.
+    /// Whose verdict `--expect equivalent` and the `triviality` counts read: `sqleq-solver`, or
+    /// `portfolio` (the combined verdict). Absent when sqleq-solver was not asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
     pub frontend: Option<String>,
-    pub prover: Option<String>,
     pub jobs: usize,
     pub timeout_s: f64,
-    pub smt_timeout_ms: Option<u64>,
     pub total: usize,
     pub wall_s: f64,
     pub triviality: Triviality,
@@ -1059,10 +975,6 @@ pub fn write_csv(path: &str, cases: &[Case], portfolio: bool, cvc5: bool, cvc5_b
         "refuse_kind",
         "wall",
         "lower_wall",
-        "prove_wall",
-        "complete_fragment",
-        "smt_timed_out",
-        "nontrivial_perms",
         "message",
         "s_bucket",
         "s_verdict",
@@ -1100,10 +1012,6 @@ pub fn write_csv(path: &str, cases: &[Case], portfolio: bool, cvc5: bool, cvc5_b
             x.refuse_kind.clone(),
             x.wall.to_string(),
             x.lower_wall.to_string(),
-            x.prove_wall.to_string(),
-            x.complete_fragment.to_string(),
-            x.smt_timed_out.to_string(),
-            x.nontrivial_perms.to_string(),
             x.message.clone(),
             opt(&x.s_bucket),
             opt(&x.s_verdict),
@@ -1146,11 +1054,8 @@ mod tests {
     #[test]
     fn statuses_carry_their_glyphs() {
         let c = Color { on: false };
-        assert_eq!(fmt_status(c, PROVABLE), "✓ provable");
-        assert_eq!(fmt_status(c, UNPROVABLE), "✗ unprovable");
         assert_eq!(fmt_status(c, TIMEOUT), "⏱ timeout");
         assert_eq!(fmt_status(c, REFUSED), "⚠ refused");
-        assert_eq!(fmt_status(c, PANIC), "💥 panic");
         assert_eq!(fmt_status(c, ERROR), "? error");
         assert_eq!(fmt_status(c, LOWERED), "· lowered");
     }

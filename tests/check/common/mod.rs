@@ -61,13 +61,15 @@ pub fn exe(path: &Path, body: &str) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Lowers every pair to two different plans and records its arguments in `$FAKE_ARGV`; packages a
-/// second-opinion job on `--sqlsolver`. Asked for `--dialect mysql`, the plan says so. The plan
+/// Lowers every pair to two different plans and records its arguments in `$FAKE_ARGV`, after
+/// `$FAKE_FE_SLEEP` seconds when that is set; packages a prover's job on `--sqlsolver`. Asked for
+/// `--dialect mysql`, the plan says so. The plan
 /// carries `$FAKE_FE_ORDER`, a JSON value, as its `order` when that is set, as the real binary's
 /// does for a pair in which a query ends in an `ORDER BY`. Asked with `--gather`, and only then,
 /// it names `$FAKE_FE_BINDING` as its `binding` when that is set, as the real binary's names
 /// `gather` for a pair it lowers under that rule.
 pub const FAKE_FRONTEND: &str = r#"printf '%s\n' "$*" >> "$FAKE_ARGV"
+[ -n "$FAKE_FE_SLEEP" ] && sleep "$FAKE_FE_SLEEP"
 order=""; [ -n "$FAKE_FE_ORDER" ] && order=", \"order\": $FAKE_FE_ORDER"
 binding=""
 case " $* " in *" --gather "*) [ -n "$FAKE_FE_BINDING" ] && binding=", \"binding\": \"$FAKE_FE_BINDING\"" ;; esac
@@ -120,8 +122,13 @@ printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]%s%s%s}' "$dialect"
 /// Answers `$FAKE_SS` for every job, after `$FAKE_SS_SLEEP` seconds when that is set; kills itself
 /// on reaching the job named `$FAKE_SS_DIE_ON`, as a driver out of memory would die. Each row
 /// echoes the dialect `$FAKE_SS_DIALECT` when that is set, as the real driver echoes the plan's,
-/// and the binding `$FAKE_SS_BINDING` likewise.
-pub const FAKE_SOLVER: &str = r#"[ -n "$FAKE_SS_SLEEP" ] && sleep "$FAKE_SS_SLEEP"
+/// and the binding `$FAKE_SS_BINDING` likewise. Appends its pid to `$FAKE_PIDS` and its
+/// address-space limit to `$FAKE_ULIMIT` when those are set, and sleeps 30 seconds the first time
+/// it runs when `$FAKE_SS_ONCE` names a file that does not exist yet.
+pub const FAKE_SOLVER: &str = r#"[ -n "$FAKE_PIDS" ] && echo $$ >> "$FAKE_PIDS"
+[ -n "$FAKE_ULIMIT" ] && ulimit -v >> "$FAKE_ULIMIT"
+if [ -n "$FAKE_SS_ONCE" ] && [ ! -e "$FAKE_SS_ONCE" ]; then : > "$FAKE_SS_ONCE"; sleep 30; fi
+[ -n "$FAKE_SS_SLEEP" ] && sleep "$FAKE_SS_SLEEP"
 dialect=""; [ -n "$FAKE_SS_DIALECT" ] && dialect=", \"dialect\": \"$FAKE_SS_DIALECT\""
 [ -n "$FAKE_SS_BINDING" ] && dialect="$dialect, \"binding\": \"$FAKE_SS_BINDING\""
 while IFS= read -r line || [ -n "$line" ]; do
@@ -156,21 +163,6 @@ case "$FAKE_FUZZ_ORDER" in
     *) echo "order: unordered ($FAKE_FUZZ_ORDER)" ;;
 esac
 exit 0
-"#;
-
-/// Writes `<stem>.result` saying `provable` when `$FAKE_QED` is `proved`. Appends its pid to
-/// `$FAKE_PIDS`, sleeps `$FAKE_QED_SLEEP` seconds when that is set, and 30 seconds the first time
-/// it runs when `$FAKE_QED_ONCE` names a file that does not exist yet. Copies the plan it was given
-/// to `$FAKE_QED_SEEN`.
-pub const FAKE_PROVER: &str = r#"for a in "$@"; do json=$a; done
-[ -n "$FAKE_QED_SEEN" ] && cp "$json" "$FAKE_QED_SEEN"
-[ -n "$FAKE_PIDS" ] && echo $$ >> "$FAKE_PIDS"
-[ -n "$FAKE_ULIMIT" ] && ulimit -v >> "$FAKE_ULIMIT"
-if [ -n "$FAKE_QED_ONCE" ] && [ ! -e "$FAKE_QED_ONCE" ]; then : > "$FAKE_QED_ONCE"; sleep 30; fi
-[ -n "$FAKE_QED_SLEEP" ] && sleep "$FAKE_QED_SLEEP"
-[ -n "$FAKE_QED_SIGNAL" ] && kill -"$FAKE_QED_SIGNAL" $$
-case "$FAKE_QED" in proved) p=true ;; *) p=false ;; esac
-printf '{"provable": %s, "panicked": false}' "$p" > "${json%.json}.result"
 "#;
 
 /// Answers `$FAKE_LEAN` for every pair file it is given, or under `--csv` for every name in
@@ -217,7 +209,6 @@ pub struct Fakes {
     pub solver: PathBuf,
     pub cvc5: PathBuf,
     pub fuzz: PathBuf,
-    pub prover: PathBuf,
     pub lean: PathBuf,
     pub argv_log: PathBuf,
     pub case: PathBuf,
@@ -232,7 +223,6 @@ impl Fakes {
             solver: exe(&d.join("ss"), FAKE_SOLVER),
             cvc5: exe(&d.join("cv"), FAKE_CVC5),
             fuzz: exe(&d.join("fz"), FAKE_FUZZ),
-            prover: exe(&d.join("qed"), FAKE_PROVER),
             lean: exe(&d.join("ln"), FAKE_LEAN),
             argv_log: d.join("argv.log"),
             case: d.join("case.sql"),

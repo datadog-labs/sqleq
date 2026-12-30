@@ -67,7 +67,7 @@ impl Dialect {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Expect {
-    /// Nonzero exit unless every case is provable -- for validating known-equivalent rewrite pairs
+    /// Nonzero exit unless every case is proved -- for validating known-equivalent rewrite pairs
     /// in CI. Under --portfolio, unless every case's verdict is equivalent.
     Equivalent,
     /// Exit 0 whatever the cases say, unless a case is an alarm: a proof and a counterexample on one
@@ -182,10 +182,6 @@ pub struct Args {
     #[arg(long, requires = "jsonl")]
     pub resume: bool,
 
-    /// Cap the QED prover's address space -- its z3 and cvc5 included -- at GIB, as `ulimit -v` does.
-    #[arg(long, value_name = "GIB")]
-    pub qed_mem_gib: Option<f64>,
-
     /// Cap each sqleq-solver driver's address space at GIB. A row it dies on is recorded as an
     /// error and the rest go on.
     #[arg(long, value_name = "GIB")]
@@ -200,10 +196,6 @@ pub struct Args {
     /// longer tier for the cases the first one ran out of time or crashed on. Positive, or `inf`.
     #[arg(long, value_name = "S", value_parser = seconds)]
     pub retry_timeout: Option<f64>,
-
-    /// The retry pass's QED_SMT_TIMEOUT, in ms (default: --smt-timeout).
-    #[arg(long, value_name = "MS")]
-    pub retry_smt_timeout: Option<u64>,
 
     /// Cases the retry pass runs at once (default: 1, serially, so a case starved under -j gets the
     /// machine to itself).
@@ -227,8 +219,8 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub lean_replay_plan: Option<String>,
 
-    /// Parallel cases (default: min(8, ncpu)). Each case itself runs z3+cvc5, so avoid heavy
-    /// oversubscription.
+    /// Parallel cases (default: min(8, ncpu)). Under --portfolio a case runs every asked backend
+    /// at once, so avoid heavy oversubscription.
     #[arg(short = 'j', long, default_value_t = default_jobs())]
     pub jobs: usize,
 
@@ -241,15 +233,10 @@ pub struct Args {
     /// combined verdict per case: equivalent, equivalent-gather, equivalent-gather-generated or
     /// equivalent-gather-computed (Lean's weaker claims), not-equivalent, alarm (a proof and a
     /// counterexample), timeout or undecided. Asks frontend, sqleq-solver and fuzz, and cvc5 when
-    /// its binary (sqleq-cvc5) is found, unless --axes says otherwise; --qed adds the QED prover
-    /// and --lean adds Lean. The verdict decides the exit code, and an alarm always fails the run.
-    /// Not with --expect pinned.
+    /// its binary (sqleq-cvc5) is found, unless --axes says otherwise; --lean adds Lean. The
+    /// verdict decides the exit code, and an alarm always fails the run. Not with --expect pinned.
     #[arg(long)]
     pub portfolio: bool,
-
-    /// QED_SMT_TIMEOUT for each SMT request, in ms (default: prover's own default of 10000).
-    #[arg(long, value_name = "MS")]
-    pub smt_timeout: Option<u64>,
 
     /// Exit-code policy.
     #[arg(long, value_enum, default_value_t = Expect::Equivalent)]
@@ -257,14 +244,13 @@ pub struct Args {
 
     /// What an ORDER BY that ends a query counts for. `compare`: the two queries must return
     /// their rows in the same order, so a pair proved to return the same rows whose two orders
-    /// the frontend does not show the same is `provable-unordered` (`proved-unordered`,
-    /// `equivalent-unordered`), which --expect equivalent fails. `ignore`: the rows alone are
-    /// compared, and such a pair is `provable`. Not with --expect pinned: the pins are answers
-    /// under `compare`.
+    /// the frontend does not show the same is `proved-unordered` (`equivalent-unordered` under
+    /// --portfolio), which --expect equivalent fails. `ignore`: the rows alone are compared, and
+    /// such a pair is `proved`. Not with --expect pinned: the pins are answers under `compare`.
     #[arg(long, value_enum, default_value_t = Order::Compare)]
     pub order: Order,
 
-    /// Comma-separated axes to run: frontend, fuzz, qed, sqleq-solver, cvc5, cvc5-bounded, lean
+    /// Comma-separated axes to run: frontend, fuzz, sqleq-solver, cvc5, cvc5-bounded, lean
     /// (default: frontend,sqleq-solver). A prover axis brings in frontend. sqlsolver-rust is the
     /// old name of sqleq-solver.
     #[arg(long, value_name = "LIST")]
@@ -294,15 +280,15 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub csv: Option<String>,
 
-    /// Keep intermediate .json/.result under DIR (default: ephemeral temp dirs, cleaned up). Each
-    /// case's directory under DIR is emptied before the case runs, so a re-run never reads the
-    /// files a previous run left there.
+    /// Keep each case's intermediate files, its plan among them, under DIR (default: ephemeral
+    /// temp dirs, cleaned up). Each case's directory under DIR is emptied before the case runs, so
+    /// a re-run never reads the files a previous run left there.
     #[arg(long, value_name = "DIR")]
     pub keep: Option<String>,
 
-    /// Don't re-run transient failures (panic/timeout/error) serially at the end. By default they
-    /// are retried once with no contention, so a heavy case starved under -j isn't misreported as
-    /// a failure.
+    /// Don't re-run transient failures (timeout/error) serially at the end. By default they are
+    /// retried once with no contention, so a heavy case starved under -j isn't misreported as a
+    /// failure.
     #[arg(long)]
     pub no_retry: bool,
 
@@ -323,23 +309,11 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     pub frontend: Option<String>,
 
-    /// Path to qed-prover (else $QED_PROVER / PATH / the newest Nix-wrapped build).
-    #[arg(long, value_name = "PATH")]
-    pub prover: Option<String>,
-
     /// Ask sqleq-solver, this repo's prover, about every case that lowered. It is the default prover,
     /// asked unless --axes leaves it out, so the flag only matters beside an --axes list. Its NEQ is
     /// never a refutation. See docs/SQLSOLVER.md.
     #[arg(long)]
     pub sqleq_solver: bool,
-
-    /// Also ask the QED prover about every case that lowered, over the same Input JSON
-    /// sqleq-solver gets: a second opinion, asked only on request. Under --portfolio its proof
-    /// decides a verdict like any prover's. Outside --portfolio and --expect pinned it never changes
-    /// the exit code while sqleq-solver is asked, unless its proof meets a fuzz counterexample (an
-    /// alarm); with --axes leaving sqleq-solver out, the policy reads QED instead.
-    #[arg(long)]
-    pub qed: bool,
 
     /// The sqleq-solver binary, whenever a run asks it (else --bin-dir / $SQLEQ_SOLVER_BIN / PATH /
     /// the newer of this repo's target/{release,debug} builds).
@@ -415,8 +389,8 @@ pub struct Args {
 }
 
 /// What `--portfolio` asks when `--axes` names nothing: the backends a build of this crate's
-/// default features has. The QED prover is asked on request (`--qed`), and cvc5 joins these when
-/// its binary is found ([`default_portfolio`], [`with_cvc5`]).
+/// default features has. cvc5 joins these when its binary is found ([`default_portfolio`],
+/// [`with_cvc5`]).
 pub const PORTFOLIO_DEFAULT: [&str; 3] = ["frontend", "sqleq-solver", "fuzz"];
 
 /// Whether the run is a portfolio whose backends the flags left to the default: the one case in
@@ -433,9 +407,9 @@ pub fn with_cvc5(axes: &[&'static str]) -> Vec<&'static str> {
 /// The axes this run asks, in canonical order. By default the frontend and sqleq-solver, the
 /// prover; `--portfolio` asks the frontend, sqleq-solver and sqleq-fuzz ([`PORTFOLIO_DEFAULT`]),
 /// and cvc5 beside them when `sqleq-cvc5` is found, which is the caller's to look up.
-/// `--sqleq-solver` adds sqleq-solver to an `--axes` list, `--qed` adds the QED prover, and
-/// `sqlsolver-rust`, sqleq-solver's axis before it was renamed, still names it. A prover is handed
-/// the frontend's plan, so asking one asks the frontend.
+/// `--sqleq-solver` adds sqleq-solver to an `--axes` list, and `sqlsolver-rust`, sqleq-solver's
+/// axis before it was renamed, still names it. A prover is handed the frontend's plan, so asking
+/// one asks the frontend.
 pub fn resolve_axes(args: &Args) -> Result<Vec<&'static str>, String> {
     let mut axes: Vec<String> = match &args.axes {
         None if args.portfolio => PORTFOLIO_DEFAULT.map(String::from).to_vec(),
@@ -464,9 +438,6 @@ pub fn resolve_axes(args: &Args) -> Result<Vec<&'static str>, String> {
     if args.sqleq_solver {
         axes.push("sqleq-solver".into());
     }
-    if args.qed {
-        axes.push("qed".into());
-    }
     if args.cvc5 {
         axes.push("cvc5".into());
     }
@@ -487,10 +458,10 @@ pub fn resolve_axes(args: &Args) -> Result<Vec<&'static str>, String> {
 }
 
 /// The prover whose verdict `--expect equivalent` reads outside `--portfolio`: sqleq-solver when
-/// the run asks it, else the QED prover when asked, else none. Any other prover the run asks is a
-/// second opinion, reported beside it.
+/// the run asks it, else none. Any other prover the run asks is a second opinion, reported beside
+/// it.
 pub fn primary_prover(axes: &[&str]) -> Option<&'static str> {
-    ["sqleq-solver", "qed"].into_iter().find(|p| axes.contains(p))
+    ["sqleq-solver"].into_iter().find(|p| axes.contains(p))
 }
 
 #[cfg(test)]
@@ -511,22 +482,37 @@ mod tests {
         assert!(e.contains("unknown axis sqlsolver-jvm"), "{e}");
     }
 
+    /// The QED prover was an axis once, asked through `--qed` or `--axes`; its switches and its
+    /// name are gone, and neither is read as anything else.
+    #[test]
+    fn the_qed_provers_switches_and_axis_are_gone() {
+        for gone in [
+            vec!["--qed"],
+            vec!["--prover", "x"],
+            vec!["--smt-timeout", "1000"],
+            vec!["--retry-smt-timeout", "1000"],
+            vec!["--qed-mem-gib", "4"],
+        ] {
+            assert_eq!(parse(&gone).unwrap_err().exit_code(), 2, "{gone:?}");
+        }
+        let e = resolve_axes(&parse(&["--axes", "frontend,qed"]).unwrap()).unwrap_err();
+        assert!(e.contains("unknown axis qed"), "{e}");
+        assert!(!e.contains("qed,"), "the axes it may be are listed without it: {e}");
+    }
+
     #[test]
     fn sqleq_solver_is_the_default_prover() {
         let axes = |argv: &[&str]| resolve_axes(&parse(argv).unwrap()).unwrap();
         assert_eq!(axes(&[]), ["frontend", "sqleq-solver"]);
-        // `--qed` adds the QED prover beside it; an explicit list keeps what it names.
-        assert_eq!(axes(&["--qed"]), ["frontend", "qed", "sqleq-solver"]);
-        assert_eq!(axes(&["--axes", "frontend,qed"]), ["frontend", "qed"]);
-        assert_eq!(axes(&["--axes", "fuzz", "--qed"]), ["frontend", "fuzz", "qed"]);
+        // An explicit list keeps what it names.
+        assert_eq!(axes(&["--axes", "frontend,cvc5"]), ["frontend", "cvc5"]);
+        assert_eq!(axes(&["--axes", "fuzz", "--cvc5"]), ["frontend", "fuzz", "cvc5"]);
     }
 
     #[test]
-    fn the_policy_reads_sqleq_solver_else_qed() {
+    fn the_policy_reads_sqleq_solver_and_no_other_prover() {
         assert_eq!(primary_prover(&["frontend", "sqleq-solver"]), Some("sqleq-solver"));
-        assert_eq!(primary_prover(&["frontend", "qed", "sqleq-solver"]), Some("sqleq-solver"));
-        assert_eq!(primary_prover(&["frontend", "qed"]), Some("qed"));
-        assert_eq!(primary_prover(&["frontend", "qed", "cvc5"]), Some("qed"));
+        assert_eq!(primary_prover(&["frontend", "sqleq-solver", "cvc5"]), Some("sqleq-solver"));
         assert_eq!(primary_prover(&["frontend", "cvc5"]), None);
         assert_eq!(primary_prover(&["fuzz"]), None);
     }
@@ -551,16 +537,15 @@ mod tests {
         let axes = |argv: &[&str]| resolve_axes(&parse(argv).unwrap()).unwrap();
         assert_eq!(axes(&["--portfolio"]), ["frontend", "fuzz", "sqleq-solver"]);
         assert_eq!(axes(&["--portfolio", "--lean"]), ["frontend", "fuzz", "sqleq-solver", "lean"]);
-        // The QED prover is asked on request.
-        assert_eq!(axes(&["--portfolio", "--qed"]), ["frontend", "fuzz", "qed", "sqleq-solver"]);
-        assert_eq!(axes(&["--portfolio", "--axes", "qed,fuzz"]), ["frontend", "fuzz", "qed"]);
+        // A list is exact.
+        assert_eq!(axes(&["--portfolio", "--axes", "cvc5,fuzz"]), ["frontend", "fuzz", "cvc5"]);
     }
 
     #[test]
     fn cvc5_joins_a_portfolio_whose_backends_were_left_to_the_default() {
         let args = |argv: &[&str]| parse(argv).unwrap();
         assert!(default_portfolio(&args(&["--portfolio"])));
-        assert!(default_portfolio(&args(&["--portfolio", "--lean", "--qed"])), "a flag that adds an axis names no list");
+        assert!(default_portfolio(&args(&["--portfolio", "--lean", "--cvc5-bounded"])), "a flag that adds an axis names no list");
         assert!(!default_portfolio(&args(&["--portfolio", "--axes", "frontend,sqleq-solver,fuzz"])), "a list is exact");
         assert!(!default_portfolio(&args(&[])), "outside a portfolio cvc5 is asked by name");
         // In canonical order, and once.

@@ -6,7 +6,6 @@
 -- truth: equivalent
 -- expect frontend: refuse:parameter-misaligned
 -- expect fuzz: nondet-skip
--- expect qed: no-plan
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather-generated

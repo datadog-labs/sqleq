@@ -26,8 +26,7 @@ resolves to nothing; among `sqleq-check`'s is the hygiene gate over every commit
 through `sqleq-check`. It needs the `sqleq-frontend`, `sqleq-fuzz` and `sqleq-solver` binaries,
 which the `cargo build` line before it builds: `fuzz` and `solver` are default features. The Lean
 pins are checked by `cargo test --features lean`, the `cvc5` pins by CI's `sqleq-cvc5` job, which
-builds cvc5 for them ([docs/CVC5.md](docs/CVC5.md)), and the `qed` pins only
-where the QED prover is installed.
+builds cvc5 for them ([docs/CVC5.md](docs/CVC5.md)).
 
 `sqleq-fuzz` runs pairs on a PostgreSQL 17: the one `SQLEQ_PG_BIN` names, else the one its build
 fetched (for Linux and macOS on x86_64 and arm64; `SQLEQ_PG_DOWNLOAD=0` skips the download), else
@@ -160,10 +159,9 @@ Two consequences:
 * The documentation carries no benchmark numbers at all.
 * No default may resolve on one machine only. `sqleq-check` finds each backend by its flag, then
   `--bin-dir` for the binaries this repository builds, then the backend's environment variable
-  (`$SQLEQ_FRONTEND`, `$SQLEQ_FUZZ`, `$SQLEQ_SOLVER_BIN`, `$SQLEQ_LEAN`, `$QED_PROVER`), then
-  `PATH`, then this checkout's own `target/` build, the newer of release and debug; the QED
-  prover's last resort is the newest Nix-built prover in `/nix/store`, and `sqleq-lean` skips
-  `PATH` and takes release before debug. A flag, a variable or a `--bin-dir` that names no
+  (`$SQLEQ_FRONTEND`, `$SQLEQ_FUZZ`, `$SQLEQ_SOLVER_BIN`, `$SQLEQ_CVC5_BIN`, `$SQLEQ_LEAN`), then
+  `PATH`, then this checkout's own `target/` build, the newer of release and debug; `sqleq-lean`
+  skips `PATH` and takes release before debug. A flag, a variable or a `--bin-dir` that names no
   executable is an error, not a fallback — except that `sqleq-lean`'s `--lean-bin` and `$SQLEQ_LEAN`
   fall through to the next candidate. No step is a path that exists on one developer's machine
   only. A machine-specific default fails as *"nothing there"* rather than as *"you did not say

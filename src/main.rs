@@ -55,7 +55,7 @@
 //! plan's own `schemas`. The job is named by
 //! `--name <id>` (default: the file stem) and written to `-o <job.jsonl>` (default: stdout). It
 //! lowers nothing — deliberately, so that `sqleq-check` can hand the SQLSolver axis the very bytes
-//! it handed the QED prover, with no second lowering between the two. See
+//! every other axis reads, with no second lowering between them. See
 //! [`sqleq::sqlsolver::ir_job_from_input`].
 
 use std::path::{Path, PathBuf};
@@ -169,7 +169,7 @@ fn main() -> ExitCode {
         }
     }
     // The one SQLSolver-axis mode: package one already-lowered plan. It has no corpus form, because
-    // the plan it packages is the one a caller has already handed the QED prover.
+    // the plan it packages is one a caller has already lowered.
     if sqlsolver {
         if !ir || csv_path.is_some() || args.is_empty() {
             eprintln!("--sqlsolver needs --ir <input.json>");

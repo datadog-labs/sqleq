@@ -6,7 +6,6 @@
 -- truth: not-equivalent
 -- expect frontend: refuse:schema
 -- expect fuzz: counterexample
--- expect qed: no-plan
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect cvc5-bounded: no-plan

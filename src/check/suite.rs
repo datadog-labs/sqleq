@@ -12,8 +12,7 @@
 //! -- truth: not-equivalent
 //! -- expect frontend: emit
 //! -- expect fuzz: counterexample
-//! -- expect sqleq-solver: no-proof
-//! -- expect qed: proved !known-unsound
+//! -- expect sqleq-solver: proved !known-unsound
 //! -- origin: why this pair is here
 //! -- witness: the instance on which the two sides differ
 //! ```
@@ -62,14 +61,16 @@ pub const NOT_EQUIVALENT: &str = "not-equivalent";
 pub const TRUTHS: [&str; 3] = [EQUIVALENT, EQUIVALENT_UNORDERED, NOT_EQUIVALENT];
 
 /// Canonical order: the order `--bless` inserts missing lines in, and the table's column order.
-pub const AXES: [&str; 7] = ["frontend", "fuzz", "qed", "sqleq-solver", "cvc5", "cvc5-bounded", "lean"];
+pub const AXES: [&str; 6] = ["frontend", "fuzz", "sqleq-solver", "cvc5", "cvc5-bounded", "lean"];
 /// The axes handed the frontend's plan, so asking one asks the frontend. cvc5-bounded proves
 /// nothing, but it reads the plan as the provers do.
-pub const PROVERS: [&str; 4] = ["qed", "sqleq-solver", "cvc5", "cvc5-bounded"];
+pub const PROVERS: [&str; 3] = ["sqleq-solver", "cvc5", "cvc5-bounded"];
 
-/// The axis that asked the JVM fork of the original SQLSolver in sqleq-solver's place. It is gone;
-/// an `expect` line that still names it is a header error that says so.
-pub const REMOVED_AXIS: &str = "sqlsolver-jvm";
+/// The axes that are gone, each with what it was: `sqlsolver-jvm` asked the JVM fork of the
+/// original SQLSolver in sqleq-solver's place, and `qed` asked the QED prover about the frontend's
+/// plan. An `expect` line that still names one is a header error that says so.
+pub const REMOVED_AXES: [(&str, &str); 2] =
+    [("sqlsolver-jvm", "the JVM fork of the original SQLSolver"), ("qed", "the QED prover")];
 
 /// An axis name as [`AXES`] spells it. `sqlsolver-rust` is sqleq-solver's axis from before the
 /// rename, still read wherever an axis is named -- `--axes` and `expect` lines -- so a pin or a
@@ -108,16 +109,14 @@ pub const ALARM_BINDINGS: [&str; 5] = [INDEX, IR, GATHER, GATHER_GENERATED, GATH
 /// the gather rule's shape, which it runs with the `unnest` side's arrays built from the `VALUES`
 /// side's values; it refuses a generated or computed cell, so it never answers under
 /// `gather-generated` or `gather-computed`. Every other axis answers under `index` and the plan's
-/// own reading, [`IR`]; and, but for the QED prover, which is not asked about such a plan, under
-/// the gather rule where the frontend lowers the pair under it, with words that say so
-/// ([`PROVED_GATHER_WORDS`]). A generated or computed cell is not lowered, so the pair such a
-/// word is of has none, and the three gather bindings are one relation on it: the word claims
-/// under each of them, as Lean's plain proof does.
+/// own reading, [`IR`]; and under the gather rule where the frontend lowers the pair under it,
+/// with words that say so ([`PROVED_GATHER_WORDS`]). A generated or computed cell is not lowered,
+/// so the pair such a word is of has none, and the three gather bindings are one relation on it:
+/// the word claims under each of them, as Lean's plain proof does.
 pub fn axis_bindings(axis: &str) -> &'static [&'static str] {
     match axis {
         "lean" => &GATHERS,
         "fuzz" => &[INDEX, GATHER],
-        "qed" => &[INDEX, IR],
         a if AXES.contains(&a) => &[INDEX, IR, GATHER, GATHER_GENERATED, GATHER_COMPUTED],
         _ => &[],
     }
@@ -196,16 +195,6 @@ pub fn words(axis: &str) -> &'static [&'static str] {
             "nondet-skip",
             "no-schema",
             "no-tables",
-            "error",
-        ],
-        "qed" => &[
-            "proved",
-            "proved-literal",
-            "proved-unordered",
-            "proved-literal-unordered",
-            "no-proof",
-            "no-plan",
-            "panic",
             "error",
         ],
         // `-gather`: a proof of a plan lowered under the gather rule ([`PROVED_GATHER_WORDS`]).
@@ -313,7 +302,6 @@ pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
     // Of the plan as it stands, whatever pair it is of.
     if binding == IR {
         return match axis {
-            "qed" => &PROVED_WORDS,
             "sqleq-solver" | "cvc5" => &["proved", "proved-literal", "proved-gather", "proved-literal-gather"],
             "cvc5-bounded" => &["proved-literal", "proved-literal-gather"],
             "frontend" => &["emit-reflexive", "reflexive", "emit-reflexive-gather"],
@@ -321,7 +309,7 @@ pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
         };
     }
     match axis {
-        "qed" | "sqleq-solver" | "cvc5" => &PROVED_WORDS,
+        "sqleq-solver" | "cvc5" => &PROVED_WORDS,
         "cvc5-bounded" => &["proved-literal"],
         "frontend" => &FRONTEND_SAME,
         _ => &[],
@@ -341,7 +329,6 @@ pub fn claims_rows(axis: &str, binding: &str) -> &'static [&'static str] {
     // lowered under the gather rule included.
     if binding == IR {
         return match axis {
-            "qed" => &PROVED_ROWS_WORDS,
             "sqleq-solver" | "cvc5" => &PROVED_PLAN_WORDS,
             "cvc5-bounded" => &["proved-literal", "proved-literal-unordered", "proved-literal-gather"],
             "frontend" => &[
@@ -355,7 +342,7 @@ pub fn claims_rows(axis: &str, binding: &str) -> &'static [&'static str] {
         };
     }
     match axis {
-        "qed" | "sqleq-solver" | "cvc5" => &PROVED_ROWS_WORDS,
+        "sqleq-solver" | "cvc5" => &PROVED_ROWS_WORDS,
         "cvc5-bounded" => &["proved-literal", "proved-literal-unordered"],
         "frontend" => &FRONTEND_SAME_ROWS,
         _ => claims_equivalent(axis, binding),
@@ -370,7 +357,7 @@ pub fn evidence_rows(axis: &str, binding: &str) -> &'static [&'static str] {
         return &[];
     }
     match axis {
-        "qed" | "sqleq-solver" | "cvc5" => &PROVED_UNORDERED_WORDS,
+        "sqleq-solver" | "cvc5" => &PROVED_UNORDERED_WORDS,
         "frontend" => &FRONTEND_SAME_UNORDERED,
         _ => &[],
     }
@@ -382,7 +369,7 @@ pub fn evidence_rows(axis: &str, binding: &str) -> &'static [&'static str] {
 /// `proved-sets` is about the set approximation, and cvc5-bounded's `proved-literal` is no prover's
 /// word (the search proves nothing, so a pair it alone answers has not been through a prover).
 ///
-/// cvc5's proof under bags is evidence like sqleq-solver's and the QED prover's: it decides a
+/// cvc5's proof under bags is evidence like sqleq-solver's: it decides a
 /// `--portfolio` verdict and stands for a pinned pair's truth. What it rests on is said in
 /// docs/CVC5.md: sqleq's encoding of the plan, and the bag reasoning of a cvc5 built from a pinned
 /// commit of a branch no cvc5 release has yet, with no proof checked. Like every prover's, it is
@@ -409,7 +396,7 @@ pub fn evidence_equivalent(axis: &str, binding: &str) -> &'static [&'static str]
         };
     }
     match axis {
-        "qed" | "sqleq-solver" | "cvc5" => &PROVED_WORDS,
+        "sqleq-solver" | "cvc5" => &PROVED_WORDS,
         "frontend" => &FRONTEND_SAME,
         _ => &[],
     }
@@ -620,12 +607,9 @@ pub fn parse_header(text: &str) -> Header {
                 h.errors.push(format!("line {}: a second `expect` line for `{axis}`", i + 1));
                 continue;
             }
-            if axis == REMOVED_AXIS {
+            if let Some((_, what)) = REMOVED_AXES.iter().find(|(name, _)| *name == axis) {
                 // Named, so that a pair file written before the axis went says what to do.
-                h.errors.push(format!(
-                    "line {}: the axis `{axis}`, the JVM fork of the original SQLSolver, was removed; delete the line",
-                    i + 1
-                ));
+                h.errors.push(format!("line {}: the axis `{axis}`, {what}, was removed; delete the line", i + 1));
                 continue;
             }
             if !AXES.contains(&axis) {
@@ -1050,16 +1034,30 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains(needle)), "no {needle:?} in {errs:?} for {directives:?}");
     }
 
-    /// The JVM fork's axis is gone, and a pair file that still pins it is told what to do.
+    /// An axis that is gone: a pair file that still pins it is told what to do, whatever the
+    /// line says.
     #[test]
-    fn an_expect_line_for_the_removed_jvm_axis_says_so() {
-        assert_lints("was removed; delete the line", &with(&NEQ_OK, &["-- expect sqlsolver-jvm: no-proof"]));
-        assert!(!AXES.contains(&REMOVED_AXIS));
+    fn an_expect_line_for_a_removed_axis_says_so() {
+        for (line, needle) in [
+            (
+                "-- expect sqlsolver-jvm: no-proof",
+                "the axis `sqlsolver-jvm`, the JVM fork of the original SQLSolver, was removed; delete the line",
+            ),
+            ("-- expect qed: no-proof", "the axis `qed`, the QED prover, was removed; delete the line"),
+            ("-- expect qed: proved !known-unsound", "the axis `qed`, the QED prover, was removed; delete the line"),
+        ] {
+            let errs = errors(&with(&NEQ_OK, &[line]));
+            assert_eq!(errs.len(), 1, "{line}: {errs:?}");
+            assert!(errs[0].contains(needle), "{line}: {errs:?}");
+        }
+        for (name, _) in REMOVED_AXES {
+            assert!(!AXES.contains(&name), "{name}");
+        }
     }
 
     #[test]
     fn a_complete_header_is_clean() {
-        assert_eq!(errors(&with(&NEQ_OK, &["-- expect qed: no-proof"])), Vec::<String>::new());
+        assert_eq!(errors(&with(&NEQ_OK, &["-- expect sqleq-solver: no-proof"])), Vec::<String>::new());
         assert_eq!(errors(&with(&EQ_OK, &["-- expect fuzz: no-counterexample"])), Vec::<String>::new());
     }
 
@@ -1080,19 +1078,19 @@ mod tests {
             ("no `origin:` line", vec!["-- truth: equivalent", "-- argument: a"]),
             ("unknown axis `fuz`", with(&NEQ_OK, &["-- expect fuz: counterexample"])),
             ("unknown directive `remark:`", with(&NEQ_OK, &["-- remark: hello"])),
-            ("duplicate `expect qed:`", with(&NEQ_OK, &["-- expect qed: no-proof", "-- expect qed: no-proof"])),
-            ("`proven` is not one of", with(&NEQ_OK, &["-- expect qed: proven"])),
-            ("never pinnable", with(&NEQ_OK, &["-- expect qed: timeout"])),
-            ("takes one word", with(&NEQ_OK, &["-- expect qed: no-proof extra"])),
-            ("does not contradict", with(&NEQ_OK, &["-- expect qed: no-proof !known-unsound"])),
-            ("does not contradict", with(&EQ_OK, &["-- expect qed: proved !known-unsound"])),
+            ("duplicate `expect sqleq-solver:`", with(&NEQ_OK, &["-- expect sqleq-solver: no-proof", "-- expect sqleq-solver: no-proof"])),
+            ("`proven` is not one of", with(&NEQ_OK, &["-- expect sqleq-solver: proven"])),
+            ("never pinnable", with(&NEQ_OK, &["-- expect sqleq-solver: timeout"])),
+            ("takes one word", with(&NEQ_OK, &["-- expect sqleq-solver: no-proof extra"])),
+            ("does not contradict", with(&NEQ_OK, &["-- expect sqleq-solver: no-proof !known-unsound"])),
+            ("does not contradict", with(&EQ_OK, &["-- expect sqleq-solver: proved !known-unsound"])),
             (
                 "needs `expect fuzz: counterexample` or a `witness:`",
                 vec!["-- truth: not-equivalent", "-- origin: x", "-- expect fuzz: no-counterexample"],
             ),
             (
                 "needs a prover's `proved` pin, the frontend's `reflexive` or `emit-reflexive`, or an `argument:`",
-                vec!["-- truth: equivalent", "-- origin: x", "-- expect qed: no-proof"],
+                vec!["-- truth: equivalent", "-- origin: x", "-- expect sqleq-solver: no-proof"],
             ),
             (
                 "needs a prover's `proved` pin, the frontend's `reflexive` or `emit-reflexive`, or an `argument:`",
@@ -1105,7 +1103,7 @@ mod tests {
             ("`cvc5-bound: three` is not a number of rows", with(&NEQ_OK, &["-- cvc5-bound: three"])),
             ("with no `cvc5-bound:` line", with(&NEQ_OK, &["-- expect cvc5-bounded: no-model"])),
             // A contradicting pin can only have been written by hand; it is caught without the axis.
-            ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect qed: proved"])),
+            ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect sqleq-solver: proved"])),
             ("contradicts `truth: equivalent`", with(&EQ_OK, &["-- expect fuzz: counterexample"])),
             (
                 "contradicts `truth: not-equivalent`",
@@ -1128,7 +1126,7 @@ mod tests {
             ),
             (
                 "needs `expect lean: proved-gather` or an `argument:`",
-                vec!["-- truth: equivalent", "-- binding: gather", "-- origin: x", "-- expect qed: proved"],
+                vec!["-- truth: equivalent", "-- binding: gather", "-- origin: x", "-- expect sqleq-solver: proved"],
             ),
             (
                 "needs `expect lean: proved-gather` or an `argument:`",
@@ -1211,7 +1209,7 @@ mod tests {
     fn evidence_from_an_axis_replaces_a_written_one() {
         let none = Vec::<String>::new();
         assert_eq!(errors(&["-- truth: not-equivalent", "-- origin: x", "-- expect fuzz: counterexample"]), none);
-        assert_eq!(errors(&["-- truth: equivalent", "-- origin: x", "-- expect qed: proved"]), none);
+        assert_eq!(errors(&["-- truth: equivalent", "-- origin: x", "-- expect sqleq-solver: proved"]), none);
         // cvc5's proof under bags is a prover's proof. The bounded search's literal word is not:
         // the search proves nothing.
         assert_eq!(errors(&["-- truth: equivalent", "-- origin: x", "-- expect cvc5: proved"]), none);
@@ -1303,14 +1301,14 @@ mod tests {
 
     #[test]
     fn a_pin_below_the_sql_is_an_error_not_a_comment() {
-        let errs = lint(&parse_header(&pair_sql(&NEQ_OK, &format!("{SQL}-- expect qed: no-proof\n"))));
+        let errs = lint(&parse_header(&pair_sql(&NEQ_OK, &format!("{SQL}-- expect sqleq-solver: no-proof\n"))));
         assert!(errs.iter().any(|e| e.contains("below the first SQL line")), "{errs:?}");
     }
 
     #[test]
     fn a_marker_on_a_real_contradiction_is_clean() {
         for directives in [
-            with(&NEQ_OK, &["-- expect qed: proved !known-unsound"]),
+            with(&NEQ_OK, &["-- expect sqleq-solver: proved !known-unsound"]),
             with(&NEQ_OK, &["-- expect frontend: emit-reflexive !known-unsound"]),
             with(&NEQ_OK, &["-- expect frontend: reflexive !known-unsound"]),
             with(&EQ_OK, &["-- expect fuzz: counterexample !known-unsound"]),
@@ -1351,32 +1349,32 @@ mod tests {
     #[test]
     fn judge_rows() {
         let rows: Vec<JudgeRow> = vec![
-            ("holds", with(&NEQ_OK, &["-- expect qed: no-proof"]), ("qed", "no-proof"), OK),
+            ("holds", with(&NEQ_OK, &["-- expect sqleq-solver: no-proof"]), ("sqleq-solver", "no-proof"), OK),
             // The ratchet: an improvement is a movement too, and fails until blessed.
-            ("improvement", with(&EQ_OK, &["-- expect qed: no-proof"]), ("qed", "proved"), CHANGED),
-            ("regression", with(&EQ_OK, &["-- expect qed: proved"]), ("qed", "no-proof"), CHANGED),
-            ("unpinned", NEQ_OK.to_vec(), ("qed", "no-proof"), UNPINNED),
-            ("false proof", NEQ_OK.to_vec(), ("qed", "proved"), INVARIANT),
-            ("false proof over a pin", with(&NEQ_OK, &["-- expect qed: no-proof"]), ("qed", "proved-literal"), INVARIANT),
+            ("improvement", with(&EQ_OK, &["-- expect sqleq-solver: no-proof"]), ("sqleq-solver", "proved"), CHANGED),
+            ("regression", with(&EQ_OK, &["-- expect sqleq-solver: proved"]), ("sqleq-solver", "no-proof"), CHANGED),
+            ("unpinned", NEQ_OK.to_vec(), ("sqleq-solver", "no-proof"), UNPINNED),
+            ("false proof", NEQ_OK.to_vec(), ("sqleq-solver", "proved"), INVARIANT),
+            ("false proof over a pin", with(&NEQ_OK, &["-- expect sqleq-solver: no-proof"]), ("sqleq-solver", "proved-literal"), INVARIANT),
             ("lowered alike", NEQ_OK.to_vec(), ("frontend", "emit-reflexive"), INVARIANT),
             ("refused, but alike", NEQ_OK.to_vec(), ("frontend", "reflexive"), INVARIANT),
             ("a refusal, not alike", NEQ_OK.to_vec(), ("frontend", "refuse:unsupported"), UNPINNED),
             ("false refutation", EQ_OK.to_vec(), ("fuzz", "counterexample"), INVARIANT),
-            ("known", with(&NEQ_OK, &["-- expect qed: proved !known-unsound"]), ("qed", "proved"), KNOWN),
+            ("known", with(&NEQ_OK, &["-- expect sqleq-solver: proved !known-unsound"]), ("sqleq-solver", "proved"), KNOWN),
             (
                 "known, another word",
-                with(&NEQ_OK, &["-- expect qed: proved !known-unsound"]),
-                ("qed", "proved-literal"),
+                with(&NEQ_OK, &["-- expect sqleq-solver: proved !known-unsound"]),
+                ("sqleq-solver", "proved-literal"),
                 CHANGED,
             ),
-            ("fixed", with(&NEQ_OK, &["-- expect qed: proved !known-unsound"]), ("qed", "no-proof"), STALE),
-            ("timeout", with(&NEQ_OK, &["-- expect qed: no-proof"]), ("qed", "timeout"), UNANSWERED),
+            ("fixed", with(&NEQ_OK, &["-- expect sqleq-solver: proved !known-unsound"]), ("sqleq-solver", "no-proof"), STALE),
+            ("timeout", with(&NEQ_OK, &["-- expect sqleq-solver: no-proof"]), ("sqleq-solver", "timeout"), UNANSWERED),
             ("missing", NEQ_OK.to_vec(), ("sqleq-solver", "missing"), UNANSWERED),
             ("lean false proof", with(&NEQ_OK, &["-- binding: gather"]), ("lean", "proved-gather"), INVARIANT),
             ("lean vacuous false proof", with(&NEQ_OK, &["-- binding: gather"]), ("lean", "no-witness"), INVARIANT),
             ("lean on an index pair", NEQ_OK.to_vec(), ("lean", "proved-gather"), UNPINNED),
             // A proof with `$N` bound alike is of another relation than a gather truth...
-            ("prover on a gather pair", with(&NEQ_OK, &["-- binding: gather"]), ("qed", "proved"), UNPINNED),
+            ("prover on a gather pair", with(&NEQ_OK, &["-- binding: gather"]), ("cvc5", "proved"), UNPINNED),
             ("second prover on a gather pair", with(&NEQ_OK, &["-- binding: gather"]), ("sqleq-solver", "proved"), UNPINNED),
             // ...and a proof of the plan the frontend lowers under the rule is of that truth's:
             // false where the pair is not equivalent under it, whoever says it.
@@ -1433,7 +1431,7 @@ mod tests {
             (
                 "prover on a gather-generated pair",
                 with(&NEQ_OK, &["-- binding: gather-generated"]),
-                ("qed", "proved"),
+                ("cvc5", "proved"),
                 UNPINNED,
             ),
         ];
@@ -1452,7 +1450,7 @@ mod tests {
         assert_eq!(errors(&EQU_OK), none);
         // A proof of the rows stands in for the argument, from a prover or from the frontend...
         for pin in [
-            "-- expect qed: proved-unordered",
+            "-- expect sqleq-solver: proved-unordered",
             "-- expect sqleq-solver: proved-literal-unordered",
             "-- expect cvc5: proved-unordered",
             "-- expect frontend: reflexive-unordered",
@@ -1467,14 +1465,14 @@ mod tests {
         // stands in for the witness.
         assert_eq!(errors(&with(&EQU_OK, &["-- expect fuzz: counterexample-order"])), none);
         let shown =
-            ["-- truth: equivalent-unordered", "-- origin: x", "-- expect qed: proved-unordered", "-- expect fuzz: counterexample-order"];
+            ["-- truth: equivalent-unordered", "-- origin: x", "-- expect sqleq-solver: proved-unordered", "-- expect fuzz: counterexample-order"];
         assert_eq!(errors(&shown), none);
         // Of a pair whose rows differ it is one instance on which they agree: an ordinary pin.
         assert_eq!(errors(&with(&NEQ_OK, &["-- expect fuzz: counterexample-order"])), none);
         let rows: Vec<(&str, Vec<&str>)> = vec![
             (
                 "an equivalent-unordered pair needs a prover's `proved-unordered` pin",
-                vec!["-- truth: equivalent-unordered", "-- origin: x", "-- witness: w", "-- expect qed: no-proof"],
+                vec!["-- truth: equivalent-unordered", "-- origin: x", "-- witness: w", "-- expect sqleq-solver: no-proof"],
             ),
             // The bounded search proves nothing, so its literal word is evidence for no truth.
             (
@@ -1489,7 +1487,7 @@ mod tests {
             ),
             (
                 "needs `expect fuzz: counterexample-order` or a `witness:` saying how the two orders differ",
-                vec!["-- truth: equivalent-unordered", "-- origin: x", "-- expect qed: proved-unordered"],
+                vec!["-- truth: equivalent-unordered", "-- origin: x", "-- expect sqleq-solver: proved-unordered"],
             ),
             // The two lists of an equivalent pair are one: a counterexample in the order is as
             // false as one in the rows, and no evidence that a pair's rows differ.
@@ -1499,19 +1497,19 @@ mod tests {
                 vec!["-- truth: not-equivalent", "-- origin: x", "-- expect fuzz: counterexample-order"],
             ),
             // A plain proof claims the order too, and the rows are the same: both ends contradict.
-            ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect qed: proved"])),
+            ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect cvc5: proved"])),
             ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect sqleq-solver: proved-literal"])),
             ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect frontend: reflexive"])),
             ("contradicts `truth: equivalent-unordered`", with(&EQU_OK, &["-- expect fuzz: counterexample"])),
             // A proof of the rows of a pair whose rows differ is a false proof all the same.
-            ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect qed: proved-unordered"])),
+            ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect sqleq-solver: proved-unordered"])),
             ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect cvc5: proved-literal-unordered"])),
             ("contradicts `truth: not-equivalent`", with(&NEQ_OK, &["-- expect frontend: emit-reflexive-unordered"])),
             // Of an equivalent pair it claims less than is true: no contradiction, and no evidence.
-            ("does not contradict", with(&EQ_OK, &["-- expect qed: proved-unordered !known-unsound"])),
+            ("does not contradict", with(&EQ_OK, &["-- expect sqleq-solver: proved-unordered !known-unsound"])),
             (
                 "needs a prover's `proved` pin, the frontend's `reflexive` or `emit-reflexive`, or an `argument:`",
-                vec!["-- truth: equivalent", "-- origin: x", "-- expect qed: proved-unordered"],
+                vec!["-- truth: equivalent", "-- origin: x", "-- expect sqleq-solver: proved-unordered"],
             ),
             // Two INSERTs return no list.
             ("is about the order of the rows two queries return", with(&EQU_OK, &["-- binding: gather"])),
@@ -1524,9 +1522,9 @@ mod tests {
     #[test]
     fn judge_rows_of_an_unordered_truth() {
         let rows: Vec<JudgeRow> = vec![
-            ("a proof of the rows", EQU_OK.to_vec(), ("qed", "proved-unordered"), UNPINNED),
-            ("held", with(&EQU_OK, &["-- expect qed: proved-unordered"]), ("qed", "proved-unordered"), OK),
-            ("a proof of the order too", EQU_OK.to_vec(), ("qed", "proved"), INVARIANT),
+            ("a proof of the rows", EQU_OK.to_vec(), ("sqleq-solver", "proved-unordered"), UNPINNED),
+            ("held", with(&EQU_OK, &["-- expect sqleq-solver: proved-unordered"]), ("sqleq-solver", "proved-unordered"), OK),
+            ("a proof of the order too", EQU_OK.to_vec(), ("cvc5", "proved"), INVARIANT),
             (
                 "a proof of the order over a pin",
                 with(&EQU_OK, &["-- expect sqleq-solver: proved-unordered"]),
@@ -1551,15 +1549,15 @@ mod tests {
             ("alike but for the order, and not", NEQ_OK.to_vec(), ("frontend", "reflexive-unordered"), INVARIANT),
             (
                 "known",
-                with(&NEQ_OK, &["-- expect qed: proved-unordered !known-unsound"]),
-                ("qed", "proved-unordered"),
+                with(&NEQ_OK, &["-- expect sqleq-solver: proved-unordered !known-unsound"]),
+                ("sqleq-solver", "proved-unordered"),
                 KNOWN,
             ),
             // Of an equivalent pair, a proof of the rows is a pin like any other, and showing the
             // order since is a movement.
-            ("less than is true", EQ_OK.to_vec(), ("qed", "proved-unordered"), UNPINNED),
-            ("the order shown since", with(&EQ_OK, &["-- expect qed: proved-unordered"]), ("qed", "proved"), CHANGED),
-            ("the order no longer shown", with(&EQ_OK, &["-- expect qed: proved"]), ("qed", "proved-unordered"), CHANGED),
+            ("less than is true", EQ_OK.to_vec(), ("sqleq-solver", "proved-unordered"), UNPINNED),
+            ("the order shown since", with(&EQ_OK, &["-- expect sqleq-solver: proved-unordered"]), ("sqleq-solver", "proved"), CHANGED),
+            ("the order no longer shown", with(&EQ_OK, &["-- expect sqleq-solver: proved"]), ("sqleq-solver", "proved-unordered"), CHANGED),
         ];
         for (label, directives, (axis, word), want) in rows {
             assert_eq!(judge_one(&obs(axis, word), &directives), vec![(axis.to_string(), want)], "{label}");
@@ -1588,7 +1586,7 @@ mod tests {
 
     #[test]
     fn an_axis_that_did_not_run_is_not_judged() {
-        let got = judge_one(&obs("fuzz", "counterexample"), &with(&NEQ_OK, &["-- expect qed: proved !known-unsound"]));
+        let got = judge_one(&obs("fuzz", "counterexample"), &with(&NEQ_OK, &["-- expect sqleq-solver: proved !known-unsound"]));
         assert_eq!(got, vec![("fuzz".to_string(), UNPINNED)]);
     }
 
@@ -1625,15 +1623,15 @@ mod tests {
 
     #[test]
     fn only_expect_lines_change() {
-        let text = pair(&with(&NEQ_OK, &["-- expect qed: proved !known-unsound", "-- expect fuzz: error"]));
-        let out = bless(&text, &[("qed", "no-proof"), ("fuzz", "counterexample")]);
+        let text = pair(&with(&NEQ_OK, &["-- expect sqleq-solver: proved !known-unsound", "-- expect fuzz: error"]));
+        let out = bless(&text, &[("sqleq-solver", "no-proof"), ("fuzz", "counterexample")]);
         let (old, new) = (splitlines(&text), splitlines(&out));
         assert_eq!(old.len(), new.len());
         let moved: Vec<(&str, &str)> = old.iter().zip(&new).filter(|(a, b)| a != b).map(|(a, b)| (*a, *b)).collect();
         assert_eq!(
             moved,
             [
-                ("-- expect qed: proved !known-unsound", "-- expect qed: no-proof"),
+                ("-- expect sqleq-solver: proved !known-unsound", "-- expect sqleq-solver: no-proof"),
                 ("-- expect fuzz: error", "-- expect fuzz: counterexample")
             ]
         );
@@ -1644,12 +1642,12 @@ mod tests {
         let observed = [
             ("frontend", "emit"),
             ("fuzz", "counterexample"),
-            ("qed", "no-proof"),
             ("sqleq-solver", "no-proof"),
+            ("cvc5", "no-proof"),
         ];
         let word = |a: &str| observed.iter().find(|(x, _)| *x == a).unwrap().1;
         let mut want: Option<String> = None;
-        for order in [vec!["sqleq-solver", "qed"], vec!["qed", "fuzz", "frontend", "sqleq-solver"], vec!["frontend"]] {
+        for order in [vec!["cvc5", "sqleq-solver"], vec!["sqleq-solver", "fuzz", "frontend", "cvc5"], vec!["frontend"]] {
             let mut text = pair(&NEQ_OK);
             for axis in order.iter().copied().chain(observed.iter().map(|(a, _)| *a)) {
                 text = bless(&text, &[(axis, word(axis))]);
@@ -1663,7 +1661,7 @@ mod tests {
             .filter(|l| l.starts_with("-- expect "))
             .map(|l| l.split(':').next().unwrap())
             .collect();
-        assert_eq!(axes, ["-- expect frontend", "-- expect fuzz", "-- expect qed", "-- expect sqleq-solver"]);
+        assert_eq!(axes, ["-- expect frontend", "-- expect fuzz", "-- expect sqleq-solver", "-- expect cvc5"]);
         assert!(want.find("-- truth:").unwrap() < want.find("-- expect frontend").unwrap());
     }
 
@@ -1672,19 +1670,19 @@ mod tests {
         // #346. One call that inserts a missing axis's line and rewrites a later axis's pin: the
         // insertion moves the pin down a line, and the rewrite has to follow it. Written at the
         // line it had, it overwrote the inserted line and left the stale pin beside the new one.
-        let all = [("frontend", "emit"), ("fuzz", "counterexample"), ("qed", "no-proof"), ("sqleq-solver", "no-proof")];
+        let all = [("frontend", "emit"), ("fuzz", "counterexample"), ("sqleq-solver", "no-proof"), ("cvc5", "no-proof")];
         for (pinned, ran) in [
             // The issue's header: an earlier axis missing, a later one changed.
-            (vec!["-- expect sqleq-solver: unsupported"], vec!["frontend", "sqleq-solver"]),
+            (vec!["-- expect cvc5: unsupported"], vec!["frontend", "cvc5"]),
             // Two missing above a changed one.
-            (vec!["-- expect sqleq-solver: unsupported"], vec!["frontend", "fuzz", "sqleq-solver"]),
+            (vec!["-- expect cvc5: unsupported"], vec!["frontend", "fuzz", "cvc5"]),
             // A missing one on each side of a changed one, and of two.
-            (vec!["-- expect fuzz: error"], vec!["frontend", "fuzz", "qed"]),
-            (vec!["-- expect fuzz: error", "-- expect sqleq-solver: unsupported"], vec!["frontend", "fuzz", "qed", "sqleq-solver"]),
+            (vec!["-- expect fuzz: error"], vec!["frontend", "fuzz", "sqleq-solver"]),
+            (vec!["-- expect fuzz: error", "-- expect cvc5: unsupported"], vec!["frontend", "fuzz", "sqleq-solver", "cvc5"]),
             // Lines out of canonical order, the later axis's first.
-            (vec!["-- expect sqleq-solver: unsupported", "-- expect fuzz: error"], vec!["frontend", "fuzz", "qed", "sqleq-solver"]),
+            (vec!["-- expect cvc5: unsupported", "-- expect fuzz: error"], vec!["frontend", "fuzz", "sqleq-solver", "cvc5"]),
             // A changed one above a missing one: nothing rewritten has moved.
-            (vec!["-- expect frontend: refuse:unsupported"], vec!["frontend", "qed"]),
+            (vec!["-- expect frontend: refuse:unsupported"], vec!["frontend", "sqleq-solver"]),
         ] {
             let text = pair(&with(&NEQ_OK, &pinned));
             let observed: Vec<(&str, &str)> = all.iter().copied().filter(|(a, _)| ran.contains(a)).collect();
@@ -1714,32 +1712,32 @@ mod tests {
 
     #[test]
     fn an_invariant_is_never_pinned_and_a_marker_never_added() {
-        let text = pair(&with(&NEQ_OK, &["-- expect qed: no-proof"]));
-        assert_eq!(bless(&text, &[("qed", "proved")]), text);
-        assert_eq!(bless(&pair(&NEQ_OK), &[("qed", "proved")]), pair(&NEQ_OK));
+        let text = pair(&with(&NEQ_OK, &["-- expect sqleq-solver: no-proof"]));
+        assert_eq!(bless(&text, &[("sqleq-solver", "proved")]), text);
+        assert_eq!(bless(&pair(&NEQ_OK), &[("sqleq-solver", "proved")]), pair(&NEQ_OK));
     }
 
     #[test]
     fn no_answer_is_never_pinned() {
-        let text = pair(&with(&NEQ_OK, &["-- expect qed: no-proof"]));
-        assert_eq!(bless(&text, &[("qed", "timeout")]), text);
+        let text = pair(&with(&NEQ_OK, &["-- expect sqleq-solver: no-proof"]));
+        assert_eq!(bless(&text, &[("sqleq-solver", "timeout")]), text);
     }
 
     #[test]
     fn a_marker_survives_while_its_contradiction_does() {
-        let text = pair(&with(&NEQ_OK, &["-- expect qed: proved !known-unsound"]));
-        let out = bless(&text, &[("qed", "proved-literal")]);
-        assert!(out.contains("-- expect qed: proved-literal !known-unsound\n"), "{out}");
+        let text = pair(&with(&NEQ_OK, &["-- expect sqleq-solver: proved !known-unsound"]));
+        let out = bless(&text, &[("sqleq-solver", "proved-literal")]);
+        assert!(out.contains("-- expect sqleq-solver: proved-literal !known-unsound\n"), "{out}");
     }
 
     #[test]
     fn line_endings_and_the_final_newline_are_kept() {
         let crlf = pair(&NEQ_OK).replace('\n', "\r\n");
-        let out = bless(&crlf, &[("qed", "no-proof")]);
-        assert!(out.contains("-- expect qed: no-proof\r\n"));
+        let out = bless(&crlf, &[("sqleq-solver", "no-proof")]);
+        assert!(out.contains("-- expect sqleq-solver: no-proof\r\n"));
         assert!(!out.replace("\r\n", "").contains('\n'), "no bare \\n crept in");
         let bare = pair(&NEQ_OK).trim_end_matches('\n').to_string();
-        assert!(!bless(&bare, &[("qed", "no-proof")]).ends_with('\n'));
+        assert!(!bless(&bare, &[("sqleq-solver", "no-proof")]).ends_with('\n'));
     }
 
     #[test]
@@ -1768,7 +1766,7 @@ mod tests {
 
     #[test]
     fn directives_follow_the_grammar() {
-        assert_eq!(directive("-- expect qed: proved"), Some(("expect qed", "proved")));
+        assert_eq!(directive("-- expect sqleq-solver: proved"), Some(("expect sqleq-solver", "proved")));
         assert_eq!(directive("-- note:"), Some(("note", "")));
         assert_eq!(directive("-- A sentence: x"), None);
         assert_eq!(directive("-- a b c: x"), None);

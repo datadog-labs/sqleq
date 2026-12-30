@@ -24,18 +24,17 @@
 //! the raw `proved` count.
 //!
 //! sqleq-solver is a Rust rewrite of SQLSolver's proof engine, and the prover the default
-//! `--expect equivalent` policy reads. `--qed` adds the QED prover as a **second opinion** on the
-//! same cases, over the very `Input` JSON sqleq-solver is handed; with `--axes` leaving sqleq-solver
-//! out, the QED prover is the run's prover instead. Outside `--portfolio` and `--expect pinned` a second opinion never
-//! changes the exit code, because it answers a different question. Two things must be read off the
-//! provers carefully, and the summary says both:
+//! `--expect equivalent` policy reads. `--cvc5` adds cvc5 as a **second opinion** on the same
+//! cases, over the very `Input` JSON sqleq-solver is handed. Outside `--portfolio` and
+//! `--expect pinned` a second opinion never changes the exit code, because it answers a different
+//! question. Two things must be read off the provers carefully, and the summary says both:
 //!
 //! * **A prover's no-proof is not a disproof.** sqleq-solver's `NEQ` means "no proof found",
-//!   exactly like its `UNKNOWN`, and the QED prover's `unprovable` is the same; only a proof is a
-//!   claim. A case one proves and the other does not is not a contradiction, and nothing here may
-//!   treat it as one. sqleq-fuzz is the only disprover in this project.
-//! * **The two opinions share a frontend, so they are not independent.** A lowering bug yields the
-//!   same wrong plan on both axes; agreement corroborates the provers, not the frontend.
+//!   exactly like its `UNKNOWN`; only a proof is a claim. A case one prover proves and the other
+//!   does not is not a contradiction, and nothing here may treat it as one. sqleq-fuzz is the only
+//!   disprover of a pair in this project.
+//! * **The provers share a frontend, so they are not independent.** A lowering bug yields the same
+//!   wrong plan on every axis that reads it; agreement corroborates the provers, not the frontend.
 //!
 //! `--cvc5` adds the **cvc5 axis** on the same plan: `sqleq-cvc5` encodes it over cvc5's bags (or
 //! sets) of tuples, after the LPAR'24 relations work's Java translator. Its `proved` is a proof
@@ -46,7 +45,7 @@
 //! refutation of the pair, and the report keeps the two words apart. Its proof under bags is a
 //! prover's proof: it decides a `--portfolio` verdict and stands for a pinned pair's truth, and
 //! against a counterexample it is an alarm. Outside `--portfolio` it is a second opinion beside
-//! sqleq-solver, as the QED prover's is, and does not move the exit code.
+//! sqleq-solver, and does not move the exit code.
 //!
 //! `--portfolio` asks every backend at once on each case instead, within that case's one deadline,
 //! and reports one combined verdict -- `equivalent`, Lean's weaker `equivalent-gather`,
