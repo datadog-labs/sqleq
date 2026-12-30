@@ -5,7 +5,7 @@
 
 //! The cvc5 axis.
 //!
-//! `sqleq-cvc5` encodes the lowered `Input` -- the same plan the QED prover and sqleq-solver read
+//! `sqleq-cvc5` encodes the lowered `Input` -- the same plan sqleq-solver reads
 //! -- as an SMT problem over cvc5's theory of bags (or sets) of tuples, after the LPAR'24 relations
 //! work's Java translator, and asks cvc5 for a model. `unsat` is a proof under that encoding; `sat`
 //! comes with the model's tables, a database on which the two encodings differ. `docs/CVC5.md`

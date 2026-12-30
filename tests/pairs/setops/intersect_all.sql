@@ -6,7 +6,6 @@
 -- truth: not-equivalent
 -- expect frontend: emit
 -- expect fuzz: counterexample
--- expect qed: no-plan
 -- expect sqleq-solver: unsupported
 -- expect cvc5: model
 -- expect lean: unsupported

@@ -7,9 +7,6 @@
 # Default output of `sqleq-frontend <input.sql>` when no out path is given
 *.fe.json
 
-# qed-prover writes its verdict beside its input, as `<input>.result`
-*.fe.result
-
 # Lean build output for the `lean/` package
 /lean/.lake
 

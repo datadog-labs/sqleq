@@ -5,12 +5,12 @@
 
 //! Package a lowered plan as a verification job for SQLSolver -- the `sqleq-solver` axis.
 //!
-//! SQLSolver (SIGMOD 2024, Apache 2.0) is an equivalence prover independent of QED. A job
+//! SQLSolver (SIGMOD 2024, Apache 2.0) is an equivalence prover. A job
 //! (`sqleq-frontend --sqlsolver --ir <input.json>`,
-//! [`ir_job_from_input`](crate::sqlsolver::ir_job_from_input)) is the lowered `Input` the QED prover
-//! gets, plus the schema it implies. It is what `sqleq-check` hands `sqleq-solver` (a Rust rewrite of
-//! SQLSolver's proof engine), so the QED prover and the SQLSolver axis
-//! read the same bytes. Nothing here lowers anything: the plan arrives already lowered.
+//! [`ir_job_from_input`](crate::sqlsolver::ir_job_from_input)) is the lowered `Input`, the plan in
+//! the QED prover's format, plus the schema it implies. It is what `sqleq-check` hands
+//! `sqleq-solver` (a Rust rewrite of SQLSolver's proof engine), so the SQLSolver axis and the cvc5
+//! axes read the same bytes. Nothing here lowers anything: the plan arrives already lowered.
 //!
 //! The schema is **MySQL-dialect DDL**, because the original's `CalciteSupport` hardcodes
 //! `DB_TYPE = MySQL` and so parses it with a MySQL ANTLR grammar: the job was that prover's too,
@@ -45,7 +45,7 @@ use crate::catalog::Catalog;
 /// One pair as the **plan-entry bridge** sees it: our lowered IR, and the schema as DDL.
 ///
 /// The shared-frontend direction (`docs/SQLSOLVER.md`, *The IR bridge*): this job carries the IR the
-/// qed axis already proved against, for `sqleq-solver` to prove from directly.
+/// frontend lowered, for `sqleq-solver` to prove from directly.
 pub struct IrJob {
     pub name: String,
     /// The prover's `Input` JSON, or `None` when the plan cannot be packaged.
@@ -296,7 +296,7 @@ mod tests {
             "queries": [{ "scan": 0 }, { "scan": 0 }],
         });
         let job = ir_job_from_input("p".into(), ir.clone());
-        assert_eq!(job.ir.as_ref(), Some(&ir), "the same bytes the QED prover got");
+        assert_eq!(job.ir.as_ref(), Some(&ir), "the same bytes the frontend wrote");
         assert_eq!(job.schema, "CREATE TABLE `t` (\n  `c0` int NOT NULL,\n  UNIQUE (`c0`)\n);\n");
         assert!(job.refusal.is_none() && job.notes.is_empty());
 

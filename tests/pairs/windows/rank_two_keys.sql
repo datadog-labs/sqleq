@@ -6,7 +6,6 @@
 -- truth: equivalent
 -- expect frontend: emit
 -- expect fuzz: no-counterexample
--- expect qed: proved
 -- expect sqleq-solver: proved
 -- expect lean: unsupported
 -- origin: RANK() over one table is lowered as one more than the rows of its partition sorting

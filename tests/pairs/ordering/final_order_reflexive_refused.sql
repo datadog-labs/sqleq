@@ -6,7 +6,6 @@
 -- truth: equivalent-unordered
 -- expect frontend: reflexive-unordered
 -- expect fuzz: no-counterexample-unordered
--- expect qed: no-plan
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported

@@ -6,7 +6,6 @@
 -- truth: not-equivalent
 -- expect frontend: refuse:parameter-misaligned
 -- expect fuzz: error
--- expect qed: no-plan
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: invalid-sql

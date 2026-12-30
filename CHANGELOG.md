@@ -43,8 +43,8 @@ the command line, the IR or the library's API.
   a cvc5 model of the plan, and a false proof on a pair pinned not equivalent under a gather
   binding. A caller that does not ask gets the refusal it always got. A reader of a plan reads
   `binding` or refuses the plan (`ir::binding`); `sqleq-solver` and `sqleq-cvc5` echo it on each
-  row, and `sqleq-check` counts a proof or a model only from a row that does; the QED prover is
-  not asked about such a plan. See "The gather rule: a second binding" in `docs/SOUNDNESS.md`.
+  row, and `sqleq-check` counts a proof or a model only from a row that does. See "The gather
+  rule: a second binding" in `docs/SOUNDNESS.md`.
   The pairs under `tests/pairs/insert_unnest` are now headed `-- catalog: inferred-seeded`, so
   that what each pins is the rule's answer and not the declared catalog's refusal of a `$N`.
 - **A pair of `INSERT`s is compared by its rows in order where their order shows.** Two things
@@ -105,8 +105,7 @@ the command line, the IR or the library's API.
   plan of its own beside them, in a `goals` field (`[{"name": "rows", "role": "claim", "plan":
   {…}}, {"name": "returning", …}]`): the same claim, since the tag partitions the union.
   `sqleq-solver` and `sqleq-cvc5` answer the list, goal by goal, and call the pair proved where
-  every goal is; the row of a pair that is not names the goal (`goal`). QED
-  answers the two queries as before. A list a driver does not read in full, with a goal it has no
+  every goal is; the row of a pair that is not names the goal (`goal`). A list a driver does not read in full, with a goal it has no
   plan of or a role it does not know, is refused (`goals:…`) and not skipped. cvc5 often runs
   out of time on one table split in two by a union, and answers the two halves within it. The
   list is also the form later goals (an assumption a rewrite rests on, a second table written)
@@ -525,8 +524,7 @@ the command line, the IR or the library's API.
 
 ### Changed
 
-- **A cvc5 proof decides a `--portfolio` verdict, and the default portfolio no longer asks the
-  QED prover.** Three things change together.
+- **A cvc5 proof decides a `--portfolio` verdict.** Two things change together.
   *A cvc5 `proved` under bags is a prover's proof.* A pair only cvc5 proves is `equivalent`
   (`equivalent-unordered` for `proved-unordered`), the verdict's `by` names `cvc5`, and
   `--expect equivalent` passes on it; before, it was `undecided`. A case on which cvc5 alone was
@@ -543,12 +541,10 @@ the command line, the IR or the library's API.
   not, the run goes on without cvc5 and says so: a `note:` on stderr, a `without cvc5` line in
   the summary, and `cvc5_not_found` in the JSON report's `meta.portfolio`. `--cvc5` and `cvc5` in
   `--axes` still make a missing binary a setup error, and an `--axes` list is exact.
-  *The QED prover is asked on request.* `--portfolio` used to ask it by default, and stopped
-  with a setup error where no `qed-prover` was installed. `--qed`, or `qed` in `--axes`, asks it
-  as before, and its proof counts as before. A script that relied on the default now needs
-  `--qed`. The summary's `proved by` line counts cvc5 beside the other provers. Outside
-  `--portfolio` nothing changes: `--expect equivalent` reads sqleq-solver, and cvc5 and the QED
-  prover are second opinions.
+  The summary's `proved by` line counts cvc5 beside sqleq-solver. Outside `--portfolio` nothing
+  changes: `--expect equivalent` reads sqleq-solver, and cvc5 is a second opinion. The portfolio
+  no longer asks the QED prover, which it used to ask by default: that axis is gone (under
+  Removed, below).
 
 - **`--infer` and `--infer-seeded` against a pair file's `-- catalog:` header are a usage error**
   (#519). `sqleq-frontend --infer` on a file headed `-- catalog: inferred-seeded` lowered it
@@ -622,7 +618,7 @@ the command line, the IR or the library's API.
     `sqleq-check --order ignore` passes it down.
   - **`sqleq-check`** puts the finding on every word that claims equivalence of an `unordered`
     pair: `proved-unordered` and `proved-literal-unordered` (sqleq-solver, cvc5,
-    cvc5-bounded), the status `provable-unordered` (QED), `emit-reflexive-unordered` and
+    cvc5-bounded), `emit-reflexive-unordered` and
     `reflexive-unordered` (the frontend), `no-counterexample-unordered` (the fuzzer), and
     `equivalent-unordered` under `--portfolio`. Each still claims the same rows, so one beside a
     counterexample is an alarm as before. None satisfies `--expect equivalent`: **such a pair now
@@ -819,6 +815,36 @@ the command line, the IR or the library's API.
 
 ### Removed
 
+- **The QED prover is no longer an axis of `sqleq-check`** (#531). `sqleq-check --qed` asked the
+  external [QED](https://github.com/qed-solver/prover) prover about the lowered plan, as a second
+  opinion beside sqleq-solver. It was asked only on request once a cvc5 proof counted in a
+  portfolio, no CI job installed it, so its pins drifted between reviews, and the harness kept
+  a reading of its own for each thing in a plan it does not read (`numeric` arithmetic, the bag
+  set operations, the gather binding). It is removed and not replaced: sqleq-solver is the run's
+  prover, and cvc5 the second opinion.
+  *What is gone.* The axis `qed`; the flags `--qed`, `--prover`, `--smt-timeout`,
+  `--retry-smt-timeout` and `--qed-mem-gib`; the variable `$QED_PROVER`, which nothing reads now;
+  the `expect qed` line of every pinned pair and example that had one; and the report's
+  `Second opinion — the QED prover` table. In the JSON and CSV reports: the case statuses
+  `provable`, `provable-unordered`, `unprovable` and `panic`; the case fields `prove_wall`,
+  `complete_fragment`, `smt_timed_out` and `nontrivial_perms` (CSV columns too), `stats`,
+  `qed_unasked`, `q_tail` and `q_rc`; `meta.prover` and `meta.smt_timeout_ms`; and `qed` as a
+  value of `meta.decided_by`. In the cross-tool benchmark under `bench/`, the solver `sqleq_qed`,
+  which ran this axis, went with it; QED run on its own parser (`qed`) is still one of that
+  benchmark's solvers.
+  *What an old script or pair file sees.* Each of the five flags is a usage error (exit 2).
+  `--axes …,qed` is `unknown axis qed` (exit 2). An `expect qed` line in a pair file is a header
+  error, "the axis `qed`, the QED prover, was removed; delete the line", and the pair fails its
+  run until the line is deleted. `--expect equivalent` in a run whose `--axes` leave sqleq-solver
+  out is a setup error (exit 2) that names sqleq-solver; with `qed` among those axes, such a run
+  used to read the QED prover's proofs.
+  *What is unchanged.* The plan: the frontend still lowers a pair to the QED prover's `Input`
+  JSON, with every spelling it chose for that reader, and sqleq-solver and sqleq-cvc5 read it as
+  before, so no other axis's answer or pin moves. A case's `status` is the frontend's outcome
+  (`lowered`, `refused`, `timeout`, `error`), as it was in every run that did not ask QED.
+  `--no-retry`, `--retry-timeout` and `--retry-jobs` stay, for a frontend's timeout or crash and
+  for the portfolio's re-run.
+
 - **The JVM cross-check of `sqleq-solver` is gone.** `sqleq-check --sqlsolver-jvm` asked the
   original SQLSolver in sqleq-solver's place, through a Java bridge in `tools/sqlsolver/` over a
   fork of SQLSolver that is not published. It never decided a verdict, no CI job ran it, and it
@@ -838,8 +864,7 @@ the command line, the IR or the library's API.
   tables share a name; `sqleq-solver`'s command line and result rows, which were the bridge
   driver's; the axis name `sqlsolver-rust`, still read as `sqleq-solver`; and every other axis's
   pins. In the reports the SQLSolver section is always the prover's (`Prover — sqleq-solver`),
-  the only second opinion is the QED prover's, and the JSON report's `meta.sqlsolver.impl` is
-  always `sqleq-solver`. A pair written in MySQL or SQLite has one axis that does not read it,
+  and the JSON report's `meta.sqlsolver.impl` is always `sqleq-solver`. A pair written in MySQL or SQLite has one axis that does not read it,
   `lean`, where it had two. `docs/SQLSOLVER.md` keeps what is known of the original, its false
   proofs among them, and says what the bridge was.
 
@@ -1246,17 +1271,13 @@ the command line, the IR or the library's API.
   run, now gets rows, and an instance is loaded with a referenced table before the ones that
   reference it, so a chain of three is filled in one pass. A counterexample shows the
   referenced rows. A pair with no such table draws what it drew before.
-- **`sqleq-check` no longer lets QED read `numeric` arithmetic as the real numbers'** (#234). A
+- **The false proofs QED gave over `numeric` arithmetic are gone with its axis** (#234). A
   `numeric` is REAL in the plan, with `+`, `-`, `*` and `%` kept as operators, and QED read them
   over the reals: it proved `WHERE amt + 1 > amt` and `WHERE amt * 0 = 0` equal to
   `WHERE amt IS NOT NULL`, which differ on `NaN` and on an infinity, the last false proof of
-  that family (`sqleq-solver` and `sqleq-cvc5` were fixed in their own translations). QED is now
-  asked about a copy of a PostgreSQL plan in which each such operator is the uninterpreted
-  function the frontend would name it (`q_arith_add_real_integer`), the operands of `+` and `*`
-  in one order so that they still commute; the copy is `<stem>.qed.json` under `--keep`. The
-  three pins of the family lose `!known-unsound`. What QED loses with it is every proof that
-  needs more of `numeric` arithmetic than commutativity, such as `amt * 1` for `amt`. A MySQL
-  plan, whose REAL is a `DECIMAL`, is handed over as before.
+  that family (`sqleq-solver` and `sqleq-cvc5` were fixed in their own translations).
+  `sqleq-check` no longer asks the QED prover (under Removed, above). The plan keeps the
+  operators, so a reader of it must not take them for the real numbers'.
 - **`sqleq-check` keeps `sqleq-fuzz`'s caveat** (#381). The fuzz axis read the verdict, the
   counterexample and the partial-trial line, and dropped the `caveat:` line, so a
   `no-counterexample` reached over a table no generated row of was accepted, empty on every

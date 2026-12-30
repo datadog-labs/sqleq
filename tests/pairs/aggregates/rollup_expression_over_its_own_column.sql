@@ -6,7 +6,6 @@
 -- truth: not-equivalent
 -- expect frontend: emit
 -- expect fuzz: counterexample
--- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect lean: unsupported
 -- origin: PR #209 review: the grouping expressions were matched bottom-up, so in the set that keeps a / 10

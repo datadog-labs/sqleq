@@ -11,9 +11,9 @@
 //! features of the same names, `fuzz`, `solver`, `lean` and `cvc5`.
 //!
 //! The frontend parses a SQL equivalence pair, resolves names and types, and lowers it to the
-//! `Relation`/`Expr` JSON the IR-reading provers consume: `sqleq-solver` (a Rust rewrite of
-//! SQLSolver, and the default prover), through the
-//! job files [`sqlsolver`] writes, and the QED prover directly. It replaces the legacy Python preprocessor +
+//! `Relation`/`Expr` JSON the IR-reading provers consume, in the QED prover's `Input` format:
+//! `sqleq-solver` (a Rust rewrite of SQLSolver, and the default prover), through the job files
+//! [`sqlsolver`] writes, and `sqleq-cvc5`. It replaces the legacy Python preprocessor +
 //! Java/Calcite parser with a single Rust frontend (see `docs/DESIGN.md`). The refuting axis,
 //! `sqleq-fuzz`, does not read IR at all — it runs the two queries against DuckDB and looks for a
 //! counterexample — and the Lean axis reads this crate's parse of the pair, not its IR.
@@ -975,8 +975,9 @@ fn emit(
                 // name-keyed, so `RelBuilder::scan` needs the spelling that `emit_mysql` printed into
                 // the DDL. Emitting it here rather than alongside keeps one description of a table.
                 //
-                // Free of consequence for the qed axis: `Schema` derives a plain `Deserialize` with
-                // no `deny_unknown_fields` (checked), so QED discards the field without noticing it.
+                // Free of consequence for a QED prover handed the plan: its `Schema` derives a plain
+                // `Deserialize` with no `deny_unknown_fields` (checked), so it discards the field
+                // without noticing it.
                 "name": t.name.clone(),
                 "types": t.cols.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>(),
                 // Only the keys Postgres enforces on every row: see `Table::not_null_keys`.
@@ -986,7 +987,7 @@ fn emit(
             });
             // Which opaque columns have an identity `=` (`Table::opaque_identity`), for
             // `sqleq-solver`. Only where there is one, so that every other schema is emitted as it
-            // always was; and free for the qed axis, which reads no such key.
+            // always was; and free for a QED prover handed the plan, which reads no such key.
             if t.opaque_identity.iter().any(|&b| b) {
                 schema["opaque_identity"] = json!(t.opaque_identity);
             }
@@ -1038,8 +1039,8 @@ fn emit(
         // the wrong query rather than an error. See [`verify`].
         verify::check_levels(&input)?;
         // The parameters whose `=` is identity, for `sqleq-solver`, read before the declared types the
-        // columns carry are erased. Only where there is one, as `opaque_identity` is; free for the qed
-        // axis, which reads no such key.
+        // columns carry are erased. Only where there is one, as `opaque_identity` is; free for a QED
+        // prover handed the plan, which reads no such key.
         let identity = param_types::identity_params(&input);
         if !identity.is_empty() {
             input["identity_params"] = json!(identity);

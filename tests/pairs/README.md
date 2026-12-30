@@ -31,8 +31,6 @@ ties a call's table to nothing else, and the calls that stay refused.
 # `cargo build --release` builds the four binaries they need: sqleq-check, the frontend,
 # sqleq-fuzz and sqleq-solver.
 sqleq-check --expect pinned --axes frontend,fuzz,sqleq-solver tests/pairs examples/*.sql
-# The axis CI does not install: qed needs the prover, found as docs/check.md says.
-sqleq-check --expect pinned --axes qed tests/pairs examples/*.sql
 # The Lean axis, which needs `lake` on PATH; CI checks its pins with `cargo test --features lean`:
 sqleq-check --expect pinned --axes lean tests/pairs examples/*.sql
 # The cvc5 axis, which needs sqleq-cvc5 built by `sh tools/build_cvc5.sh` (docs/CVC5.md). Its
@@ -55,7 +53,6 @@ diff.
 -- truth: not-equivalent
 -- expect frontend: emit
 -- expect fuzz: counterexample
--- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect lean: unsupported
 -- catalog: inferred-seeded
@@ -131,8 +128,7 @@ nothing and changing what is refused moves a pin.
 |---|---|
 | `frontend` | `emit`, `emit-reflexive` (the two sides lowered to the same IR), `reflexive` (refused, but the two sides normalize to the same tree: settled without a plan), `emit-reflexive-unordered`, `reflexive-unordered` (the same two, of a pair whose results are not shown to come in one order), `emit-gather`, `emit-reflexive-gather` (`emit` and `emit-reflexive`, of the plan it lowered under [the gather rule](#the-gather-rule)), `refuse:parse`, `refuse:unsupported`, `refuse:schema`, `refuse:parameter-misaligned` |
 | `fuzz` | `counterexample`, `counterexample-order` (an instance on which the two sides return the same rows, and one of them in an order the other's `ORDER BY` rules out), `no-counterexample`, `no-counterexample-unordered` (no rows that differ and no two lists told apart, for a pair the frontend does not show ordered alike), `counterexample-gather`, `no-counterexample-gather` (the first two, for a pair it ran under the gather rule), `param-misaligned`, `not-comparable`, `nondet-skip`, `no-schema`, `no-tables`, `error` |
-| `qed` | `proved`, `proved-literal` (proved, from the same IR on both sides), `proved-unordered`, `proved-literal-unordered` (the same two, of the rows alone), `no-proof`, `no-plan` (the frontend produced no plan: it refused, timed out or failed; or the plan has a node QED's IR cannot read, `INTERSECT ALL` or `EXCEPT ALL`, or is lowered under [the gather rule](#the-gather-rule), and was not handed to it), `panic`, `error` |
-| `sqleq-solver` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `proved-gather`, `proved-literal-gather` (the first two, of a plan the frontend lowered under [the gather rule](#the-gather-rule): a cross-check, and no evidence), `no-proof`, `unsupported` (it could not translate the plan), `no-plan`, `error` |
+| `sqleq-solver` | `proved`, `proved-literal` (proved, from the same IR on both sides), `proved-unordered`, `proved-literal-unordered` (the same two, of the rows alone), `proved-gather`, `proved-literal-gather` (the first two, of a plan the frontend lowered under [the gather rule](#the-gather-rule): a cross-check, and no evidence), `no-proof`, `unsupported` (it could not translate the plan), `no-plan` (the frontend produced no plan: it refused, timed out or failed), `error` |
 | `cvc5` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `proved-gather`, `proved-literal-gather` (as `sqleq-solver`'s), `model` (a database on which cvc5's encodings of the two plans differ: a refutation of the plan under its own reading, which lacks the constraints the frontend does not carry, so an equivalent pair may carry one), `no-proof`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md). The pins are answers under bag semantics; `--expect pinned` refuses `--cvc5-semantics sets`, whose `proved-sets` and `model-sets` claim and refute nothing. Its `proved` is a prover's proof: evidence for a pair's truth, what a portfolio verdict can rest on, and an alarm against a refutation. |
 | `cvc5-bounded` | `proved-literal`, `proved-literal-unordered`, `proved-literal-gather`, `model` (as `cvc5`'s, with at most the bound's rows in each table the queries read), `no-model` (no database that small tells the two plans apart: **no proof**), `unknown`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md#the-cvc5-bounded-axis-small-databases). A `no-model` holds of one bound only, so the pin's bound is on a `cvc5-bound:` line beside it. |
 | `lean` | `proved-gather`, `no-witness` (proved, but possibly vacuously), `proved-gather-generated`, `no-witness-generated` (the same, under the weaker claim for generated cells), `proved-gather-computed`, `no-witness-computed` (the same, for cells that compute their value), `unsupported`, `invalid-sql`, `error` — see [LEAN.md](../../docs/LEAN.md) |
@@ -191,7 +187,7 @@ parameters the same way. Three axes answer under it:
   ([SOUNDNESS.md](../../docs/SOUNDNESS.md#the-gather-rule-a-second-binding-for-a-caller-that-asks)).
   The `unnest` side may be any query over the one call. These words are a cross-check: none is
   evidence for an equivalent pair, which needs Lean's proof or an `argument:`, and each
-  contradicts a pair that is not equivalent under the rule. The QED prover is not asked.
+  contradicts a pair that is not equivalent under the rule.
 
 The pairs here are headed `-- catalog: inferred-seeded`, as every pair with a `$N` is: under the
 declared catalog the frontend refuses the placeholder before it reads the pair's shape.
@@ -223,7 +219,7 @@ Under the default binding, Lean's answers and `sqleq-fuzz`'s `-gather` ones are 
 ## `!known-unsound`
 
 A soundness bug that is not fixed yet is pinned by a person, never by `--bless`: write the line
-with the contradicting answer and the marker (`-- expect qed: proved !known-unsound` on a pair
+with the contradicting answer and the marker (`-- expect sqleq-solver: proved !known-unsound` on a pair
 whose truth is `not-equivalent`), and say in the pair's comment which component is wrong. The run then passes while the bug reproduces, and fails the run that fixes it, until
 `--bless` drops the marker. A marker can therefore never outlive its bug unnoticed. One marker
 covers one axis's line, and a marker on an answer that contradicts nothing is a header error.
@@ -245,12 +241,8 @@ covers one axis's line, and a marker on an answer that contradicts nothing is a 
 
 ## Last review on every axis
 
-The `qed` pins are checked only where the QED prover is installed, so they can
-drift between reviews. The last time every axis was blessed together:
+What the pins were last blessed on:
 
-* **qed** — [qed-solver/prover](https://github.com/qed-solver/prover) with its empty-grouping-set
-  fix applied, on Z3 5.1.0 and cvc5 1.4.1. A build without that fix proves
-  `aggregates/scalar_agg_empty_group.sql`, and the run fails there, as it should.
 * **sqleq-solver**, **frontend**, **fuzz**, **lean** — this tree; the solver on Z3 5.1.0 and Lean on
   the toolchain `lean/lean-toolchain` names, as in CI.
 * **cvc5** — `sqleq-cvc5` of this tree on the `bags-algebra-partition` branch of cvc5 at the commit

@@ -3,7 +3,7 @@
 `sqleq-cvc5` encodes a lowered pair as an SMT problem over [cvc5](https://cvc5.github.io/)'s theory
 of bags of tuples -- or, as an approximation, of sets of tuples -- and asks cvc5 for a model. It is
 the `cvc5` axis ([below](#running-it)): `sqleq-check --cvc5` asks it about
-every case that lowered, over the very `Input` JSON `sqleq-solver` and the QED prover read, and
+every case that lowered, over the very `Input` JSON `sqleq-solver` reads, and
 `--portfolio` asks it beside sqleq-solver whenever the binary is found. It follows the
 Java translator of the LPAR'24 work on relations and tables in cvc5 (`Cvc5AbstractTranslator`,
 `Cvc5BagsTranslator` and `Cvc5SetsTranslator` in the `spes` repository), operator for operator,

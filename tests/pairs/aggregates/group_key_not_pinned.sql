@@ -6,7 +6,6 @@
 -- truth: not-equivalent
 -- expect frontend: emit
 -- expect fuzz: counterexample
--- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect lean: unsupported
 -- origin: the control of group_key_pinned_by_filter.sql: the WHERE pins another column, so org still splits groups

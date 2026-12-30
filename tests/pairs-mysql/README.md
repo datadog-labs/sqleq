@@ -26,8 +26,6 @@ sqleq-check --expect pinned --axes frontend,sqleq-solver tests/pairs-mysql
 cargo build --release --features mysql
 SQLEQ_MYSQL_URL=mysql://root:…@127.0.0.1:3306 \
   sqleq-check --expect pinned --axes frontend,fuzz,sqleq-solver tests/pairs-mysql
-# QED reads the plan, where every name MySQL reads otherwise is refused or renamed:
-sqleq-check --expect pinned --axes qed tests/pairs-mysql
 # The cvc5 axes, on the pairs that carry their pins (tools/build_cvc5.sh builds sqleq-cvc5):
 sqleq-check --expect pinned --axes frontend,cvc5,cvc5-bounded tests/pairs-mysql/constraints
 ```

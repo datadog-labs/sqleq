@@ -125,7 +125,7 @@ pub fn tail(text: &str) -> String {
     text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string()
 }
 
-/// Python truthiness of a JSON value, which is how the prover's `.result` flags were read.
+/// Python truthiness of a JSON value, which is how the flags of a backend's record are read.
 pub fn truthy(v: &serde_json::Value) -> bool {
     use serde_json::Value::*;
     match v {

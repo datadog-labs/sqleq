@@ -28,8 +28,8 @@ pair does not need to be minimized: the fix minimizes it and pins it under tests
 ## What was reported
 
 <!--
-Which axis claimed equivalence, and the command you ran. The claim can come from a prover (`sqleq-solver`,
-`cvc5` or `qed`) or from the frontend alone: `emit-reflexive` (both queries lowered
+Which axis claimed equivalence, and the command you ran. The claim can come from a prover (`sqleq-solver`
+or `cvc5`) or from the frontend alone: `emit-reflexive` (both queries lowered
 to the same plan) or `reflexive` (refused, but both normalize to the same query). Under `--portfolio`,
 sqleq-check names the axes its verdict rests on. A Lean proof (`proved-gather`) is a claim too, under
 its own rule for parameters. The `--json` output for the case, if you have it, carries every axis's
@@ -47,5 +47,5 @@ one. An argument is welcome too.
 
 <!--
 The sqleq commit (sqleq-solver and sqleq-lean are built from it), and the version of any backend
-built elsewhere: the QED prover's revision or the Lean toolchain.
+built elsewhere: the Lean toolchain, or the commit of the cvc5 library.
 -->

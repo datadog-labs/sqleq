@@ -104,7 +104,6 @@ fn a_portfolio_asks_it_per_case() {
     let ctx = portfolio::Ctx {
         axes: &axes,
         frontend: Some(&frontend),
-        prover: None,
         ss: Some(&driver),
         ss_cap_ms: None,
         cvc5: None,
@@ -115,10 +114,8 @@ fn a_portfolio_asks_it_per_case() {
         lean: None,
         timeout: 30.0,
         ordered: true,
-        smt_timeout_ms: None,
         keep_dir: None,
         catalog: None,
-        qed_mem: None,
         ss_mem: None,
     };
     for (example, bucket, verdict) in [

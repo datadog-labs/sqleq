@@ -18,8 +18,8 @@ Query equivalence is undecidable in general, so no tool decides every pair. What
 | a **prover** | equivalent | non-equivalent | nothing about the pair |
 | a **disprover** | non-equivalent | equivalent | nothing about the pair |
 
-`sqleq` runs both kinds. The proving axes are the [QED](https://github.com/qed-solver/prover)
-prover and `sqleq-solver`, a Rust rewrite of [SQLSolver](https://github.com/SJTU-IPADS/SQLSolver),
+`sqleq` runs both kinds. The proving axes are `sqleq-solver`, a Rust rewrite of
+[SQLSolver](https://github.com/SJTU-IPADS/SQLSolver), and `sqleq-cvc5`,
 both reading the IR the frontend produces, and the Lean axis, which proves one class of `INSERT`
 pair under a parameter rule of its own ([LEAN.md](LEAN.md)). The refuting axis is `sqleq-fuzz`,
 which runs the original SQL on PostgreSQL on generated instances and reports the first divergence.
@@ -98,11 +98,11 @@ These are the durable findings — each one checkable in the code today, and eac
 disagreeing with another rather than by inspection. Those that can be stated as a pair are pinned,
 minimized, under [`tests/pairs/`](../tests/pairs/README.md).
 
-**In the QED prover** (external, upstream). A scalar aggregate over an empty input returns one row;
+**In the [QED](https://github.com/qed-solver/prover) prover** (external, upstream, and an axis of
+`sqleq-check` at the time). A scalar aggregate over an empty input returns one row;
 the prover's grouping model did not, making it unsound on that shape. Found by `sqleq-fuzz`,
 root-caused, and fixed with an empty-keys guard in the prover itself, which is not part of this
-repository. Whether a given prover build carries the fix is checkable: one without it proves
-`tests/pairs/aggregates/scalar_agg_empty_group.sql`, and the pinned run fails there.
+repository. The pair is `tests/pairs/aggregates/scalar_agg_empty_group.sql`.
 
 **In the SQL parser we depend on.** `sqlparser`'s `IS DISTINCT FROM` parsed its right operand at
 precedence 0, so the operand swallowed every conjunct that followed it: `a IS DISTINCT FROM b AND c`

@@ -1,6 +1,6 @@
 # What a verdict rests on
 
-`sqleq` answers "are these two queries equivalent?" — and a `provable` answer is only worth the
+`sqleq` answers "are these two queries equivalent?" — and a `proved` answer is only worth the
 argument behind it. This document is that argument: what the tool refuses to do rather than guess,
 why refusing is the right trade, what a proof leaves out, and the two places where it assumes
 something it cannot check.
@@ -24,10 +24,10 @@ to text; how the frontend keeps that out is [below](#values-that--calls-equal-an
 ### And the order they come in
 
 A query that ends in an `ORDER BY` returns a list, and a pair in which one does is answered about
-the list. There `provable`, `proved`, `reflexive` and `equivalent` mean the same rows in the same
+the list. There `proved`, `reflexive` and `equivalent` mean the same rows in the same
 order, up to the order of rows that tie on every sort key, which no `ORDER BY` fixes. Where sqleq
 shows the rows the same and does not show the two results ordered alike, every part of it says so
-in its word, which ends in `-unordered`: `proved-unordered`, `provable-unordered`,
+in its word, which ends in `-unordered`: `proved-unordered`,
 `reflexive-unordered`, `no-counterexample-unordered`, and `equivalent-unordered` for the pair.
 That is a proof of the rows, and neither a proof nor a refutation of their order. A refutation
 of the order has a word of its own, the fuzzer's `counterexample-order`: an instance on which the
@@ -134,8 +134,8 @@ they sort by first, if any, and the rest is the proof's.
 
 The provers are taken to be sound: each proves only genuinely equivalent pairs **given faithful IR**
 (the original SQLSolver, which `sqleq-check` no longer asks, has known exceptions, listed in [SQLSOLVER.md](SQLSOLVER.md)). That is said of
-`sqleq-solver`, of `sqleq-cvc5` under bags and of the QED prover, the three whose proof decides a
-`--portfolio` verdict; none of them has its proofs checked, and
+`sqleq-solver` and of `sqleq-cvc5` under bags, the two whose proof decides a
+`--portfolio` verdict; neither has its proofs checked, and
 [CVC5.md](CVC5.md#what-a-proof-counts-for) says what a cvc5 proof rests on. So, short of the
 two assumptions below, a false positive can only come from unfaithful lowering. The frontend
 therefore **refuses** (returns an error) any construct it cannot lower faithfully — window
@@ -149,8 +149,7 @@ from a long chain such as `a + a + … + a`, is refused before any pass recurses
 
 `INTERSECT ALL` and `EXCEPT ALL` keep multiplicities, so they have IR nodes of their own,
 `intersectAll` and `exceptAll`, apart from the set operations `intersect` and `except`: a prover over
-sets refuses them (`sqleq-solver` answers unsupported; QED is not handed such a plan, and answers
-`no-plan`).
+sets refuses them (`sqleq-solver` answers unsupported).
 
 `GROUPING SETS`, `ROLLUP` and `CUBE` are rewritten into constructs the IR has, under guards that keep
 the rewrite exactly what SQL defines them as, and refused outside them
@@ -275,7 +274,7 @@ A `LATERAL` function, and MySQL's `LATERAL`, are refused as before.
 
 The same reasoning sets the direction of schema inference. A key or a `NOT NULL` *shrinks* the space
 of instances the prover quantifies over, so inventing one could turn a non-equivalence into a
-`provable`. Constraints are therefore only ever read off the DDL, never guessed; a missed one costs
+`proved`. Constraints are therefore only ever read off the DDL, never guessed; a missed one costs
 completeness, not soundness. A key is read only over plain columns, every one of them the table's,
 with no operator class or `COLLATE`: a constraint naming a column the reader cannot find, or a
 unique index on `(a, lower(b))`, gives no key, not one over the columns it found. A `CREATE UNIQUE
@@ -347,8 +346,8 @@ that holds a transaction statement: it answers `error`.
 
 ### `CHECK` and `FOREIGN KEY` constraints
 
-The plan carries both, for `sqleq-cvc5` alone (`lib::attach_constraints`): `sqleq-solver` and the QED
-prover read none of it. Each shrinks the instances a cvc5 proof quantifies over,
+The plan carries both, for `sqleq-cvc5` alone (`lib::attach_constraints`): `sqleq-solver` reads
+none of it. Each shrinks the instances a cvc5 proof quantifies over,
 so only what Postgres holds every row to after every statement is carried, and anything else is left
 out, which costs proofs and nothing more.
 
@@ -529,17 +528,11 @@ type's. Both provers read REAL as exact rational arithmetic and any type's `=` a
   (`NaN * 0` and `Infinity * 0` are `NaN`), `x - x = 0`, and `x + 1 > x`. `sqleq-solver` reads a
   product with a `numeric` in it as an uninterpreted function of which it knows only that it
   commutes, so nothing folds it to zero; it leaves sums uncancelled, and it does not interpret the
-  order of REAL values. The QED prover reads a native REAL operator as the real numbers', and
-  reading the plan as the frontend writes it, it proved `WHERE amt + 1 > amt` equal to
-  `WHERE amt IS NOT NULL`. So `sqleq-check` does not ask it about that plan: it asks about a copy
-  in which every `+`, `-`, `*`, `/` and `%` typed REAL is the uninterpreted function the frontend
-  names an operator it does not keep, `q_arith_add_real_integer`, with the operands of `+` and `*`
-  put in one order first, so that `amt + n` and `n + amt` are still one term
-  ([check.md](check.md#second-opinion-the-qed-prover)). QED then knows of a `numeric` sum what
-  holds of `NaN` too, and no more: it no longer folds `amt * 1` to `amt` or `amt + 0` to `amt`,
-  which do hold, and a proof that needs one is left to the other provers. A MySQL plan is handed
-  over as written: its REAL is a `DECIMAL`, which has neither value. Only `sqleq-check` does this;
-  `qed-prover` run by hand on a plan reads it as written.
+  order of REAL values. `sqleq-cvc5` reads each such operator as a function too
+  ([CVC5.md](CVC5.md)). The plan itself keeps the operator, so the rule is its reader's to keep:
+  the QED prover, whose plan format this is and which `sqleq-check` no longer asks, reads a
+  native REAL operator as the real numbers', and from such a plan it proved
+  `WHERE amt + 1 > amt` equal to `WHERE amt IS NOT NULL` (#234).
   A numeric's text shows its scale, `1.0` and `1.00` being one number and two strings, and so does
   the scale a division rounds to; what that costs is
   [below](#values-that--calls-equal-and-that-are-still-two-values).
@@ -631,9 +624,9 @@ type's. Both provers read REAL as exact rational arithmetic and any type's `=` a
   column of a type that has no `=` against it is an error, so such a parameter holds a value of
   that type (`src/param_types.rs`, `identity_params`). `sqleq-solver` reads `=` on a listed column
   or parameter as identity and on any other opaque value through a key, and deduplicates (`DISTINCT`, `GROUP BY`, `UNION`, `INTERSECT`, `EXCEPT`) and
-  takes a `MAX` or `MIN` only over columns whose `=` is identity, refusing the rest. The QED prover
-  reads no such list: it reads `=` and deduplication as identity on every type, so the frontend
-  reads the same list for it ([below](#values-that--calls-equal-and-that-are-still-two-values)).
+  takes a `MAX` or `MIN` only over columns whose `=` is identity, refusing the rest. A reader of
+  the plan that has no such list, as the QED prover has none, reads `=` and deduplication as
+  identity on every type, so the frontend reads the same list for it ([below](#values-that--calls-equal-and-that-are-still-two-values)).
 - **A domain is its base type.** Postgres resolves an operator, a cast and `=` over a domain value
   as over the type the domain is over, so both readers of a `CREATE TABLE` type a column of a
   domain the DDL creates (`CREATE DOMAIN d AS numeric`) as that type, through a domain over a
@@ -1126,7 +1119,7 @@ what it is or refused:
   its own (`ir::goals`): the union's queries are equivalent exactly where each goal's are, so the
   list is neither a weaker nor a stronger claim than the plan it sits in. `sqleq-solver` and
   `sqleq-cvc5` answer the list, goal by goal, and call the plan proved only where every goal is;
-  QED answers the union. Three things keep the list from saying more than the
+  a reader that knows no goals answers the union. Three things keep the list from saying more than the
   union does. Each goal is lowered from the pair again, through every refusal and rewrite the
   union passes, and a pair with a goal that does not lower has no list. A reader that knows the
   field reads the list in full or refuses the plan (`goals:…`): a goal it skipped would be a
@@ -1172,9 +1165,9 @@ what it is or refused:
   `FROM`; an aggregate in such a cell is refused. A list whose cells are all closed is the
   prover's `Values`, as before.
   A count that names a column or holds a query is refused where another query encloses its own,
-  and lowered as before where none does. It is not renumbered: QED proves two such counts that
-  read two columns to be one count even when they are numbered as it reads them, and
-  sqleq-solver and cvc5 refused every slice probed in that place.
+  and lowered as before where none does. It is not renumbered: the QED prover, asked at the
+  time, proved two such counts that read two columns to be one count even when they were
+  numbered as it reads them, and sqleq-solver and cvc5 refused every slice probed in that place.
 - **An unquoted `current_role`, `current_schema` or `system_user` is refused** (#372). Postgres
   reads each as the session's value (the role's name, the schema a name is created in, the
   authenticated user), whatever columns the tables have; the frontend's parser reads it as a
@@ -1846,7 +1839,7 @@ The rule applies at both gates the held verdict creates, because both can be man
 None of this changes a verdict, since the pair is refused either way; it decides only which fact
 the caller is handed first, and so which bucket the row is counted in.
 
-**The detection is not complete. A misalignment it misses can yield a `provable` verdict for a pair
+**The detection is not complete. A misalignment it misses can yield a `proved` verdict for a pair
 that is not equivalent under the binding the caller intended.** `order` has evidence only where a
 parameter meets a column under a comparison, and it fires only when both sides' evidence is
 non-empty and disjoint. A permutation between two columns of the *same inferred type*, in positions
@@ -1860,9 +1853,9 @@ inference exactly as it was.
 
 Two consequences worth stating plainly:
 
-* A `provable` verdict on a parameterized pair is a claim about **index binding**. It is a claim
+* A `proved` verdict on a parameterized pair is a claim about **index binding**. It is a claim
   about the caller's pair only insofar as the caller's mapping is the identity.
-* This is not hypothetical. The check was added after a real rewrite pair came out `provable`: one
+* This is not hypothetical. The check was added after a real rewrite pair came out proved: one
   side carried more placeholders than the other, the two shared the lowest indices, and the shared
   `$1` stood for a different application value on each side. Such a pair now reports
   `parameter-misaligned: arity` and is never lowered. `tests/pairs/params/arity_misaligned.sql`
@@ -1945,8 +1938,7 @@ as that:
 * **Every reader of a plan reads the field or refuses the plan** (`ir::binding`): a name this build
   has not is an error, and so is a field that is no name. `sqleq-solver` and `sqleq-cvc5` echo the
   binding on each row they answer, and `sqleq-check` counts a proof, or a model, only from a row
-  that echoes the binding of the plan it handed over. The QED prover reads no such field, and is
-  not asked about such a plan.
+  that echoes the binding of the plan it handed over.
 * **Words of their own.** On such a plan a prover's proof is `proved-gather` or
   `proved-literal-gather`, and the frontend's words are `emit-gather` and `emit-reflexive-gather`.
   None is `proved`, `emit` or `emit-reflexive`, under any policy.
@@ -2289,11 +2281,9 @@ node the name of a PostgreSQL operation only where MySQL means the same by it, w
 two lists are for. What the field is for is the answer. `sqleq-solver` and `sqleq-cvc5` refuse a
 plan whose dialect they do not know and echo the one they read, and `sqleq-check` counts a proof of
 a MySQL pair only from a row that says `mysql`: a build from before the field proves such a plan
-without knowing which SQL it is a plan of, and its proof is an `error`, not a proof. The QED
-prover is another project's binary and does not know the field; its proof of a MySQL plan rests on
-the names alone, as the first sentence of this paragraph has it. The Lean axis reads the pair file
-itself, as PostgreSQL, so it is not asked: on a pair
-written in MySQL it answers `unsupported`.
+without knowing which SQL it is a plan of, and its proof is an `error`, not a proof. The Lean
+axis reads the pair file itself, as PostgreSQL, so it is not asked: on a pair written in MySQL it
+answers `unsupported`.
 
 What is said above of errors holds here as well. MySQL fails on an integer past 64 bits where the
 plan's integers are unbounded, as PostgreSQL does past its own bound; a proof says the two sides
@@ -2678,7 +2668,7 @@ of the two joins, with the rows that tell them apart.
 SQLite computes with integers of 64 bits and with floats, and an operation says by its operands
 which. None of its operations is the provers' own of the same sign: cvc5's `+` is of unbounded
 integers and its `/` is total. So each is in the plan under a name of this dialect's
-(`q_lite_…`), which `sqleq-solver`, `sqleq-cvc5` and QED read as a function they know nothing of
+(`q_lite_…`), which `sqleq-solver` and `sqleq-cvc5` read as a function they know nothing of
 but that it is one, and that may be NULL:
 
 | in the pair | to SQLite | in the plan |
@@ -2786,8 +2776,8 @@ is `2 * (3 || 4)` to SQLite, 68, and `(2 * 3) || 4` to the parser. Beside arithm
 two is read in parentheses only.
 
 **NULL.** Each of these functions but `REPLACE` is NULL where an argument is and of no other
-arguments. `sqleq-solver` and `sqleq-cvc5` are told so by name, as they are of PostgreSQL's casts;
-QED takes each for a function that may be NULL. `REPLACE` returns its first argument where the
+arguments. `sqleq-solver` and `sqleq-cvc5` are told so by name, as they are of PostgreSQL's casts.
+`REPLACE` returns its first argument where the
 second is the empty string, whatever the third is (`REPLACE(x, '', NULL)` is `x`), so it is a
 function that may be NULL or not of any arguments, to every prover.
 
@@ -3046,8 +3036,7 @@ The plan of such a pair says `"dialect": "sqlite"`. As with MySQL, the field cha
 of no operator: a plan node has the name of a PostgreSQL operation only where SQLite computes the
 same over typed rows, which is what the two lists are for. `sqleq-solver` and `sqleq-cvc5` refuse
 a plan whose dialect they do not know and echo the one they read, and `sqleq-check` counts a proof
-of a SQLite pair only from a row that says `sqlite`. The QED prover does not know the field, and
-its proof rests on the names alone. The Lean axis answers `unsupported`.
+of a SQLite pair only from a row that says `sqlite`. The Lean axis answers `unsupported`.
 
 `sqleq-cvc5` reads three things off the dialect. Every integer column is one of 64 bits, whatever
 its declared name. A string column has no length. And a string is over SQLite's alphabet as a
@@ -3066,7 +3055,7 @@ the names every plan has: no prover is told of affinity, and none reads a conver
 An order between two strings (`<`, `MIN`, `MAX`, a key of a slice) is in the plan under the name
 it has for PostgreSQL, an order the provers know nothing of but that it is one. SQLite's is the
 order of the bytes, which is one such order, so a proof holds of it. A slice is read as it is in
-any dialect: `sqleq-solver` and QED take it for a function of its source, its keys and its
+any dialect: `sqleq-solver` takes it for a function of its source, its keys and its
 counts, and `sqleq-cvc5` computes it where the keys hold a key of the rows and are integers or
 strings.
 

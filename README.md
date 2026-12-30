@@ -6,8 +6,7 @@ Turns query rewrites, optimizer changes, and migrations into something you verif
 
 ```
                               ┌─▶ sqleq-frontend ──▶ IR ───┬─▶ sqleq-solver ──▶ proof?
-                              │   parse·resolve·type·lower ├─▶ sqleq-cvc5 ────▶ proof? model?
-                              │                            └─▶ qed-prover ────▶ proof? (on request)
+                              │   parse·resolve·type·lower └─▶ sqleq-cvc5 ────▶ proof? model?
 SQL pair + DDL ─▶ sqleq-check ┼─▶ sqleq-fuzz ──▶ generated tables in Postgres ▶ counterexample?
                               └─▶ sqleq-lean ──▶ Lean kernel ─────────────────▶ proof? (INSERTs)
 ```
@@ -24,10 +23,9 @@ run, with or without `--portfolio`. See [`docs/VALIDATION.md`](docs/VALIDATION.m
 The prover is **`sqleq-solver`**, a Rust rewrite of
 [SQLSolver](https://github.com/SJTU-IPADS/SQLSolver)'s proof engine that reads the frontend's IR and
 builds with Cargo alone, Z3 included (compiled from source); the default `--expect equivalent`
-policy reads its proofs. The [QED](https://github.com/qed-solver/prover) prover, an external binary
-that reads the same IR, is optional and asked only on request: `--qed` asks it as a second opinion, reported beside
-sqleq-solver's and never changing the exit code, and in a portfolio its proof counts like any other.
-See [`docs/SQLSOLVER.md`](docs/SQLSOLVER.md).
+policy reads its proofs. The IR is the JSON plan format of the
+[QED](https://github.com/qed-solver/prover) prover, an external project `sqleq-check` no longer
+asks. See [`docs/SQLSOLVER.md`](docs/SQLSOLVER.md).
 
 **`sqleq-cvc5`** encodes the same IR over [cvc5](https://cvc5.github.io/)'s theory of bags of tuples
 (or sets, as an approximation), after the LPAR'24 work on relations and tables in cvc5, and asks
@@ -81,8 +79,7 @@ its MySQL engine, which runs pairs as MySQL 8.4 reads them, on a server `SQLEQ_M
 ([docs/fuzz.md](docs/fuzz.md#the-mysql-engine)). `--features sqlite` adds its SQLite engine, which
 runs pairs as SQLite 3.55.0 reads them, on the SQLite it compiles in
 ([docs/fuzz.md](docs/fuzz.md#the-sqlite-engine)); that feature needs Rust 1.89. The Lean and
-cvc5 axes build from a checkout only (see [Building](#building)), and the QED prover is a separate
-project.
+cvc5 axes build from a checkout only (see [Building](#building)).
 
 **As a library dependency**, `default-features = false` builds neither Z3 nor `sqleq-fuzz`'s
 dependencies. With the `solver` feature, a crate that depends on `sqleq` compiles Z3 unoptimised in
@@ -140,21 +137,6 @@ adds the Lean axis.
 $CHECK --portfolio --expect report-only -v examples/
 ```
 
-**Adding the QED prover (optional).** It is not vendored here; see [Building](#building) for
-getting it with Nix. Once it is on `PATH`, `--qed` adds it to a portfolio, or to a plain run as a
-second opinion.
-
-```sh
-$CHECK --portfolio --qed --expect report-only -v examples/
-```
-
-```
-  ✗ not-equivalent                   dropped_filter.sql    0.38s  by fuzz 0.38s  — users=[('0','2','2'); (NULL,'1','0'); ('1','2','0')]
-  ✓ equivalent                       in_to_join.sql        1.96s  by sqleq-solver 0.02s, qed 0.11s
-  …
-  proved by     qed alone 0 · sqleq-solver alone 0 · both 1
-```
-
 **In CI.** Without `--portfolio`, `sqleq-check` asks the frontend and `sqleq-solver`, and by
 default exits nonzero unless sqleq-solver proves every pair — so a directory of rewrites you expect
 to be safe is a test, and it needs nothing beyond the two Cargo builds above:
@@ -177,10 +159,8 @@ $CHECK examples/
 ```
 
 The exit code is 1 here because `dropped_filter.sql` has no proof — correctly, since it is not
-equivalent. `--qed` adds the QED prover's answers as a second opinion, set against sqleq-solver's,
-that never changes the exit code; `--axes frontend,qed` makes the QED prover the run's prover
-instead, as it was before sqleq-solver was the default. `--json out.json` writes every case's
-answers as one machine-readable document.
+equivalent. `--cvc5` adds cvc5's answers as a second opinion, which never changes the exit code
+but by an alarm. `--json out.json` writes every case's answers as one machine-readable document.
 
 ## What a verdict means
 
@@ -189,9 +169,9 @@ These are the words `sqleq-check` reports: an answer per axis for each pair, and
 
 | you get | from | it means | it does not mean |
 |---|---|---|---|
-| `proved`, `provable` | any prover (`provable` is the QED prover's word) | equivalent on **every** instance the schema admits: the same rows, in the same order where a query ends in an `ORDER BY` | — (but see [Parameters](#parameters-n) and [what a proof assumes](docs/SOUNDNESS.md)) |
+| `proved` | any prover | equivalent on **every** instance the schema admits: the same rows, in the same order where a query ends in an `ORDER BY` | — (but see [Parameters](#parameters-n) and [what a proof assumes](docs/SOUNDNESS.md)) |
 | `proved-literal`, `emit-reflexive`, `reflexive` | a prover, the frontend | the two sides are one query once normalized, so equivalent without a proof search | — |
-| any of those five with `-unordered` (`proved-unordered`, `provable-unordered`, `reflexive-unordered`, …) | a prover, the frontend | the same **rows** on every instance, for a pair in which a query ends in an `ORDER BY` and sqleq does not show the two results come in the same order: the orderings differ, only one side has one, or they were not compared ([the rule](docs/SOUNDNESS.md#and-the-order-they-come-in)) | **not** equivalent as ordered results, and **not** a finding that the orders differ |
+| any of those four with `-unordered` (`proved-unordered`, `reflexive-unordered`, …) | a prover, the frontend | the same **rows** on every instance, for a pair in which a query ends in an `ORDER BY` and sqleq does not show the two results come in the same order: the orderings differ, only one side has one, or they were not compared ([the rule](docs/SOUNDNESS.md#and-the-order-they-come-in)) | **not** equivalent as ordered results, and **not** a finding that the orders differ |
 | `proved-gather` | Lean | equivalent under the gather rule for parameters, a different binding from the others' ([`docs/LEAN.md`](docs/LEAN.md)) | equivalent under index binding |
 | `proved-gather`, `proved-literal-gather`, `emit-reflexive-gather` | `sqleq-solver`, cvc5, the frontend | a cross-check of that family: equivalent, on the databases on which both statements run, as the frontend lowers the pair under the gather rule ([`docs/check.md`](docs/check.md#a-pair-lowered-under-the-gather-rule)) | a verdict: it decides none, and is an alarm beside a `counterexample-gather` |
 | `counterexample` | `sqleq-fuzz` | not equivalent, and here is the instance that shows it | — |
@@ -199,7 +179,7 @@ These are the words `sqleq-check` reports: an answer per axis for each pair, and
 | `counterexample-order` | `sqleq-fuzz` | not equivalent as ordered results: here is an instance on which the two queries return the same rows, and one of them in an order the other's `ORDER BY` rules out ([how it is found](docs/fuzz.md#the-order-of-the-rows)) | a difference in the rows |
 | `no-counterexample`, `no-counterexample-gather` | `sqleq-fuzz` | no divergence on the instances it tried | **not** a proof |
 | `no-counterexample-unordered` | `sqleq-fuzz` | no divergence on the instances it tried, in the rows or in the order of the columns the queries sort by, for a pair whose results are not shown to come in the same order | **not** a proof |
-| `no-proof`, `unprovable` | any prover (`unprovable` is the QED prover's word) | this prover did not get there | **not** "not equivalent" |
+| `no-proof` | any prover | this prover did not get there | **not** "not equivalent" |
 | `timeout` | any axis | it ran out of time | **not** a claim about the pair |
 | `refused`, `no-plan`, `unsupported` | the frontend, a prover | it declined to lower the pair rather than guess | **not** a claim about the pair |
 
@@ -291,15 +271,15 @@ CHECK=./target/release/sqleq-check
 $CHECK pair.sql
 $CHECK rewrites/
 
-# Also the QED prover, as a second opinion beside sqleq-solver; the exit code stays sqleq-solver's.
-$CHECK --qed rewrites/
+# Also cvc5, as a second opinion beside sqleq-solver; the exit code stays sqleq-solver's.
+$CHECK --cvc5 rewrites/
 
-# Name the axes to ask: frontend, fuzz, qed, sqleq-solver, cvc5, cvc5-bounded, lean.
-$CHECK --axes frontend,sqleq-solver,qed --expect report-only rewrites/
+# Name the axes to ask: frontend, fuzz, sqleq-solver, cvc5, cvc5-bounded, lean.
+$CHECK --axes frontend,sqleq-solver,fuzz --expect report-only rewrites/
 
 # The frontend, sqleq-solver and sqleq-fuzz at once on each pair, and sqleq-cvc5 when it is
-# found: one combined verdict per pair, under a shared 60-second deadline (--qed and --lean add
-# their axes).
+# found: one combined verdict per pair, under a shared 60-second deadline (--lean adds its
+# axis).
 $CHECK --portfolio -t 60 rewrites/
 
 # A corpus CSV (rows of query A, query B, DDL) instead of files, each row against its own DDL,
@@ -387,20 +367,6 @@ needs no feature: it runs each backend as a subprocess.
   not through the solver, so `--no-default-features --features cvc5` compiles no Z3. See
   [`docs/CVC5.md`](docs/CVC5.md).
 
-The QED prover, which `--qed` asks, is external (the upstream
-[`qed-solver`](https://github.com/qed-solver/prover) project) and is not vendored here. It needs the native `z3` and `cvc5` solvers, and its Nix flake
-bundles them, so Nix is the most reliable way to get a working prover without installing solvers
-yourself:
-
-```sh
-nix --extra-experimental-features nix-command --extra-experimental-features flakes \
-    shell github:qed-solver/prover
-```
-
-The `--extra-experimental-features` flags enable `nix-command`/`flakes` where they aren't on by
-default. `sqleq-check` takes the prover from `--prover`, `$QED_PROVER` or `PATH`, in that order,
-and failing those the newest Nix-built `qed-prover` it can find.
-
 ## Documentation
 
 | doc | what |
@@ -410,7 +376,7 @@ and failing those the newest Nix-built `qed-prover` it can find.
 | [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md) | what a verdict rests on: what is refused, and what is assumed |
 | [`docs/VALIDATION.md`](docs/VALIDATION.md) | how the tool is validated, and the defects that validation has caught |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | why the frontend is built this way |
-| [`docs/SQLSOLVER.md`](docs/SQLSOLVER.md) | `sqleq-solver`, the default prover, on the IR the QED prover reads too, and where it differs from the Java SQLSolver it rewrites |
+| [`docs/SQLSOLVER.md`](docs/SQLSOLVER.md) | `sqleq-solver`, the default prover, on the frontend's IR, and where it differs from the Java SQLSolver it rewrites |
 | [`docs/CVC5.md`](docs/CVC5.md) | `sqleq-cvc5`: the same IR as an SMT problem over cvc5's bags or sets of tuples, its proofs, what they rest on, and its models |
 | [`docs/LEAN.md`](docs/LEAN.md) | the Lean axis: which `INSERT` pairs it proves, and under what rule |
 | [`docs/INTERNALS.md`](docs/INTERNALS.md) | module map, for reading or changing the code |
@@ -430,6 +396,6 @@ provable set is cross-checked against the refuting axis, where the run is its ow
 
 ## License
 
-Apache-2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). The `qed-prover` binary and SQLSolver
+Apache-2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). The QED prover and SQLSolver
 are separate upstream projects, not vendored here, each under its own licence. Third-party
 components and their licences are listed in [`LICENSE-3rdparty.csv`](LICENSE-3rdparty.csv).

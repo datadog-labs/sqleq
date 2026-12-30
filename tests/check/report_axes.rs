@@ -3,9 +3,8 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
-//! The report names only the axes that ran: sqleq-solver as the run's prover, the QED prover as
-//! a second opinion only when asked (and as the prover when `--axes` leaves sqleq-solver out), a
-//! portfolio `proved by` line over the provers asked, and the engine sqleq-fuzz runs on.
+//! The report names only the axes that ran: sqleq-solver as the run's prover, a portfolio
+//! `proved by` line over the provers asked, and the engine sqleq-fuzz runs on.
 
 mod common;
 
@@ -26,8 +25,8 @@ fn run_check(args: &[&str], env: &[(&str, &str)]) -> Ran {
     let mut argv: Vec<String> = vec![s("-j"), s("1")];
     for (flag, bin) in [
         ("--frontend", &f.frontend),
-        ("--prover", &f.prover),
         ("--sqleq-solver-bin", &f.solver),
+        ("--cvc5-bin", &f.cvc5),
         ("--fuzz-bin", &f.fuzz),
     ] {
         argv.extend([s(flag), bin.to_string_lossy().into_owned()]);
@@ -45,27 +44,9 @@ fn lines<'a>(out: &'a str, prefix: &str) -> Vec<&'a str> {
     out.lines().filter(|l| l.starts_with(prefix)).collect()
 }
 
-/// The starts of the lines that set the two provers against each other.
-const COMPARISON: [&str; 6] = [
-    "  Second opinion",
-    "  of pairs that differ",
-    "  both provers",
-    "  only the QED prover",
-    "  only sqleq-solver",
-    "  neither ",
-];
-
-fn assert_no_comparison(out: &str) {
-    for start in COMPARISON {
-        assert!(lines(out, start).is_empty(), "`{start}` without the qed axis:\n{out}");
-    }
-    assert!(!out.contains("Both opinions"), "the shared-frontend note without the qed axis:\n{out}");
-}
-
 #[test]
-fn by_default_sqleq_solver_is_the_prover_and_nothing_is_compared() {
+fn by_default_sqleq_solver_is_the_prover() {
     let ran = check(&["--expect", "report-only"], &[("FAKE_SS", "EQ")]);
-    assert_no_comparison(&ran.out);
     assert_eq!(lines(&ran.out, "  Prover"), ["  Prover  — sqleq-solver, over the lowered IR"], "{}", ran.out);
     // Its buckets, its proved line, and its `capability` on the pairs that differ.
     assert_eq!(lines(&ran.out, "  proved "), ["  proved                     1", "  proved        1/1  (100.0%)"], "{}", ran.out);
@@ -76,8 +57,8 @@ fn by_default_sqleq_solver_is_the_prover_and_nothing_is_compared() {
         ran.out
     );
     assert!(ran.out.contains("`no-proof` is not a refutation"), "{}", ran.out);
-    // The QED prover was not asked, so not looked for: the run passes without it.
-    assert!(!ran.out.contains("qed-prover"), "{}", ran.out);
+    // cvc5 was not asked, so the report has no section of its own for it.
+    assert!(!ran.out.contains("cvc5"), "{}", ran.out);
 }
 
 #[test]
@@ -93,65 +74,28 @@ fn a_prover_that_proves_nothing_says_so() {
     assert_eq!(lines(&ran.out, "  no-proof "), ["  no-proof                   1"], "{}", ran.out);
 }
 
-/// With `--qed`, the QED prover is the second opinion, set against sqleq-solver's proofs.
 #[test]
-fn with_qed_asked_it_is_the_second_opinion() {
-    let ran = check(&["--expect", "report-only", "--qed"], &[("FAKE_SS", "EQ"), ("FAKE_QED", "proved")]);
-    let want = [
-        "  Prover  — sqleq-solver, over the lowered IR",
-        "  Second opinion  — the QED prover, over the same lowered IR",
-        "  of pairs that differ       1",
-        "  both provers               1",
-        "  only sqleq-solver          0",
-        "  only the QED prover        0   what the second opinion adds",
-        "  neither                    0",
-        "        Both opinions come through this repo's frontend, so where they",
-    ];
-    for line in want {
-        assert_eq!(lines(&ran.out, line), [line], "{}", ran.out);
-    }
-    // The one `proved n/N` is sqleq-solver's; the summary prints none for the second opinion.
-    let ratios: Vec<&str> = lines(&ran.out, "  proved ").into_iter().filter(|l| l.contains('/')).collect();
-    assert_eq!(ratios, ["  proved        1/1  (100.0%)"], "{}", ran.out);
-}
-
-/// The control: with `--axes` leaving sqleq-solver out, the QED prover is the run's prover, and the
-/// summary carries its proved line, as it did before sqleq-solver was the default.
-#[test]
-fn without_sqleq_solver_the_qed_prover_is_the_prover() {
-    let ran = check(&["--expect", "report-only", "--axes", "frontend,qed"], &[("FAKE_QED", "proved")]);
-    assert_no_comparison(&ran.out);
-    assert!(!ran.out.contains("  Prover"), "{}", ran.out);
-    let ratios: Vec<&str> = lines(&ran.out, "  proved ").into_iter().filter(|l| l.contains('/')).collect();
-    assert_eq!(ratios, ["  proved        1/1  (100.0%)"], "{}", ran.out);
-}
-
-#[test]
-fn a_portfolio_without_qed_credits_only_sqleq_solver() {
+fn a_portfolio_of_one_prover_credits_only_it() {
     let ran =
         check(&["--portfolio", "--expect", "report-only", "--axes", "frontend,sqleq-solver"], &[("FAKE_SS", "EQ")]);
     assert_eq!(lines(&ran.out, "  proved by"), ["  proved by     sqleq-solver 1"], "{}", ran.out);
-    assert!(!ran.out.contains("qed alone"), "{}", ran.out);
-    assert_no_comparison(&ran.out);
-}
+    assert!(!ran.out.contains("cvc5 alone"), "{}", ran.out);
 
-#[test]
-fn a_portfolio_without_sqleq_solver_credits_only_qed() {
-    let ran = check(&["--portfolio", "--expect", "report-only", "--axes", "frontend,qed"], &[("FAKE_QED", "proved")]);
-    assert_eq!(lines(&ran.out, "  proved by"), ["  proved by     qed 1"], "{}", ran.out);
+    let ran = check(&["--portfolio", "--expect", "report-only", "--axes", "frontend,cvc5"], &[("FAKE_CVC5", "EQ")]);
+    assert_eq!(lines(&ran.out, "  proved by"), ["  proved by     cvc5 1"], "{}", ran.out);
     assert!(!ran.out.contains("sqleq-solver alone"), "{}", ran.out);
 }
 
-/// The control: with both provers asked, the three-way split is unchanged.
+/// The control: with both provers asked, the proofs are split three ways.
 #[test]
 fn a_portfolio_of_both_provers_splits_the_proofs_three_ways() {
     let ran = check(
-        &["--portfolio", "--expect", "report-only", "--axes", "frontend,qed,sqleq-solver"],
-        &[("FAKE_SS", "EQ"), ("FAKE_QED", "proved")],
+        &["--portfolio", "--expect", "report-only", "--axes", "frontend,sqleq-solver,cvc5"],
+        &[("FAKE_SS", "EQ"), ("FAKE_CVC5", "EQ")],
     );
     assert_eq!(
         lines(&ran.out, "  proved by"),
-        ["  proved by     qed alone 0 · sqleq-solver alone 0 · both 1"],
+        ["  proved by     sqleq-solver alone 0 · cvc5 alone 0 · both 1"],
         "{}",
         ran.out
     );
@@ -169,27 +113,29 @@ fn the_fuzz_section_names_the_engine_it_runs_on() {
     assert!(!ran.out.contains("DuckDB"), "{}", ran.out);
 }
 
-/// The default policy reads sqleq-solver, and needs no QED prover: a proved pair exits 0, a
-/// `no-proof` exits 1.
+/// The default policy reads sqleq-solver: a proved pair exits 0, a `no-proof` exits 1.
 #[test]
 fn the_default_policy_reads_sqleq_solver() {
     assert_eq!(run_check(&[], &[("FAKE_SS", "EQ")]).code, 0);
     assert_eq!(run_check(&[], &[("FAKE_SS", "NEQ")]).code, 1);
 }
 
-/// Asking the QED prover never changes the exit code: its proof cannot pass a pair sqleq-solver did
-/// not prove, nor its `unprovable` fail one sqleq-solver did. Adding an axis must not be able to turn
-/// a red run green.
+/// Asking cvc5 beside it never changes the exit code: outside `--portfolio` its proof cannot pass a
+/// pair sqleq-solver did not prove, nor its silence fail one sqleq-solver did. Adding an axis must
+/// not be able to turn a red run green.
 #[test]
-fn asking_qed_never_changes_the_exit_code() {
-    assert_eq!(run_check(&["--qed"], &[("FAKE_SS", "NEQ"), ("FAKE_QED", "proved")]).code, 1);
-    assert_eq!(run_check(&["--qed"], &[("FAKE_SS", "EQ")]).code, 0);
+fn asking_cvc5_never_changes_the_exit_code() {
+    assert_eq!(run_check(&["--cvc5"], &[("FAKE_SS", "NEQ"), ("FAKE_CVC5", "EQ")]).code, 1);
+    assert_eq!(run_check(&["--cvc5"], &[("FAKE_SS", "EQ"), ("FAKE_CVC5", "UNKNOWN")]).code, 0);
 }
 
-/// With `--axes` leaving sqleq-solver out, the QED prover decides, as it did before sqleq-solver was
-/// the default.
+/// With `--axes` leaving sqleq-solver out there is no prover for the policy to read, which is a
+/// setup error that names the one it reads, and not a run that passes or fails on nothing.
 #[test]
-fn without_sqleq_solver_the_policy_reads_qed() {
-    assert_eq!(run_check(&["--axes", "frontend,qed"], &[("FAKE_QED", "proved")]).code, 0);
-    assert_eq!(run_check(&["--axes", "frontend,qed"], &[]).code, 1);
+fn without_sqleq_solver_the_default_policy_is_a_setup_error() {
+    for axes in ["frontend", "frontend,cvc5", "frontend,fuzz"] {
+        let ran = run_check(&["--axes", axes], &[("FAKE_CVC5", "EQ")]);
+        assert_eq!(ran.code, 2, "{axes}: {}{}", ran.out, ran.err);
+        assert!(ran.err.contains("--expect equivalent is a policy on the run's prover, sqleq-solver"), "{axes}: {}", ran.err);
+    }
 }
