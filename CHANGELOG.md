@@ -9,6 +9,30 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **A pair of `INSERT`s is compared by its rows in order where their order shows.** Two things
+  make the order of an `INSERT`'s rows part of what it does: a column both statements leave out
+  whose default is drawn for each row in turn (a sequence, an identity column, a random value),
+  and an `ON CONFLICT` clause, under which a row meets the rows the statement stored before it.
+  Both were refusals. Such a pair is now reduced to the question whether the two sources yield
+  the same rows in the same order: each row is given its place as a first column, and the two
+  lists are compared as bags. Two statements that write the same columns under the same clause
+  do the same with each row, so the same rows in the same order leave one table. The order has
+  to be in the source's text: a `VALUES` list, or a `SELECT` with no `FROM`, which yields one
+  row at most. A query's rows come in the order the database reads them in, so every other
+  source stays refused, with a reason that says so. Two `ON CONFLICT` clauses are the same where
+  they name the same things: a column under Postgres's folding of names, the target under the
+  name each statement gives it, a function's unquoted name in any case. A clause on one side
+  only, and two clauses that differ in anything else, stay refused. A column whose every cell is
+  `DEFAULT` is now read as a column the statement leaves out, whatever its default is. Under
+  `ON CONFLICT` the question asked is more than the pair's (a row that always collides with an
+  earlier one changes the list and not the table), so such a pair may be equivalent and not
+  proved. And under a clause the values the two statements store are compared by their spelling
+  and not by `=`, since the clause reads the rows it is given: an index it arbitrates by may be
+  over `(n::text)`, and `DO UPDATE` reads the row as `excluded`. So `2.0` against `2.00` in a
+  `numeric` column is not proved there, one parameter or one literal on both sides is, and a
+  value read from a row is refused. See [SOUNDNESS.md](docs/SOUNDNESS.md), "Where the order of
+  an `INSERT`'s rows is part of what it does".
+
 - **`POSITION(a IN b)` is read, as the call `strpos(b, a)`.** The frontend refused the keyword
   form, which the parser reads as a node of its own (`unsupported: expr: Position { … }`). It is
   now rewritten with the other special forms into the call it is to PostgreSQL's grammar,
@@ -32,8 +56,7 @@ the command line, the IR or the library's API.
   Postgres reads it when the DDL runs, so `DEFAULT 'now'` for a timestamp column is the time the
   table was made. A `VALUES` cell `DEFAULT` is that same value. Where the DDL states no such
   value for the column (also a sequence, an identity or generated column, a domain's default)
-  the pair is refused, and so is a column both sides leave out whose default is not a function
-  of the row, as before. A list that is not
+  the pair is refused. A list that is not
   as long as its source, a source wider than the table, and `VALUES` rows of two lengths, which
   Postgres rejects, are refused as `schema` errors; they were lowered before. See
   [SOUNDNESS.md](docs/SOUNDNESS.md), "An `INSERT` is compared by the bag it adds".

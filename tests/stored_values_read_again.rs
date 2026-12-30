@@ -16,7 +16,7 @@
 //!
 //! Two more readers are outside the statement and the row: a foreign key that acts when an
 //! `UPDATE` changes the key it references (issue #536), and a partition key that is an expression
-//! (issue #539).
+//! (issue #539). And an `INSERT`'s `ON CONFLICT` clause reads the rows the statement is given.
 //!
 //! The last test is issue #535: the whole row of an `UPDATE`'s `FROM` relation in `RETURNING`.
 
@@ -430,6 +430,73 @@ fn a_partition_key_that_is_an_expression_reads_every_column() {
         let [a, b] = exact_terms_under(&ddl, &update.replace("pt", "flat"));
         assert!(a.is_empty() && b.is_empty(), "{more}: {a:?} {b:?}");
     }
+}
+
+/// An `ON CONFLICT` clause makes an `INSERT` read the rows it is given, by more than `=`: an
+/// index it arbitrates by may be over `(n::text)` or cover the rows where `n::text = '2.0'`, and
+/// `DO UPDATE` reads the row as `excluded` and may write over a key a foreign key follows. Each
+/// of these pairs leaves two tables on PostgreSQL 17 and 18 under such an index or clause.
+#[test]
+fn an_insert_under_on_conflict_is_held_to_the_spelling_of_what_it_stores() {
+    let reader = "the ON CONFLICT clause, and whatever index it arbitrates by,";
+    for clause in [
+        "ON CONFLICT DO NOTHING",
+        "ON CONFLICT (id) DO NOTHING",
+        "ON CONFLICT (id) DO UPDATE SET s = excluded.n::text",
+        "ON CONFLICT (id) DO UPDATE SET m = 5 WHERE excluded.n::text = '2.0'",
+        "ON CONFLICT (id) DO UPDATE SET n = excluded.n",
+    ] {
+        // One row, and rows of several, which are numbered.
+        told_apart(
+            &format!("INSERT INTO t (id, n) VALUES (1, 2.0) {clause}"),
+            &format!("INSERT INTO t (id, n) VALUES (1, 2.00) {clause}"),
+        );
+        told_apart(
+            &format!("INSERT INTO t (id, n) VALUES (1, 2.0), (2, 2.0) {clause}"),
+            &format!("INSERT INTO t (id, n) VALUES (1, 2.0), (2, 2.00) {clause}"),
+        );
+        // Under two column lists, and a source that is a SELECT of one row.
+        told_apart(
+            &format!("INSERT INTO t (id, n) VALUES (1, 2.0) {clause}"),
+            &format!("INSERT INTO t (n, id) VALUES (2.00, 1) {clause}"),
+        );
+        told_apart(
+            &format!("INSERT INTO t (id, n) SELECT 1, 2.0 AS n {clause}"),
+            &format!("INSERT INTO t (id, n) SELECT 1, 2.00 AS n {clause}"),
+        );
+        // One parameter is one spelling, and so is one literal.
+        for cell in ["$2", "$2::numeric", "2.0", "1.5 + $2"] {
+            let [a, b] = exact_terms(&lowers(
+                &format!("INSERT INTO t (id, n) VALUES ($1, {cell}) {clause}"),
+                &format!("INSERT INTO t (n, id) VALUES ({cell}, $1) {clause}"),
+            ));
+            assert!(!a.is_empty() && a == b, "{cell} {clause}: {a:?} {b:?}");
+        }
+        // A value read from a row has no spelling to go by.
+        refused(
+            &format!("INSERT INTO t (id, n) VALUES (1, (SELECT max(n) FROM d)) {clause}"),
+            &format!("INSERT INTO t (n, id) VALUES ((SELECT max(n) FROM d), 1) {clause}"),
+            "numeric",
+            reader,
+        );
+        // A `numeric(p, s)` column holds one spelling, and a type whose `=` is identity has one.
+        by_value(
+            &format!("INSERT INTO t (id, n2) VALUES (1, 2.0) {clause}"),
+            &format!("INSERT INTO t (id, n2) VALUES (1, 2.00) {clause}"),
+        );
+        by_value(
+            &format!("INSERT INTO t (id, i) VALUES (1, 2) {clause}"),
+            &format!("INSERT INTO t (id, i) VALUES (1, 1 + 1) {clause}"),
+        );
+    }
+    // A value the other side leaves to the column's default is one the statement stores.
+    told_apart(
+        "INSERT INTO d (k) VALUES (1) ON CONFLICT DO NOTHING",
+        "INSERT INTO d (k, n) VALUES (1, 2.00) ON CONFLICT DO NOTHING",
+    );
+    // Without a clause a row that collides is an error, and the rows are compared by `=`.
+    by_value("INSERT INTO t (id, n) VALUES (1, 2.0)", "INSERT INTO t (id, n) VALUES (1, 2.00)");
+    by_value("INSERT INTO t (id, n) VALUES (1, 2.0), (2, 2.0)", "INSERT INTO t (id, n) VALUES (1, 2.0), (2, 2.00)");
 }
 
 #[test]

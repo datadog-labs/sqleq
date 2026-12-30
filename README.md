@@ -237,7 +237,7 @@ statement reductions in `src/dml.rs`).
 | **set operations** | `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`; `INTERSECT ALL` and `EXCEPT ALL`, which keep multiplicities, lower to nodes of their own that the set provers refuse ([`docs/SOUNDNESS.md`](docs/SOUNDNESS.md)) |
 | **expressions** | `CASE`, `IN`-lists, row-`IN`, row-constructor comparison, `LIKE`/`ILIKE`/`SIMILAR TO` (as uninterpreted predicates), `BETWEEN`, `CAST`, `IS [NOT] DISTINCT FROM`, the `IS TRUE/FALSE/UNKNOWN` family, comparison type coercion |
 | **schema** | keys and per-column nullability read from the DDL: `PRIMARY KEY`, `UNIQUE` (unless `DEFERRABLE`), `NOT NULL` |
-| **statements** | a pair of `SELECT`s; also a pair of `DELETE`s, of `UPDATE`s, or of `INSERT`s into one table, each reduced to the query computing its effect |
+| **statements** | a pair of `SELECT`s; also a pair of `DELETE`s, of `UPDATE`s, or of `INSERT`s into one table, each reduced to the query computing its effect; two `INSERT`s with one `ON CONFLICT` clause, or that leave a sequence's column out, by their rows in order, from a `VALUES` list |
 
 What it does **not** support, it refuses by name — window functions, `LATERAL` (but for a subquery that only filters one table), set-returning functions in scalar position, `FETCH … WITH TIES`, `DISTINCT ON` over an
 aggregate query, and others — rather than lowering something it cannot lower faithfully. That trade

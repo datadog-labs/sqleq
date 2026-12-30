@@ -3038,17 +3038,30 @@ fn a_shape_misalignment_is_reported_ahead_of_the_upsert_refusal() {
 }
 
 /// The control for the test above: the upsert refusal is still there. Nothing misshapen, so nothing is
-/// pre-empted, and the pair reports the construct exactly as it did before this check existed.
+/// pre-empted, and the pair reports the construct exactly as it did before this check existed: two
+/// conflict clauses that name two arbiters.
 #[test]
 fn an_upsert_with_nothing_misshapen_is_still_the_upsert() {
     let sql = vpair(
         r#"INSERT INTO "v" ("a", "b") VALUES ($1, $2) ON CONFLICT ("a") DO NOTHING"#,
-        r#"INSERT INTO "v" ("b", "a") VALUES ($2, $1) ON CONFLICT ("a") DO NOTHING"#,
+        r#"INSERT INTO "v" ("b", "a") VALUES ($2, $1) ON CONFLICT ("b") DO NOTHING"#,
     );
     match lower_with(&sql, CatalogSource::InferredSeeded) {
         Err(FrontendError::Unsupported(m)) => assert!(m.contains("ON CONFLICT"), "{m}"),
         other => panic!("expected the upsert refusal, got {other:?}"),
     }
+}
+
+/// And with one conflict clause on both sides the pair is lowered: the two statements do the same
+/// with each row, and here they are given the same row.
+#[test]
+fn an_upsert_with_one_conflict_clause_is_lowered() {
+    let sql = vpair(
+        r#"INSERT INTO "v" ("a", "b") VALUES ($1, $2) ON CONFLICT ("a") DO NOTHING"#,
+        r#"INSERT INTO "v" ("b", "a") VALUES ($2, $1) ON CONFLICT ("a") DO NOTHING"#,
+    );
+    let plan = lower_with(&sql, CatalogSource::InferredSeeded).expect("lowers");
+    assert_eq!(plan["queries"][0], plan["queries"][1]);
 }
 
 /// A parameter this walk finds in *both* roles inside one query is dropped rather than resolved: the

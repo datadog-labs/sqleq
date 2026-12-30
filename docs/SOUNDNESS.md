@@ -824,6 +824,20 @@ statement the parser rejected, every column of a partitioned table is held to th
 `UPDATE` and in an `INSERT`: the key may be a partition's own, which is not followed from the
 partitioned table.
 
+**An `ON CONFLICT` clause** makes an `INSERT` read the rows it is given. Without one a row that
+collides is an error, and a database on which a statement errors is outside the claim. With one,
+what collides is part of what the statement does, and it is not always a matter of `=`: a unique
+index over `(n::text)` takes `2.0` and `2.00` for two keys, so `VALUES (1, 2.0), (2, 2.0) ON
+CONFLICT DO NOTHING` stores one row and the same with `(2, 2.00)` stores two, and an index over
+`(k) WHERE n::text = '2.0'` holds one of two such rows only. `DO UPDATE` reads the row as
+`excluded` by whatever its `SET` and `WHERE` say (`SET s = excluded.n::text`), and where it writes
+over a key that a foreign key follows, the action runs or does not by the new key's spelling, as
+above. So under a clause every column the `INSERT` writes is held to the rule, whatever the clause
+says and whichever indexes the DDL declares (`dml::Store::arbitrated`): the two statements then
+offer one clause the same values spelled the same way. The cost: `VALUES (1, 2.0) ON CONFLICT DO
+NOTHING` against the same with `2.00`, over a plain unique column, is equivalent and not proved
+(`tests/pairs/dml/insert_on_conflict_do_nothing_two_spellings_of_one_value.sql`).
+
 The cost is those refusals: a pair whose two queries differ and that casts one of these values to
 text, extracts a `jsonb` field as text (`->>`, `#>>`), divides or averages a `numeric` column, adds
 an interval column to a date, or passes a column of a type the frontend does not know (a range of
@@ -1243,16 +1257,18 @@ what it is or refused:
 - **`DEFAULT` is a keyword.** In `UPDATE … SET a = DEFAULT`, or a `VALUES` row of an `INSERT`, it
   stands for the column's default, and is never read as a column named `default`. A cell of an
   `INSERT`'s own `VALUES` rows is read as the value the DDL gives its column (see the `INSERT`
-  entry below), and refused where the DDL states no one value. Anywhere else it is refused: an
-  `UPDATE`'s `SET`, whose reduction does not model a default, and every place Postgres does not
-  take the keyword in.
+  entry below), and refused where the DDL states no one value; a column of nothing but such
+  cells is read as a column the statement leaves out. Anywhere else it is refused: an
+  `UPDATE`'s `SET`, whose reduction does not model a default, an `ON CONFLICT` clause's `SET`,
+  and every place Postgres does not take the keyword in.
 - **The target of a `DELETE` or `UPDATE` always names the table.** A `WITH` binding of the same name
   would be inlined over it by the reduction, so `WITH t AS (…) DELETE FROM t`, which empties `t`, is
   refused rather than lowered as a filtered delete.
-- **An `INSERT` is compared by the bag it adds, so what it stores must be a function of the rows it
-  lists.** A pair of `INSERT`s into one table reduces to the two bags they add (`dml::insert_pair`):
-  bag addition is cancellative, so the final tables agree exactly when the added bags do. The bags
-  are compared over the columns either statement writes:
+- **An `INSERT` is compared by the bag it adds, where what it stores is a function of the rows it
+  lists, and by its rows in order where it is not.** A pair of `INSERT`s into one table reduces to
+  the two bags they add (`dml::insert_pair`): bag addition is cancellative, so the final tables
+  agree exactly when the added bags do. The bags are compared over the columns either statement
+  writes:
   - *Which columns a statement writes* is its column list, or without one the table's first
     columns in the DDL's order, as many as its source has. That number must be in the statement's
     text (a `VALUES` row, a list of expressions, `SELECT *` from one declared table), or the pair
@@ -1276,16 +1292,64 @@ what it is or refused:
     value shared by both sides. Where the DDL states no such value (a string a date or time type
     reads, a sequence, an identity or generated column, a domain's default, a default the reader
     could not parse), the pair is refused. A `VALUES` cell `DEFAULT` is that same value, under the
-    same refusal.
-  - *A column both sides leave out* is not compared, which is sound only if what it stores is
-    fixed by the row: no default, a literal, a clock function, or a domain's default of those
-    kinds. A `nextval()` default numbers rows by *position*, whether the column has it from its
-    `CREATE TABLE`, a later `SET DEFAULT`, a `SERIAL` (quoted or not), an identity column, or its
-    domain's `DEFAULT`. The same two rows inserted in two orders have equal source bags and leave
-    different tables. So an `INSERT` omitting such a column is refused.
+    same refusal, where its column holds a value in another row. A column whose every cell is
+    `DEFAULT` is a column the statement leaves out, whatever its default: Postgres writes the
+    default's expression in each such cell.
+  - *A column both sides leave out* is not compared. Where what it stores is fixed by the row (no
+    default, a literal, a clock function, or a domain's default of those kinds), the bags say
+    everything. A `nextval()` default numbers rows by *position*, whether the column has it from
+    its `CREATE TABLE`, a later `SET DEFAULT`, a `SERIAL` (quoted or not), an identity column, or
+    its domain's `DEFAULT`. The same two rows inserted in two orders have equal source bags and
+    leave different tables. So a pair that leaves such a column out is compared by its rows in
+    order, as the next entry says.
 
-  Also refused: `ON CONFLICT`, `DEFAULT VALUES`, and a `RETURNING` that is not the same list on
-  both sides.
+  Also refused: `DEFAULT VALUES`, and a `RETURNING` that is not the same list on both sides.
+- **Where the order of an `INSERT`'s rows is part of what it does, the rows are compared in
+  order, and only a source that states an order is read.** Postgres takes the rows of an
+  `INSERT`'s source one at a time, and does with each what the statement says: fills the columns
+  the row leaves out, checks it against the table as the rows before it left it, stores it or,
+  under `ON CONFLICT`, drops it or updates the row it collides with. Two things make the order of
+  the rows show in the result:
+  - a column both statements leave out whose default is not a function of the row, which is
+    drawn once for each row in turn: a sequence, a random value, a function the reader does not
+    know;
+  - an `ON CONFLICT` clause, under which a row meets the rows the statement stored before it:
+    of two rows of one statement that collide, `DO NOTHING` keeps the first.
+
+  Two statements that write the same columns of one table under the same `ON CONFLICT` and
+  `RETURNING` clauses do the same with each row, whatever the columns they leave out default to.
+  So if their sources yield the same rows in the same order, they leave one table and return
+  the same rows. The pair is reduced to that question: each row is given its place among its
+  source's rows as a first column, and the two lists are compared as bags
+  (`dml::numbered`), which are equal exactly where the lists are. One row at most on both sides
+  needs no place.
+
+  The order has to be stated by the source's text. It is for a `VALUES` list an `INSERT` is given
+  as it stands, whose rows Postgres takes as written, and for a `SELECT` of a list of expressions
+  with no `FROM`, which yields one row at most (one that calls a set-returning function yields a
+  row for each of that function's, and is not such a source). Every other source is refused here:
+  a query's rows come in the order the database reads them in, and the `ORDER BY` it may end in
+  is not part of the bag it is otherwise compared as
+  (`tests/pairs/refusals/insert_on_conflict_from_a_sorted_query.sql` is the pair a bag would
+  prove). Two `ON CONFLICT` clauses are the same where they name the same things
+  (`dml::conflict_clause`): a column, a constraint and an assigned column under Postgres's
+  folding of names, the target under the name each statement gives it, and a function's unquoted
+  name in any case. Anything else that differs is a refusal, and so is a clause on one side only.
+
+  Three limits. With a column drawn for each row, a column of `DEFAULT` cells is read as left out
+  only where the row draws nothing else: Postgres evaluates the cells of a row in the order of
+  the list and the defaults of the columns left out after them, in the order of the table's
+  columns, so two draws from one sequence could number a row's two columns in two ways. A cell
+  that draws for itself is such a second draw, and is not counted here because it is not lowered:
+  `(a) VALUES (nextval('t_id_seq')), …` stores `(2, 1)` first where `(id, a) VALUES (DEFAULT,
+  nextval('t_id_seq')), …` stores `(1, 2)`, and a call of a function that is not deterministic is
+  refused wherever it stands. And under `ON CONFLICT` the question asked is more than the pair's:
+  two lists of rows that differ may still leave one table (a second row that always collides with
+  the first is dropped), so such a pair is equivalent and not proved, and a database on which the
+  two lists differ is no database on which the statements do
+  (`tests/pairs/dml/insert_on_conflict_do_nothing_row_that_always_collides.sql`). Under a clause
+  the rows are also compared by their spelling, for the reason "A stored value is compared by
+  `=`" gives above: the clause reads the rows it is given.
 - **A trigger or rule is outside the DML reductions.** All three compare what the two statements
   write, which is what the table stores only if nothing else acts on the statement. A `BEFORE` row
   trigger rewrites or skips the row (`NEW.id := nextval(…)` makes two `INSERT`s of one bag in two
