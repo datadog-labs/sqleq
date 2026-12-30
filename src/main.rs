@@ -51,8 +51,8 @@
 //! See [`sqleq::corpus`].
 //!
 //! `--sqlsolver --ir <input.json>` is the only mode whose input is an `Input` rather than SQL: it
-//! packages an *already lowered* plan as one job for a SQLSolver driver — `sqleq-solver`, or the
-//! JVM fork's `IrDriver` — deriving the DDL from the plan's own `schemas`. The job is named by
+//! packages an *already lowered* plan as one job for `sqleq-solver`, deriving the DDL from the
+//! plan's own `schemas`. The job is named by
 //! `--name <id>` (default: the file stem) and written to `-o <job.jsonl>` (default: stdout). It
 //! lowers nothing — deliberately, so that `sqleq-check` can hand the SQLSolver axis the very bytes
 //! it handed the QED prover, with no second lowering between the two. See
@@ -265,9 +265,8 @@ fn main() -> ExitCode {
 ///
 /// The only mode that reads an `Input` instead of SQL, and the asymmetry is the point: the caller
 /// has already lowered this case and fed the JSON to our own prover, so lowering it again here
-/// would put a second frontend pass between the two axes and let them drift. The SQLSolver driver
-/// (`sqleq-solver`, or the JVM fork's `IrDriver`) gets the same bytes, plus the MySQL DDL those
-/// bytes imply.
+/// would put a second frontend pass between the two axes and let them drift. `sqleq-solver` gets
+/// the same bytes, plus the MySQL DDL those bytes imply.
 ///
 /// A plan that cannot be bridged is refused with a reason on stderr and a non-zero exit, not
 /// written as an `ir: null` job: a caller that named one file wants to be told.

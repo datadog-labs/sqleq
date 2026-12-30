@@ -486,7 +486,9 @@ fn setup_errors_exit_2() {
     let rows: Vec<(Vec<&str>, &Path)> = vec![
         (vec!["--expect", "pinned", "--axes", "fuzz", "--fuzz-bin", &nope], &f.case),
         (vec!["--expect", "pinned", "--axes", "frontend,qd"], &f.case),
+        // The JVM fork of the original SQLSolver is gone, its axis and its switch.
         (vec!["--expect", "pinned", "--axes", "sqleq-solver,sqlsolver-jvm"], &f.case),
+        (vec!["--sqlsolver-jvm"], &f.case),
         (vec!["--expect", "equivalent", "--axes", "frontend"], &f.case),
         (vec!["--expect", "report-only", "--bless"], &f.case),
         (vec!["--expect", "pinned", "--axes", "frontend"], &plan),
@@ -497,13 +499,10 @@ fn setup_errors_exit_2() {
         (vec!["--expect", "pinned", "--bless", "--axes", "fuzz", "--fuzz-bin", &fz, "--fuzz-seed", "1"], &f.case),
         (vec!["--expect", "pinned", "--axes", "fuzz", "--fuzz-bin", &fz, "--fuzz-seed", "1"], &f.case),
         (vec!["--expect", "report-only", "--axes", "fuzz", "--fuzz-bin", &fz, "--fuzz-seed", "minus one"], &f.case),
-        (vec!["--sqleq-solver", "--sqlsolver-jvm"], &f.case),
         // A pin is an answer about the pair as two lists; one made without its order would be
         // another pin.
         (vec!["--expect", "pinned", "--axes", "frontend", "--order", "ignore"], &f.case),
         (vec!["--expect", "report-only", "--axes", "frontend", "--order", "sorted"], &f.case),
-        // The JVM fork takes sqleq-solver's place, and never decides `--expect equivalent`.
-        (vec!["--sqlsolver-jvm"], &f.case),
         (vec!["--jobs", "many"], &f.case),
     ];
     for (argv, path) in rows {

@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: proved
 -- expect sqleq-solver: proved
--- expect sqlsolver-jvm: proved
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: group_key_pinned_by_filter.sql with the keys pinned by parameters, as the corpus writes it, and the pinned key kept in the select list

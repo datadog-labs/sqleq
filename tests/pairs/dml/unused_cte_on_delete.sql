@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: proved-literal
 -- expect sqleq-solver: proved-literal
--- expect sqlsolver-jvm: proved-literal
 -- expect cvc5: proved-literal
 -- expect lean: unsupported
 -- origin: sqleq-fuzz measured a WITH-wrapped DELETE as a query rather than by the table it changes

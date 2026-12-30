@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: no-proof
 -- expect cvc5: model
 -- expect lean: unsupported
 -- origin: the control beside derived_alias_list_shorter.sql (#183)

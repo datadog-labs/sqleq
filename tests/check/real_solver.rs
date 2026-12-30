@@ -3,8 +3,8 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
-//! The second opinion end to end against the real sqleq-solver: the driver reads the jobs, writes
-//! IrDriver-shaped rows, and the harness buckets them exactly as it buckets the JVM's.
+//! The SQLSolver axis end to end against the real sqleq-solver: the driver reads the jobs, writes
+//! its rows, and the harness buckets them.
 //!
 //! sqleq-solver needs Z3 to build, so this skips when no build of it is found -- unless
 //! `$SQLEQ_SOLVER_BIN` names one, when a missing binary is a failure. CI's solver job sets it.
@@ -34,7 +34,7 @@ fn sqleq_solver() -> Option<SsDriver> {
         None => ["release", "debug"].iter().map(|p| repo().join("target").join(p).join("sqleq-solver")).find(|b| is_exe(b))?,
     };
     let bin = bin.canonicalize().unwrap().to_string_lossy().into_owned();
-    Some(SsDriver { imp: "sqleq-solver".into(), cmd: vec![bin.clone()], cwd: repo().to_path_buf(), env: Vec::new(), location: bin })
+    Some(SsDriver { cmd: vec![bin.clone()], cwd: repo().to_path_buf(), location: bin })
 }
 
 fn job(dir: &std::path::Path, name: &str, ir: Value, refusal: Option<&str>) -> Case {
@@ -47,7 +47,7 @@ fn job(dir: &std::path::Path, name: &str, ir: Value, refusal: Option<&str>) -> C
 }
 
 #[test]
-fn rows_are_bucketed_like_the_jvm_drivers() {
+fn rows_are_bucketed_by_verdict() {
     let Some(driver) = sqleq_solver() else {
         eprintln!("skipped: sqleq-solver is not built (set $SQLEQ_SOLVER_BIN to require it)");
         return;

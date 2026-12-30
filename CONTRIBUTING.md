@@ -26,8 +26,8 @@ resolves to nothing; among `sqleq-check`'s is the hygiene gate over every commit
 through `sqleq-check`. It needs the `sqleq-frontend`, `sqleq-fuzz` and `sqleq-solver` binaries,
 which the `cargo build` line before it builds: `fuzz` and `solver` are default features. The Lean
 pins are checked by `cargo test --features lean`, the `cvc5` pins by CI's `sqleq-cvc5` job, which
-builds cvc5 for them ([docs/CVC5.md](docs/CVC5.md)), and the `qed` and `sqlsolver-jvm` pins only
-where those tools are installed.
+builds cvc5 for them ([docs/CVC5.md](docs/CVC5.md)), and the `qed` pins only
+where the QED prover is installed.
 
 `sqleq-fuzz` runs pairs on a PostgreSQL 17: the one `SQLEQ_PG_BIN` names, else the one its build
 fetched (for Linux and macOS on x86_64 and arm64; `SQLEQ_PG_DOWNLOAD=0` skips the download), else
@@ -74,7 +74,7 @@ sh tools/update_license_3rdparty.sh
 ```
 
 Components that are not crates (the DuckDB and Z3 libraries, the SQLite source the `sqlite`
-feature compiles in, and what the SQLSolver bridge compiles against) are listed by hand in [`tools/license-3rdparty-extra.csv`](tools/license-3rdparty-extra.csv).
+feature compiles in, and SQLSolver, which `sqleq-solver` is a rewrite of) are listed by hand in [`tools/license-3rdparty-extra.csv`](tools/license-3rdparty-extra.csv).
 Dependencies must be under a permissive licence: `cargo deny check licenses` enforces
 the allow-list in [`deny.toml`](deny.toml), and a licence outside it needs a discussion first.
 
@@ -166,10 +166,7 @@ Two consequences:
   `PATH` and takes release before debug. A flag, a variable or a `--bin-dir` that names no
   executable is an error, not a fallback — except that `sqleq-lean`'s `--lean-bin` and `$SQLEQ_LEAN`
   fall through to the next candidate. No step is a path that exists on one developer's machine
-  only. An input with no such default —
-  the SQLSolver fork's tree and its dependency directory — must be named (`--sqlsolver-tree` or
-  `$SQLEQ_SQLSOLVER`, and `$SQLEQ_SQLSOLVER_DEPS`), and leaving it out is an error that names
-  both. A machine-specific default fails as *"nothing there"* rather than as *"you did not say
+  only. A machine-specific default fails as *"nothing there"* rather than as *"you did not say
   where"*, and the first is much more expensive to debug.
 
 ## Changes we are most interested in
@@ -194,8 +191,7 @@ that lowered alike — comes with that pair under [`tests/pairs/`](tests/pairs/R
 1. Minimize it on an invented schema. Nothing in it may come from a corpus that is not public.
 2. Write its `truth`, its `origin`, and a `witness` (not equivalent) or an `argument` (equivalent).
 3. Rebuild every binary, then run `sqleq-check --expect pinned --bless --axes <list> <pair.sql>`
-   naming every axis you have: `--axes` defaults to `frontend,sqleq-solver`, and a run takes one SQLSolver,
-   so `sqlsolver-jvm` is blessed in a second run beside `sqleq-solver`.
+   naming every axis you have: `--axes` defaults to `frontend,sqleq-solver`.
 4. Read the diff against `truth`, and show the pair fails on a build from before the fix.
 5. In the pull request, say why every pin that moved, moved.
 

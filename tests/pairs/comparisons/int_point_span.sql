@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: proved
 -- expect sqleq-solver: proved
--- expect sqlsolver-jvm: proved
 -- expect cvc5: proved
 -- expect lean: unsupported
 -- origin: an index span writes a = 5 as the closed range [5, 5]; sqleq-solver reads <= on integers as their order, so the range is the point

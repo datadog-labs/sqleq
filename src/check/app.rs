@@ -65,11 +65,6 @@ pub fn setup(args: &Args) -> Result<Env, String> {
                         run --expect pinned without --portfolio"
                 .into());
         }
-        if axes.contains(&"sqlsolver-jvm") {
-            return Err("error: --portfolio starts each backend per case, and a JVM's startup would cost more \
-                        than the case; ask --sqleq-solver, or the JVM fork without --portfolio"
-                .into());
-        }
         // cvc5-bounded is not among them: its `no-model` is no proof, and its model refutes the
         // plan rather than the pair.
         if !axes.iter().any(|a| ["qed", "sqleq-solver", "cvc5", "fuzz", "lean"].contains(a)) {
@@ -130,8 +125,8 @@ pub fn setup(args: &Args) -> Result<Env, String> {
     }
     if args.expect == Expect::Equivalent && !args.portfolio && primary_prover(&axes).is_none() {
         return Err("error: --expect equivalent is a policy on the run's prover, sqleq-solver (or qed when \
-                    sqleq-solver is not asked), and this run asks neither (sqlsolver-jvm never decides it); \
-                    add --qed, or use --expect pinned or report-only"
+                    sqleq-solver is not asked), and this run asks neither; \
+                    add --sqleq-solver or --qed, or use --expect pinned or report-only"
             .into());
     }
     let has = |a: &str| axes.contains(&a);
@@ -139,12 +134,10 @@ pub fn setup(args: &Args) -> Result<Env, String> {
     let frontend =
         if has("frontend") { Some(discover::discover_frontend(args.frontend.as_deref(), bin_dir)?) } else { None };
     let prover = if has("qed") { Some(discover::discover_prover(args.prover.as_deref())?) } else { None };
-    // Resolved before a single case runs -- including the driver rebuild -- so a fork that is
-    // missing or will not compile costs a second, not a full pass.
+    // Resolved before a single case runs, so a binary that is missing costs a second, not a full
+    // pass.
     let ss = if has("sqleq-solver") {
         Some(discover::discover_sqleq_solver(args.sqleq_solver_bin.as_deref(), bin_dir)?)
-    } else if has("sqlsolver-jvm") {
-        Some(discover::discover_sqlsolver_jvm(args.sqlsolver_tree.as_deref())?)
     } else {
         None
     };
@@ -245,7 +238,7 @@ pub fn setup(args: &Args) -> Result<Env, String> {
     }
 
     let mut bins: Vec<&str> = [&frontend, &fuzz, &lean].iter().filter_map(|b| b.as_deref()).collect();
-    if let Some(d) = ss.as_ref().filter(|d| d.imp == "sqleq-solver") {
+    if let Some(d) = &ss {
         bins.push(&d.location);
     }
     for d in [&cvc5, &cvc5_bounded].into_iter().flatten() {
@@ -514,8 +507,7 @@ pub fn main(args: Args) -> i32 {
             println!("{}", c.dim(&format!("qed-prover:   {p}")));
         }
         if let Some(d) = &env.ss {
-            let label = if d.imp == "sqleq-solver" { "sqleq-solver:" } else { "JVM fork:" };
-            println!("{}", c.dim(&format!("{label:<14}{}", d.location)));
+            println!("{}", c.dim(&format!("{:<14}{}", "sqleq-solver:", d.location)));
         }
         for d in [&env.cvc5, &env.cvc5_bounded].into_iter().flatten() {
             let what = if pinned_mode { d.describe_pinned() } else { d.describe() };
@@ -562,7 +554,6 @@ pub fn main(args: Args) -> i32 {
         cvc5_axes: [env.cvc5.is_some(), env.cvc5_bounded.is_some()],
         catalog: args.catalog.map(|c| c.name().to_string()),
         qed_mem: gib(args.qed_mem_gib),
-        ss_jvm: env.ss.as_ref().is_some_and(|d| d.imp != "sqleq-solver"),
         ordered,
     };
     // The retry pass's own tier: a longer budget, when one was given, for what the first ran out of.
@@ -742,7 +733,7 @@ pub fn main(args: Args) -> i32 {
             };
             println!(
                 "{}",
-                c.dim(&format!("  asking {} about {n} case(s), {how}, {ss_timeout_ms}ms/row…", solver::name(&driver.imp)))
+                c.dim(&format!("  asking sqleq-solver about {n} case(s), {how}, {ss_timeout_ms}ms/row…"))
             );
         }
         let t1 = Instant::now();
@@ -933,8 +924,7 @@ pub fn main(args: Args) -> i32 {
         if env.frontend.is_some() {
             report::print_summary(c, &cases, wall, primary);
         }
-        let imp = env.ss.as_ref().map_or("sqleq-solver", |d| d.imp.as_str());
-        report::print_sqlsolver(c, &cases, &ss_stats, imp, primary, axes.contains(&"qed"));
+        report::print_sqlsolver(c, &cases, &ss_stats, primary, axes.contains(&"qed"));
         if let (Some(st), Some(d)) = (&cvc5_stats, &env.cvc5) {
             report::print_cvc5(c, &cases, st, &d.describe());
         }
@@ -967,7 +957,7 @@ pub fn main(args: Args) -> i32 {
         triviality: report::triviality_split(&cases, primary_prover(&axes)),
         sqlsolver: env.ss.as_ref().map(|d| SsMeta {
             stats: ss_stats.clone(),
-            imp: d.imp.clone(),
+            imp: "sqleq-solver".into(),
             location: d.location.clone(),
             timeout_ms: ss_timeout_ms,
         }),

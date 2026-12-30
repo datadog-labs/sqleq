@@ -3,8 +3,9 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
-//! `sqleq-solver`: this crate behind `IrDriver`'s command line and I/O contract, so a harness runs
-//! it or the JVM driver the same way and changes nothing else.
+//! `sqleq-solver`: this crate behind a command line and I/O contract a harness drives: those of
+//! `IrDriver`, the bridge to the original SQLSolver that this repository carried until the JVM
+//! cross-check was removed.
 //!
 //! ```text
 //! sqleq-solver <ir.jobs.jsonl> <results.jsonl> [--timeout-ms=N] [--grace-ms=N] [--dry-run]
@@ -15,13 +16,13 @@
 //! `NOIR` (the frontend built no IR), `EQ` (`literal: true` when the two IR trees are identical,
 //! tier 0, which is never a proof), `NEQ` (no proof found -- never a disproof), `UNKNOWN`,
 //! `NOTRANS` (the IR could not be translated), `ERROR`, `HANG`, and `TRANSLATED` under `--dry-run`.
-//! `IrDriver` also writes `TIMEOUT`; this binary never does. Progress goes to stderr as
+//! `IrDriver` also wrote `TIMEOUT`; this binary never does. Progress goes to stderr as
 //! `name verdict Nms`.
 //!
 //! The per-row cap is enforced by running each row on its own thread. A row that answers after the
 //! cap but within `--grace-ms` keeps its verdict, with `killed: true`. A thread cannot be killed,
 //! so a row still running `--grace-ms` after the cap is written as `HANG` and the process exits
-//! with status 3 -- exactly `IrDriver`'s self-halt, which callers already answer by resuming on a
+//! with status 3 -- the driver's self-halt, which callers answer by resuming on a
 //! fresh process over the rows not yet written. Z3's own per-query timeout is the primary cap; this
 //! is the backstop.
 //!

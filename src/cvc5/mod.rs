@@ -21,7 +21,7 @@
 //! the model's tables, a database on which the two encodings differ. Unlike SQLSolver's `NEQ`,
 //! that is evidence: not an executed counterexample, as sqleq-fuzz produces, but an instance the
 //! driver checked against the encoding (by the value cvc5 gives each assertion), whose faithfulness to Postgres is
-//! what `docs/CVC5.md` bounds. The binary, `sqleq-cvc5`, speaks `IrDriver`'s command line and
+//! what `docs/CVC5.md` bounds. The binary, `sqleq-cvc5`, speaks `sqleq-solver`'s command line and
 //! job/result JSONL with that one addition, a `model` on a `NEQ` row.
 
 pub mod translate;

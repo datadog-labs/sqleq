@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: no-proof
 -- expect cvc5: no-proof
 -- expect lean: unsupported
 -- catalog: inferred-seeded

@@ -1,7 +1,5 @@
 Component,Origin,License,Copyright
 libduckdb,https://github.com/duckdb/duckdb,MIT,Copyright 2018-2025 Stichting DuckDB Foundation
-guava,https://github.com/google/guava,Apache-2.0,The Guava Authors
-jackson-databind,https://github.com/FasterXML/jackson-databind,Apache-2.0,"Copyright 2007-, Tatu Saloranta"
 SQLSolver,https://github.com/SJTU-IPADS/SQLSolver,Apache-2.0,Copyright 2022 OpenSource
 libz3,https://github.com/Z3Prover/z3,MIT,Copyright (c) Microsoft Corporation
 postgresql,https://github.com/theseus-rs/postgresql-binaries,PostgreSQL,"Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group; Portions Copyright (c) 1994, The Regents of the University of California"

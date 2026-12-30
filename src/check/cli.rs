@@ -159,7 +159,7 @@ pub struct Args {
     /// (default: postgres). A pair read as MySQL is lowered by MySQL's rules and fuzzed on a MySQL
     /// server (SQLEQ_MYSQL_URL); one read as SQLite by SQLite's, over rows of the kinds their
     /// columns declare, and fuzzed on the SQLite 3.55.0 compiled into a sqleq-fuzz built with the
-    /// `sqlite` feature. The Lean axis and the JVM fork read PostgreSQL only, and answer
+    /// `sqlite` feature. The Lean axis reads PostgreSQL only, and answers
     /// `unsupported`. Not with --expect pinned, where a pin's file names its own dialect, nor with
     /// --corpus, whose rows are read as PostgreSQL only.
     #[arg(long, value_enum)]
@@ -243,7 +243,7 @@ pub struct Args {
     /// counterexample), timeout or undecided. Asks frontend, sqleq-solver and fuzz, and cvc5 when
     /// its binary (sqleq-cvc5) is found, unless --axes says otherwise; --qed adds the QED prover
     /// and --lean adds Lean. The verdict decides the exit code, and an alarm always fails the run.
-    /// Not with --expect pinned or --sqlsolver-jvm.
+    /// Not with --expect pinned.
     #[arg(long)]
     pub portfolio: bool,
 
@@ -264,10 +264,9 @@ pub struct Args {
     #[arg(long, value_enum, default_value_t = Order::Compare)]
     pub order: Order,
 
-    /// Comma-separated axes to run: frontend, fuzz, qed, sqleq-solver, sqlsolver-jvm, cvc5,
-    /// cvc5-bounded, lean
-    /// (default: frontend,sqleq-solver). A prover axis brings in frontend; at most one SQLSolver
-    /// per run. sqlsolver-rust is the old name of sqleq-solver.
+    /// Comma-separated axes to run: frontend, fuzz, qed, sqleq-solver, cvc5, cvc5-bounded, lean
+    /// (default: frontend,sqleq-solver). A prover axis brings in frontend. sqlsolver-rust is the
+    /// old name of sqleq-solver.
     #[arg(long, value_name = "LIST")]
     pub axes: Option<String>,
 
@@ -331,7 +330,7 @@ pub struct Args {
     /// Ask sqleq-solver, this repo's prover, about every case that lowered. It is the default prover,
     /// asked unless --axes leaves it out, so the flag only matters beside an --axes list. Its NEQ is
     /// never a refutation. See docs/SQLSOLVER.md.
-    #[arg(long, conflicts_with = "sqlsolver_jvm")]
+    #[arg(long)]
     pub sqleq_solver: bool,
 
     /// Also ask the QED prover about every case that lowered, over the same Input JSON
@@ -346,19 +345,6 @@ pub struct Args {
     /// the newer of this repo's target/{release,debug} builds).
     #[arg(long, value_name = "PATH")]
     pub sqleq_solver_bin: Option<String>,
-
-    /// Ask the original SQLSolver in sqleq-solver's place, as a JVM fork through
-    /// tools/sqlsolver/IrDriver: sqleq-solver's backup cross-check, and deprecated. Same jobs, same
-    /// result rows, same buckets; needs a JDK and the fork tree. It never decides --expect
-    /// equivalent (it has known false proofs): with it, ask --qed for that policy, or use --expect
-    /// report-only or pinned. Not with --sqleq-solver or --portfolio.
-    #[arg(long)]
-    pub sqlsolver_jvm: bool,
-
-    /// With --sqlsolver-jvm: the SQLSolver fork to run (else $SQLEQ_SQLSOLVER; one of the two is
-    /// required). Its exploded dependency directory comes from $SQLEQ_SQLSOLVER_DEPS.
-    #[arg(long, value_name = "DIR")]
-    pub sqlsolver_tree: Option<String>,
 
     /// Also ask cvc5 (sqleq-cvc5) about every case that lowered: the same Input JSON, encoded as
     /// an SMT problem over cvc5's bags (or sets) of tuples. Its `proved` is a proof under that
@@ -421,22 +407,11 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     pub lean_bin: Option<String>,
 
-    /// Per-row cap for the SQLSolver axis (sqleq-solver, or the fork with --sqlsolver-jvm), in ms
+    /// Per-row cap for sqleq-solver, in ms
     /// (default: --timeout): a budget for each row, not a share of one. Under --portfolio it is
     /// also capped by what is left of the case's deadline.
     #[arg(long, value_name = "MS")]
     pub sqleq_solver_timeout: Option<u64>,
-}
-
-/// Which SQLSolver the flags name: `sqleq-solver`, `jvm` for the JVM fork, or `None`.
-pub fn sqlsolver_flag(args: &Args) -> Option<&'static str> {
-    if args.sqlsolver_jvm {
-        Some("jvm")
-    } else if args.sqleq_solver {
-        Some("sqleq-solver")
-    } else {
-        None
-    }
 }
 
 /// What `--portfolio` asks when `--axes` names nothing: the backends a build of this crate's
@@ -456,16 +431,15 @@ pub fn with_cvc5(axes: &[&'static str]) -> Vec<&'static str> {
 }
 
 /// The axes this run asks, in canonical order. By default the frontend and sqleq-solver, the
-/// prover, or the JVM fork in its place with `--sqlsolver-jvm`; `--portfolio` asks the frontend,
-/// sqleq-solver and sqleq-fuzz ([`PORTFOLIO_DEFAULT`]), and cvc5 beside them when `sqleq-cvc5` is
-/// found, which is the caller's to look up. `--sqleq-solver` and `--sqlsolver-jvm` add the
-/// SQLSolver axis they name, `--qed` adds the QED prover, and `sqlsolver-rust`, sqleq-solver's axis
-/// before it was renamed, still names it. A prover is handed the frontend's plan, so asking one asks
-/// the frontend.
+/// prover; `--portfolio` asks the frontend, sqleq-solver and sqleq-fuzz ([`PORTFOLIO_DEFAULT`]),
+/// and cvc5 beside them when `sqleq-cvc5` is found, which is the caller's to look up.
+/// `--sqleq-solver` adds sqleq-solver to an `--axes` list, `--qed` adds the QED prover, and
+/// `sqlsolver-rust`, sqleq-solver's axis before it was renamed, still names it. A prover is handed
+/// the frontend's plan, so asking one asks the frontend.
 pub fn resolve_axes(args: &Args) -> Result<Vec<&'static str>, String> {
     let mut axes: Vec<String> = match &args.axes {
         None if args.portfolio => PORTFOLIO_DEFAULT.map(String::from).to_vec(),
-        None => vec!["frontend".into(), if args.sqlsolver_jvm { "sqlsolver-jvm" } else { "sqleq-solver" }.into()],
+        None => vec!["frontend".into(), "sqleq-solver".into()],
         Some(list) => {
             let named: Vec<String> = list
                 .split(',')
@@ -487,8 +461,8 @@ pub fn resolve_axes(args: &Args) -> Result<Vec<&'static str>, String> {
             named
         }
     };
-    if let Some(solver) = sqlsolver_flag(args) {
-        axes.push(if solver == "sqleq-solver" { "sqleq-solver".into() } else { "sqlsolver-jvm".into() });
+    if args.sqleq_solver {
+        axes.push("sqleq-solver".into());
     }
     if args.qed {
         axes.push("qed".into());
@@ -506,10 +480,6 @@ pub fn resolve_axes(args: &Args) -> Result<Vec<&'static str>, String> {
         axes.push("frontend".into());
     }
     let has = |a: &str| axes.iter().any(|x| x == a);
-    if has("sqleq-solver") && has("sqlsolver-jvm") {
-        return Err("error: one SQLSolver per run; --bless only touches the axes that ran, so two runs combine."
-            .to_string());
-    }
     if axes.is_empty() {
         return Err("error: --axes names no axis".to_string());
     }
@@ -517,8 +487,8 @@ pub fn resolve_axes(args: &Args) -> Result<Vec<&'static str>, String> {
 }
 
 /// The prover whose verdict `--expect equivalent` reads outside `--portfolio`: sqleq-solver when
-/// the run asks it, else the QED prover when asked, else none. The JVM fork never is: it has known
-/// false proofs. Any other prover the run asks is a second opinion, reported beside it.
+/// the run asks it, else the QED prover when asked, else none. Any other prover the run asks is a
+/// second opinion, reported beside it.
 pub fn primary_prover(axes: &[&str]) -> Option<&'static str> {
     ["sqleq-solver", "qed"].into_iter().find(|p| axes.contains(p))
 }
@@ -531,25 +501,14 @@ mod tests {
         Args::try_parse_from(["sqleq-check", "x.sql"].iter().chain(argv))
     }
 
-    fn asks(argv: &[&str]) -> Option<&'static str> {
-        sqlsolver_flag(&parse(argv).unwrap())
-    }
-
+    /// The JVM fork of the original SQLSolver was an axis once; its switches and its name are
+    /// gone, and neither is read as anything else.
     #[test]
-    fn nothing_is_asked_by_default() {
-        assert_eq!(asks(&[]), None);
-    }
-
-    #[test]
-    fn each_switch_asks_its_prover() {
-        assert_eq!(asks(&["--sqleq-solver"]), Some("sqleq-solver"));
-        assert_eq!(asks(&["--sqlsolver-jvm"]), Some("jvm"));
-    }
-
-    #[test]
-    fn the_two_switches_together_are_a_usage_error() {
-        let e = parse(&["--sqleq-solver", "--sqlsolver-jvm"]).unwrap_err();
-        assert_eq!(e.exit_code(), 2);
+    fn the_jvm_forks_switches_and_axis_are_gone() {
+        assert_eq!(parse(&["--sqlsolver-jvm"]).unwrap_err().exit_code(), 2);
+        assert_eq!(parse(&["--sqlsolver-tree", "x"]).unwrap_err().exit_code(), 2);
+        let e = resolve_axes(&parse(&["--axes", "frontend,sqlsolver-jvm"]).unwrap()).unwrap_err();
+        assert!(e.contains("unknown axis sqlsolver-jvm"), "{e}");
     }
 
     #[test]
@@ -563,12 +522,12 @@ mod tests {
     }
 
     #[test]
-    fn the_policy_reads_sqleq_solver_else_qed_never_the_fork() {
+    fn the_policy_reads_sqleq_solver_else_qed() {
         assert_eq!(primary_prover(&["frontend", "sqleq-solver"]), Some("sqleq-solver"));
         assert_eq!(primary_prover(&["frontend", "qed", "sqleq-solver"]), Some("sqleq-solver"));
         assert_eq!(primary_prover(&["frontend", "qed"]), Some("qed"));
-        assert_eq!(primary_prover(&["frontend", "qed", "sqlsolver-jvm"]), Some("qed"));
-        assert_eq!(primary_prover(&["frontend", "sqlsolver-jvm"]), None);
+        assert_eq!(primary_prover(&["frontend", "qed", "cvc5"]), Some("qed"));
+        assert_eq!(primary_prover(&["frontend", "cvc5"]), None);
         assert_eq!(primary_prover(&["fuzz"]), None);
     }
 
@@ -576,11 +535,8 @@ mod tests {
     fn the_switches_and_the_old_axis_name_choose_the_axis() {
         let axes = |argv: &[&str]| resolve_axes(&parse(argv).unwrap());
         assert_eq!(axes(&["--sqleq-solver"]).unwrap(), ["frontend", "sqleq-solver"]);
-        // The fork takes sqleq-solver's place: one SQLSolver per run.
-        assert_eq!(axes(&["--sqlsolver-jvm"]).unwrap(), ["frontend", "sqlsolver-jvm"]);
-        assert_eq!(axes(&["--sqlsolver-jvm", "--qed"]).unwrap(), ["frontend", "qed", "sqlsolver-jvm"]);
+        assert_eq!(axes(&["--axes", "frontend", "--sqleq-solver"]).unwrap(), ["frontend", "sqleq-solver"]);
         assert_eq!(axes(&["--axes", "sqlsolver-rust"]).unwrap(), ["frontend", "sqleq-solver"]);
-        assert!(axes(&["--axes", "sqleq-solver", "--sqlsolver-jvm"]).is_err());
         assert!(axes(&["--axes", "frontend,qd"]).unwrap_err().contains("unknown axis qd"));
         assert_eq!(axes(&["--axes", "fuzz", "--lean"]).unwrap(), ["fuzz", "lean"]);
         assert_eq!(axes(&["--cvc5"]).unwrap(), ["frontend", "sqleq-solver", "cvc5"]);

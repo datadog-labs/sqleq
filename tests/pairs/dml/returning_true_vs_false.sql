@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: no-proof
 -- expect cvc5: model
 -- expect lean: unsupported
 -- origin: sqleq-fuzz compared only table state after an UPDATE, not what RETURNING returned

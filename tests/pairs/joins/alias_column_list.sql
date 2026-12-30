@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: no-proof
 -- expect cvc5: model
 -- expect lean: unsupported
 -- origin: a table alias's column list was ignored, so `x.a` resolved to the table's own `a` (#31)

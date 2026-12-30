@@ -27,9 +27,7 @@ builds with Cargo alone, Z3 included (compiled from source); the default `--expe
 policy reads its proofs. The [QED](https://github.com/qed-solver/prover) prover, an external binary
 that reads the same IR, is optional and asked only on request: `--qed` asks it as a second opinion, reported beside
 sqleq-solver's and never changing the exit code, and in a portfolio its proof counts like any other.
-The original Java SQLSolver can be asked in sqleq-solver's place (`--sqlsolver-jvm`), as a backup
-cross-check that is being retired, but it needs a fork that is not published. See
-[`docs/SQLSOLVER.md`](docs/SQLSOLVER.md).
+See [`docs/SQLSOLVER.md`](docs/SQLSOLVER.md).
 
 **`sqleq-cvc5`** encodes the same IR over [cvc5](https://cvc5.github.io/)'s theory of bags of tuples
 (or sets, as an approximation), after the LPAR'24 work on relations and tables in cvc5, and asks
@@ -295,7 +293,7 @@ $CHECK rewrites/
 # Also the QED prover, as a second opinion beside sqleq-solver; the exit code stays sqleq-solver's.
 $CHECK --qed rewrites/
 
-# Name the axes to ask: frontend, fuzz, qed, sqleq-solver, sqlsolver-jvm, cvc5, cvc5-bounded, lean.
+# Name the axes to ask: frontend, fuzz, qed, sqleq-solver, cvc5, cvc5-bounded, lean.
 $CHECK --axes frontend,sqleq-solver,qed --expect report-only rewrites/
 
 # The frontend, sqleq-solver and sqleq-fuzz at once on each pair, and sqleq-cvc5 when it is
@@ -411,7 +409,7 @@ and failing those the newest Nix-built `qed-prover` it can find.
 | [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md) | what a verdict rests on: what is refused, and what is assumed |
 | [`docs/VALIDATION.md`](docs/VALIDATION.md) | how the tool is validated, and the defects that validation has caught |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | why the frontend is built this way |
-| [`docs/SQLSOLVER.md`](docs/SQLSOLVER.md) | `sqleq-solver`, the default prover, on the IR the QED prover reads too, and the Java SQLSolver that cross-checks it |
+| [`docs/SQLSOLVER.md`](docs/SQLSOLVER.md) | `sqleq-solver`, the default prover, on the IR the QED prover reads too, and where it differs from the Java SQLSolver it rewrites |
 | [`docs/CVC5.md`](docs/CVC5.md) | `sqleq-cvc5`: the same IR as an SMT problem over cvc5's bags or sets of tuples, its proofs, what they rest on, and its models |
 | [`docs/LEAN.md`](docs/LEAN.md) | the Lean axis: which `INSERT` pairs it proves, and under what rule |
 | [`docs/INTERNALS.md`](docs/INTERNALS.md) | module map, for reading or changing the code |

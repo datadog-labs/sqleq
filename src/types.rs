@@ -1303,9 +1303,9 @@ pub fn conv_name(from: &str, to: &str, qualifier: Option<&str>) -> String {
 /// Convert `v` to the type `to` across a temporal boundary: an application of the uninterpreted
 /// function [`conv_name`]`(ty_of(v), to)`, never a `CAST`.
 ///
-/// Not a `CAST` because both provers downstream erase one. QED drops a cast between two types it
-/// reads as the same sort, and it reads DATE, TIME and TIMESTAMP all as its integer sort; the JVM
-/// SQLSolver drops every cast. An unknown function name survives both, and it is keyed on the source
+/// Not a `CAST` because provers downstream erase one. QED drops a cast between two types it
+/// reads as the same sort, and it reads DATE, TIME and TIMESTAMP all as its integer sort; the
+/// original SQLSolver, which sqleq-solver is ported from, drops every cast. An unknown function name survives both, and it is keyed on the source
 /// type as well as the target: a date's and a timestamp's conversion to text are different functions
 /// even where the two values are the same integer. A NULL is relabelled rather than converted, for
 /// the reason [`cast_to`] gives.

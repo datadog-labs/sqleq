@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: no-proof
 -- expect cvc5: no-proof
 -- expect lean: unsupported
 -- origin: a timestamp-to-date cast was dropped when dates and timestamps shared one IR type (742935f)

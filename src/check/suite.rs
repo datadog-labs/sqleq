@@ -56,10 +56,14 @@ pub const NOT_EQUIVALENT: &str = "not-equivalent";
 pub const TRUTHS: [&str; 3] = [EQUIVALENT, EQUIVALENT_UNORDERED, NOT_EQUIVALENT];
 
 /// Canonical order: the order `--bless` inserts missing lines in, and the table's column order.
-pub const AXES: [&str; 8] = ["frontend", "fuzz", "qed", "sqleq-solver", "sqlsolver-jvm", "cvc5", "cvc5-bounded", "lean"];
+pub const AXES: [&str; 7] = ["frontend", "fuzz", "qed", "sqleq-solver", "cvc5", "cvc5-bounded", "lean"];
 /// The axes handed the frontend's plan, so asking one asks the frontend. cvc5-bounded proves
 /// nothing, but it reads the plan as the provers do.
-pub const PROVERS: [&str; 5] = ["qed", "sqleq-solver", "sqlsolver-jvm", "cvc5", "cvc5-bounded"];
+pub const PROVERS: [&str; 4] = ["qed", "sqleq-solver", "cvc5", "cvc5-bounded"];
+
+/// The axis that asked the JVM fork of the original SQLSolver in sqleq-solver's place. It is gone;
+/// an `expect` line that still names it is a header error that says so.
+pub const REMOVED_AXIS: &str = "sqlsolver-jvm";
 
 /// An axis name as [`AXES`] spells it. `sqlsolver-rust` is sqleq-solver's axis from before the
 /// rename, still read wherever an axis is named -- `--axes` and `expect` lines -- so a pin or a
@@ -170,7 +174,7 @@ pub fn words(axis: &str) -> &'static [&'static str] {
             "panic",
             "error",
         ],
-        "sqleq-solver" | "sqlsolver-jvm" => &[
+        "sqleq-solver" => &[
             "proved",
             "proved-literal",
             "proved-unordered",
@@ -256,7 +260,7 @@ pub fn claims_equivalent(axis: &str, binding: &str) -> &'static [&'static str] {
         };
     }
     match axis {
-        "qed" | "sqleq-solver" | "sqlsolver-jvm" | "cvc5" => &PROVED_WORDS,
+        "qed" | "sqleq-solver" | "cvc5" => &PROVED_WORDS,
         "cvc5-bounded" => &["proved-literal"],
         "frontend" => &FRONTEND_SAME,
         "lean" => &["proved-gather", "no-witness"],
@@ -274,7 +278,7 @@ pub fn claims_rows(axis: &str, binding: &str) -> &'static [&'static str] {
         return claims_equivalent(axis, binding);
     }
     match axis {
-        "qed" | "sqleq-solver" | "sqlsolver-jvm" | "cvc5" => &PROVED_ROWS_WORDS,
+        "qed" | "sqleq-solver" | "cvc5" => &PROVED_ROWS_WORDS,
         "cvc5-bounded" => &["proved-literal", "proved-literal-unordered"],
         "frontend" => &FRONTEND_SAME_ROWS,
         _ => claims_equivalent(axis, binding),
@@ -289,7 +293,7 @@ pub fn evidence_rows(axis: &str, binding: &str) -> &'static [&'static str] {
         return &[];
     }
     match axis {
-        "qed" | "sqleq-solver" | "sqlsolver-jvm" | "cvc5" => &PROVED_UNORDERED_WORDS,
+        "qed" | "sqleq-solver" | "cvc5" => &PROVED_UNORDERED_WORDS,
         "frontend" => &FRONTEND_SAME_UNORDERED,
         _ => &[],
     }
@@ -320,7 +324,7 @@ pub fn evidence_equivalent(axis: &str, binding: &str) -> &'static [&'static str]
         };
     }
     match axis {
-        "qed" | "sqleq-solver" | "sqlsolver-jvm" | "cvc5" => &PROVED_WORDS,
+        "qed" | "sqleq-solver" | "cvc5" => &PROVED_WORDS,
         "frontend" => &FRONTEND_SAME,
         "lean" => &["proved-gather"],
         _ => &[],
@@ -530,6 +534,14 @@ pub fn parse_header(text: &str) -> Header {
             let axis = canonical_axis(axis);
             if h.pin(axis).is_some() {
                 h.errors.push(format!("line {}: a second `expect` line for `{axis}`", i + 1));
+                continue;
+            }
+            if axis == REMOVED_AXIS {
+                // Named, so that a pair file written before the axis went says what to do.
+                h.errors.push(format!(
+                    "line {}: the axis `{axis}`, the JVM fork of the original SQLSolver, was removed; delete the line",
+                    i + 1
+                ));
                 continue;
             }
             if !AXES.contains(&axis) {
@@ -954,6 +966,13 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains(needle)), "no {needle:?} in {errs:?} for {directives:?}");
     }
 
+    /// The JVM fork's axis is gone, and a pair file that still pins it is told what to do.
+    #[test]
+    fn an_expect_line_for_the_removed_jvm_axis_says_so() {
+        assert_lints("was removed; delete the line", &with(&NEQ_OK, &["-- expect sqlsolver-jvm: no-proof"]));
+        assert!(!AXES.contains(&REMOVED_AXIS));
+    }
+
     #[test]
     fn a_complete_header_is_clean() {
         assert_eq!(errors(&with(&NEQ_OK, &["-- expect qed: no-proof"])), Vec::<String>::new());
@@ -1243,7 +1262,7 @@ mod tests {
             ),
             ("fixed", with(&NEQ_OK, &["-- expect qed: proved !known-unsound"]), ("qed", "no-proof"), STALE),
             ("timeout", with(&NEQ_OK, &["-- expect qed: no-proof"]), ("qed", "timeout"), UNANSWERED),
-            ("missing", NEQ_OK.to_vec(), ("sqlsolver-jvm", "missing"), UNANSWERED),
+            ("missing", NEQ_OK.to_vec(), ("sqleq-solver", "missing"), UNANSWERED),
             ("lean false proof", with(&NEQ_OK, &["-- binding: gather"]), ("lean", "proved-gather"), INVARIANT),
             ("lean vacuous false proof", with(&NEQ_OK, &["-- binding: gather"]), ("lean", "no-witness"), INVARIANT),
             ("lean on an index pair", NEQ_OK.to_vec(), ("lean", "proved-gather"), UNPINNED),

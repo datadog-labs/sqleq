@@ -72,13 +72,11 @@ pub fn observe(case: &Case, axes: &[&str]) -> HashMap<String, (String, String)> 
             put("qed", &word, &case.message);
         }
     }
-    for axis in ["sqleq-solver", "sqlsolver-jvm"] {
-        if axes.contains(&axis) {
-            if no_plan {
-                put(axis, "no-plan", "");
-            } else {
-                put(axis, case.s_bucket.as_deref().unwrap_or(crate::check::axes::solver::MISSING), &case.s_note);
-            }
+    if axes.contains(&"sqleq-solver") {
+        if no_plan {
+            put("sqleq-solver", "no-plan", "");
+        } else {
+            put("sqleq-solver", case.s_bucket.as_deref().unwrap_or(crate::check::axes::solver::MISSING), &case.s_note);
         }
     }
     for (axis, bounded) in [("cvc5", false), ("cvc5-bounded", true)] {
