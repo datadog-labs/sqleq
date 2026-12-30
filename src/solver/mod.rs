@@ -33,14 +33,16 @@
 
 pub mod alpha;
 pub mod bagsolver;
-pub mod card;
+// The cardinality analysis and the congruence for unread nodes are the crate's own, which
+// sqleq-cvc5 asks too; re-exported so this module's paths read as they always have.
+pub use crate::card;
 pub mod eval;
 pub mod ic;
 // The IR reader is the crate's own `ir`, which sqleq-cvc5 reads too; re-exported so this module's
 // `ir::` paths read as they always have.
 pub use crate::ir;
 pub mod normalize;
-pub mod opaque;
+pub use crate::opaque;
 pub mod prove;
 pub mod setsolver;
 pub mod smt;

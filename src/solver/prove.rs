@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use crate::solver::alpha::alpha_eq;
 use crate::solver::bagsolver;
+use crate::solver::card::{self, Slice};
 use crate::solver::ic::Ics;
-use crate::solver::ir::{Input, TranslateError};
+use crate::solver::ir::{AggCall, Input, Relation, Schema, TranslateError};
 use crate::solver::normalize::Normalizer;
 use crate::solver::opaque;
 use crate::solver::setsolver;
@@ -113,13 +114,36 @@ pub fn prove(input: &Input) -> Verdict {
 /// [`opaque`], which first replaces the nodes translation cannot read by tables shared between the
 /// two sides, where it can.
 pub fn prove_at(input: &Input, depth: usize) -> Verdict {
-    let abstracted = opaque::abstract_opaque(input, depth);
+    let proves = |pair: &Input, depth: usize| matches!(prove_at(pair, depth), Verdict::Eq { .. });
+    let reader = opaque::Reader { refuses: &refused, proves: &proves };
+    let abstracted = opaque::abstract_opaque(input, depth, &reader);
     let input = abstracted.as_ref().unwrap_or(input);
     let [l, r] = match translate_input(input) {
         Ok(sides) => sides,
         Err(e) => return Verdict::Refused(e),
     };
     decide(&l, &r, &Ics::from_schemas(&input.schemas), &Facts::from_schemas(&input.schemas))
+}
+
+/// Whether translation refuses `r`, at level `base`, for being a node it cannot read: a row slice
+/// that keeps some of its rows and not others, a `GROUP BY` with an aggregate it does not model.
+fn refused(r: &Relation, base: usize, schemas: &[Schema]) -> bool {
+    match r {
+        Relation::Sort { source, offset, limit, .. } => {
+            card::slice(source, offset.as_ref(), limit.as_ref(), base, schemas) == Slice::Opaque
+        }
+        Relation::Group { function, .. } => function.iter().any(|f| !translated_aggregate(f)),
+        _ => false,
+    }
+}
+
+/// The aggregate calls `translate::Translator::agg_eq` models, by name and distinctness.
+fn translated_aggregate(f: &AggCall) -> bool {
+    match f.operator.as_str() {
+        "COUNT" | "MAX" | "MIN" => true,
+        "SUM" | "AVG" => !f.distinct,
+        _ => false,
+    }
 }
 
 fn decide(l: &Query, r: &Query, ics: &Ics, facts: &Facts) -> Verdict {

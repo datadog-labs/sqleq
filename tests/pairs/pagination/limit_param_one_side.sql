@@ -7,7 +7,7 @@
 -- expect frontend: emit
 -- expect fuzz: counterexample
 -- expect sqleq-solver: unsupported
--- expect cvc5: unsupported
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- origin: issue #65: sqleq-fuzz bound a pure LIMIT parameter so that it never cut, so a LIMIT on one side only was never seen
 -- witness: t = {(1, 0)}, $1 = 0: A yields (1, 0), B yields no rows

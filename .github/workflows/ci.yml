@@ -808,10 +808,12 @@ jobs:
       # minute. And from 27 to 30 with three of tests/pairs/unnest, 25 in all: a join or a
       # membership test against the rows of an array, which cvc5 does not answer in 400 seconds.
       # And from 30 to 31 with one more of them, 26 in all: an UPDATE whose WHERE is a NOT over
-      # such a test.
+      # such a test. And from 31 to 32 with one of tests/pairs/subqueries, 27 in all: an `IN`
+      # against a join over one row slice that returns a value twice, which cvc5 refused at once
+      # before it read the two slices as one table, and over that table refutes in no 400 seconds.
       - name: pinned pairs (cvc5)
         env:
-          MAX_TIMEOUTS: "31"
+          MAX_TIMEOUTS: "32"
         run: |
           set -uo pipefail
           test -x target/debug/sqleq-cvc5

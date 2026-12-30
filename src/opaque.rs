@@ -3,21 +3,23 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
-//! Congruence for the nodes translation cannot read: the same slice, or the same opaque aggregate,
+//! Congruence for the nodes a prover cannot read: the same slice, or the same opaque aggregate,
 //! of equal sources on the two sides is one relation, whatever it computes.
 //!
-//! Two nodes are refused by translation however they stand: a row slice that keeps some of its
-//! rows and not others (`ORDER BY … LIMIT $1`, which `card::slice` cannot read), and a `GROUP BY`
-//! whose aggregate translation does not model (the frontend's `DISTINCT_ON#…` carriers, `SUM` of
-//! the distinct values). Where one stands on each side with the same specification — the same sort
-//! keys, counts, group keys and calls — and the two sources are proved to return the same bag, the
-//! two nodes return the same rows, so both are replaced by a scan of one fresh table and the rest
-//! of the pair is proved over it. A proof over a table that may hold anything holds in particular
-//! for the rows the nodes return.
+//! Each prover refuses some nodes however they stand. sqleq-solver refuses a row slice that keeps
+//! some of its rows and not others (`ORDER BY … LIMIT $1`, which [`card::slice`] cannot read), and
+//! a `GROUP BY` whose aggregate its translation does not model (the frontend's `DISTINCT_ON#…`
+//! carriers, `SUM` of the distinct values). sqleq-cvc5 refuses a row slice it has no term for: one
+//! whose count is no constant, or whose order leaves two rows tied. Which nodes those are is the
+//! prover's to say ([`Reader::refuses`]). Where one stands on each side with the same
+//! specification — the same sort keys, counts, group keys and calls — and the two sources are
+//! proved to return the same bag ([`Reader::proves`]), the two nodes return the same rows, so both
+//! are replaced by a scan of one fresh table and the rest of the pair is proved over it. A proof
+//! over a table that may hold anything holds in particular for the rows the nodes return.
 //!
 //! "The same rows" rests on reading a slice as a function of its source's bag, which real SQL does
 //! not promise: rows the ordering ties are kept in whatever order the plan reads them. That is the
-//! reading QED's opaque `limit`, the frontend's own `strip_identical_pagination` and its lowering
+//! reading the frontend's own `strip_identical_pagination` and its lowering
 //! (`lower::apply_pagination`) already take, and this module takes nothing beyond it. The frontend
 //! keeps it honest where a slice could see more than its source's bag: an order key the query does
 //! not output is added to the slice's source (`sort_sandwich`), so the sources compared here carry
@@ -31,31 +33,44 @@
 //! `NOT IN` against `NOT EXISTS` needs the column to hold no NULL, and `IN` against a join needs
 //! it to be a key (#416). An opaque aggregate keeps the table that may hold anything.
 //!
+//! The table stands for rows the plan does not hold it to, and its schema says so
+//! ([`Schema::left_out`], with no rows needed to break it): a database a prover finds over it is a
+//! candidate at most, since the node may not return the rows the table holds there.
+//!
 //! A node that reads a column of an enclosing query is left alone (its rows differ from one outer
-//! row to the next), and so is a pair in which any refused node finds no partner: translation then
+//! row to the next), and so is a pair in which any refused node finds no partner: the prover then
 //! refuses it as before. Matching is one to one, so two nodes on one side never share a table.
 
-use std::collections::BTreeSet;
+use crate::card::{self, Slice};
+use crate::ir::{Expr, Input, LeftOut, Relation, Schema};
 
-use crate::solver::card::{self, Slice};
-use crate::solver::ir::{AggCall, Expr, Input, Relation, Schema};
-use crate::solver::prove::{prove_at, Verdict};
+/// What this module asks of the prover it abstracts for.
+pub struct Reader<'a> {
+    /// Whether the prover refuses `r`, at level `base`, for being a node it cannot read. Only a
+    /// row slice or a `GROUP BY` is ever given a table: a pair with any other node refused is
+    /// left as it is.
+    pub refuses: &'a dyn Fn(&Relation, usize, &[Schema]) -> bool,
+    /// Whether the prover proves the two queries of a pair to return the same bag, the pair being
+    /// met that many sub-proofs deep: the sources of two refused nodes.
+    pub proves: &'a dyn Fn(&Input, usize) -> bool,
+}
 
 /// How many sub-proofs deep a source comparison may nest (a slice inside a slice's source).
 pub const MAX_DEPTH: usize = 3;
 
-/// More refused nodes than this on one side and the pair is left to translation to refuse.
+/// More refused nodes than this on one side and the pair is left to the prover to refuse.
 const MAX_NODES: usize = 8;
 
-/// `input` with each refused node replaced by a scan of a fresh table shared with its partner on the
-/// other side, when every refused node has one. `None` when there is no refused node, or some node
-/// is correlated or has no partner. `depth` is how many sub-proofs deep this pair already is.
-pub fn abstract_opaque(input: &Input, depth: usize) -> Option<Input> {
+/// `input` with each node `reader` refuses replaced by a scan of a fresh table shared with its
+/// partner on the other side, when every refused node has one. `None` when there is no refused
+/// node, or some node is correlated or has no partner. `depth` is how many sub-proofs deep this
+/// pair already is.
+pub fn abstract_opaque(input: &Input, depth: usize, reader: &Reader) -> Option<Input> {
     let schemas = &input.schemas;
     let nodes = |q: &Relation| {
         let mut found = Vec::new();
         each_node(&mut q.clone(), 0, schemas, &mut |r, base| {
-            if !refused(r, base, schemas) {
+            if !(reader.refuses)(r, base, schemas) {
                 return false;
             }
             found.push(rebased(r, base));
@@ -73,7 +88,7 @@ pub fn abstract_opaque(input: &Input, depth: usize) -> Option<Input> {
     // `partner[j]`: the left node right node `j` is matched with.
     let mut partner: Vec<Option<usize>> = vec![None; right.len()];
     for (i, l) in left.iter().enumerate() {
-        let j = (0..right.len()).find(|&j| partner[j].is_none() && congruent(l, &right[j], schemas, &input.identity_params, depth))?;
+        let j = (0..right.len()).find(|&j| partner[j].is_none() && congruent(l, &right[j], input, depth, reader))?;
         partner[j] = Some(i);
     }
 
@@ -83,13 +98,27 @@ pub fn abstract_opaque(input: &Input, depth: usize) -> Option<Input> {
         let types = l.output_types(&schemas).into_iter().collect::<Option<Vec<_>>>()?;
         let j = partner.iter().position(|p| *p == Some(i)).expect("every left node was matched above");
         let (nullable, key) = slice_facts(l, &right[j], &schemas[..first]);
-        schemas.push(Schema { name: format!("#opaque{i}"), types, key, nullable, opaque_identity: Vec::new(), violations: Vec::new(), references: Vec::new(), unique: Vec::new(), left_out: Vec::new(), limits: vec![] });
+        // The rows are those the two nodes return, which nothing here holds the table to.
+        let what = "the rows of the row slice or the aggregate this table stands for".to_string();
+        let left_out = vec![LeftOut { what, rows: 0 }];
+        schemas.push(Schema {
+            name: format!("#opaque{i}"),
+            types,
+            key,
+            nullable,
+            opaque_identity: Vec::new(),
+            violations: Vec::new(),
+            references: Vec::new(),
+            unique: Vec::new(),
+            left_out,
+            limits: vec![],
+        });
     }
     let replace = |q: &Relation, table: &dyn Fn(usize) -> usize| {
         let mut q = q.clone();
         let mut seen = 0;
         each_node(&mut q, 0, &schemas, &mut |r, base| {
-            if !refused(r, base, &schemas) {
+            if !(reader.refuses)(r, base, &schemas) {
                 return false;
             }
             *r = Relation::Scan(first + table(seen));
@@ -134,26 +163,6 @@ fn slice_facts(l: &Relation, r: &Relation, schemas: &[Schema]) -> (Vec<bool>, Ve
     (nullable, key)
 }
 
-/// Whether translation refuses `r`, at level `base`, for being a node it cannot read.
-fn refused(r: &Relation, base: usize, schemas: &[Schema]) -> bool {
-    match r {
-        Relation::Sort { source, offset, limit, .. } => {
-            card::slice(source, offset.as_ref(), limit.as_ref(), base, schemas) == Slice::Opaque
-        }
-        Relation::Group { function, .. } => function.iter().any(|f| !translated_aggregate(f)),
-        _ => false,
-    }
-}
-
-/// The aggregate calls `translate::Translator::agg_eq` models, by name and distinctness.
-fn translated_aggregate(f: &AggCall) -> bool {
-    match f.operator.as_str() {
-        "COUNT" | "MAX" | "MIN" => true,
-        "SUM" | "AVG" => !f.distinct,
-        _ => false,
-    }
-}
-
 /// `r`, at level `base`, renumbered to stand alone at level 0; `None` when it reads a column of an
 /// enclosing query. Every level inside it is at least `base`, so one shift renumbers all of them.
 fn rebased(r: &Relation, base: usize) -> Option<Relation> {
@@ -170,9 +179,11 @@ fn rebased(r: &Relation, base: usize) -> Option<Relation> {
     (!correlated).then_some(r)
 }
 
-/// Whether two refused nodes, each standing alone at level 0, return the same rows: the same kind
-/// and specification, output types known and equal, and sources proved to return the same bag.
-fn congruent(l: &Relation, r: &Relation, schemas: &[Schema], params: &BTreeSet<String>, depth: usize) -> bool {
+/// Whether two refused nodes of `input`, each standing alone at level 0, return the same rows: the
+/// same kind and specification, output types known and equal, and sources proved to return the
+/// same bag.
+fn congruent(l: &Relation, r: &Relation, input: &Input, depth: usize, reader: &Reader) -> bool {
+    let schemas = &input.schemas[..];
     let (ls, rs) = match (l, r) {
         (
             Relation::Sort { source: ls, offset: lo, limit: ll, keys: lk },
@@ -203,22 +214,18 @@ fn congruent(l: &Relation, r: &Relation, schemas: &[Schema], params: &BTreeSet<S
     }
     ls == rs
         || (depth < MAX_DEPTH
-            && matches!(
-                prove_at(
-                    // The solver reads nothing off the dialect, which changes no operator.
-                    &Input {
-                        schemas: schemas.to_vec(),
-                        queries: [(**ls).clone(), (**rs).clone()],
-                        identity_params: params.clone(),
-                        dialect: Default::default(),
-                    },
-                    depth + 1
-                ),
-                Verdict::Eq { .. }
+            && (reader.proves)(
+                &Input {
+                    schemas: schemas.to_vec(),
+                    queries: [(**ls).clone(), (**rs).clone()],
+                    identity_params: input.identity_params.clone(),
+                    dialect: input.dialect,
+                },
+                depth + 1,
             ))
 }
 
-/// Whether `source` holds an `ORDER BY` translation erases (one with keys that keeps every row).
+/// Whether `source` holds an `ORDER BY` a prover erases (one with keys that keeps every row).
 /// Postgres hands a slice or a `DISTINCT ON` its rows in that order, so where their own keys tie,
 /// it decides which rows they keep, and two sources equal as bags but ordered two ways give two
 /// answers. The frontend refuses such a node (`lower::refuse_slice_over_dropped_order` and
@@ -240,7 +247,7 @@ fn erases_an_order(source: &Relation, schemas: &[Schema]) -> bool {
 /// Visits every relation node of `r` in pre-order, subqueries inside its expressions included, with
 /// the level each sits at; `f` returning `true` stops the descent below that node. A subquery's
 /// level is its enclosing expression's level plus the width of the row that expression reads,
-/// exactly as translation numbers it.
+/// exactly as a prover's translation numbers it.
 fn each_node(r: &mut Relation, base: usize, schemas: &[Schema], f: &mut dyn FnMut(&mut Relation, usize) -> bool) {
     if f(r, base) {
         return;
