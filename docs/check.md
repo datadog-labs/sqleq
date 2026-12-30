@@ -467,12 +467,13 @@ goal within the case's time, as `sqleq-solver` is ([CVC5.md](CVC5.md#running-it)
 two queries differ, checked by cvc5 against its own assertions: a refutation of the plan, under the
 encoding's readings of the types (integers unbounded, numerics exact, opaque values compared by
 identity) and under the plan's constraints alone, claimed only when the problem had no
-uninterpreted symbol in it. It is an [alarm](#alarms) against a proof over the same plan, from
-sqleq-solver, the QED prover or the frontend's reflexivity, but decides no verdict on its own -- the
-frontend drops the constraints it cannot carry, so the database may be one the DDL forbids -- and it
-is not an executed counterexample as sqleq-fuzz's is; the report never calls it one. `no-proof` is
-cvc5's `unknown`, a model found under uninterpreted symbols (kept in the note as a candidate), or
-two queries whose rows the encoding cannot compare.
+uninterpreted symbol in it but the pair's parameters, each with a value its type holds (`t=[(1,0)];
+$1=0`). It is an [alarm](#alarms) against a proof over the same plan, from sqleq-solver, the QED
+prover or the frontend's reflexivity, but decides no verdict on its own -- the frontend drops the
+constraints it cannot carry, so the database may be one the DDL forbids -- and it is not an executed
+counterexample as sqleq-fuzz's is; the report never calls it one. `no-proof` is cvc5's `unknown`, a
+model found under uninterpreted symbols or with a parameter bound to a value its type may not hold
+(kept in the note as a candidate), or two queries whose rows the encoding cannot compare.
 
 **A `proved` under bags is a prover's proof.** Under `--portfolio` it decides the verdict like
 sqleq-solver's, and a case on which cvc5 alone was cut off is a `timeout`, re-run like any other;

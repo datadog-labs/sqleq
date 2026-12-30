@@ -121,6 +121,7 @@ compiling Z3, and answers in `sqleq-solver`'s row format with a `model` on `NEQ`
 | `build.rs` | with the `cvc5` feature, puts `CVC5_LIB_DIR` in the binary's rpath, when that directory exists |
 | `tests/cvc5/encoding.rs` | the encoding end to end over hand-built IR: proofs, exact and candidate models, refusals, and where bags and sets part |
 | `tests/cvc5/goals.rs` | the binary on plans that list their goals: a proof of every goal, a model of one, a list not read in full, and the bounded search |
+| `tests/cvc5/parameters.rs` | the binary on pairs with parameters: what a model binds each to, and when that leaves it exact |
 
 ## The refuting axis (`src/fuzz/`)
 

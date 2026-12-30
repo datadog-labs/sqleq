@@ -697,11 +697,12 @@ pub fn print_cvc5(c: Color, cases: &[Case], stats: &cvc5::Stats, driver: &str) {
     println!(
         "{}",
         c.dim(
-            "  note  `model` is a database on which cvc5's encodings of the two queries differ,\n        checked by cvc5 \
-             against its own assertions: a refutation of the plan, not of\n        the pair -- the plan lacks the constraints \
-             the frontend does not carry, and\n        reads the IR's types its own way (docs/CVC5.md). It contradicts a proof \
-             over\n        the same plan, and decides nothing on its own; sqleq-fuzz remains the\n        disprover. `no-proof` \
-             is `unknown`, or two queries whose rows the encoding\n        cannot compare."
+            "  note  `model` is a database, with a value for each parameter, on which cvc5's\n        encodings of the two \
+             queries differ, checked by cvc5 against its own\n        assertions: a refutation of the plan, not of the pair \
+             -- the plan lacks the\n        constraints the frontend does not carry, and reads the IR's types its own\n        \
+             way (docs/CVC5.md). It contradicts a proof over the same plan, and decides\n        nothing on its own; \
+             sqleq-fuzz remains the disprover. `no-proof` is\n        `unknown`, a candidate model, or two queries \
+             whose rows the encoding cannot\n        compare."
         )
     );
 }

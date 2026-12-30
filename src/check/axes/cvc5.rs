@@ -99,8 +99,8 @@ fn unordered(bucket: &'static str) -> &'static str {
 /// apart. Not a proof.
 pub const NO_MODEL: &str = "no-model";
 /// cvc5-bounded: `unknown` before the bound was reached, a candidate model -- one under
-/// uninterpreted symbols, or of a plan that lacks a constraint its rows may break -- or rows the
-/// encoding cannot compare.
+/// uninterpreted symbols, with a parameter bound to a value its type may not hold, or of a plan
+/// that lacks a constraint its rows may break -- or rows the encoding cannot compare.
 pub const UNKNOWN: &str = "unknown";
 /// The most rows a table holds under cvc5-bounded unless `--cvc5-bound` says otherwise. Under
 /// `--expect pinned` a pair's `cvc5-bound:` line says it instead: a `no-model` is only true of one
@@ -127,13 +127,14 @@ fn candidate(why: &Option<String>, rows: &Option<String>) -> String {
 }
 
 /// The driver's raw verdicts, bucketed. `NEQ` is a `model` only with an exact model: one found
-/// with no uninterpreted symbol in the problem, so that it is a database and nothing more, and one
-/// whose rows break no constraint the plan says it lacks (#462). A model under an uninterpreted
-/// function also fixes that function's values, which the real one may not take; a model of a table
-/// whose `CHECK` did not reach the plan may hold a row the engine refuses. Each is a candidate
-/// rather than a claim; and an `NEQ` with no model says the two queries' rows have different
-/// sorts, which the IR's guard types can make of two queries that agree on every database. All
-/// are `no-proof`, with the reason in the note.
+/// with no uninterpreted symbol in the problem but the pair's parameters, so that it is a database
+/// and what to bind them to and nothing more, and one whose rows break no constraint the plan says
+/// it lacks (#462). A model under an uninterpreted function also fixes that function's values,
+/// which the real one may not take; a model of a table whose `CHECK` did not reach the plan may
+/// hold a row the engine refuses; a parameter's type may not hold the value a model gives it
+/// (#510). Each is a candidate rather than a claim; and an `NEQ` with no model says the two
+/// queries' rows have different sorts, which the IR's guard types can make of two queries that
+/// agree on every database. All are `no-proof`, with the reason in the note.
 fn bucket_of(rec: &Value) -> &'static str {
     let exact = rec.get("model_exact").is_none_or(crate::check::util::truthy);
     match rec.get("verdict").and_then(Value::as_str).unwrap_or("") {

@@ -9,8 +9,8 @@
     python3 -I witnesses.py SET KIND SOURCE OUT.jsonl
       SET    calcite | literature | leetcode | spider | sparksql | sparksql_eq
       KIND   verieql  SOURCE is a VeriEQL .out (its NEQ lines carry the counterexample as SQL)
-             c | b    SOURCE is a sqleq-check --jsonl run; c takes the cvc5 axis's exact models,
-                      b cvc5-bounded's
+             c | b    SOURCE is a sqleq-check --jsonl run; c takes the cvc5 axis's exact models
+                      that bind no parameter, b cvc5-bounded's
              tool     SOURCE is a run_TOOL.sh run: each NEQ line's "cex" is a list of INSERTs
 
 Each output line is one counterexample for `bench/compare/validate.py`, which replays it:
@@ -182,6 +182,9 @@ def main():
             d = json.loads(l)
             raw = d.get(f"{kind}_raw") or {}
             if d.get(f"{kind}_bucket") != "model" or not isinstance(raw, dict) or not raw.get("model"):
+                continue
+            if raw["model"].get("parameters"):
+                skipped += 1   # rows alone are not the counterexample: it binds parameters too
                 continue
             case = key(d["name"])
             try:

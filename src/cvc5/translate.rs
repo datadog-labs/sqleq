@@ -59,7 +59,7 @@
 //! PostgreSQL `numeric` is the exception, its column holding `NaN` above every number: it is
 //! held in a model and never rested on in a proof.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use cvc5::{Kind, Solver, Sort, Term, TermManager};
@@ -214,19 +214,83 @@ impl Model {
     }
 }
 
+/// What tells the two queries of a `sat` answer apart: a database, and the values to bind the
+/// parameters to when they run on it. A pair with no parameter is told apart by the database alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Witness {
+    #[serde(flatten)]
+    pub database: Model,
+    /// The parameters the two queries read, in the order of their numbers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<Binding>,
+    /// Whether the model also values uninterpreted symbols that are no parameters.
+    #[serde(skip)]
+    pub uninterpreted: bool,
+}
+
+/// The value of one parameter in a [`Witness`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Binding {
+    /// As the query writes it: `$1`.
+    pub name: String,
+    /// `None` is NULL.
+    pub value: Option<String>,
+    /// False where one of the engine's types that the parameter may have does not hold the value: the
+    /// plan does not say which it has. The value of an opaque type stands for none of the engine's
+    /// and is not checked, and [`Witness::uninterpreted`] is set.
+    #[serde(skip)]
+    pub fits: bool,
+}
+
+impl fmt::Display for Binding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}={}", self.name, self.value.as_deref().unwrap_or("NULL"))
+    }
+}
+
+/// A witness is read as its database wherever the parameters do not matter.
+impl std::ops::Deref for Witness {
+    type Target = Model;
+
+    fn deref(&self) -> &Model {
+        &self.database
+    }
+}
+
+impl Witness {
+    /// Whether nothing makes the model a candidate but a parameter's value, so that [`rebind`] may
+    /// find an exact one.
+    pub fn rebindable(&self) -> bool {
+        !self.uninterpreted && self.left_out.is_empty() && self.parameters.iter().any(|p| !p.fits)
+    }
+
+    /// One line, the database as [`Model::summary`] writes it, then the parameters:
+    /// `emp=[(1,NULL)]; $1=0, $2=NULL`.
+    pub fn summary(&self) -> String {
+        if self.parameters.is_empty() {
+            return self.database.summary();
+        }
+        let parameters: Vec<String> = self.parameters.iter().map(Binding::to_string).collect();
+        let parts = [self.database.summary(), parameters.join(", ")];
+        parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("; ")
+    }
+}
+
 /// What cvc5 said of a pair it was asked about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// `unsat`: no database the encoding admits distinguishes the two queries.
     Equivalent,
-    /// `sat`: `model` is a database on which the two encodings differ. `exact` says whether the
-    /// problem had no uninterpreted symbol in it -- no unknown function, cast or opaque sort -- so
-    /// that the model is a database and nothing more, and whether that database breaks no
-    /// constraint the plan says it lacks ([`Model::left_out`]). Under an uninterpreted symbol a
-    /// model also fixes that symbol's values, which the real function may not take (`cast(1)` need
-    /// not differ from `1`); with a constraint left out it may hold a row the engine refuses.
-    /// Either way it is only a candidate until something runs the two queries on it.
-    Different { model: Model, exact: bool },
+    /// `sat`: `model` is a database, with a value for each parameter, on which the two encodings
+    /// differ. `exact` says whether the problem had no uninterpreted symbol in it but its
+    /// parameters -- no unknown function, cast or opaque sort -- so that the model is a database
+    /// and a binding and nothing more, whether that database breaks no constraint the plan says it
+    /// lacks ([`Model::left_out`]), and whether each parameter can be bound to its value
+    /// ([`Binding::fits`]). Under an uninterpreted symbol a model also fixes that symbol's values,
+    /// which the real function may not take (`cast(1)` need not differ from `1`); with a constraint
+    /// left out it may hold a row the engine refuses. Either way it is only a candidate until
+    /// something runs the two queries on it.
+    Different { model: Witness, exact: bool },
     /// `unknown`, with cvc5's explanation (`TIMEOUT`, `INCOMPLETE`, ...).
     Unknown(String),
     /// The two queries return rows of different sorts, so there is no equality to check: a
@@ -243,8 +307,27 @@ pub fn check(input: &Input, opts: &Options) -> R<Outcome> {
     solve(input, opts, None, &mut Held::default())
 }
 
+/// Look for an exact model of a pair whose model is a candidate for its parameters' values alone
+/// ([`Witness::rebindable`]): the question of [`check`], or of [`check_bounded`] under `opts.bound`,
+/// with every parameter held to the values any type it may have holds. With the model comes the
+/// most rows a table read holds, under a bound: the candidate may have fewer. A parameter may hold
+/// other values than those, so `None` says nothing of the pair, and the candidate stands.
+pub fn rebind(input: &Input, opts: &Options) -> Option<(Witness, Option<u32>)> {
+    if opts.bound.is_some() {
+        return match bounded(input, opts, true, &|_| {}) {
+            Ok(Bounded::Different { model, exact: true, rows }) => Some((model, Some(rows))),
+            _ => None,
+        };
+    }
+    match solve(input, opts, None, &mut Held { parameters: true, ..Held::default() }) {
+        Ok(Outcome::Different { model, exact: true }) => Some((model, None)),
+        _ => None,
+    }
+}
+
 /// What the tables of a problem are held to beyond what the plan's types say, each a fact of
-/// every database an engine holds: see [`solve`].
+/// every database an engine holds (see [`solve`]), and, for [`rebind`], what its parameters are held
+/// to, which is no such fact.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Held {
     /// Every string is over the engine's alphabet ([`Encoder::assert_alphabet`]).
@@ -257,6 +340,10 @@ struct Held {
     /// not one with a `NaN`. A model under it is a database; no model under it is no proof
     /// ([`solve`]). Only a PostgreSQL plan is ever held to it apart from `limits`.
     numbers: bool,
+    /// Every parameter is one it can be bound to whichever of the engine's types it has
+    /// ([`Encoder::assert_parameters`]). That is no fact of the pair, since the parameter has one
+    /// type and may hold more: no model under it is no proof ([`rebind`]).
+    parameters: bool,
 }
 
 /// One of the things [`Held`] holds a table to, as a model's value breaks it.
@@ -423,8 +510,9 @@ const REAL_SUM: &str = "the queries agree where every number summed is finite, a
 /// queries read, none up to the bound, or no answer for some sizes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Bounded {
-    /// `sat` with at most `rows` rows a table read, and none with fewer. As [`Outcome::Different`].
-    Different { model: Model, exact: bool, rows: u32 },
+    /// `sat` with at most `rows` rows a table read, and none with fewer, but for a model of
+    /// [`rebind`]: a candidate may have fewer. As [`Outcome::Different`].
+    Different { model: Witness, exact: bool, rows: u32 },
     /// `unsat` for every table read of at most `rows` rows: no database that small distinguishes
     /// the two encodings. Not a proof.
     NoModel { rows: u32 },
@@ -453,6 +541,11 @@ pub fn check_bounded(input: &Input, opts: &Options) -> R<Bounded> {
 /// come back at its time limit, and a caller that then stops waiting for the search has this to
 /// say how far it got.
 pub fn check_bounded_with(input: &Input, opts: &Options, ruled_out: &dyn Fn(u32)) -> R<Bounded> {
+    bounded(input, opts, false, ruled_out)
+}
+
+/// [`check_bounded_with`], and with `parameters` the search of [`rebind`] ([`Held::parameters`]).
+fn bounded(input: &Input, opts: &Options, parameters: bool, ruled_out: &dyn Fn(u32)) -> R<Bounded> {
     let t0 = std::time::Instant::now();
     let n = opts.bound.unwrap_or(1).max(1);
     // The tables the queries read, from an encoding with every table empty: a size is chosen for
@@ -486,7 +579,7 @@ pub fn check_bounded_with(input: &Input, opts: &Options, ruled_out: &dyn Fn(u32)
             for (t, size) in read.iter().zip(&sizes) {
                 all[*t] = *size;
             }
-            let mut held = Held { characters: false, limits, numbers: false };
+            let mut held = Held { characters: false, limits, numbers: false, parameters };
             let answer = solve(input, &o, Some(&all), &mut held)?;
             limits = held.limits;
             match answer {
@@ -631,8 +724,11 @@ struct Encoder {
     sides: Option<(Term, Term)>,
     /// [`Options::check_models`].
     check_models: bool,
-    /// Whether no uninterpreted symbol has been declared: see [`Outcome::Different`].
+    /// Whether no uninterpreted symbol but the parameters has been declared: see
+    /// [`Outcome::Different`].
     exact: bool,
+    /// The parameters read, by number: the type the plan gives each, and its carrier.
+    parameters: BTreeMap<u32, (Type, Term)>,
     /// The dialect the plan was lowered under: whose strings a table holds ([`Encoder::alphabet`]).
     dialect: crate::Dialect,
     /// What the tables are held to beyond the plan's types: their strings to the engine's
@@ -724,6 +820,7 @@ impl Encoder {
             sides: None,
             check_models: opts.check_models,
             exact: true,
+            parameters: BTreeMap::new(),
             dialect: crate::Dialect::default(),
             held: Held::default(),
             row_constants: Vec::new(),
@@ -779,6 +876,9 @@ impl Encoder {
         if self.held.limits || self.held.numbers {
             self.assert_limits(&input.schemas)?;
         }
+        if self.held.parameters {
+            self.assert_parameters()?;
+        }
         for (_, c) in &self.constraints {
             self.solver.assert_formula(c.clone())?;
         }
@@ -814,7 +914,9 @@ impl Encoder {
                     }
                 }));
             }
-            let exact = self.exact && model.left_out.is_empty();
+            let parameters = self.bindings()?;
+            let exact = self.exact && model.left_out.is_empty() && parameters.iter().all(|p| p.fits);
+            let model = Witness { database: model, parameters, uninterpreted: !self.exact };
             return Ok(Outcome::Different { model, exact });
         }
         Ok(Outcome::Unknown(cvc5::unknown_explanation_to_string(r.unknown_explanation())))
@@ -2049,6 +2151,11 @@ impl Encoder {
         }
     }
 
+    /// The real constant `text` spells.
+    fn real(&mut self, text: &str) -> R<Term> {
+        self.tm.mk_real_from_str(text).map_err(|_| Failure::Cvc5(format!("the real {text}")))
+    }
+
     /// The integer constant `text` spells.
     fn integer(&mut self, text: &str) -> R<Term> {
         self.tm.mk_integer_from_str(text).map_err(|_| Failure::Cvc5(format!("the integer {text}")))
@@ -2105,6 +2212,41 @@ impl Encoder {
                 self.and(within)?
             };
             self.constraints.push((format!("{name}: every value is one its column's declared type holds"), holds));
+        }
+        Ok(())
+    }
+
+    /// Every parameter is NULL or a value [`parameter_holds`], for [`rebind`]:
+    ///   `(or (not (nullable.is_some p)) (and (<= (- 32768) (nullable.val p)) (<= (nullable.val p) 32767)))`.
+    fn assert_parameters(&mut self) -> R<()> {
+        for (n, (ty, carrier)) in self.parameters.clone() {
+            let some = self.is_some(carrier.clone())?;
+            let null = self.not(some)?;
+            let value = self.val(carrier)?;
+            let holds = match parameter_range(ty) {
+                Some((least, most)) => {
+                    let [least, most] = [least, most].map(|end| end.to_string());
+                    let (least, most) = match ty {
+                        Type::Real => (self.real(&least)?, self.real(&most)?),
+                        _ => (self.integer(&least)?, self.integer(&most)?),
+                    };
+                    let mut within = vec![
+                        self.tm.mk_term(Kind::Leq, &[least, value.clone()])?,
+                        self.tm.mk_term(Kind::Leq, &[value.clone(), most])?,
+                    ];
+                    if ty == Type::Real {
+                        within.push(self.tm.mk_term(Kind::IsInteger, &[value])?);
+                    }
+                    self.and(within)?
+                }
+                None if ty == Type::Varchar => {
+                    let foreign = self.foreign(value)?;
+                    self.not(foreign)?
+                }
+                None => continue,
+            };
+            let holds = self.or(vec![null, holds])?;
+            self.constraints.push((format!("${n}: a value any type it may have holds"), holds));
         }
         Ok(())
     }
@@ -3443,13 +3585,23 @@ impl Encoder {
 
     /// Any other function: an uninterpreted function over the nullable sorts, so nothing is assumed
     /// about how it treats NULL. Parameter carriers (`QPn`) land here, since a parameter may be
-    /// bound to NULL.
+    /// bound to NULL. One is noted as the parameter it is, and leaves the model exact: it stands for
+    /// no function with values of its own, so any value of its type is one the caller may bind.
     fn opaque_fun(&mut self, op: &str, ty: Type, operand: &[Expr], args: &[Term]) -> R<Term> {
         let name = format!("opaque:{}", typed_symbol(op, operand, ty));
         let domain: Vec<Sort> = args.iter().map(Term::sort).collect();
+        // Clears `exact` for an opaque type, of a parameter too.
         let codomain = self.col_sort(ty)?;
+        let exact = self.exact;
         let f = self.fun(&name, &domain, codomain)?;
-        self.apply(f, args)
+        let value = self.apply(f, args)?;
+        // Under two types it would be two symbols, and one parameter has one value.
+        let parameter = parameter_number(op, operand)
+            .is_some_and(|n| self.parameters.entry(n).or_insert_with(|| (ty, value.clone())).0 == ty);
+        // Undoes for a parameter what `fun` does to `exact`, and nothing else. Set also where `fun` had
+        // the symbol already: `QP1(1)` shares the one of the parameter `QP1(0)`.
+        self.exact = exact && parameter;
+        Ok(value)
     }
 
     // ── Subqueries ────────────────────────────────────────────────────────────────────────────────
@@ -3685,6 +3837,21 @@ impl Encoder {
             tables.push(TableModel { name, rows });
         }
         Ok(Model { tables, left_out })
+    }
+
+    /// The value the model gives each parameter. One its type may not hold makes the model a
+    /// candidate ([`Binding::fits`]).
+    fn bindings(&mut self) -> R<Vec<Binding>> {
+        let mut out = Vec::with_capacity(self.parameters.len());
+        for (n, (ty, carrier)) in self.parameters.clone() {
+            let cell = self.tm.mk_tuple(&[carrier])?;
+            let cell = self.solver.get_value(cell)?;
+            let value = self.cells_of(&cell, &[])?.remove(0);
+            let characters = std::mem::take(&mut self.unheld_characters);
+            let fits = characters.is_empty() && value.as_deref().is_none_or(|v| parameter_holds(ty, v));
+            out.push(Binding { name: format!("${n}"), value, fits });
+        }
+        Ok(out)
     }
 
     /// Expand a collection value: `bag.empty`, `bag` (a row with a multiplicity) and
@@ -4366,6 +4533,40 @@ fn typed_symbol(op: &str, operand: &[Expr], ty: Type) -> String {
     format!("{op}({})->{}", args.join(","), ty.name())
 }
 
+/// The `N` of the parameter `$N` that a call is the carrier of: `QPN(0)`, as the frontend writes
+/// one (`casts::substitute_params`). The filler's type is part of the symbol, so a `QPN` over another
+/// is another function.
+fn parameter_number(op: &str, operand: &[Expr]) -> Option<u32> {
+    let n = op.strip_prefix("QP")?.parse().ok()?;
+    let filler = matches!(operand, [Expr::Literal { value, ty: Type::Integer }] if value == "0");
+    (filler && n > 0 && op == format!("QP{n}")).then_some(n)
+}
+
+/// The least and the greatest of the whole numbers that a parameter of type `ty` to the plan holds
+/// whichever of the engine's types it has. The plan does not say which: `INTEGER` is a `smallint`, an
+/// `integer` or a `bigint`, and 40000 is a value of two of them; `REAL` is one of those too where
+/// the frontend typed the parameter wider than PostgreSQL does, as in `a + 0 = $1 OR $1 = 0.5`
+/// (`crate::param_types`).
+///
+/// Parameters are lowered for PostgreSQL alone, so the ranges are its own, counted from 1970-01-01:
+/// a date in days, a timestamp in microseconds. The plan does not say a time's unit, and 0 to 86400
+/// are times in seconds and in any finer one.
+fn parameter_range(ty: Type) -> Option<(i64, i64)> {
+    match ty {
+        Type::Integer | Type::Real => Some((i16::MIN.into(), i16::MAX.into())),
+        Type::Date => Some((-2_440_588, 2_145_042_905)),
+        Type::Time => Some((0, 86_400)),
+        Type::Timestamp => Some((-210_866_803_200_000_000, i64::MAX)),
+        _ => None,
+    }
+}
+
+/// Whether `value`, as [`scalar_text`] writes it, is a whole number in [`parameter_range`], where
+/// the type has one.
+fn parameter_holds(ty: Type, value: &str) -> bool {
+    parameter_range(ty).is_none_or(|(least, most)| value.parse().is_ok_and(|v: i64| (least..=most).contains(&v)))
+}
+
 /// The engine a dialect's pairs run on, as a message names it.
 fn engine_name(dialect: crate::Dialect) -> &'static str {
     dialect.pick(ByDialect { postgres: "PostgreSQL", mysql: "MySQL", sqlite: "SQLite" })
@@ -4457,6 +4658,25 @@ fn scalar_text(v: &Term) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ends of what a parameter of each type holds whichever of PostgreSQL's types it has, and
+    /// the value past each.
+    #[test]
+    fn a_parameter_holds_what_every_type_it_may_have_does() {
+        let ends = [
+            (Type::Integer, ["-32768", "32767"], ["-32769", "32768"]),
+            (Type::Real, ["-32768", "32767"], ["1/2", "32768"]),
+            (Type::Date, ["-2440588", "2145042905"], ["-2440589", "2145042906"]),
+            (Type::Time, ["0", "86400"], ["-1", "86401"]),
+            (Type::Timestamp, ["-210866803200000000", "9223372036854775807"], ["-210866803200000001", "9223372036854775808"]),
+        ];
+        for (ty, held, not) in ends {
+            for (value, holds) in held.map(|v| (v, true)).into_iter().chain(not.map(|v| (v, false))) {
+                assert_eq!(parameter_holds(ty, value), holds, "{} {value}", ty.name());
+            }
+        }
+        assert!(parameter_holds(Type::Boolean, "true") && parameter_holds(Type::Varchar, "'it's'"));
+    }
 
     /// A string constant reads back from cvc5's printing of it, character for character: a quote
     /// written twice, an escape in either spelling, and a backslash that begins none.

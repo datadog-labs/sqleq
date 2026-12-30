@@ -68,10 +68,11 @@ A counterexample is `cex`, INSERT statements for the pair's tables as the case f
 when it can be written as such for certain; else `cex` is null and `no_cex` says why. `model`
 has it as sqleq wrote it, either way:
 
-- cvc5's model, when sqleq-cvc5 calls it exact, by each column's type as the suite's reader
-  (`$SUITE_SUITE/lib/ddl.py`) has it: integers, booleans and strings as they are, a number that
-  is a fraction as a division, a DATE as day 0 (1970-01-01) plus its number, a TIME as so many
-  seconds past midnight. A column of another type (a TIMESTAMP, say) leaves `cex` null.
+- cvc5's model, when sqleq-cvc5 calls it exact and it binds no parameter, by each column's type
+  as the suite's reader (`$SUITE_SUITE/lib/ddl.py`) has it: integers, booleans and strings as they
+  are, a number that is a fraction as a division, a DATE as day 0 (1970-01-01) plus its number, a
+  TIME as so many seconds past midnight. A column of another type (a TIMESTAMP, say) leaves `cex`
+  null.
 - the fuzzer's `t=[(…); (…)]`, its literals as they are, unless it also names a clock or
   parameters: then rows alone are not the counterexample. Of a `counterexample-order` they are
   the instance that follows `order: …  |  `.
@@ -487,6 +488,8 @@ def counterexample(axis, r, item):
             # The driver's reason (`model_inexact`); one older than that field had a single reason.
             why = raw.get("model_inexact") or "it values a symbol that is no table"
             raise NoStatements(f"sqleq-cvc5 does not call the model exact: {why}")
+        if model.get("parameters"):
+            raise NoStatements("the model also binds parameters, and rows alone are not the counterexample")
         return {"cex": model_cex(model, tables, mysql, item.get("as") == "sqlite"), "model": model}
     except NoStatements as e:
         return {"cex": None, "model": model, "no_cex": str(e)}

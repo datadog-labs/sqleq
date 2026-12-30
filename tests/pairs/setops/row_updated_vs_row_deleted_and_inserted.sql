@@ -8,7 +8,7 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: no-proof
+-- expect cvc5: model
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: the near miss of update_as_case_vs_rows_written_and_rows_left.sql: the rows written are
