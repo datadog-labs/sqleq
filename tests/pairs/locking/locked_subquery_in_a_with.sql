@@ -7,7 +7,7 @@
 -- expect frontend: emit
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: proved
--- expect cvc5: unsupported
+-- expect cvc5: proved
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: issue #211: the locked subquery of a queue statement as a WITH binding, against the same one under IN

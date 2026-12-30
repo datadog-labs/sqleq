@@ -7,7 +7,7 @@
 -- expect frontend: emit
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: proved
--- expect cvc5: unsupported
+-- expect cvc5: proved
 -- expect lean: unsupported
 -- origin: issue #474: a slice by a key neither side returns. The plan sorts by the key and keeps
 --   it as a column, so a proof says the two slices hold the same rows with the same keys

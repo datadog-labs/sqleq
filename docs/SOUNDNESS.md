@@ -1682,6 +1682,16 @@ for both — not that either returns the rows you meant. A difference in the pag
 another count, offset or ordering — lowers to a different term, and goes unproved unless the two are
 equal for a reason the prover can see (`LIMIT 0` is empty, `OFFSET 0` is no offset).
 
+Both provers read a slice so. `sqleq-solver` has no other reading of a slice that keeps some of
+its rows and not others. `sqleq-cvc5` computes a slice whose keys hold a key of the rows, where no
+two rows tie and nothing is arbitrary, by a constant count or, in PostgreSQL, by an integer no row
+changes (`LIMIT $1`); any other slice it takes for the same function where the other side has the
+same slice, the same keys and counts, of a source it proves to return the same bag. The two are
+then one table that may hold any rows the source's keys and `NOT NULL` columns allow
+(`src/opaque.rs`, [CVC5.md](CVC5.md#a-row-slice-with-no-term)). A database `sqleq-cvc5` finds
+over that table is a candidate and no counterexample, the table being held to none of the rows a
+slice returns.
+
 A pair in SQLite is not read this way. There a slice that ties leave open is refused, because
 SQLite settles the ties of two queries over the same rows in two ways on a database of four rows
 ([below](#a-limit-in-sqlite)).
@@ -3121,7 +3131,7 @@ it has for PostgreSQL, an order the provers know nothing of but that it is one. 
 order of the bytes, which is one such order, so a proof holds of it. A slice is read as it is in
 any dialect: `sqleq-solver` takes it for a function of its source, its keys and its
 counts, and `sqleq-cvc5` computes it where the keys hold a key of the rows and are integers or
-strings.
+strings and its counts are constants, and takes it for that function elsewhere.
 
 What is said above of errors holds here as well. SQLite fails on a `SUM` of integers that leaves
 64 bits and on `ABS` of the least integer, where the plan's integers are unbounded for every

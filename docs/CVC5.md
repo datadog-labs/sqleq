@@ -496,7 +496,7 @@ Each relational operator is one term over its inputs:
 | `group` with no call | `bag.setof` of a projection | a projection |
 | `group` with calls | with keys, `(_ table.aggr k..) f init T`, a fold whose accumulator holds the keys and one slot per call (two for `AVG`): one row per group, and none for an empty table; without keys, one row, `(bag (bag.fold f init T) 1)`, also for an empty table | `rel.aggr`; without keys, `(set.singleton (set.fold f init T))` |
 | `values` | `bag.union_disjoint` of `(bag row 1)` | `set.union` of `set.singleton` |
-| `sort` | the source, when it has no `offset` or `limit`; `LIMIT 0` the empty bag; a row slice under an `ORDER BY` whose keys contain a key of the rows, so that no two rows tie, a `bag.filter` keeping the rows whose place -- a `bag.fold` counting the rows sorted before them -- lies in `[offset, offset + limit)`; refused under possible ties, for a computed size, and when `offset + limit` overflows an i64 | the source, or the empty set for `LIMIT 0`; a slice is refused |
+| `sort` | the source, when it has no `offset` or `limit`; `LIMIT 0` the empty bag; a row slice under an `ORDER BY` whose keys contain a key of the rows, so that no two rows tie, a `bag.filter` keeping the rows whose place -- a `bag.fold` counting the rows sorted before them -- lies in `[offset, offset + limit)`, the counts constants or, in PostgreSQL, integers no row changes (`LIMIT $1`, a NULL one no limit and a NULL `OFFSET` 0); no term under possible ties, for any other count, and when a constant `offset + limit` overflows an i64 ([below](#a-row-slice-with-no-term)) | the source, or the empty set for `LIMIT 0`; a slice is refused |
 | `EXISTS q` | `(distinct q bag.empty)` | |
 | `l IN q`, one column | `(bag.member (tuple l) q)`, else null when `l` is null and `q` has a row or `q` holds a null, else false | |
 | scalar subquery | a `bag.fold` keeping the value of the row it reads, seeded with null (the shape Calcite's `SINGLE_VALUE` folds to); encoded only when `q` has at most one row by shape -- an aggregate without `GROUP BY`, a `VALUES` of one row, `LIMIT 0` or `1`, and projections, filters, duplicate removal and bare sorts of those -- and refused otherwise, since Postgres evaluates an uncorrelated scalar subquery lazily, so a database on which `q` has two rows may still run the query, and a constraint `(<= (bag.card q) 1)` would prove pairs that differ on it | `(ite (= q set.empty) null ((_ tuple.select 0) (set.choose q)))`, under the same guard |
@@ -543,6 +543,37 @@ Where this encoding departs from the Java translator, deliberately:
   is bound: cvc5 rewrites the assertions, lambda bodies included, and draws the lemmas of the keys
   from the rewritten terms, and a body rewritten earlier would keep a form its rules may not match;
   `a + 10 / 2` and `a + 5` meet there.
+
+### A row slice with no term
+
+A slice whose `ORDER BY` leaves rows tied keeps whichever of them the engine reads first, and one
+by a count that reads a row or a query is another slice for each row: neither has a term. Such a
+slice is not refused at once. `sqleq-solver` reads a slice as a function of its source, its keys
+and its counts, so that the same slice of equal sources is the same rows on both sides
+(["A row slice is taken as deterministic"](SOUNDNESS.md#a-row-slice-is-taken-as-deterministic)),
+and this axis reads it so where it has nothing better (`src/opaque.rs`, which the two share):
+
+- each slice with no term under constant counts is paired with one on the other side that has
+  the same keys, `LIMIT` and `OFFSET`, one to one;
+- the two sources are asked about as a pair of their own, within half of what is left of the
+  pair's time and five seconds at most, and are the same rows where cvc5 proves it (two sources
+  that are one plan need no question). That limit is cvc5's own, which it acts on only while it
+  searches ([Known limits](#known-limits), #514): sources it is still preprocessing at the
+  limit take the pair's time with them, and the pair ends as `timeout` where it was refused at
+  once;
+- both slices are then one table, `#opaque0`, with the keys and the `NOT NULL` columns the
+  source's rows are known to have, and the pair is asked about over it.
+
+`unsat` over that table is a proof: the table may hold anything those facts allow, the rows the
+two slices return among it. A model over it is a candidate at most, and says so
+(`#opaque0: the rows of the row slice or the aggregate this table stands for`): the table is not
+held to the rows a slice returns. Where some slice has no partner (a slice on one side only, other
+keys, another count, sources cvc5 does not prove equal, a slice that reads an enclosing row) the
+pair is encoded as it stands and refused, `unsupported-sort`, unless every slice of it has a term.
+A slice by a parameter's count under keys that leave no ties has both readings; the table is tried
+first, since cvc5 proves little of two folds over two sources and everything of one table. Only
+bags are read this way: two sources that return the same set of rows need not slice alike. The
+bounded axis asks about the plan as it stands.
 
 ## What the encoding approximates
 
@@ -771,8 +802,10 @@ Any other text, and the conversion of a value that is not a literal, stays unint
   duplicate removal or bare sorts of those), an aggregate other than
   `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` and Calcite's `SINGLE_VALUE`, or one of several arguments but
   `COUNT`, `MIN`/`MAX` over a sort with no order cvc5 knows, a row slice under possible ties (no key
-  of the rows among the `ORDER BY` keys), of a computed size, whose `OFFSET + LIMIT` overflows an
-  i64, or under set semantics, `INTERSECT ALL` and `EXCEPT ALL` under set semantics, a string
+  of the rows among the `ORDER BY` keys) or by a count that is no constant and, in PostgreSQL, no
+  integer that reads no row, where the other side has no such slice of the same rows
+  ([above](#a-row-slice-with-no-term)), one whose constant `OFFSET + LIMIT` overflows an i64 or
+  that stands under set semantics, `INTERSECT ALL` and `EXCEPT ALL` under set semantics, a string
   literal with a character above U+2FA1F, a set operation over branches of different row sorts,
   arithmetic or an order comparison over an opaque sort, and `SUM` or `AVG` over a sort cvc5 has
   no addition for (an interval, an amount of money, the result of a function the encoding leaves
