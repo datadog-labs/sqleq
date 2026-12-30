@@ -118,12 +118,18 @@
 //! is the value the DDL gives its column.
 //!
 //! A column both sides leave out is not compared, which needs `σ` to be a function of the row
-//! there, and a `nextval()` default is not: it numbers rows by position. So an `INSERT` that omits
-//! a column whose default is not row-determined is refused, as is one that leaves out a column
-//! the other writes where the DDL states no one value for it, and so are the shapes whose effect
-//! is not bag addition (`ON CONFLICT`, `DEFAULT VALUES`, …). The argument and its guards are on
-//! [`insert_pair`]. `RETURNING` drops when both lists are the same, for the reason it drops on a
-//! `DELETE`.
+//! there, and a `nextval()` default is not: it numbers rows by position. Nor is the effect bag
+//! addition under `ON CONFLICT`, where a row meets the rows the statement stored before it. In
+//! both cases the statement is still a fold over its source's rows in the order they come, of a
+//! step that two statements with one target, one `ON CONFLICT` clause and the same columns left
+//! out share. So the two are compared by their rows *in order*: each row is given its place as
+//! a first column ([`numbered`]), where the source's text states the order its rows come in,
+//! which a `VALUES` list and a `SELECT` with no `FROM` do ([`ordered_rows`]). Any other source
+//! is refused there, as is an `INSERT` that leaves out a column the other writes where the DDL
+//! states no one value for it, a clause on one side only or two that differ, and the shapes
+//! whose effect is another thing again (`DEFAULT VALUES`, `ON DUPLICATE KEY UPDATE`, …). The
+//! argument and its guards are on [`insert_pair`]. `RETURNING` drops when both lists are the
+//! same, for the reason it drops on a `DELETE`.
 //!
 //! ## The cast an assignment applies
 //!
@@ -217,6 +223,19 @@
 //!   where any partition key in the DDL is more than plain columns
 //!   ([`Table::routed_reading`][crate::catalog::Table::routed_reading]).
 //!
+//! And one is a clause that makes an `INSERT` read its own rows:
+//!
+//! * **`ON CONFLICT`.** Without it a row that collides is an error, and a database on which a
+//!   statement errors is outside the claim. With it the collision is part of what the statement
+//!   does, and what collides is not always a matter of `=`: a unique index over `(n::text)`
+//!   takes `2.0` and `2.00` for two keys, and one over `(k) WHERE n::text = '2.0'` holds one of
+//!   the two rows only. `DO UPDATE` reads the row as `excluded`, by whatever its `SET` and
+//!   `WHERE` say, and what it writes over a key a foreign key follows is that key's new
+//!   spelling. So under a clause every column an `INSERT` writes is held to the rule
+//!   ([`Store::arbitrated`]), whatever the clause and the indexes are: the rows the two
+//!   statements offer are then the same values spelled the same way, and the clause, which the
+//!   two share, does one thing with them.
+//!
 //! ## Two goals in one query: the tagged `UNION ALL`
 //!
 //! [`collect_queries`][crate::catalog::collect_queries] wants exactly two queries and [`reduce`]
@@ -296,11 +315,12 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    visit_expressions, visit_relations, CaseWhen, CastKind, Delete, Expr, InTarget, FromTable, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, Insert, ObjectName, OnConflict, OnConflictAction, OnInsert, Query, SelectItem,
+    visit_expressions, visit_relations, AssignmentTarget, CaseWhen, CastKind, ConflictTarget, Delete, Expr, InTarget,
+    FromTable, FunctionArg, FunctionArgExpr,
+    FunctionArguments, Ident, Insert, ObjectName, ObjectNamePart, OnConflict, OnConflictAction, OnInsert, Query, SelectItem,
     SelectItemQualifiedWildcardKind,
     GroupByExpr, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableObject, TableWithJoins, Update,
-    UpdateTableFromKind, Visit, Visitor, WildcardAdditionalOptions,
+    UpdateTableFromKind, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
 use serde_json::Value;
@@ -1439,6 +1459,8 @@ struct InsertParts<'a> {
     /// The column list under [`fold_ident`], or `None` where the statement writes none.
     columns: Option<Vec<String>>,
     source: &'a Query,
+    /// The `ON CONFLICT` clause, with its names spelled one way ([`conflict_clause`]).
+    conflict: Option<OnConflict>,
 }
 
 /// Read an `INSERT` into its [`InsertParts`], refusing every shape the reduction does not model.
@@ -1450,16 +1472,19 @@ struct InsertParts<'a> {
 /// clause silently deleted. Only `into`, `has_table_keyword` and the tokens are pure spelling.
 fn insert_shape(i: &Insert) -> Result<InsertParts<'_>> {
     // Upsert is `T := f_S(T)`: which rows it writes is decided by which rows already match, so the
-    // effect is not bag addition and the two sources are not the observable. MySQL's
-    // `ON DUPLICATE KEY UPDATE` is the same shape under another name.
-    if let Some(on) = &i.on {
+    // effect is not bag addition and the two sources' bags are not the observable. The clause is
+    // kept, for [`insert_pair`] to compare. MySQL's `ON DUPLICATE KEY UPDATE` is the same shape
+    // under another name, and names no arbiter: it is not read.
+    let on = match &i.on {
+        None => None,
         // `DO UPDATE` needs a conflict target to say which row it updates; Postgres rejects one
         // without.
-        if let OnInsert::OnConflict(OnConflict { conflict_target: None, action: OnConflictAction::DoUpdate(_), .. }) = on {
+        Some(OnInsert::OnConflict(OnConflict { conflict_target: None, action: OnConflictAction::DoUpdate(_), .. })) => {
             return Err(schema("INSERT ... ON CONFLICT DO UPDATE without a conflict target"));
         }
-        return Err(unsupported("INSERT ... ON CONFLICT / ON DUPLICATE KEY"));
-    }
+        Some(OnInsert::OnConflict(on)) => Some(on),
+        Some(_) => return Err(unsupported("INSERT ... ON DUPLICATE KEY UPDATE")),
+    };
     // Every one of these changes what is stored, or how much of it, in a way the source bag does
     // not say: `OR IGNORE`/`IGNORE`/`REPLACE` turn a constraint violation into a skip or an
     // overwrite, `OVERWRITE` and `PARTITION` replace rather than add, `SET` is a different source
@@ -1538,7 +1563,104 @@ fn insert_shape(i: &Insert) -> Result<InsertParts<'_>> {
         Some(a) => fold_ident(&a.alias),
         None => name.0.last().and_then(|p| p.as_ident()).map(fold_ident).unwrap_or_default(),
     };
-    Ok(InsertParts { name, qual, columns, source })
+    let conflict = on.map(|on| conflict_clause(on, &qual));
+    Ok(InsertParts { name, qual, columns, source, conflict })
+}
+
+/// The name [`conflict_clause`] writes for the statement's target, in place of the alias or the
+/// table name the statement calls it by. Postgres has no identifier of no characters, so no name
+/// the statement writes is this one.
+const CONFLICT_TARGET: &str = "";
+
+/// An `ON CONFLICT` clause with each name in it spelled one way, so that two clauses compare
+/// equal where they name the same things: a column, an index's column, a constraint and an
+/// assigned column under [`fold_ident`]; the qualifier the statement names its target by (`qual`:
+/// its alias, or else the table's name) as one fixed name; and a function's unquoted name in
+/// lower case.
+///
+/// Nothing else is rewritten, so two clauses that differ in anything else compare unequal, which
+/// costs a refusal: `t.id` is not `id`, and `1` is not `1.0`. A quoted function name is left as
+/// written, since `"coalesce"(…)` calls a function of that name where `coalesce(…)` is the
+/// built-in form. The target's qualifier is rewritten outside a subquery only: inside one, a
+/// `FROM` item may take the same name, and the reference is then not to the target.
+fn conflict_clause(on: &OnConflict, qual: &str) -> OnConflict {
+    let mut on = on.clone();
+    match &mut on.conflict_target {
+        Some(ConflictTarget::Columns { columns, .. }) => columns.iter_mut().for_each(|c| *c = folded(c)),
+        Some(ConflictTarget::OnConstraint(name)) => fold_name(name),
+        None => {}
+    }
+    if let OnConflictAction::DoUpdate(update) = &mut on.action {
+        for a in &mut update.assignments {
+            match &mut a.target {
+                AssignmentTarget::ColumnName(name) => fold_name(name),
+                AssignmentTarget::Tuple(names) => names.iter_mut().for_each(fold_name),
+            }
+        }
+    }
+    // The walk never breaks.
+    let _ = VisitMut::visit(&mut on, &mut Spelling { qual, depth: 0 });
+    on
+}
+
+/// `id` as the quoted identifier of the name [`fold_ident`] reads it as. Always quoted: a quoted
+/// name is never read as a keyword, which an unquoted `default` or `user` would be.
+fn folded(id: &Ident) -> Ident {
+    Ident::with_quote('"', fold_ident(id))
+}
+
+fn fold_name(name: &mut ObjectName) {
+    for part in &mut name.0 {
+        if let ObjectNamePart::Identifier(id) = part {
+            *id = folded(id);
+        }
+    }
+}
+
+/// [`conflict_clause`]'s walk over the clause's expressions.
+struct Spelling<'a> {
+    qual: &'a str,
+    /// How many subqueries deep the walk is.
+    depth: usize,
+}
+
+impl VisitorMut for Spelling<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        match e {
+            Expr::Identifier(id) => *id = folded(id),
+            Expr::CompoundIdentifier(parts) => {
+                parts.iter_mut().for_each(|p| *p = folded(p));
+                if let (0, [q, _]) = (self.depth, parts.as_mut_slice()) {
+                    if q.value == self.qual {
+                        q.value = CONFLICT_TARGET.to_string();
+                    }
+                }
+            }
+            Expr::Function(f) => {
+                for part in &mut f.name.0 {
+                    if let ObjectNamePart::Identifier(id) = part {
+                        if id.quote_style.is_none() {
+                            id.value = id.value.to_ascii_lowercase();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// How many columns an `INSERT`'s source has, where its text says: the cells of a `VALUES` row,
@@ -1634,8 +1756,7 @@ fn insert_columns(cat: &Catalog, p: &InsertParts, declared: &[(String, String)],
 ///
 /// [`no_default_keyword`] has refused the keyword anywhere else, so a source that is not a `VALUES`
 /// list holds none.
-fn written_defaults(source: &Query, list: &[usize], t: &Table) -> Result<Query> {
-    let mut source = source.clone();
+fn written_defaults(mut source: Query, list: &[usize], t: &Table) -> Result<Query> {
     let SetExpr::Values(v) = &mut *source.body else { return Ok(source) };
     for row in &mut v.rows {
         for (cell, k) in row.content.iter_mut().zip(list) {
@@ -1752,12 +1873,24 @@ fn effective(mut source: Query, cells: &[Written], width: usize) -> Query {
 /// over the columns either statement writes.
 ///
 /// **A column both leave out** takes what `σ` gives it on both sides, and is left out of the
-/// comparison, provided `σ` is a **function of the row** there, which is what
-/// [`row_determined`][crate::catalog::Table::row_determined] records and what the guard below
-/// reads. `nextval()` is a function of *position*: without the guard,
-/// `INSERT INTO t (name) VALUES ('x'),('y')` and the same two rows written in the other order have
-/// equal source bags and leave different tables, so the reduction would prove a pair that is not
-/// equivalent.
+/// comparison. That is all there is to it where `σ` is a **function of the row** there, which
+/// is what [`row_determined`][crate::catalog::Table::row_determined] records. `nextval()` is a
+/// function of *position*: `INSERT INTO t (name) VALUES ('x'),('y')` and the same two rows
+/// written in the other order have equal source bags and leave different tables, so comparing
+/// the bags would prove a pair that is not equivalent.
+///
+/// **The rows in order.** Postgres takes the source's rows one at a time and does with each
+/// what the statement says: fills in the columns the row leaves out, and under `ON CONFLICT`
+/// stores it, drops it or updates the row it collides with. Two statements with one target, the
+/// same columns left out and one clause ([`conflict_clause`]) do the same with each row, so they
+/// leave one table where their sources yield the same rows in the same order. Two things make
+/// the order show: a column both leave out that is drawn for each row (`drawn` below), and a
+/// clause, under which a row meets the rows the statement stored before it. Each row is then
+/// given its place as a first column ([`numbered`]), and the two bags are equal exactly where
+/// the two lists of rows are. Only a source whose text states its order has places to give
+/// ([`ordered_rows`]); any other is refused. Under a clause every stored value is held to its
+/// spelling as well ([`Store::arbitrated`]), and the goal asks more than the pair does: two
+/// lists that differ may still leave one table.
 ///
 /// **A column one side writes and the other leaves out** is compared: the side that leaves it
 /// out stores the value the DDL fixes for it ([`Table::omitted`]: NULL, or the column's own
@@ -1853,41 +1986,87 @@ fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert, with: [bool; 2]) -> Result
     let declared = &t.cols[..t.n_declared];
     let la = insert_columns(cat, &pa, declared, with[0], &name)?;
     let lb = insert_columns(cat, &pb, declared, with[1], &name)?;
-    // A column neither side writes is not compared, so what it stores has to be a function of the
-    // row.
-    for (k, (col, _)) in declared.iter().enumerate() {
-        if la.contains(&k) || lb.contains(&k) || t.row_determined[k] {
-            continue;
-        }
+    // A column whose every cell is `DEFAULT` is a column the statement leaves out.
+    let (sa, la, da) = default_columns(pa.source, la)?;
+    let (sb, lb, db) = default_columns(pb.source, lb)?;
+    // A column neither side writes is not compared. Where what it stores is not a function of the
+    // row, it is a function of the row's place among the statement's rows: the statement draws a
+    // value for each row in turn.
+    let drawn: Vec<usize> =
+        (0..declared.len()).filter(|k| !la.contains(k) && !lb.contains(k) && !t.row_determined[*k]).collect();
+    // Two draws for one row come in an order, and the order is not one thing for a cell and for a
+    // column left out: Postgres evaluates the cells of a row of several in the order of the
+    // list, and a default it fills in after them, in the order of the table's columns. Two draws
+    // from one sequence would then number a row's two columns in two ways.
+    if drawn.len() > 1 && da.iter().chain(&db).any(|k| drawn.contains(k)) {
         return Err(unsupported(format!(
-            "INSERT omits {col}, whose default is not a function of the row"
+            "INSERT draws a value for {} and for {} in each row, one of them by a DEFAULT cell",
+            declared[drawn[0]].0, declared[drawn[1]].0
         )));
     }
-    let (sa, sb) = (written_defaults(pa.source, &la, t)?, written_defaults(pb.source, &lb, t)?);
-    // One list in one order: the two sources are compared as they stand, column for column.
-    if la == lb {
-        let columns: Vec<Option<Store>> = la.iter().map(|k| Some(Store::of(t, *k))).collect();
-        let stored = Stores { columns, guarded: false, insert: true };
-        return Ok((sa, sb, [stored.clone(), stored]));
-    }
-    // Otherwise over the columns either side writes, in the DDL's order.
-    let written: Vec<usize> = (0..declared.len()).filter(|k| la.contains(k) || lb.contains(k)).collect();
-    let cells = |list: &[usize]| -> Result<Vec<Written>> {
-        written
-            .iter()
-            .map(|k| match list.iter().position(|c| c == k) {
-                Some(j) => Ok(Written::Source(j)),
-                None => omitted_value(t, *k).map(|e| Written::Omitted(Box::new(e))).ok_or_else(|| {
-                    unsupported(format!(
-                        "INSERT omits {}, which the other statement writes, and the DDL does not state one value it stores there",
-                        declared[*k].0
-                    ))
-                }),
-            })
-            .collect()
+    // What makes the order of the rows part of the effect: a draw for each, or a conflict clause,
+    // under which a row meets the rows the statement added before it.
+    let conflict = match (&pa.conflict, &pb.conflict) {
+        (None, None) => false,
+        (Some(x), Some(y)) if x == y => true,
+        (Some(_), Some(_)) => {
+            return Err(unsupported("INSERT ... ON CONFLICT that differs between the two statements"));
+        }
+        _ => return Err(unsupported("INSERT ... ON CONFLICT on one side only")),
     };
-    let (qa, qb) = (effective(sa, &cells(&la)?, la.len()), effective(sb, &cells(&lb)?, lb.len()));
-    let columns: Vec<Option<Store>> = written.iter().map(|k| Some(Store::of(t, *k))).collect();
+    let tagged = match (conflict, drawn.first()) {
+        (false, None) => false,
+        (_, draw) => match (ordered_rows(&sa), ordered_rows(&sb)) {
+            // One row at most on each side comes in one order only.
+            (Some(n), Some(m)) => n.max(m) > 1,
+            _ => {
+                return Err(unsupported(match draw {
+                    Some(k) if !conflict => format!(
+                        "INSERT omits {}, whose default is not a function of the row, from a source whose rows come in no stated order",
+                        declared[*k].0
+                    ),
+                    _ => "INSERT ... ON CONFLICT from a source whose rows come in no stated order".to_string(),
+                }));
+            }
+        },
+    };
+    let (sa, sb) = (written_defaults(sa, &la, t)?, written_defaults(sb, &lb, t)?);
+    // One list in one order: the two sources are compared as they stand, column for column.
+    // Otherwise over the columns either side writes, in the DDL's order.
+    let (qa, qb, written) = if la == lb {
+        (sa, sb, la)
+    } else {
+        let written: Vec<usize> = (0..declared.len()).filter(|k| la.contains(k) || lb.contains(k)).collect();
+        let cells = |list: &[usize]| -> Result<Vec<Written>> {
+            written
+                .iter()
+                .map(|k| match list.iter().position(|c| c == k) {
+                    Some(j) => Ok(Written::Source(j)),
+                    None => omitted_value(t, *k).map(|e| Written::Omitted(Box::new(e))).ok_or_else(|| {
+                        unsupported(format!(
+                            "INSERT omits {}, which the other statement writes, and the DDL does not state one value it stores there",
+                            declared[*k].0
+                        ))
+                    }),
+                })
+                .collect()
+        };
+        (effective(sa, &cells(&la)?, la.len()), effective(sb, &cells(&lb)?, lb.len()), written)
+    };
+    // Under a conflict clause the row is read before it is stored, by more than `=`.
+    let store = |k: &usize| match conflict {
+        true => Store::of(t, *k).arbitrated(),
+        false => Store::of(t, *k),
+    };
+    let mut columns: Vec<Option<Store>> = written.iter().map(|k| Some(store(k))).collect();
+    let (qa, qb) = match tagged {
+        false => (qa, qb),
+        // The row's place is no column of the table: nothing stores it.
+        true => {
+            columns.insert(0, None);
+            (numbered(qa)?, numbered(qb)?)
+        }
+    };
     let stored = Stores { columns, guarded: false, insert: true };
     Ok((qa, qb, [stored.clone(), stored]))
 }
@@ -1981,6 +2160,107 @@ impl Reread {
             self.all = true;
         }
     }
+}
+
+/// How many rows `source` yields at most, where its text states the order they come in: the rows
+/// of a `VALUES` list as it stands, in the order written, and the one row at most of a `SELECT`
+/// of a list of expressions with no `FROM`. `None` for any other source: a query's rows come in
+/// the order the database reads them in, and under an `ORDER BY` in an order that still leaves
+/// ties open.
+///
+/// These are the two shapes [`effective`] rewrites where they stand and [`numbered`] numbers.
+/// A set-returning function in a `SELECT`'s list yields a row for each of its own, so a source
+/// that calls one states no number of rows; the lowering refuses the call as well, where it
+/// reads it.
+fn ordered_rows(source: &Query) -> Option<usize> {
+    if source.with.is_some() || source.order_by.is_some() || source.limit_clause.is_some() || source.fetch.is_some() {
+        return None;
+    }
+    if crate::lower::set_returning_call(source).is_some() {
+        return None;
+    }
+    match &*source.body {
+        SetExpr::Values(v) => Some(v.rows.len()),
+        SetExpr::Select(s)
+            if s.from.is_empty()
+                && s.distinct.is_none()
+                && s.having.is_none()
+                && matches!(&s.group_by, GroupByExpr::Expressions(es, ms) if es.is_empty() && ms.is_empty())
+                && s.projection.iter().all(|i| matches!(i, SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. })) =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// `source`, of the two shapes [`ordered_rows`] reads, with each row's place among its rows as a
+/// first column: `0`, `1`, … down a `VALUES` list, and `0` for a `SELECT` of one row at most.
+/// Two such queries return one bag exactly where the two sources yield the same rows in the same
+/// order.
+///
+/// [`ordered_rows`] lets no other source through, and [`effective`] rewrites those two where
+/// they stand. A source of another shape has no places to give, and giving every row of it one
+/// place would compare it as a bag: it is refused.
+fn numbered(mut source: Query) -> Result<Query> {
+    match &mut *source.body {
+        SetExpr::Values(v) => {
+            for (i, row) in v.rows.iter_mut().enumerate() {
+                row.content.insert(0, place(i));
+            }
+        }
+        SetExpr::Select(s) if s.from.is_empty() => s.projection.insert(0, SelectItem::UnnamedExpr(place(0))),
+        _ => return Err(unsupported("INSERT from a source whose rows come in no stated order")),
+    }
+    Ok(source)
+}
+
+/// The integer literal `i`, parsed from its digits as the skeletons of [`select`] are.
+fn place(i: usize) -> Expr {
+    let mut parsed = crate::parse::sql(&crate::DIALECT, &format!("SELECT {i}")).expect("a number is an expression");
+    let Some(Statement::Query(mut q)) = parsed.pop() else { unreachable!("the skeleton is one query") };
+    let SetExpr::Select(s) = &mut *q.body else { unreachable!("the skeleton is a SELECT") };
+    match s.projection.pop() {
+        Some(SelectItem::UnnamedExpr(e)) => e,
+        _ => unreachable!("the skeleton selects one expression"),
+    }
+}
+
+/// `source` without the columns whose every cell is the keyword `DEFAULT`, the `list` of the
+/// columns it writes without them, and the columns taken out.
+///
+/// `INSERT INTO t (a, b) VALUES (1, DEFAULT), (2, DEFAULT)` stores in `b` what
+/// `INSERT INTO t (a) VALUES (1), (2)` does: Postgres writes the column's default expression in
+/// each such cell, as it does for a column the list leaves out. So the column is one the
+/// statement leaves out, whatever its default is, a sequence included, and is read as one from
+/// here on. A column with the keyword in some rows and a value in others stays, and
+/// [`written_defaults`] reads each of its cells.
+///
+/// Only a `VALUES` list an `INSERT` is given as it stands holds the keyword
+/// ([`no_default_keyword`]). A list whose every column is taken out stores a row of defaults,
+/// which is `DEFAULT VALUES`, and is refused as that is.
+fn default_columns(source: &Query, list: Vec<usize>) -> Result<(Query, Vec<usize>, Vec<usize>)> {
+    let mut source = source.clone();
+    let SetExpr::Values(v) = &mut *source.body else { return Ok((source, list, Vec::new())) };
+    let taken: Vec<usize> = (0..list.len())
+        .filter(|j| !v.rows.is_empty() && v.rows.iter().all(|r| r.content.get(*j).is_some_and(is_default_keyword)))
+        .collect();
+    if taken.is_empty() {
+        return Ok((source, list, Vec::new()));
+    }
+    if taken.len() == list.len() {
+        return Err(unsupported("INSERT ... VALUES of nothing but DEFAULT"));
+    }
+    for row in &mut v.rows {
+        let mut j = 0;
+        row.content.retain(|_| {
+            j += 1;
+            !taken.contains(&(j - 1))
+        });
+    }
+    let (out, kept): (Vec<_>, Vec<_>) = list.into_iter().enumerate().partition(|(j, _)| taken.contains(j));
+    let columns = |part: Vec<(usize, usize)>| part.into_iter().map(|(_, k)| k).collect();
+    Ok((source, columns(kept), columns(out)))
 }
 
 /// Where a reduced `UPDATE` or `INSERT` stores the outputs of the query it became, which is what
@@ -2082,9 +2362,9 @@ struct Store {
     declared: String,
     /// What reads the stored value again by more than `=`, in words for a refusal: a generated
     /// column ([`Table::generated_reading`]), a partition key ([`Table::routed_reading`]), the
-    /// statement's `RETURNING` list ([`Stores::returned`]), or a foreign key's action on update
-    /// ([`Store::updated`]). `None` where nothing does. See the module docs, "A stored value
-    /// read again".
+    /// statement's `RETURNING` list ([`Stores::returned`]), a foreign key's action on update
+    /// ([`Store::updated`]), or an `INSERT`'s `ON CONFLICT` clause ([`Store::arbitrated`]).
+    /// `None` where nothing does. See the module docs, "A stored value read again".
     read_by: Option<String>,
     /// Whether the column holds one spelling of each value, so that whatever reads a stored value
     /// again reads a function of what `=` compares: a `numeric(p, s)`, whose scale Postgres rounds
@@ -2110,6 +2390,18 @@ impl Store {
     fn updated(mut self, t: &Table, k: usize) -> Store {
         if self.read_by.is_none() && t.followed_on_update(k) {
             self.read_by = Some("a foreign key's action ON UPDATE in another table,".to_string());
+        }
+        self
+    }
+
+    /// The store an `INSERT` makes under an `ON CONFLICT` clause, which reads the row the
+    /// statement offers before anything is stored: an index it arbitrates by may be over an
+    /// expression or cover the rows a predicate picks, and `DO UPDATE` reads the row as
+    /// `excluded` and writes over a row a foreign key may follow. Nothing here reads which of
+    /// those the pair has, so every column is taken to be read.
+    fn arbitrated(mut self) -> Store {
+        if self.read_by.is_none() {
+            self.read_by = Some("the ON CONFLICT clause, and whatever index it arbitrates by,".to_string());
         }
         self
     }
@@ -2738,25 +3030,111 @@ mod tests {
         );
     }
 
-    /// The false proof the guard exists to stop. Both sides insert the same *bag* of names and
-    /// leave different tables, because `nextval()` is a function of position and not of the row.
+    /// The false proof the rows' places exist to stop. Both sides insert the same *bag* of names
+    /// and leave different tables, because `nextval()` is a function of position and not of the
+    /// row. So each row is compared with its place, and the two queries are two bags.
     #[test]
-    fn an_insert_omitting_a_volatile_column_is_refused() {
+    fn an_insert_omitting_a_drawn_column_is_compared_row_for_row() {
         let cat = volatile("t", &["id", "name"], &["id"]);
         assert_eq!(
-            err(
+            reduced(
                 &cat,
                 "INSERT INTO t (name) VALUES ('x'), ('y');
                  INSERT INTO t (name) VALUES ('y'), ('x');",
-            ),
-            "unsupported: INSERT omits id, whose default is not a function of the row"
+            )
+            .unwrap(),
+            ["VALUES (0, 'x'), (1, 'y')", "VALUES (0, 'y'), (1, 'x')"]
         );
-        // Naming the column puts its value back in the source bag, so the pair reduces again.
-        assert!(reduced(
-            &cat,
-            "INSERT INTO t (id, name) VALUES (1, 'x'); INSERT INTO t (id, name) VALUES (1, 'x');",
-        )
-        .is_ok());
+        // One row at most on each side comes in one order, and needs no place.
+        assert_eq!(
+            reduced(&cat, "INSERT INTO t (name) VALUES ('x'); INSERT INTO t (name) SELECT 'x' WHERE 1 = 1;").unwrap(),
+            ["VALUES ('x')", "SELECT 'x' WHERE 1 = 1"]
+        );
+        // One row at most against two: the one row is the first.
+        assert_eq!(
+            reduced(&cat, "INSERT INTO t (name) SELECT 'x'; INSERT INTO t (name) VALUES ('x'), ('y');").unwrap(),
+            ["SELECT 0, 'x'", "VALUES (0, 'x'), (1, 'y')"]
+        );
+        // A query's rows come in the order the database reads them in.
+        for source in ["SELECT n FROM u", "VALUES ('x'), ('y') ORDER BY 1", "SELECT DISTINCT 'x'", "SELECT 'x' UNION ALL SELECT 'y'"] {
+            assert_eq!(
+                err(&cat, &format!("INSERT INTO t (name) {source}; INSERT INTO t (name) VALUES ('x'), ('y');")),
+                "unsupported: INSERT omits id, whose default is not a function of the row, from a source whose rows come in no stated order",
+                "{source}"
+            );
+        }
+        // Naming the column puts its value back in the source bag, and the bags are compared.
+        assert_eq!(
+            reduced(
+                &cat,
+                "INSERT INTO t (id, name) VALUES (1, 'x'), (2, 'y'); INSERT INTO t (id, name) SELECT i, n FROM u;",
+            )
+            .unwrap(),
+            ["VALUES (1, 'x'), (2, 'y')", "SELECT i, n FROM u"]
+        );
+    }
+
+    /// The rows' places go with the columns either side writes, in the DDL's order.
+    #[test]
+    fn rows_are_numbered_under_two_column_lists() {
+        let cat = volatile("t", &["id", "a", "b"], &["id"]);
+        assert_eq!(
+            reduced(
+                &cat,
+                "INSERT INTO t (a, b) VALUES (1, 2), (3, 4); INSERT INTO t (b, a) VALUES (2, 1), (4, 3);",
+            )
+            .unwrap(),
+            ["VALUES (0, 1, 2), (1, 3, 4)", "VALUES (0, 1, 2), (1, 3, 4)"]
+        );
+        // A column the other side writes and the DDL states no value for is still refused.
+        assert!(err(&cat, "INSERT INTO t (a) VALUES (1), (2); INSERT INTO t (id, a) VALUES (7, 1), (8, 2);")
+            .contains("INSERT omits id, which the other statement writes"));
+    }
+
+    /// A column whose every cell is `DEFAULT` is a column the statement leaves out, whatever
+    /// its default.
+    #[test]
+    fn a_column_of_default_cells_is_a_column_left_out() {
+        let cat = volatile("t", &["id", "name"], &["id"]);
+        assert_eq!(
+            reduced(
+                &cat,
+                "INSERT INTO t (id, name) VALUES (DEFAULT, 'x'), (default, 'y');
+                 INSERT INTO t (name) VALUES ('x'), ('y');",
+            )
+            .unwrap(),
+            ["VALUES (0, 'x'), (1, 'y')", "VALUES (0, 'x'), (1, 'y')"]
+        );
+        // In some rows only, each cell is read by itself, and a drawn column has no one value.
+        assert_eq!(
+            err(
+                &cat,
+                "INSERT INTO t (id, name) VALUES (DEFAULT, 'x'), (2, 'y');
+                 INSERT INTO t (id, name) VALUES (1, 'x'), (2, 'y');",
+            ),
+            "unsupported: DEFAULT for id, whose default is not one value the DDL states"
+        );
+        // A row of nothing but defaults is `DEFAULT VALUES`.
+        assert_eq!(
+            err(&cat, "INSERT INTO t (id) VALUES (DEFAULT); INSERT INTO t (id) VALUES (DEFAULT);"),
+            "unsupported: INSERT ... VALUES of nothing but DEFAULT"
+        );
+        // Two draws for a row come in an order, which a cell and a column left out do not share.
+        let two = volatile("t", &["id", "seq", "name"], &["id", "seq"]);
+        assert_eq!(
+            err(
+                &two,
+                "INSERT INTO t (seq, name) VALUES (DEFAULT, 'x'), (DEFAULT, 'y');
+                 INSERT INTO t (name) VALUES ('x'), ('y');",
+            ),
+            "unsupported: INSERT draws a value for id and for seq in each row, one of them by a DEFAULT cell"
+        );
+        // Both left out by both, they are drawn in the order of the table's columns on both sides.
+        assert_eq!(
+            reduced(&two, "INSERT INTO t (name) VALUES ('x'), ('y'); INSERT INTO t (name) VALUES ('x'), ('y');")
+                .unwrap(),
+            ["VALUES (0, 'x'), (1, 'y')", "VALUES (0, 'x'), (1, 'y')"]
+        );
     }
 
     /// The source is a bag of *tuples*, and a list says which column each place of a tuple is
@@ -2837,8 +3215,13 @@ mod tests {
                 "{sql}"
             );
         }
-        // A column both leave out is not compared, and is held to the rule it was.
-        assert!(err(&cat, "INSERT INTO s (a) VALUES (1); INSERT INTO s (a) VALUES (1);")
+        // A column both leave out is not compared. Where a sequence numbers it, the rows are
+        // compared in their order, which a source has to state.
+        assert_eq!(
+            reduced(&cat, "INSERT INTO s (a) VALUES (1), (2); INSERT INTO s (a) VALUES (1), (2);").unwrap(),
+            ["VALUES (0, 1), (1, 2)", "VALUES (0, 1), (1, 2)"]
+        );
+        assert!(err(&cat, "INSERT INTO s (a) SELECT x FROM u; INSERT INTO s (a) SELECT x FROM u WHERE x > 0;")
             .contains("INSERT omits d, whose default is not a function of the row"));
         assert!(reduced(&cat, "INSERT INTO w (a) VALUES (1); INSERT INTO w (a) VALUES (1);").is_ok());
     }
@@ -2856,8 +3239,14 @@ mod tests {
             .unwrap(),
             ["VALUES (NULL, 7, 3), (1, 2, 3)", "VALUES (NULL, 7, 3), (1, 2, 3)"]
         );
+        // A column of nothing but the keyword is a column left out ([`default_columns`]); in some
+        // rows only, each cell needs the one value the DDL states, and a sequence states none.
         assert_eq!(
-            err(&cat, "INSERT INTO t (a, d) VALUES (1, DEFAULT); INSERT INTO t (a, d) VALUES (1, DEFAULT);"),
+            reduced(&cat, "INSERT INTO t (a, d) VALUES (1, DEFAULT); INSERT INTO t (a) VALUES (1);").unwrap(),
+            ["VALUES (1)", "VALUES (1)"]
+        );
+        assert_eq!(
+            err(&cat, "INSERT INTO t (a, d) VALUES (1, DEFAULT), (2, 5); INSERT INTO t (a, d) VALUES (1, 4), (2, 5);"),
             "unsupported: DEFAULT for d, whose default is not one value the DDL states"
         );
         // Anywhere but a cell of the statement's own `VALUES` rows the keyword is refused: Postgres
@@ -2902,16 +3291,119 @@ mod tests {
         .contains("RETURNING that differs"));
     }
 
-    /// Upsert is `T := f_S(T)`, not bag addition — the one bucket that holds most of the corpus.
+    /// Upsert is `T := f_S(T)`, not bag addition: what a row does depends on the rows before it.
+    /// Two statements with one conflict clause do the same to each row, so they are compared by
+    /// their rows in order.
     #[test]
-    fn on_conflict_is_refused() {
+    fn one_conflict_clause_compares_the_rows_in_order() {
         let cat = catalog("t", &["a", "b"]);
-        assert!(err(
+        assert_eq!(
+            reduced(
+                &cat,
+                "INSERT INTO t (a, b) VALUES (1, 2), (1, 3) ON CONFLICT (a) DO NOTHING;
+                 INSERT INTO t (a, b) VALUES (1, 3), (1, 2) ON CONFLICT (a) DO NOTHING;",
+            )
+            .unwrap(),
+            ["VALUES (0, 1, 2), (1, 1, 3)", "VALUES (0, 1, 3), (1, 1, 2)"]
+        );
+        // One row on each side: nothing to number.
+        assert_eq!(
+            reduced(
+                &cat,
+                "INSERT INTO t (a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+                 INSERT INTO t (b, a) VALUES (2, 1) ON CONFLICT (a) DO UPDATE SET b = excluded.b;",
+            )
+            .unwrap(),
+            ["VALUES (1, 2)", "VALUES (1, 2)"]
+        );
+        assert_eq!(
+            err(&cat, "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO NOTHING; INSERT INTO t (a) VALUES (1);"),
+            "unsupported: INSERT ... ON CONFLICT on one side only"
+        );
+        for (x, y) in [
+            ("ON CONFLICT (a) DO NOTHING", "ON CONFLICT DO NOTHING"),
+            ("ON CONFLICT (a) DO NOTHING", "ON CONFLICT (b) DO NOTHING"),
+            ("ON CONFLICT (a) DO NOTHING", "ON CONFLICT (a) DO UPDATE SET b = 1"),
+            ("ON CONFLICT (a) DO UPDATE SET b = 1", "ON CONFLICT (a) DO UPDATE SET b = 2"),
+            ("ON CONFLICT (a) DO UPDATE SET b = 1", "ON CONFLICT (a) DO UPDATE SET b = 1 WHERE t.b < 1"),
+            ("ON CONFLICT (a) DO UPDATE SET b = t.b", "ON CONFLICT (a) DO UPDATE SET b = b"),
+            ("ON CONFLICT (a) WHERE b > 0 DO NOTHING", "ON CONFLICT (a) DO NOTHING"),
+        ] {
+            assert_eq!(
+                err(&cat, &format!("INSERT INTO t (a) VALUES (1) {x}; INSERT INTO t (a) VALUES (1) {y};")),
+                "unsupported: INSERT ... ON CONFLICT that differs between the two statements",
+                "{x} / {y}"
+            );
+        }
+        // A query's rows come in the order the database reads them in, and the first of two that
+        // collide is the one kept.
+        assert_eq!(
+            err(
+                &cat,
+                "INSERT INTO t (a, b) SELECT x, y FROM u ON CONFLICT (a) DO NOTHING;
+                 INSERT INTO t (a, b) SELECT x, y FROM u ON CONFLICT (a) DO NOTHING;",
+            ),
+            "unsupported: INSERT ... ON CONFLICT from a source whose rows come in no stated order"
+        );
+        // A set-returning function in the list yields a row for each of its own, in an order of
+        // its own.
+        assert_eq!(
+            err(
+                &cat,
+                "INSERT INTO t (a, b) SELECT 1, generate_series(1, 2) AS b ON CONFLICT (a) DO NOTHING;
+                 INSERT INTO t (a, b) SELECT 1, generate_series(2, 1, -1) AS b ON CONFLICT (a) DO NOTHING;",
+            ),
+            "unsupported: INSERT ... ON CONFLICT from a source whose rows come in no stated order"
+        );
+    }
+
+    /// Two conflict clauses are one where they name the same things, however they spell them.
+    #[test]
+    fn a_conflict_clause_is_compared_by_the_names_it_reads() {
+        let cat = catalog("t", &["a", "b"]);
+        for (x, y) in [
+            (r#"ON CONFLICT ("a") DO NOTHING"#, "on conflict (A) do nothing"),
+            (
+                r#"ON CONFLICT (a) DO UPDATE SET "b" = EXCLUDED.b + COALESCE(t."b", 0)"#,
+                r#"ON CONFLICT (a) DO UPDATE SET B = excluded."b" + coalesce(T.b, 0)"#,
+            ),
+            ("ON CONFLICT ON CONSTRAINT T_pkey DO NOTHING", "ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING"),
+            (
+                "ON CONFLICT (a) DO UPDATE SET b = (SELECT max(u.x) FROM u WHERE u.y = t.a)",
+                "ON CONFLICT (a) DO UPDATE SET b = (SELECT MAX(u.x) FROM u WHERE u.y = t.a)",
+            ),
+        ] {
+            assert_eq!(
+                reduced(&cat, &format!("INSERT INTO t (a, b) VALUES (1, 2) {x}; INSERT INTO t (a, b) VALUES (1, 2) {y};"))
+                    .unwrap(),
+                ["VALUES (1, 2)", "VALUES (1, 2)"],
+                "{x} / {y}"
+            );
+        }
+        // The target under the name each statement gives it.
+        assert!(reduced(
             &cat,
-            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO NOTHING;
-             INSERT INTO t (a) VALUES (1);",
+            "INSERT INTO t AS z (a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = z.b + 1;
+             INSERT INTO t (a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = t.b + 1;",
         )
-        .contains("ON CONFLICT"));
+        .is_ok());
+        for (x, y) in [
+            // A quoted name is the name as written.
+            (r#"ON CONFLICT ("A") DO NOTHING"#, "ON CONFLICT (a) DO NOTHING"),
+            // A quoted function name calls a function of that name, not the built-in form.
+            (r#"ON CONFLICT (a) DO UPDATE SET b = "coalesce"(t.b, 0)"#, "ON CONFLICT (a) DO UPDATE SET b = coalesce(t.b, 0)"),
+            // Inside a subquery a `FROM` item may take the target's name.
+            (
+                "ON CONFLICT (a) DO UPDATE SET b = (SELECT max(t.x) FROM u AS t)",
+                "ON CONFLICT (a) DO UPDATE SET b = (SELECT max(z.x) FROM u AS t)",
+            ),
+        ] {
+            assert_eq!(
+                err(&cat, &format!("INSERT INTO t (a) VALUES (1) {x}; INSERT INTO t AS z (a) VALUES (1) {y};")),
+                "unsupported: INSERT ... ON CONFLICT that differs between the two statements",
+                "{x} / {y}"
+            );
+        }
     }
 
     /// Without a list the source's columns are stored in the table's first columns, as many as

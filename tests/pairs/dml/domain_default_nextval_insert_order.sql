@@ -4,11 +4,11 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit
 -- expect fuzz: counterexample
--- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect qed: no-proof
+-- expect sqleq-solver: no-proof
+-- expect cvc5: model
 -- expect lean: unsupported
 -- origin: a domain's DEFAULT was not read, so a column of a domain whose default is a sequence was
 --   taken for row-determined by the INSERT reduction

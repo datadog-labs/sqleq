@@ -55,7 +55,9 @@ fn keys_and_nullable(ddl: &str) -> (Value, Value) {
     read(&a)
 }
 
-const INSERT: [&str; 2] = ["INSERT INTO t (a) VALUES (1), (2)", "INSERT INTO t (a) VALUES (2), (1)"];
+/// Two `INSERT`s that leave `id` out, from a source whose rows come in no stated order: refused
+/// where `id`'s default is not a function of the row, which numbers them in the order they come.
+const INSERT: [&str; 2] = ["INSERT INTO t (a) SELECT a FROM t", "INSERT INTO t (a) SELECT a FROM t WHERE a > 1"];
 const VOLATILE: &str = "whose default is not a function of the row";
 const UNREAD: &str = "declared, but its columns are not read";
 /// What a DDL with a statement that drops, renames or moves something is refused for
