@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather-generated
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: issue #215: a column default that is an expression over the statement clock was refused as an expression
 --   around a function. It takes one value per statement, as now() does

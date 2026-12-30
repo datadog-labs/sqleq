@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: an omitted column's default draws from the sequence the generated cells use
 -- witness: $1 = 'x', $2 = 'y': A interleaves the draws and inserts (1, 2, x) and (3, 4, y); B, given

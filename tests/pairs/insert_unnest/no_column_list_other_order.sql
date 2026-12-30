@@ -4,12 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: refuse:parameter-misaligned
+-- expect frontend: emit-gather
 -- expect fuzz: not-comparable
 -- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: no-proof
+-- expect cvc5: no-proof
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: an INSERT without a column list implies (a, b), which is not the other side's (b, a)
 -- witness: $1 = 1, $2 = 2: A inserts (a, b) = (1, 2); B, given arrays [1] and [2] for (b, a), inserts

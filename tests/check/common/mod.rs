@@ -64,9 +64,13 @@ pub fn exe(path: &Path, body: &str) -> PathBuf {
 /// Lowers every pair to two different plans and records its arguments in `$FAKE_ARGV`; packages a
 /// second-opinion job on `--sqlsolver`. Asked for `--dialect mysql`, the plan says so. The plan
 /// carries `$FAKE_FE_ORDER`, a JSON value, as its `order` when that is set, as the real binary's
-/// does for a pair in which a query ends in an `ORDER BY`.
+/// does for a pair in which a query ends in an `ORDER BY`. Asked with `--gather`, and only then,
+/// it names `$FAKE_FE_BINDING` as its `binding` when that is set, as the real binary's names
+/// `gather` for a pair it lowers under that rule.
 pub const FAKE_FRONTEND: &str = r#"printf '%s\n' "$*" >> "$FAKE_ARGV"
 order=""; [ -n "$FAKE_FE_ORDER" ] && order=", \"order\": $FAKE_FE_ORDER"
+binding=""
+case " $* " in *" --gather "*) [ -n "$FAKE_FE_BINDING" ] && binding=", \"binding\": \"$FAKE_FE_BINDING\"" ;; esac
 case " $* " in *" --sqlsolver "*)
     name=""; out=""
     while [ $# -gt 0 ]; do
@@ -85,7 +89,7 @@ case " $* " in *" --csv "*)
     mkdir -p "$out"
     case "${FAKE_FE_STATUS:-emit}" in
     emit)
-        printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]%s}' "$order" > "$out/$r0.json"
+        printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]%s%s}' "$order" "$binding" > "$out/$r0.json"
         printf '{"detail": [{"row": 0, "name": "%s", "status": "emit"}]}' "$r0" > "$rep" ;;
     *)
         printf '{"detail": [{"row": 0, "name": "%s", "status": "%s", "kind": "unsupported", "reason": "unsupported: LIMIT"}]}' "$r0" "$FAKE_FE_STATUS" > "$rep" ;;
@@ -110,14 +114,16 @@ esac
 # is set: a frontend that took the flag and lowered the pair as PostgreSQL all the same.
 dialect=""
 case "$all" in *" --dialect mysql "*) [ -z "$FAKE_FE_NO_DIALECT" ] && dialect=', "dialect": "mysql"' ;; esac
-printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]%s%s}' "$dialect" "$order" > "$2"
+printf '{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]%s%s%s}' "$dialect" "$order" "$binding" > "$2"
 "#;
 
 /// Answers `$FAKE_SS` for every job, after `$FAKE_SS_SLEEP` seconds when that is set; kills itself
 /// on reaching the job named `$FAKE_SS_DIE_ON`, as a driver out of memory would die. Each row
-/// echoes the dialect `$FAKE_SS_DIALECT` when that is set, as the real driver echoes the plan's.
+/// echoes the dialect `$FAKE_SS_DIALECT` when that is set, as the real driver echoes the plan's,
+/// and the binding `$FAKE_SS_BINDING` likewise.
 pub const FAKE_SOLVER: &str = r#"[ -n "$FAKE_SS_SLEEP" ] && sleep "$FAKE_SS_SLEEP"
 dialect=""; [ -n "$FAKE_SS_DIALECT" ] && dialect=", \"dialect\": \"$FAKE_SS_DIALECT\""
+[ -n "$FAKE_SS_BINDING" ] && dialect="$dialect, \"binding\": \"$FAKE_SS_BINDING\""
 while IFS= read -r line || [ -n "$line" ]; do
     name=$(printf '%s' "$line" | sed -n 's/.*"name": *"\([^"]*\)".*/\1/p')
     [ -n "$FAKE_SS_DIE_ON" ] && [ "$name" = "$FAKE_SS_DIE_ON" ] && kill -9 $$
@@ -187,17 +193,20 @@ printf '{%s}' "$body" > "$out"
 
 /// Answers `$FAKE_CVC5` for every job, after `$FAKE_CVC5_SLEEP` seconds when that is set: on `NEQ`
 /// with a model, exact unless `$FAKE_CVC5_INEXACT` is set; appends its arguments to `$FAKE_CVC5_ARGV`
-/// when that is set. Each row says the semantics it was asked under, as the real driver's does.
+/// when that is set. Each row says the semantics it was asked under, as the real driver's does,
+/// and echoes the binding `$FAKE_CVC5_BINDING` when that is set, as the real driver echoes the
+/// plan's.
 pub const FAKE_CVC5: &str = r#"[ -n "$FAKE_CVC5_ARGV" ] && printf '%s\n' "$*" >> "$FAKE_CVC5_ARGV"
 [ -n "$FAKE_CVC5_SLEEP" ] && sleep "$FAKE_CVC5_SLEEP"
+binding=""; [ -n "$FAKE_CVC5_BINDING" ] && binding=", \"binding\": \"$FAKE_CVC5_BINDING\""
 jobs=""; out=""; sem=bags
 for a in "$@"; do case "$a" in --semantics=*) sem=${a#--semantics=} ;; --*) ;; *) if [ -z "$jobs" ]; then jobs=$a; else out=$a; fi ;; esac; done
 exact=true; [ -n "$FAKE_CVC5_INEXACT" ] && exact=false
 while IFS= read -r line || [ -n "$line" ]; do
     name=$(printf '%s' "$line" | sed -n 's/.*"name": *"\([^"]*\)".*/\1/p')
     case "$FAKE_CVC5" in
-    NEQ) printf '{"name": "%s", "verdict": "NEQ", "ms": 1, "killed": false, "semantics": "%s", "model": {"tables": [{"name": "t", "rows": [[["0"], 1]]}]}, "model_exact": %s, "counterexample": "t=[(0)]"}\n' "$name" "$sem" "$exact" >> "$out" ;;
-    *) printf '{"name": "%s", "verdict": "%s", "ms": 1, "killed": false, "semantics": "%s"}\n' "$name" "$FAKE_CVC5" "$sem" >> "$out" ;;
+    NEQ) printf '{"name": "%s", "verdict": "NEQ", "ms": 1, "killed": false, "semantics": "%s", "model": {"tables": [{"name": "t", "rows": [[["0"], 1]]}]}, "model_exact": %s, "counterexample": "t=[(0)]"%s}\n' "$name" "$sem" "$exact" "$binding" >> "$out" ;;
+    *) printf '{"name": "%s", "verdict": "%s", "ms": 1, "killed": false, "semantics": "%s"%s}\n' "$name" "$FAKE_CVC5" "$sem" "$binding" >> "$out" ;;
     esac
 done < "$jobs"
 "#;

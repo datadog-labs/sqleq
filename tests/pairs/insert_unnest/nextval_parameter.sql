@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: the Lean axis's fragment boundary: one parameter names the sequence in every row
 -- argument: B's array $1 is column 1 of A's rows, the values nextval($1) drew, and B's $2 is

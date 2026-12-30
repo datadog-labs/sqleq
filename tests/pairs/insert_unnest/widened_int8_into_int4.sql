@@ -4,12 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: equivalent
--- expect frontend: refuse:parameter-misaligned
+-- expect frontend: emit-reflexive-gather
 -- expect fuzz: no-counterexample-gather
 -- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: proved-literal-gather
+-- expect cvc5: proved-literal-gather
 -- expect lean: proved-gather
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the Lean axis required each unnest element type to be its column's own; an element type
 --   that holds every value of the column's type is admitted, checked by the kernel too

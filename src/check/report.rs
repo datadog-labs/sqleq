@@ -354,6 +354,21 @@ fn print_unordered_note(c: Color, n: usize, word: &str) {
     );
 }
 
+/// What a `-gather` word says, under the section that counted `n` of them as `word`.
+fn print_gather_note(c: Color, n: usize, word: &str) {
+    if n == 0 {
+        return;
+    }
+    println!(
+        "{}",
+        c.dim(&format!(
+            "  note  `{word}` ({n}): a proof of the pair the gather rule binds, in which the unnest side's\n        \
+             arrays are the VALUES side's rows (docs/LEAN.md). It cross-checks what Lean and sqleq-fuzz\n        \
+             say under that rule: it is no proof of the pair with $N bound alike, and evidence for none."
+        ))
+    );
+}
+
 /// Counts by (proved, trivial), for the run's prover. `capability` is the headline: how many pairs
 /// that actually differ were proved.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -526,6 +541,8 @@ pub fn print_sqlsolver(c: Color, cases: &[Case], stats: &solver::Stats, primary:
     );
     let unordered = [solver::PROVED_UNORDERED, solver::PROVED_LITERAL_UNORDERED];
     print_unordered_note(c, unordered.iter().filter_map(|b| counts.get(b)).sum(), solver::PROVED_UNORDERED);
+    let gathered = [solver::PROVED_GATHER, solver::PROVED_LITERAL_GATHER];
+    print_gather_note(c, gathered.iter().filter_map(|b| counts.get(b)).sum(), solver::PROVED_GATHER);
     if qed {
         println!(
             "{}",
@@ -572,6 +589,7 @@ pub fn print_solver_line(c: Color, case: &Case, name_w: usize) {
     let glyph = match bucket {
         solver::PROVED | solver::PROVED_LITERAL => "✓",
         solver::PROVED_UNORDERED | solver::PROVED_LITERAL_UNORDERED => "≈",
+        solver::PROVED_GATHER | solver::PROVED_LITERAL_GATHER => "≃",
         solver::NO_PROOF => "✗",
         solver::UNSUPPORTED => "⚠",
         solver::TIMEOUT => "⏱",
@@ -582,6 +600,8 @@ pub fn print_solver_line(c: Color, case: &Case, name_w: usize) {
         solver::PROVED | solver::PROVED_LITERAL => c.green(&s),
         solver::PROVED_UNORDERED
         | solver::PROVED_LITERAL_UNORDERED
+        | solver::PROVED_GATHER
+        | solver::PROVED_LITERAL_GATHER
         | solver::NO_PROOF
         | solver::UNSUPPORTED
         | solver::TIMEOUT => c.yellow(&s),
@@ -704,6 +724,8 @@ pub fn print_cvc5(c: Color, cases: &[Case], stats: &cvc5::Stats, driver: &str) {
              is `unknown`, or two queries whose rows the encoding\n        cannot compare."
         )
     );
+    let gathered = [cvc5::PROVED_GATHER, cvc5::PROVED_LITERAL_GATHER];
+    print_gather_note(c, gathered.iter().filter_map(|b| counts.get(b)).sum(), cvc5::PROVED_GATHER);
 }
 
 pub fn print_cvc5_bounded(c: Color, cases: &[Case], stats: &cvc5::Stats, driver: &str) {

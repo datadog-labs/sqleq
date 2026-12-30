@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather-generated
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: issue #212: the partial-index arbiter with DEFAULT cells in the column its predicate tests. b has no
 --   default, so each row holds NULL there and is one the index covers

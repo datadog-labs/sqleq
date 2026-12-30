@@ -15,106 +15,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::internals::enforced_per_statement;
-use sqlparser::ast::{DataType, Expr, Ident, ObjectName, Statement, Value};
+use sqlparser::ast::{Expr, Ident, ObjectName, Statement, Value};
 
 use crate::lean::recognize::{Generated, Seq};
 
-/// A column type, canonical enough that two spellings of one Postgres type compare equal.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TypeKey {
-    /// Base type with aliases resolved, e.g. `int4` for `INT`, `INTEGER` and `SERIAL`.
-    pub name: String,
-    /// Written with a modifier, e.g. `varchar(10)`. Allowed on a *column*: both sides then apply the
-    /// same assignment coercion from the base type (the length check, the rounding). Refused on a
-    /// *cast*: an explicit cast to `varchar(10)` truncates, where assignment raises.
-    pub modded: bool,
-    /// An array type. Refused as a column: `unnest` flattens every dimension.
-    pub array: bool,
-}
-
-impl TypeKey {
-    pub fn plain(&self) -> bool {
-        !self.modded && !self.array
-    }
-}
-
-/// Canonicalise a type as sqlparser renders it.
-pub fn type_key(dt: &DataType) -> TypeKey {
-    let (inner, array) = match dt {
-        DataType::Array(elem) => {
-            use sqlparser::ast::ArrayElemTypeDef as E;
-            match elem {
-                // `T ARRAY` is Postgres's other spelling of `T[]`.
-                E::SquareBracket(t, _) | E::AngleBracket(t) | E::Parenthesis(t) | E::Qualified(t, _) => {
-                    (format!("{t}"), true)
-                }
-                E::None => ("".to_string(), true),
-                // `ARRAY(T NOT NULL)` is no Postgres type; keyed by its whole spelling, it equals no
-                // type the rule accepts.
-                E::ParenthesisNotNull(_) => (format!("{dt}"), true),
-            }
-        }
-        other => (format!("{other}"), false),
-    };
-    let mut s = inner.trim().to_string();
-    let mut array = array;
-    while let Some(stripped) = s.strip_suffix("[]") {
-        s = stripped.trim_end().to_string();
-        array = true;
-    }
-    // A modifier is anything in parentheses. It can sit inside the name: `timestamp(3) with time
-    // zone` is `timestamptz` with a precision, so what follows the parentheses is kept.
-    let (mut base, modded) = match s.find('(') {
-        Some(i) => {
-            let after = s[i..].find(')').map_or("", |j| s[i + j + 1..].trim());
-            (format!("{} {after}", s[..i].trim()).trim().to_string(), true)
-        }
-        None => (s, false),
-    };
-    // `pg_catalog` is where the built-in types live, so `pg_catalog.date` is `date`; and schema
-    // qualifiers are dropped, as everywhere else in sqleq, so `public.e` is `e`.
-    if base.len() > 11 && base[..11].eq_ignore_ascii_case("pg_catalog.") {
-        base = base[11..].to_string();
-    }
-    for public in ["public.", "\"public\"."] {
-        if base.len() > public.len() && base[..public.len()].eq_ignore_ascii_case(public) {
-            base = base[public.len()..].to_string();
-        }
-    }
-    // A quoted name is exactly its contents (`"json"` is `json`); an unquoted one folds to lower case.
-    let lower = match base.strip_prefix('"').and_then(|b| b.strip_suffix('"')) {
-        Some(inner) if !inner.contains('"') => inner.to_string(),
-        _ => base.to_ascii_lowercase(),
-    };
-    let name = match lower.as_str() {
-        "int" | "integer" | "int4" | "serial" | "serial4" => "int4",
-        "bigint" | "int8" | "bigserial" | "serial8" => "int8",
-        "smallint" | "int2" | "smallserial" | "serial2" => "int2",
-        "bool" | "boolean" => "bool",
-        "real" | "float4" => "float4",
-        "double precision" | "float8" | "double" => "float8",
-        "numeric" | "decimal" => "numeric",
-        "varchar" | "character varying" => "varchar",
-        "timestamp" | "timestamp without time zone" => "timestamp",
-        "timestamptz" | "timestamp with time zone" => "timestamptz",
-        "time" | "time without time zone" => "time",
-        "timetz" | "time with time zone" => "timetz",
-        other => other,
-    }
-    .to_string();
-    // `char`/`character` without a length is `char(1)`, and so is `nchar`, which the parser reads
-    // as a name like any other; a bare `float` is `float8` only by default precision. Treat each
-    // as modified rather than guess.
-    //
-    // An unquoted `bit` without a length is `bit(1)` as well, and a cast to it truncates:
-    // `unnest($2::bit[])` stores one bit of each element where `VALUES ($1, $2)` raises on a longer
-    // one. The quoted `"bit"` is the type with no length, and `base` still has its quotes.
-    let modded = modded
-        || base.eq_ignore_ascii_case("bit")
-        || base.eq_ignore_ascii_case("nchar")
-        || matches!(name.as_str(), "char" | "character" | "bpchar" | "float");
-    TypeKey { name, modded, array }
-}
+pub use crate::gather::{type_key, TypeKey};
 
 /// An identifier as Postgres resolves it: unquoted names fold to lower case, in ASCII only (so `Éx`
 /// stays `Éx`), and quoted ones do not fold.

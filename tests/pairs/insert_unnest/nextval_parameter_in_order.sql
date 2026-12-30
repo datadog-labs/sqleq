@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather-generated
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: a generator whose sequence is a parameter, one per row, numbered in reading order
 CREATE SEQUENCE label_seq;

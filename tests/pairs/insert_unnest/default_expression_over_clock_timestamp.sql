@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: issue #215: the negative side. clock_timestamp() differs between rows, so an expression over it is not
 --   one value per statement, and stays refused

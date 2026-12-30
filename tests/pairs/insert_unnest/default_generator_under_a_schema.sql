@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather-generated
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: issue #215: a column default calling a generator under a schema, public.uuid_generate_v4(), was refused as
 --   a function of a user's. The DDL declares no function of that name, so it is uuid-ossp's, as the bare name is

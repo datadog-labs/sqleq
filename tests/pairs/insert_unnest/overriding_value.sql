@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: an INSERT clause sqlparser reads from 0.64 on (apache/datafusion-sqlparser-rs#2626); Lean's
 --   fragment does not model it, so it refuses it by name

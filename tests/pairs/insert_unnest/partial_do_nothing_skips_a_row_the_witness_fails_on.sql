@@ -4,12 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: equivalent
--- expect frontend: refuse:parameter-misaligned
+-- expect frontend: emit-reflexive-gather
 -- expect fuzz: no-counterexample-gather
 -- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: proved-literal-gather
+-- expect cvc5: proved-literal-gather
 -- expect lean: no-witness
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: #300's review, a known gap: under DO NOTHING with only a partial arbiter the witness has no arbiter,
 --   so the same row twice collides on the primary key. Postgres asks the arbiter first: deleted_at is NULL

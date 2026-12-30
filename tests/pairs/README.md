@@ -125,12 +125,12 @@ nothing and changing what is refused moves a pin.
 
 | axis | words |
 |---|---|
-| `frontend` | `emit`, `emit-reflexive` (the two sides lowered to the same IR), `reflexive` (refused, but the two sides normalize to the same tree: settled without a plan), `emit-reflexive-unordered`, `reflexive-unordered` (the same two, of a pair whose results are not shown to come in one order), `refuse:parse`, `refuse:unsupported`, `refuse:schema`, `refuse:parameter-misaligned` |
+| `frontend` | `emit`, `emit-reflexive` (the two sides lowered to the same IR), `reflexive` (refused, but the two sides normalize to the same tree: settled without a plan), `emit-reflexive-unordered`, `reflexive-unordered` (the same two, of a pair whose results are not shown to come in one order), `emit-gather`, `emit-reflexive-gather` (`emit` and `emit-reflexive`, of the plan it lowered under [the gather rule](#the-gather-rule)), `refuse:parse`, `refuse:unsupported`, `refuse:schema`, `refuse:parameter-misaligned` |
 | `fuzz` | `counterexample`, `counterexample-order` (an instance on which the two sides return the same rows, and one of them in an order the other's `ORDER BY` rules out), `no-counterexample`, `no-counterexample-unordered` (no rows that differ and no two lists told apart, for a pair the frontend does not show ordered alike), `counterexample-gather`, `no-counterexample-gather` (the first two, for a pair it ran under the gather rule), `param-misaligned`, `not-comparable`, `nondet-skip`, `no-schema`, `no-tables`, `error` |
-| `qed` | `proved`, `proved-literal` (proved, from the same IR on both sides), `proved-unordered`, `proved-literal-unordered` (the same two, of the rows alone), `no-proof`, `no-plan` (the frontend produced no plan: it refused, timed out or failed; or the plan has a node QED's IR cannot read, `INTERSECT ALL` or `EXCEPT ALL`, and was not handed to it), `panic`, `error` |
-| `sqleq-solver` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `no-proof`, `unsupported` (it could not translate the plan), `no-plan`, `error` |
-| `cvc5` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `model` (a database on which cvc5's encodings of the two plans differ: a refutation of the plan under its own reading, which lacks the constraints the frontend does not carry, so an equivalent pair may carry one), `no-proof`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md). The pins are answers under bag semantics; `--expect pinned` refuses `--cvc5-semantics sets`, whose `proved-sets` and `model-sets` claim and refute nothing. Its `proved` is a prover's proof: evidence for a pair's truth, what a portfolio verdict can rest on, and an alarm against a refutation. |
-| `cvc5-bounded` | `proved-literal`, `proved-literal-unordered`, `model` (as `cvc5`'s, with at most the bound's rows in each table the queries read), `no-model` (no database that small tells the two plans apart: **no proof**), `unknown`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md#the-cvc5-bounded-axis-small-databases). A `no-model` holds of one bound only, so the pin's bound is on a `cvc5-bound:` line beside it. |
+| `qed` | `proved`, `proved-literal` (proved, from the same IR on both sides), `proved-unordered`, `proved-literal-unordered` (the same two, of the rows alone), `no-proof`, `no-plan` (the frontend produced no plan: it refused, timed out or failed; or the plan has a node QED's IR cannot read, `INTERSECT ALL` or `EXCEPT ALL`, or is lowered under [the gather rule](#the-gather-rule), and was not handed to it), `panic`, `error` |
+| `sqleq-solver` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `proved-gather`, `proved-literal-gather` (the first two, of a plan the frontend lowered under [the gather rule](#the-gather-rule): a cross-check, and no evidence), `no-proof`, `unsupported` (it could not translate the plan), `no-plan`, `error` |
+| `cvc5` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `proved-gather`, `proved-literal-gather` (as `sqleq-solver`'s), `model` (a database on which cvc5's encodings of the two plans differ: a refutation of the plan under its own reading, which lacks the constraints the frontend does not carry, so an equivalent pair may carry one), `no-proof`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md). The pins are answers under bag semantics; `--expect pinned` refuses `--cvc5-semantics sets`, whose `proved-sets` and `model-sets` claim and refute nothing. Its `proved` is a prover's proof: evidence for a pair's truth, what a portfolio verdict can rest on, and an alarm against a refutation. |
+| `cvc5-bounded` | `proved-literal`, `proved-literal-unordered`, `proved-literal-gather`, `model` (as `cvc5`'s, with at most the bound's rows in each table the queries read), `no-model` (no database that small tells the two plans apart: **no proof**), `unknown`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md#the-cvc5-bounded-axis-small-databases). A `no-model` holds of one bound only, so the pin's bound is on a `cvc5-bound:` line beside it. |
 | `lean` | `proved-gather`, `no-witness` (proved, but possibly vacuously), `proved-gather-generated`, `no-witness-generated` (the same, under the weaker claim for generated cells), `proved-gather-computed`, `no-witness-computed` (the same, for cells that compute their value), `unsupported`, `invalid-sql`, `error` — see [LEAN.md](../../docs/LEAN.md) |
 
 `sqleq-solver` is the Rust rewrite of SQLSolver in this repository. `sqlsolver-rust`, its axis
@@ -151,9 +151,9 @@ carries a `witness:` instead.
 
 | what the run sees | result |
 |---|---|
-| an answer that contradicts `truth`: a prover (Lean included) proves a non-equivalent pair, the frontend finds its two sides one query (`emit-reflexive` or `reflexive`), either with or without `-unordered`; `sqleq-fuzz` refutes an equivalent one (`counterexample` or `counterexample-order` under `binding: index`, `counterexample-gather` under `binding: gather`); or, of an `equivalent-unordered` pair, a proof or that finding without `-unordered`, or a `counterexample` | **fails; `--bless` will not pin it** |
+| an answer that contradicts `truth`: a prover (Lean included) proves a non-equivalent pair, the frontend finds its two sides one query (`emit-reflexive` or `reflexive`), either with or without `-unordered`, or either says so of a pair not equivalent under a gather binding in its `-gather` word; `sqleq-fuzz` refutes an equivalent one (`counterexample` or `counterexample-order` under `binding: index`, `counterexample-gather` under `binding: gather`); or, of an `equivalent-unordered` pair, a proof or that finding without `-unordered`, or a `counterexample` | **fails; `--bless` will not pin it** |
 | the same, on a line marked `!known-unsound` | passes while the bug reproduces |
-| a proof (or the frontend's `emit-reflexive` or `reflexive`) and a `sqleq-fuzz` counterexample under the same binding on one pair (a `counterexample-order` beside a proof without `-unordered` only), an [alarm](../../docs/check.md#alarms) — whether or not either contradicts `truth`, as an index-binding proof and counterexample on a gather pair do not | fails, unless one of the two is a `!known-unsound` line that still reproduces |
+| a proof (or the frontend's `emit-reflexive` or `reflexive`) and a `sqleq-fuzz` counterexample under the same binding on one pair (a `counterexample-order` beside a proof without `-unordered` only; a `counterexample-gather` beside a `-gather` word or a Lean proof), an [alarm](../../docs/check.md#alarms) — whether or not either contradicts `truth`, as an index-binding proof and counterexample on a gather pair do not | fails, unless one of the two is a `!known-unsound` line that still reproduces |
 | a `!known-unsound` line whose answer no longer contradicts `truth` | fails; `--bless` drops the marker |
 | a pinned answer that moved, either way | fails; `--bless` takes the new answer |
 | an axis that ran with no `expect` line | fails; `--bless` adds one |
@@ -169,13 +169,28 @@ pin is caught in every CI run, not only where that axis is installed.
 
 ## The gather rule
 
-Every axis but Lean binds `$N` by number: `$1` on one side is `$1` on the other. The Lean axis
-proves `INSERT … VALUES` against `INSERT … SELECT * FROM unnest(…)` under the gather rule instead:
-the `unnest` side's array `$j` is column `j` of the `VALUES` rows ([LEAN.md](../../docs/LEAN.md)).
-`sqleq-fuzz` tests a pair of that shape under the same rule, building the `unnest` side's arrays
-from the values it draws for the `VALUES` side, and says `counterexample-gather` or
-`no-counterexample-gather`. A pair headed `-- binding: gather` states its truth under that rule,
-and its `witness:` or `argument:` binds the parameters the same way.
+`$N` is bound by number: `$1` on one side is `$1` on the other. One family of pairs has no meaning
+under that: `INSERT … VALUES` against an `INSERT` over `unnest` of parameters, where `$1` is a
+value on one side and an array on the other. The gather rule binds it instead: the `unnest` side's
+array `$j` is column `j` of the `VALUES` rows ([LEAN.md](../../docs/LEAN.md)). A pair headed
+`-- binding: gather` states its truth under that rule, and its `witness:` or `argument:` binds the
+parameters the same way. Three axes answer under it:
+
+- **Lean** proves `INSERT … VALUES` against `INSERT … SELECT * FROM unnest(…)`. Its proof is the
+  evidence for such a pair.
+- **`sqleq-fuzz`** tests a pair of that shape, building the `unnest` side's arrays from the values
+  it draws for the `VALUES` side, and says `counterexample-gather` or `no-counterexample-gather`.
+- **The frontend, `sqleq-solver` and the cvc5 axes** read the pair where the rule binds it: asked
+  by `sqleq-check`, the frontend lowers it with the `VALUES` rows in the place of the call of
+  `unnest` (`emit-gather`; `emit-reflexive-gather` where the two plans are then one), and a proof
+  of that plan is `proved-gather` or `proved-literal-gather`
+  ([SOUNDNESS.md](../../docs/SOUNDNESS.md#the-gather-rule-a-second-binding-for-a-caller-that-asks)).
+  The `unnest` side may be any query over the one call. These words are a cross-check: none is
+  evidence for an equivalent pair, which needs Lean's proof or an `argument:`, and each
+  contradicts a pair that is not equivalent under the rule. The QED prover is not asked.
+
+The pairs here are headed `-- catalog: inferred-seeded`, as every pair with a `$N` is: under the
+declared catalog the frontend refuses the placeholder before it reads the pair's shape.
 
 A pair whose `VALUES` side has generated cells (`DEFAULT`, `nextval('s')`, `now()`) is headed
 `-- binding: gather-generated` instead. Its `unnest` side's arrays also carry what those cells
@@ -190,13 +205,16 @@ truth is stated in the relation Lean's `proved-gather-computed` claims. The para
 reads reach the `unnest` side only through those values.
 
 Only an axis answering under a pair's binding can contradict its truth or stand as evidence for it.
-Under `gather` that is Lean, and `sqleq-fuzz`'s `-gather` answers; under `gather-generated` and `gather-computed` it is
-Lean alone, since `sqleq-fuzz` refuses a generated or computed cell. The provers refuse to compare a scalar with
-an array at the same `$N`, and their pins record exactly that. Under `gather` a generated answer
-claims less than the truth, so it is neither evidence nor a contradiction there; under
-`gather-generated` a plain gather proof claims more, so it is both, and a computed proof claims
-less, so it is neither. Under `gather-computed` every Lean proof is both. Under the default binding,
-Lean's answers and `sqleq-fuzz`'s `-gather` ones are ordinary pins.
+Under `gather` Lean's proof is the evidence, and Lean, `sqleq-fuzz`'s `-gather` answers and the
+`-gather` words of the frontend and the provers can contradict; under `gather-generated` and
+`gather-computed` `sqleq-fuzz` answers nothing, since it refuses a generated or computed cell, and
+neither is lowered, so a `-gather` word there is of a pair with no such cell, which the three
+bindings relate alike. A pair the rule does not bind the frontend refuses, as it refuses to compare
+a scalar with an array at the same `$N`, and the provers' pins record that (`no-plan`). Under
+`gather` a generated answer claims less than the truth, so it is neither evidence nor a
+contradiction there; under `gather-generated` a plain gather proof claims more, so it is both, and
+a computed proof claims less, so it is neither. Under `gather-computed` every Lean proof is both.
+Under the default binding, Lean's answers and `sqleq-fuzz`'s `-gather` ones are ordinary pins.
 
 ## `!known-unsound`
 
@@ -244,4 +262,7 @@ drift between reviews. The last time every axis was blessed together:
 
 The truths of the `binding: gather` pairs were checked on Postgres 16: each side run as a prepared
 statement, the `unnest` side under the gather binding of the `VALUES` side's parameters, once on an
-empty table and once run twice, so that the second run meets the rows the first one wrote.
+empty table and once run twice, so that the second run meets the rows the first one wrote. The
+pairs `sqleq-fuzz` does not read (an `unnest` side that is more than `SELECT *`, a side without a
+column list) were run on Postgres 17 and 18 on an empty table, the arrays gathered from the
+values given to the `VALUES` side.

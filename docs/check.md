@@ -158,7 +158,7 @@ sqleq-check --keep ./work rewrites/
 | `-t, --timeout S` | Per-case wall-clock budget in seconds (default 60): a positive number, or `inf` for no deadline. On timeout the whole process group is killed. Under `--portfolio`, the one deadline every backend on the case shares. NaN, zero or a negative number is a usage error. |
 | `--portfolio` | Run every asked backend on each case at once, within `-t`, and report one combined verdict per case — see [Portfolio](#portfolio-every-backend-at-once). |
 | `--smt-timeout MS` | The QED prover's cap per SMT request, set as `QED_SMT_TIMEOUT` (its default is 10000 ms). |
-| `--expect equivalent` | (default) Exit non-zero unless the run's prover proved **every** case: sqleq-solver (`proved` or `proved-literal`), or the QED prover (`provable`) when the axes leave sqleq-solver out. A run must ask one of the two; a second opinion never decides it. Under `--portfolio`, unless every case's verdict is `equivalent`. A proof of the rows alone (`proved-unordered`, `equivalent-unordered`, …) does not pass: see [The order of the rows](#the-order-of-the-rows). |
+| `--expect equivalent` | (default) Exit non-zero unless the run's prover proved **every** case: sqleq-solver (`proved` or `proved-literal`), or the QED prover (`provable`) when the axes leave sqleq-solver out. A run must ask one of the two; a second opinion never decides it. Under `--portfolio`, unless every case's verdict is `equivalent`. A proof of the rows alone (`proved-unordered`, `equivalent-unordered`, …) does not pass: see [The order of the rows](#the-order-of-the-rows). Neither does a proof of a plan lowered under the gather rule (`proved-gather`): see [A pair lowered under the gather rule](#a-pair-lowered-under-the-gather-rule). |
 | `--order compare` | (default) A pair in which a query ends in an `ORDER BY` is answered about the two results as lists: where their order is not shown the same, every word that claims equivalence ends in `-unordered`. See [The order of the rows](#the-order-of-the-rows). |
 | `--order ignore` | Compare the rows alone, as before the rule: no word ends in `-unordered`, and the finding is not read. Not with `--expect pinned` (exit 2). |
 | `--expect report-only` | Exit 0 whatever the cases say; just report. An [alarm](#alarms) still exits 1. |
@@ -292,6 +292,43 @@ an order the other's `ORDER BY` rules out is a word of its own, `counterexample-
 > anything it cannot lower faithfully rather than emitting best-effort IR. A refusal costs
 > completeness; guessing would cost soundness.
 
+## A pair lowered under the gather rule
+
+An `INSERT … VALUES` against an `INSERT` over `unnest` of parameters has `$1` as one value on one
+side and as an array on the other, and with `$N` bound alike the frontend refuses it
+(`parameter-misaligned`). `sqleq-check` asks the frontend to lower such a PostgreSQL pair under
+the **gather rule** instead (`sqleq-frontend --gather`): the `unnest` side's array `$j` is column
+`j` of the `VALUES` rows, so its call of `unnest` is those rows
+([SOUNDNESS.md](SOUNDNESS.md#the-gather-rule-a-second-binding-for-a-caller-that-asks)). It is the
+binding Lean proves under and sqleq-fuzz tests under ([LEAN.md](LEAN.md)). The plan says
+`"binding": "gather"`, the case's record in `--json` and `--jsonl` says the same, and every claim
+on the case says which pair it is of:
+
+| axis | with `$N` bound alike | of a plan lowered under the rule |
+|---|---|---|
+| `sqleq-solver`, `cvc5` | `proved`, `proved-literal` | `proved-gather`, `proved-literal-gather` |
+| `cvc5-bounded` | `proved-literal` | `proved-literal-gather` |
+| `frontend` | `emit`, `emit-reflexive` | `emit-gather`, `emit-reflexive-gather` |
+
+- **A cross-check, and a decision of nothing.** A `-gather` word is a proof of the pair the rule
+  binds, which is not the pair with `$N` bound alike, and the provers' claim is not Lean's: theirs
+  is of the databases on which both statements run without an error, Lean's of every run. So none
+  passes `--expect equivalent`, none is what a `--portfolio` verdict rests on
+  (`equivalent-gather` is Lean's proof alone), and none is evidence for a pinned pair's truth.
+- **A claim all the same.** Beside a sqleq-fuzz `counterexample-gather`, or a cvc5 `model` of the
+  same plan, it is an [alarm](#alarms); on a pair pinned not equivalent under a gather binding it
+  is a false proof, and fails the run.
+- **Only from a driver that read the binding.** `sqleq-solver` and `sqleq-cvc5` echo the plan's
+  binding on each row. A proof or a model whose row does not echo the binding of the plan the case
+  handed over is an `error`, as an answer about another dialect is.
+- **The QED prover is not asked.** It reads no binding, so a plan lowered under the rule is not
+  handed to it: the case stays `lowered`, and its `qed` answer is `no-plan`.
+- **A pair the rule does not bind stays refused**, with the rule's reason after the shape's: a
+  generated or computed cell, an element type that does not hold the column's every value, a
+  parameter in a tail. sqleq-fuzz and sqleq-lean read the pair file themselves, as before.
+- A `.json` plan handed in names its own binding, and one this build has no name for is handed to
+  no prover.
+
 ## Trivial vs non-trivial, and the `capability` line
 
 A pair is **trivial** when its two queries reach the prover identical. That is common here and it
@@ -354,6 +391,7 @@ are the `s_bucket` column of the JSON and CSV:
 | `proved` | It proved the pair equivalent. The only bucket the [second opinion's](#second-opinion-the-qed-prover) table counts. |
 | `proved-literal` | Its tier 0: the two plans were *already identical*, so nothing had to be proved. A claim of equivalence like `proved` (`--expect equivalent` passes on it), but held apart from `proved` in the second opinion's table for the same reason this harness holds `trivial` apart from `capability`. |
 | `proved-unordered`, `proved-literal-unordered` | The same two, of a case whose results are not shown to come in the same order: a proof of the rows ([The order of the rows](#the-order-of-the-rows)). `--expect equivalent` does not pass on either. |
+| `proved-gather`, `proved-literal-gather` | The same two, of a plan the frontend lowered under the gather rule: a proof of the pair that rule binds ([A pair lowered under the gather rule](#a-pair-lowered-under-the-gather-rule)). A cross-check: `--expect equivalent` does not pass on either, and neither decides a verdict. |
 | `no-proof` | It considered the pair and found no proof. |
 | `unsupported` | **Ours, not theirs.** Either the frontend refused the row, or `sqleq-solver` could not translate the plan. The `s_note` column says which. |
 | `timeout` | The cap ran out. Kept out of `no-proof` deliberately: that prover answers `UNKNOWN` when interrupted, so `killed` is the only thing separating "we stopped asking" from "they declined". |
@@ -552,7 +590,12 @@ rule and answers `counterexample-gather`, and a Lean proof of such a pair, vacuo
 answer beside it is an `alarm`. Its plain `counterexample` is about index binding, a different
 relation between the two sides' parameters, so beside a Lean proof it makes the case
 `not-equivalent`. A case decided under index binding gets that verdict whatever the gather rule
-says. Neither `timeout` nor `undecided` says the pair is not equivalent.
+says. What sqleq-solver, cvc5 and the frontend say of a plan lowered under the gather rule
+(`proved-gather`, `emit-reflexive-gather`, …) decides no verdict: alone it leaves the case
+`undecided`, beside Lean's proof the verdict is Lean's, and beside a `counterexample-gather` or a
+cvc5 `model` of the plan it is an `alarm`
+([A pair lowered under the gather rule](#a-pair-lowered-under-the-gather-rule)). Neither `timeout`
+nor `undecided` says the pair is not equivalent.
 
 **The verdict decides the exit code.** `--expect equivalent` (the default) passes only when every
 case is `equivalent`, so a proof from sqleq-solver, cvc5 or the QED prover, or the frontend's reflexivity,
@@ -598,7 +641,9 @@ proof (`proved` or `proved-literal`), or the frontend's finding that the two sid
 same rows, against a sqleq-fuzz `counterexample`; a proof or that finding
 against a cvc5 `model`, which refutes the plan they were reached on; or a Lean proof
 (`proved-gather` or `no-witness`, or either one's `-generated` or `-computed` form) against a
-sqleq-fuzz `counterexample-gather`; or a proof or that finding in its plain form, which claims
+sqleq-fuzz `counterexample-gather`; a prover's proof of a plan lowered under the gather rule
+(`proved-gather`, `proved-literal-gather`), or the frontend's `emit-reflexive-gather`, against
+that counterexample or against a cvc5 `model` of the plan; or a proof or that finding in its plain form, which claims
 the order of the rows as well, against a sqleq-fuzz `counterexample-order` (an `-unordered` form
 claims the rows alone, and meets it in no alarm). cvc5's own `proved` counts here as any prover's
 does. Every run that asks

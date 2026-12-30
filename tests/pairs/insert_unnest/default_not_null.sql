@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: no-witness-generated
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: a possibly vacuous generated proof is not credited: DEFAULT on a NOT NULL column
 -- argument: DEFAULT is NULL here, so B's array holds NULLs too, and both sides raise on every run

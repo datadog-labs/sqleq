@@ -1113,3 +1113,225 @@ fn a_line_that_names_a_dialect_and_is_not_the_header_is_a_setup_error() {
         assert_eq!(report["cases"][0]["dialect"], "mysql", "{text:?}");
     }
 }
+
+/// What a frontend, a sqleq-solver and a sqleq-cvc5 say of a pair the frontend lowers under the
+/// gather rule: the plan names the binding, and each driver echoes it.
+const BOUND: [(&str, &str); 5] = [
+    ("FAKE_FE_BINDING", "gather"),
+    ("FAKE_SS", "EQ"),
+    ("FAKE_SS_BINDING", "gather"),
+    ("FAKE_CVC5", "EQ"),
+    ("FAKE_CVC5_BINDING", "gather"),
+];
+
+/// The gather rule in the provers. `sqleq-check` asks the frontend to lower a pair of that rule's
+/// shape under it, reads the binding the plan names, and words every claim on the case by it: a
+/// proof is `proved-gather`, of the pair the rule binds and not of the pair with `$N` bound alike.
+/// A driver that does not echo the plan's binding never knew which pair it answered about, and its
+/// claim is an error.
+#[test]
+fn a_claim_on_a_plan_lowered_under_the_gather_rule_says_so() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    std::fs::write(&f.case, pair(&EQ_OK, &[])).unwrap();
+    let go = |axes: &str, env: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(&f.argv_log);
+        let mut all = vec![("FAKE_ARGV", log.as_str())];
+        all.extend_from_slice(env);
+        let (ran, report) = reported(&f, axes, &[], &all);
+        assert_eq!(ran.code, 0, "{env:?}: {}{}", ran.out, ran.err);
+        (ran, report["cases"][0].clone())
+    };
+    let all = "frontend,sqleq-solver,cvc5";
+    let (ran, c) = go(all, &BOUND);
+    assert!(read(&f.argv_log).lines().next().is_some_and(|l| l.contains("--gather")), "{}", read(&f.argv_log));
+    assert_eq!(c["binding"], "gather", "{c}");
+    assert_eq!((c["s_bucket"].as_str(), c["c_bucket"].as_str()), (Some("proved-gather"), Some("proved-gather")), "{c}");
+    assert!(ran.out.contains("the pair the gather rule binds"), "the report says what the word means\n{}", ran.out);
+
+    // A driver that names no binding: an error, and a note that says which pair each is about.
+    let (_, c) = go(all, &[("FAKE_FE_BINDING", "gather"), ("FAKE_SS", "EQ"), ("FAKE_CVC5", "EQ")]);
+    assert_eq!((c["s_bucket"].as_str(), c["c_bucket"].as_str()), (Some("error"), Some("error")), "{c}");
+    for note in [&c["s_note"], &c["c_note"]] {
+        let note = note.as_str().unwrap_or("");
+        assert!(note.contains("under `$N` bound alike") && note.contains("under the gather rule"), "{note}");
+    }
+    // What is no claim is left as it is; a model is a claim, of the plan.
+    let unsaid = [("FAKE_FE_BINDING", "gather"), ("FAKE_SS", "NEQ"), ("FAKE_CVC5", "NEQ")];
+    let (_, c) = go(all, &unsaid);
+    assert_eq!((c["s_bucket"].as_str(), c["c_bucket"].as_str()), (Some("no-proof"), Some("error")), "{c}");
+    let said = [("FAKE_FE_BINDING", "gather"), ("FAKE_SS", "NEQ"), ("FAKE_CVC5", "NEQ"), ("FAKE_CVC5_BINDING", "gather")];
+    let (_, c) = go(all, &said);
+    assert_eq!(c["c_bucket"], "model", "a model has no word of its own under the rule\n{c}");
+
+    // The other way round: a plan with `$N` bound alike, answered as one lowered under the rule.
+    let (_, c) = go(all, &BOUND[1..]);
+    assert!(c.get("binding").is_none(), "{c}");
+    assert_eq!((c["s_bucket"].as_str(), c["c_bucket"].as_str()), (Some("error"), Some("error")), "{c}");
+    // And a binding a driver has a name for that this build has not.
+    let other = [("FAKE_FE_BINDING", "gather"), ("FAKE_SS", "EQ"), ("FAKE_SS_BINDING", "scatter")];
+    assert_eq!(go(FE_SS, &other).1["s_bucket"], "error");
+    // Where neither names one, every word is the one of before.
+    let (ran, c) = go(all, &[("FAKE_SS", "EQ"), ("FAKE_CVC5", "EQ")]);
+    assert_eq!((c["s_bucket"].as_str(), c["c_bucket"].as_str()), (Some("proved"), Some("proved")), "{c}");
+    assert!(!ran.out.contains("gather"), "{}", ran.out);
+
+    // The rule is stated of PostgreSQL: a pair written in another dialect is not asked for under it.
+    std::fs::write(&f.case, pair(&EQ_OK, &[MYSQL])).unwrap();
+    let (_, c) = go(FE_SS, &[("FAKE_FE_BINDING", "gather"), ("FAKE_SS", "EQ"), ("FAKE_SS_DIALECT", "mysql")]);
+    assert!(!read(&f.argv_log).contains("--gather"), "{}", read(&f.argv_log));
+    assert!(c.get("binding").is_none(), "{c}");
+    assert_eq!(c["s_bucket"], "proved", "{c}");
+}
+
+/// A proof under the gather rule is no proof of the pair: the default policy, which asks that every
+/// pair be proved, fails on it.
+#[test]
+fn a_proof_under_the_gather_rule_fails_the_default_policy() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    std::fs::write(&f.case, pair(&EQ_OK, &[])).unwrap();
+    let out = f.path().join("out.json");
+    let go = |env: &[(&str, &str)]| {
+        let mut argv: Vec<String> = ["--axes", FE_SS, "-j", "1"].iter().map(|x| s(x)).collect();
+        for (flag, bin) in [("--frontend", &f.frontend), ("--sqleq-solver-bin", &f.solver), ("--json", &out)] {
+            argv.extend([s(flag), bin.to_string_lossy().into_owned()]);
+        }
+        argv.push(f.case.to_string_lossy().into_owned());
+        let mut all = vec![("FAKE_ARGV", log.as_str())];
+        all.extend_from_slice(env);
+        let ran = run(f.path(), &argv, &all);
+        let report: serde_json::Value = serde_json::from_str(&read(&out)).unwrap();
+        (ran, report["cases"][0]["s_bucket"].clone())
+    };
+    let (ran, bucket) = go(&BOUND[..3]);
+    assert_eq!((ran.code, bucket.as_str()), (1, Some("proved-gather")), "{}{}", ran.out, ran.err);
+    let (ran, bucket) = go(&[("FAKE_SS", "EQ")]);
+    assert_eq!((ran.code, bucket.as_str()), (0, Some("proved")), "{}{}", ran.out, ran.err);
+}
+
+/// The pins of a pair the frontend lowers under the gather rule are the words the axes say of it.
+/// None is evidence for the pair's truth, which Lean's proof or an `argument:` still has to give;
+/// each is a false proof where the pair is not equivalent under the rule.
+#[test]
+fn a_proof_under_the_gather_rule_is_pinned_as_one_and_is_evidence_for_no_truth() {
+    let f = Fakes::new();
+    let r = Run { f: &f, ss: "EQ", fuzz: "NO-COUNTEREXAMPLE-GATHER" };
+    let all = "frontend,fuzz,sqleq-solver,cvc5";
+    let gather = "-- binding: gather";
+    std::fs::write(&f.case, pair(&EQ_OK, &[gather])).unwrap();
+    assert_eq!(r.main_env(&[], all, &BOUND).code, 1, "unpinned");
+    let ran = r.main_env(&["--bless"], all, &BOUND);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    let blessed = read(&f.case);
+    for line in [
+        "-- expect frontend: emit-gather\n",
+        "-- expect fuzz: no-counterexample-gather\n",
+        "-- expect sqleq-solver: proved-gather\n",
+        "-- expect cvc5: proved-gather\n",
+    ] {
+        assert!(blessed.contains(line), "{line} in {blessed}");
+    }
+    let ran = r.main_env(&[], all, &BOUND);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    // The pair keeps its `argument:`: no word of the three is a proof of it.
+    std::fs::write(&f.case, blessed.replace("-- argument: because\n", "")).unwrap();
+    let ran = r.main_env(&[], all, &BOUND);
+    assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
+    let said = format!("{}{}", ran.out, ran.err);
+    assert!(said.contains("an equivalent pair needs `expect lean: proved-gather` or an `argument:`"), "{said}");
+
+    // On a pair that is not equivalent under the rule each is a false proof, which bless does not pin.
+    let text = pair(&NEQ_OK, &[gather, "-- expect frontend: emit-gather"]);
+    std::fs::write(&f.case, &text).unwrap();
+    let ran = r.main_env(&[], "frontend,sqleq-solver,cvc5", &BOUND);
+    assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
+    assert!(ran.out.matches("‼ proved-gather").count() >= 2, "both provers\n{}", ran.out);
+    assert_eq!(r.main_env(&["--bless"], "frontend,sqleq-solver,cvc5", &BOUND).code, 1);
+    assert_eq!(read(&f.case), text, "bless must not touch an invariant");
+    // The frontend's finding that the pair the rule binds is one plan twice would be one too; its
+    // `emit-gather` claims nothing, and with the provers silent the pair passes.
+    let quiet = Run { ss: "NEQ", ..r };
+    let ran = quiet.main_env(&[], FE_SS, &BOUND[..1]);
+    assert_eq!(ran.code, 1, "sqleq-solver is unpinned\n{}{}", ran.out, ran.err);
+    assert_eq!(quiet.main_env(&["--bless"], FE_SS, &BOUND[..1]).code, 0);
+    assert!(read(&f.case).contains("-- expect sqleq-solver: no-proof\n"), "{}", read(&f.case));
+
+    // Of a pair whose truth is stated with `$N` bound alike the word contradicts nothing: it is
+    // about another relation between the two sides' parameters, and is pinned as what was said.
+    std::fs::write(&f.case, pair(&NEQ_OK, &[])).unwrap();
+    let ran = r.main_env(&["--bless"], FE_SS, &BOUND);
+    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+    assert!(read(&f.case).contains("-- expect sqleq-solver: proved-gather\n"), "{}", read(&f.case));
+}
+
+/// A `.json` plan names the binding it was lowered under, and is read as it says. A plan under a
+/// binding this build has no name for is handed to no prover: what a proof of it would say of the
+/// pair is not known. The QED prover reads no binding, and is not asked about a plan that names one.
+#[test]
+fn a_plan_handed_in_is_read_under_the_binding_it_names() {
+    let f = Fakes::new();
+    let log = f.argv_log.to_string_lossy().into_owned();
+    let plan = f.path().join("plan.json");
+    let seen = f.path().join("seen.json");
+    let run_plan = |text: &str, axes: &str, env: &[(&str, &str)]| {
+        std::fs::write(&plan, text).unwrap();
+        let _ = std::fs::remove_file(&seen);
+        let out = f.path().join("plan-report.json");
+        let argv: Vec<String> = [
+            "--expect",
+            "report-only",
+            "--axes",
+            axes,
+            "-j",
+            "1",
+            "--no-retry",
+            "--frontend",
+            &f.frontend.to_string_lossy(),
+            "--sqleq-solver-bin",
+            &f.solver.to_string_lossy(),
+            "--prover",
+            &f.prover.to_string_lossy(),
+            "--json",
+            &out.to_string_lossy(),
+            &plan.to_string_lossy(),
+        ]
+        .iter()
+        .map(|x| s(x))
+        .collect();
+        let seen = seen.to_string_lossy().into_owned();
+        let mut all =
+            vec![("FAKE_ARGV", log.as_str()), ("FAKE_SS", "EQ"), ("FAKE_QED", "proved"), ("FAKE_QED_SEEN", seen.as_str())];
+        all.extend_from_slice(env);
+        let ran = run(f.path(), &argv, &all);
+        assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
+        let v: serde_json::Value = serde_json::from_str(&read(&out)).unwrap();
+        v["cases"][0].clone()
+    };
+    let echo = [("FAKE_SS_BINDING", "gather")];
+    let bound = r#"{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}], "binding": "gather"}"#;
+    let case = run_plan(bound, FE_SS, &echo);
+    assert_eq!((case["binding"].as_str(), case["s_bucket"].as_str()), (Some("gather"), Some("proved-gather")), "{case}");
+    assert_eq!(run_plan(bound, FE_SS, &[])["s_bucket"], "error", "a proof that names no binding is not one of this plan");
+    // A binding with no name here, and a field that is no name.
+    for unread in [r#""scatter""#, "7", "null"] {
+        let text = format!(r#"{{"schemas": [], "queries": [{{"scan": 0}}, {{"scan": 1}}], "binding": {unread}}}"#);
+        let case = run_plan(&text, FE_SS, &echo);
+        assert_eq!(case["status"], "error", "{case}");
+        assert!(case["message"].as_str().unwrap_or("").contains("a binding this build does not read"), "{case}");
+        assert!(case.get("s_bucket").is_none_or(|b| b != "proved" && b != "proved-gather"), "{case}");
+    }
+    // No field at all is `$N` bound alike, as every plan was before there was one.
+    let plain = r#"{"schemas": [], "queries": [{"scan": 0}, {"scan": 1}]}"#;
+    let case = run_plan(plain, FE_SS, &[]);
+    assert_eq!((case.get("binding"), case["s_bucket"].as_str()), (None, Some("proved")), "{case}");
+
+    // The QED prover is handed the plan with `$N` bound alike, and not the one lowered under the rule.
+    let case = run_plan(plain, "frontend,qed", &[]);
+    assert_eq!(case["status"], "provable", "{case}");
+    assert!(seen.exists(), "QED was not asked about a plain plan");
+    let case = run_plan(bound, "frontend,qed", &[]);
+    assert_eq!(case["status"], "lowered", "{case}");
+    assert!(case["qed_unasked"].as_str().unwrap_or("").contains("the gather rule"), "{case}");
+    assert!(!seen.exists(), "QED was asked about a plan lowered under the gather rule");
+}

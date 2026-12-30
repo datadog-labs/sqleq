@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the Lean axis's fragment boundary: no gather yields an array-typed column's value
 -- witness: $1 = 1, $2 = '{x,y}': A inserts (1, {x,y}); B, under the gather binding, is rejected,

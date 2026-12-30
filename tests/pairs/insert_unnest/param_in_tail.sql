@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the Lean axis's fragment boundary: a parameter used both in a VALUES cell and in the
 --   conflict tail

@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: a stored generated column takes DEFAULT, and rejects any other value
 -- witness: $1 = 2: A inserts (2, 4); B is given A's generated value, [4], and is rejected (428C9:

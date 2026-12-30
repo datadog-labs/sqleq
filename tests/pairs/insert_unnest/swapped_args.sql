@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the Lean axis's fragment boundary: the unnest arrays in the wrong order
 -- witness: $1 = 1, $2 = 'x', $3 = 2, $4 = 'y': A inserts (1, x) and (2, y); B is rejected, because

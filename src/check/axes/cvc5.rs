@@ -52,6 +52,11 @@ pub const PROVED_LITERAL: &str = "proved-literal";
 /// and says nothing of their order (#474).
 pub const PROVED_UNORDERED: &str = "proved-unordered";
 pub const PROVED_LITERAL_UNORDERED: &str = "proved-literal-unordered";
+/// `proved` and `proved-literal`, of a plan lowered under the gather rule ([`Case::gathered`]):
+/// each is a proof of the pair that rule binds, in which the `unnest` side's arrays are the
+/// `VALUES` side's rows, and is evidence for no pair.
+pub const PROVED_GATHER: &str = "proved-gather";
+pub const PROVED_LITERAL_GATHER: &str = "proved-literal-gather";
 /// cvc5 found a database on which its encodings of the two queries differ.
 pub const MODEL: &str = "model";
 /// `unknown`, or a pair whose two queries return rows of different sorts, which the encoding
@@ -70,11 +75,13 @@ pub const TIMEOUT: &str = "timeout";
 pub const ERROR: &str = "error";
 /// Never answered.
 pub const MISSING: &str = "missing";
-pub const ORDER: [&str; 12] = [
+pub const ORDER: [&str; 14] = [
     PROVED,
     PROVED_LITERAL,
     PROVED_UNORDERED,
     PROVED_LITERAL_UNORDERED,
+    PROVED_GATHER,
+    PROVED_LITERAL_GATHER,
     MODEL,
     PROVED_SETS,
     MODEL_SETS,
@@ -95,6 +102,17 @@ fn unordered(bucket: &'static str) -> &'static str {
         other => other,
     }
 }
+
+/// `bucket` as it is said of a plan lowered under the gather rule: a proof becomes a proof of the
+/// pair that rule binds, and every other bucket is what it was. A `model` is of the plan as it
+/// stands, as every model is.
+fn gathered(bucket: &'static str) -> &'static str {
+    match bucket {
+        PROVED => PROVED_GATHER,
+        PROVED_LITERAL => PROVED_LITERAL_GATHER,
+        other => other,
+    }
+}
 /// cvc5-bounded: no database with at most the bound's rows in each table tells the two encodings
 /// apart. Not a proof.
 pub const NO_MODEL: &str = "no-model";
@@ -106,8 +124,18 @@ pub const UNKNOWN: &str = "unknown";
 /// `--expect pinned` a pair's `cvc5-bound:` line says it instead: a `no-model` is only true of one
 /// bound.
 pub const DEFAULT_BOUND: u32 = 3;
-pub const BOUNDED_ORDER: [&str; 9] =
-    [PROVED_LITERAL, PROVED_LITERAL_UNORDERED, MODEL, NO_MODEL, UNKNOWN, UNSUPPORTED, TIMEOUT, ERROR, MISSING];
+pub const BOUNDED_ORDER: [&str; 10] = [
+    PROVED_LITERAL,
+    PROVED_LITERAL_UNORDERED,
+    PROVED_LITERAL_GATHER,
+    MODEL,
+    NO_MODEL,
+    UNKNOWN,
+    UNSUPPORTED,
+    TIMEOUT,
+    ERROR,
+    MISSING,
+];
 
 /// The note of a model of a plan that carries the pair's sort keys ([`Case::keyed`]): the two
 /// queries of the plan differ on it, and the pair's may not. It is a `model` all the same, a
@@ -180,6 +208,7 @@ fn bounded_bucket_of(rec: &Value) -> &'static str {
 pub fn attach_bounded(case: &mut Case, rec: &Value) {
     let rows_only = case.unordered();
     let keyed = case.keyed();
+    let bound_under = case.binding;
     let slot = case.cvc5_slot(true);
     *slot.raw = Some(rec.clone());
     *slot.verdict = rec.get("verdict").and_then(Value::as_str).map(str::to_string);
@@ -210,7 +239,15 @@ pub fn attach_bounded(case: &mut Case, rec: &Value) {
         _ if rec.get("verdict").and_then(Value::as_str) == Some("EQ") => "the driver proved: it was not run with --bound".into(),
         _ => text("error").or_else(|| text("refused")).map(|s| tail(&s)).unwrap_or_default(),
     };
-    if rows_only {
+    // A claim is this case's only where the driver says it read the plan's binding.
+    if let Some(why) = super::other_binding(rec, bound_under).filter(|_| matches!(bucket, PROVED_LITERAL | MODEL)) {
+        *slot.bucket = Some(ERROR.into());
+        *slot.note = why;
+        return;
+    }
+    if bound_under == crate::ir::Binding::Gather {
+        bucket = gathered(bucket);
+    } else if rows_only {
         bucket = unordered(bucket);
     }
     *slot.bucket = Some(bucket.to_string());
@@ -243,6 +280,14 @@ pub fn attach(case: &mut Case, rec: &Value, sets: bool) {
         case.c_note = why;
         return;
     }
+    // Nor is it this case's where the driver does not say it read the plan's binding.
+    if let Some(why) =
+        super::other_binding(rec, case.binding).filter(|_| matches!(bucket, PROVED | PROVED_LITERAL | MODEL))
+    {
+        case.c_bucket = Some(ERROR.into());
+        case.c_note = why;
+        return;
+    }
     if sets {
         bucket = match bucket {
             PROVED => PROVED_SETS,
@@ -255,7 +300,9 @@ pub fn attach(case: &mut Case, rec: &Value, sets: bool) {
     if flag("killed") && !matches!(bucket, PROVED | PROVED_LITERAL | MODEL | PROVED_SETS | MODEL_SETS) {
         bucket = TIMEOUT;
     }
-    if case.unordered() {
+    if case.gathered() {
+        bucket = gathered(bucket);
+    } else if case.unordered() {
         bucket = unordered(bucket);
     }
     case.c_bucket = Some(bucket.to_string());
@@ -530,6 +577,61 @@ mod tests {
         }
         assert!(BOUNDED_ORDER.contains(&PROVED_LITERAL_UNORDERED));
         assert!(crate::check::suite::words("cvc5-bounded").contains(&PROVED_LITERAL_UNORDERED));
+    }
+
+    /// On a plan lowered under the gather rule either axis's proof is one of the pair that rule
+    /// binds, where the driver's row says it read the plan under the rule. A model is a model, of
+    /// the plan as every model is; a proof or a model whose row echoes no binding is of no plan
+    /// this case knows.
+    #[test]
+    fn a_proof_of_a_plan_lowered_under_the_gather_rule_is_of_the_pair_the_rule_binds() {
+        let gathered = || {
+            let mut c = Case::new("x", "x");
+            c.binding = crate::ir::Binding::Gather;
+            c.order = Some(crate::Order::Unordered(crate::Unordered::Differs));
+            c
+        };
+        let model = |binding: Value| json!({"verdict": "NEQ", "model": {"tables": []}, "model_exact": true, "counterexample": "t=[(1)]", "binding": binding});
+        let rows = [
+            (json!({"verdict": "EQ", "binding": "gather"}), false, PROVED_GATHER),
+            (json!({"verdict": "EQ", "literal": true, "binding": "gather"}), false, PROVED_LITERAL_GATHER),
+            (model(json!("gather")), false, MODEL),
+            (json!({"verdict": "UNKNOWN"}), false, NO_PROOF),
+            (json!({"verdict": "EQ", "semantics": "sets", "binding": "gather"}), true, PROVED_SETS),
+            (json!({"verdict": "EQ"}), false, ERROR),
+            (json!({"verdict": "EQ", "literal": true}), false, ERROR),
+            (json!({"verdict": "EQ", "binding": "scatter"}), false, ERROR),
+            (model(json!("index")), false, ERROR),
+            (json!({"verdict": "NEQ", "model": {"tables": []}, "model_exact": true, "counterexample": "t=[(1)]"}), false, ERROR),
+        ];
+        for (rec, sets, want) in rows {
+            let mut c = gathered();
+            attach(&mut c, &rec, sets);
+            assert_eq!(c.c_bucket.as_deref(), Some(want), "{rec}");
+        }
+        let bounded = [
+            (json!({"verdict": "EQ", "literal": true, "bound": 3, "binding": "gather"}), PROVED_LITERAL_GATHER),
+            (json!({"verdict": "BOUNDED", "bound": 3}), NO_MODEL),
+            (json!({"verdict": "NEQ", "model": {"tables": []}, "model_exact": true, "bound": 1, "binding": "gather"}), MODEL),
+            (json!({"verdict": "EQ", "literal": true, "bound": 3}), ERROR),
+            (json!({"verdict": "NEQ", "model": {"tables": []}, "model_exact": true, "bound": 1}), ERROR),
+        ];
+        for (rec, want) in bounded {
+            let mut c = gathered();
+            attach_bounded(&mut c, &rec);
+            assert_eq!(c.b_bucket.as_deref(), Some(want), "{rec}");
+        }
+        // A plan with `$N` bound alike, answered as one lowered under the rule.
+        let mut c = Case::new("x", "x");
+        attach(&mut c, &json!({"verdict": "EQ", "binding": "gather"}), false);
+        assert_eq!(c.c_bucket.as_deref(), Some(ERROR));
+        assert!(c.c_note.contains("under the gather rule"), "{}", c.c_note);
+        for bucket in [PROVED_GATHER, PROVED_LITERAL_GATHER] {
+            assert!(ORDER.contains(&bucket));
+            assert!(crate::check::suite::words("cvc5").contains(&bucket));
+        }
+        assert!(BOUNDED_ORDER.contains(&PROVED_LITERAL_GATHER));
+        assert!(crate::check::suite::words("cvc5-bounded").contains(&PROVED_LITERAL_GATHER));
     }
 
     /// A plan that carries the values its two queries sort by (#474): a proof of it is a proof

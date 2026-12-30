@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the Lean axis read a column declared `timestamp(3) with time zone` as `timestamp`,
 --   dropping what follows the precision, so it took `timestamp[]` to be the column's own type and

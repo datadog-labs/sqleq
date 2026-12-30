@@ -4,12 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: equivalent
--- expect frontend: refuse:parameter-misaligned
+-- expect frontend: emit-reflexive-gather
 -- expect fuzz: no-counterexample-gather
 -- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: proved-literal-gather
+-- expect cvc5: proved-literal-gather
 -- expect lean: proved-gather
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the Lean axis required each unnest element type to be its column's own; text[] holds every
 --   varchar, and both sides then make the same assignment to varchar(8)

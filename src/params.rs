@@ -500,6 +500,16 @@ pub fn check_roles(queries: &[Query], inf: &Inferred) -> Result<()> {
 /// inversion of the existing rule, which is why the rule's text
 /// and both its call sites are untouched.
 ///
+/// ## The one other reading
+///
+/// "No binding makes `$1` simultaneously a `text` and a `text[]`" is said of index binding. The
+/// gather rule (`docs/LEAN.md`) is another binding: the `unnest` side's array `$j` is column `j` of
+/// the `VALUES` rows. For a caller that asks for it ([`crate::gathering`]), a pair this check
+/// refuses is rewritten into the pair that rule binds it to (`gather::bind`), where the rule binds
+/// it, and this check then runs on that pair: a `$N` the rewrite left meaning two things is
+/// refused there as it is here. Every other caller, and every pair the rule does not bind, gets
+/// the refusal below.
+///
 /// ## What counts as which
 ///
 /// Deliberately narrow, because the direction this can be wrong in is refusing a pair that is really

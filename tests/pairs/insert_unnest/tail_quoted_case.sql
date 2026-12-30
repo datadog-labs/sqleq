@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: the control for comparing tails as Postgres resolves names: a quoted name keeps its case,
 --   so `"Id"` is not `id`

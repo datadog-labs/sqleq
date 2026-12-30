@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-generated
 -- origin: an omitted column's default calls a function that draws from the sequence the generated
 --   cells use, which the schema reader cannot see into (#170)

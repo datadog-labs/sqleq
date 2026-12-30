@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: a computed VALUES cell is read only beside a DDL that declares no function. `c.audit` is
 --   a call of audit(c), with no call written, and the function writes a row

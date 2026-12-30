@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather-computed
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: a VALUES cell that is a scalar subquery over another table, beside a literal cell
 

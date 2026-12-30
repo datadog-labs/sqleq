@@ -63,12 +63,17 @@ use std::process::ExitCode;
 
 use sqleq::{corpus, ByDialect, CatalogSource, Dialect};
 
-const USAGE: &str = "usage: sqleq-frontend [--infer|--infer-seeded] [--ddl <schema.sql>] [--order compare|ignore] <input.sql> [out.json]
+const USAGE: &str = "usage: sqleq-frontend [--infer|--infer-seeded] [--ddl <schema.sql>] [--order compare|ignore] [--gather] <input.sql> [out.json]
        sqleq-frontend [--dialect postgres|mysql|sqlite] [--order compare|ignore] <input.sql> [out.json]
-       sqleq-frontend [--infer|--infer-seeded] [--order compare|ignore] --csv <corpus.csv> -o <dir> [--report <report.json>] [--limit N]
+       sqleq-frontend [--infer|--infer-seeded] [--order compare|ignore] [--gather] --csv <corpus.csv> -o <dir> [--report <report.json>] [--limit N]
        sqleq-frontend --sqlsolver --ir <input.json> [--name <id>] [-o <job.jsonl>]
 
 Lowers a SQL pair to prover input. To check pairs end to end, run sqleq-check.
+
+--gather also lowers an INSERT ... VALUES against an INSERT over unnest of parameters, which is
+refused without it: under the gather rule, with each array bound to a column of the VALUES rows.
+The plan then says \"binding\": \"gather\", and a proof of it is not a proof of the pair with $N
+bound alike. Only for a caller that reads that field.
 
 The pair is read in the dialect its `-- dialect: <name>` header names, PostgreSQL without one.
 --dialect is for a file that has no header: against a header that names another it is an error.
@@ -102,6 +107,14 @@ fn main() -> ExitCode {
             args.retain(|a| a != flag);
         }
     }
+    // `--gather`: a pair of the gather rule's shape is lowered under the rule, until `main` returns.
+    let _gathering = match args.iter().position(|a| a == "--gather") {
+        Some(i) => {
+            args.remove(i);
+            Some(sqleq::gathering())
+        }
+        None => None,
+    };
     let mut opt = |name: &str| match args.iter().position(|a| a == name) {
         Some(i) if i + 1 < args.len() => {
             let v = args.remove(i + 1);

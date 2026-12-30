@@ -49,6 +49,9 @@ for a parameterized pair means the same parameter binding. A Lean proof holds un
 and `sqleq-fuzz` tests a pair of that shape under the same rule (`counterexample-gather`), so the
 `proved × refuted` cell is checked there too: a Lean proof beside a gather counterexample is an
 alarm. A Lean proof beside a counterexample under index binding is a non-equivalence, not an alarm.
+`sqleq-solver` and cvc5 answer under the gather rule too, about the plan the frontend lowers such a
+pair to under it (`proved-gather`): a proof there beside a gather counterexample, or beside a cvc5
+model of that plan, is an alarm as well, and it is evidence for no verdict.
 `sqleq-check --portfolio` runs every asked backend on each case, whether the cases are pair files or
 the rows of a corpus (`--corpus`), and reports the first cell as the verdict `alarm` — which fails
 the run whatever `--expect` says — and the second as `not-equivalent` (`not-equivalent-gather`

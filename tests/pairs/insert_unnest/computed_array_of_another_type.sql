@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: a computed VALUES cell whose unnest array is of another type than its column
 -- witness: $1 = 1, $2 = 3, $3 = 2, $4 = 5: A inserts two rows; B is rejected with 42804 whatever

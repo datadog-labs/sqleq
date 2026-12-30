@@ -23,3 +23,19 @@ pub(crate) fn other_dialect(rec: &serde_json::Value, dialect: crate::Dialect) ->
         format!("the driver answered about the pair as {said} reads it, and the case is written in {}", dialect.name())
     })
 }
+
+/// What is wrong with a claim in `rec`, the row of a driver that reads the plan, on a case whose
+/// plan is lowered under `binding`: the row does not say the plan was read under that binding.
+/// `None` when it does.
+///
+/// A driver echoes the binding of the plan it read, when that is not `$N` bound alike
+/// ([`crate::ir::binding`]). A build older than the field echoes nothing, and its proof of a plan
+/// lowered under the gather rule is a proof by a prover that never knew which pair it was about:
+/// not counted, as an answer about another dialect is not ([`other_dialect`]).
+pub(crate) fn other_binding(rec: &serde_json::Value, binding: crate::ir::Binding) -> Option<String> {
+    let said = rec.get("binding").and_then(serde_json::Value::as_str);
+    (said != binding.name()).then(|| {
+        let name = |b: Option<&str>| b.map_or("`$N` bound alike".to_string(), |b| format!("the {b} rule"));
+        format!("the driver answered about the pair under {}, and the plan is lowered under {}", name(said), name(binding.name()))
+    })
+}

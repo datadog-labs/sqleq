@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
+-- catalog: inferred-seeded
 -- binding: gather
 -- origin: #431: a table named as a type Postgres predefines. Written through the table's schema,
 --   the column's type is the table's row type, not the geometric point

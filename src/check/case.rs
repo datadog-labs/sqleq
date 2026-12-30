@@ -47,6 +47,15 @@ pub const STATUS_ORDER: [&str; 8] =
 /// does not show the same ([`Case::unordered`]): `proved-unordered`, `reflexive-unordered`. Such a
 /// word still claims the same rows, and no longer the same order.
 pub const UNORDERED: &str = "-unordered";
+/// What a word that claims the pair equivalent ends in, of a case whose plan is lowered under the
+/// gather rule ([`Case::gathered`]): the claim is of the pair that rule binds, in which the
+/// `unnest` side's arrays are the `VALUES` side's rows, and not of the pair with `$N` bound alike.
+/// No such word is evidence for a pair ([`crate::check::suite::evidence_equivalent`]): the
+/// provers cross-check the family, and decide nothing of it.
+pub const GATHER: &str = "-gather";
+/// The frontend's option that has it lower a pair of the gather rule's shape under the rule
+/// ([`crate::gathering`]).
+const GATHER_FLAG: &str = "--gather";
 
 pub fn status_rank(status: &str) -> usize {
     STATUS_ORDER.iter().position(|s| *s == status).unwrap_or(99)
@@ -169,6 +178,19 @@ pub struct Case {
     /// `--order ignore`, which does not read it.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "order_json")]
     pub order: Option<crate::Order>,
+    /// How the plan relates the parameters of the pair's two statements, where it is not by `$N`
+    /// alike: the plan's `binding` field ([`crate::ir::binding`]). The frontend writes a plan
+    /// under the gather rule only where it is asked to, as [`lower`] asks.
+    #[serde(skip_serializing_if = "is_index", serialize_with = "binding_name")]
+    pub binding: crate::ir::Binding,
+}
+
+fn is_index(b: &crate::ir::Binding) -> bool {
+    *b == crate::ir::Binding::Index
+}
+
+fn binding_name<S: serde::Serializer>(b: &crate::ir::Binding, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(b.name().unwrap_or("index"))
 }
 
 fn is_postgres(d: &crate::Dialect) -> bool {
@@ -186,23 +208,38 @@ fn order_json<S: serde::Serializer>(o: &Option<crate::Order>, s: S) -> Result<S:
 }
 
 /// What the plan at `path` says of the pair as a whole, read without the plan: the dialect it
-/// names ([`crate::ir::dialect`]) and what the frontend found about the order of the two queries'
-/// rows ([`crate::Order::of_plan`]). Only the two keys are looked at, and the rest is skipped
+/// names ([`crate::ir::dialect`]), what the frontend found about the order of the two queries'
+/// rows ([`crate::Order::of_plan`]), and the binding it was lowered under
+/// ([`crate::ir::binding`]). Only the three keys are looked at, and the rest is skipped
 /// without recursing into it, however deep it nests. A file that is not a JSON object is
-/// PostgreSQL's here, with no finding, and its prover's to complain about.
-fn plan_head(path: &Path) -> Result<(crate::Dialect, Option<crate::Order>), String> {
+/// PostgreSQL's here, with no finding and `$N` bound alike, and its prover's to complain about.
+fn plan_head(path: &Path) -> Result<(crate::Dialect, Option<crate::Order>, crate::ir::Binding), String> {
     #[derive(serde::Deserialize)]
     struct Head {
         dialect: Option<Value>,
         order: Option<Value>,
+        // A field that is there is a name to read, `null` included: only a plan without the
+        // field is one with `$N` bound alike.
+        #[serde(default, deserialize_with = "present")]
+        binding: Option<Value>,
+    }
+    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+        <Value as serde::Deserialize>::deserialize(d).map(Some)
     }
     let head = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Head>(&t).ok());
-    let (dialect, order) = head.map_or((None, None), |h| (h.dialect, h.order));
+    let (dialect, order, binding) = head.map_or((None, None, None), |h| (h.dialect, h.order, h.binding));
     let order = order.and_then(|o| crate::Order::of_plan(&serde_json::json!({ "order": o })));
+    // A binding this build has no name for: what a proof of the plan would say of the pair is not
+    // known, so the case has no plan to ask a prover about.
+    let binding = match binding {
+        None => crate::ir::Binding::Index,
+        Some(name) => crate::ir::binding(&serde_json::json!({ "binding": name }))
+            .map_err(|e| format!("the plan is lowered under a binding this build does not read ({e})"))?,
+    };
     match dialect {
-        None => Ok((crate::Dialect::Postgres, order)),
+        None => Ok((crate::Dialect::Postgres, order, binding)),
         Some(name) => crate::ir::dialect(&serde_json::json!({ "dialect": name }))
-            .map(|d| (d, order))
+            .map(|d| (d, order, binding))
             .map_err(|e| format!("the plan is lowered under a dialect this build does not read ({e})")),
     }
 }
@@ -225,10 +262,20 @@ impl Case {
         matches!(self.order, Some(crate::Order::Keys))
     }
 
+    /// Whether the plan is lowered under the gather rule ([`Case::binding`]): every word that
+    /// claims the pair equivalent then ends in [`GATHER`], and claims the pair the rule binds.
+    pub fn gathered(&self) -> bool {
+        self.binding == crate::ir::Binding::Gather
+    }
+
     /// `word`, a word that claims the two queries equivalent, as this case's axis says it:
-    /// with [`UNORDERED`] on the end where the case is [`Case::unordered`].
+    /// with [`GATHER`] on the end where the case is [`Case::gathered`], and otherwise with
+    /// [`UNORDERED`] where it is [`Case::unordered`]. The gather rule is stated of two `INSERT`s,
+    /// which return no list to order.
     pub fn claim(&self, word: &str) -> String {
-        if self.unordered() {
+        if self.gathered() {
+            format!("{word}{GATHER}")
+        } else if self.unordered() {
             format!("{word}{UNORDERED}")
         } else {
             word.to_string()
@@ -238,7 +285,8 @@ impl Case {
     /// Whether `prover` (`qed` or `sqleq-solver`) proved the case: `provable`, or sqleq-solver's
     /// `proved` / `proved-literal`. Both count a pair whose two plans are one, as each prover reads it.
     /// A proof of the rows alone (`provable-unordered`, `proved-unordered`) is not one: the two
-    /// queries are not shown to return one list.
+    /// queries are not shown to return one list. Neither is a proof of a plan lowered under the
+    /// gather rule (`proved-gather`), which is of another pair than the one with `$N` bound alike.
     pub fn proved_by(&self, prover: &str) -> bool {
         match prover {
             "qed" => self.status == PROVABLE,
@@ -299,6 +347,7 @@ impl Case {
             row: None,
             dialect: crate::Dialect::Postgres,
             order: None,
+            binding: crate::ir::Binding::Index,
         }
     }
 
@@ -648,6 +697,12 @@ pub fn lower(
         if !ordered {
             argv.extend([s("--order"), s("ignore")]);
         }
+        // A pair of the gather rule's shape is lowered under the rule, where it binds: this
+        // harness reads the plan's `binding` and words every claim on the case by it
+        // ([`Case::gathered`]). The rule is stated of PostgreSQL.
+        if case.dialect.pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
+            argv.push(s(GATHER_FLAG));
+        }
         argv.extend([sql_name, json_name.clone()]);
         let fr = run_cmd(&argv, workdir, timeout, &[]);
         case.lower_wall = fr.wall;
@@ -683,13 +738,13 @@ pub fn lower(
     // The plan says which SQL it is a plan of. A plan handed in as one is read as it says; the plan
     // of a pair file has to say what the case does, or every prover's answer would be about another
     // pair than the one the fuzz runs.
-    let order = match plan_head(&json_path) {
-        Ok((said, order)) if suffix(src) == ".json" => {
+    let (order, binding) = match plan_head(&json_path) {
+        Ok((said, order, binding)) if suffix(src) == ".json" => {
             case.dialect = said;
-            order
+            (order, binding)
         }
-        Ok((said, order)) if said == case.dialect => order,
-        Ok((said, _)) => {
+        Ok((said, order, binding)) if said == case.dialect => (order, binding),
+        Ok((said, _, _)) => {
             case.message =
                 format!("the frontend lowered the pair as {}, and the case is written in {}", said.name(), case.dialect.name());
             return None;
@@ -701,6 +756,7 @@ pub fn lower(
     };
     case.lowered = true;
     case.order = order.filter(|_| ordered);
+    case.binding = binding;
     set_triviality(case, Some(&json_path), src);
     Some(json_name)
 }
@@ -738,6 +794,8 @@ fn lower_row(
     if !ordered {
         argv.extend(["--order".to_string(), "ignore".to_string()]);
     }
+    // As for a pair file ([`lower`]): a corpus row is read as PostgreSQL.
+    argv.push(GATHER_FLAG.to_string());
     argv.extend([
         "--csv".to_string(),
         csv.to_string_lossy().into_owned(),
@@ -781,8 +839,18 @@ fn lower_row(
                 case.message = format!("the frontend reported a plan it did not write: {e}");
                 return None;
             }
+            // A plan whose head this build cannot read is no plan to ask a prover about: under
+            // a binding it has no name for, a proof would be read as one of the pair.
+            let (order, binding) = match plan_head(&json_path) {
+                Ok((_, order, binding)) => (order, binding),
+                Err(e) => {
+                    case.message = e;
+                    return None;
+                }
+            };
             case.lowered = true;
-            case.order = plan_head(&json_path).ok().and_then(|(_, order)| order).filter(|_| ordered);
+            case.order = order.filter(|_| ordered);
+            case.binding = binding;
             set_triviality(case, Some(&json_path), Path::new(""));
             Some(json_name)
         }
@@ -851,6 +919,14 @@ pub fn prove(
     smt_timeout_ms: Option<u64>,
     mem_bytes: Option<u64>,
 ) {
+    // A plan lowered under the gather rule is not handed to it: QED reads no `binding` and
+    // echoes none, so its `provable` would be worded by this harness alone, and the family is
+    // cross-checked by the provers that do.
+    if case.gathered() {
+        case.status = s(LOWERED);
+        case.qed_unasked = Some(s("the plan is lowered under the gather rule, which QED is not asked under"));
+        return;
+    }
     // A plan with a node QED's IR has no reading of is not handed to it: it would panic on the
     // deserialization, and a panic says nothing about the pair. The bag set operations are nodes of
     // this frontend's own (docs/SOUNDNESS.md), which a set-semantics prover has no answer to.
@@ -1127,8 +1203,36 @@ mod tests {
         ];
         for (i, (text, dialect, order)) in rows.into_iter().enumerate() {
             let plan = Scratch::holding(&format!("head-{i}.json"), text);
-            assert_eq!(plan_head(&plan.0), Ok((dialect, order)), "{text}");
+            assert_eq!(plan_head(&plan.0), Ok((dialect, order, crate::ir::Binding::Index)), "{text}");
         }
+    }
+
+    #[test]
+    fn a_plan_head_says_the_binding_the_plan_is_lowered_under() {
+        use crate::ir::Binding;
+        let plan = Scratch::holding("bound.json", r#"{"queries": [{"deep": [[[[1]]]]}], "binding": "gather"}"#);
+        assert_eq!(plan_head(&plan.0), Ok((crate::Dialect::Postgres, None, Binding::Gather)));
+        // A binding this build has no name for leaves the case with no plan to ask about: what a
+        // proof of it would say of the pair is not known.
+        for unread in [r#"{"binding": "scatter"}"#, r#"{"binding": 1}"#, r#"{"binding": null}"#] {
+            let plan = Scratch::holding("unread.json", unread);
+            let e = plan_head(&plan.0).unwrap_err();
+            assert!(e.contains("a binding this build does not read"), "{unread}: {e}");
+        }
+    }
+
+    #[test]
+    fn every_claim_on_a_plan_lowered_under_the_gather_rule_says_so() {
+        let mut case = Case::new("x", "x.sql");
+        assert_eq!(case.claim("proved"), "proved");
+        case.binding = crate::ir::Binding::Gather;
+        assert!(case.gathered());
+        assert_eq!(case.claim("proved"), "proved-gather");
+        assert_eq!(case.claim("emit-reflexive"), "emit-reflexive-gather");
+        // The rule is stated of two INSERTs, which return no list: the binding is what the word
+        // says, whatever else the case holds.
+        case.order = Some(crate::Order::Unordered(crate::Unordered::Differs));
+        assert_eq!(case.claim("proved"), "proved-gather");
     }
 
     #[test]

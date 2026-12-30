@@ -29,6 +29,7 @@ See [DESIGN.md](DESIGN.md) for why the frontend refuses what it cannot lower.
 | `src/{infer,pgddl}.rs` | type inference (the `--infer`/`--infer-seeded` modes) and the raw-Postgres-DDL reader |
 | `src/split.rs` | SQL text cut into statements where Postgres cuts it, on sqlparser's tokens; raw DDL is read through it, and `sqleq-check` decides a refused pair's triviality with it |
 | `src/params.rs` | `$N` handling and the misalignment check ([SOUNDNESS.md](SOUNDNESS.md)) |
+| `src/gather.rs` | the gather rule as a binding a pair is lowered under where a caller asks ([SOUNDNESS.md](SOUNDNESS.md#the-gather-rule-a-second-binding-for-a-caller-that-asks)): the rule's conditions read off an `INSERT … VALUES` and an `INSERT` over `unnest` of parameters, and the `VALUES` rows written where the call of `unnest` stands |
 | `src/verify.rs` | re-derives the de-Bruijn invariants on every lowering — a second net under the soundness argument |
 | `src/corpus.rs` | the corpus CSV reader and `--csv` batch driver: row *n* is case `pair{n:04}`, lowered against its own DDL; `sqleq-check --corpus` reads rows through it |
 | `src/sqlsolver.rs` | packages a lowered plan as the job `sqleq-solver` and `sqleq-cvc5` read, with the schema as MySQL DDL, as the original SQLSolver took it ([SQLSOLVER.md](SQLSOLVER.md)) |
@@ -43,6 +44,7 @@ See [DESIGN.md](DESIGN.md) for why the frontend refuses what it cannot lower.
 | `tests/depth.rs` | long and deeply nested predicates stay within a prover's nesting limit |
 | `tests/reflexive.rs` | the reflexivity check: that it reaches past a lowering refusal, and never widens one into a proof |
 | `tests/dml_goals.rs` | a pair that asks two questions lists each as a plan of its own beside the plan of both, and the list is read in full or refused |
+| `tests/gather_binding.rs` | the gather rule in the frontend: what it binds and writes in the plan, what it leaves refused and why, and that only a caller that asks, in PostgreSQL, gets it |
 | `tests/refusal_kinds.rs` | a refusal's kind against what Postgres makes of the input: `schema` where it rejects it, `unsupported` where it accepts it |
 | `tests/resolution.rs` | name resolution, metamorphically: seed queries and mutants that change what a name resolves to must not meet, and mutants that keep it must still lower |
 | `tests/mysql_dialect.rs` | a pair written in MySQL: the shared subset lowers to the plan PostgreSQL's spelling of it lowers to, what MySQL reads otherwise is stated or refused by name, and the dialect does not outlive its lowering |

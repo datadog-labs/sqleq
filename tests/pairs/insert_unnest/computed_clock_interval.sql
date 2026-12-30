@@ -10,6 +10,7 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: proved-gather-computed
+-- catalog: inferred-seeded
 -- binding: gather-computed
 -- origin: #221: a VALUES cell computed from a parameter and the statement clock, against an unnest side
 --   that supplies the column's array itself
