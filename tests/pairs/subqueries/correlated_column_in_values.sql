@@ -4,14 +4,15 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: refuse:schema
+-- expect frontend: emit
 -- expect fuzz: counterexample
--- expect qed: no-plan
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect qed: no-proof
+-- expect sqleq-solver: no-proof
+-- expect cvc5: model
 -- expect lean: unsupported
--- origin: a correlated column it cannot resolve (here, in a VALUES list) is refused, not lowered
---   (docs/SOUNDNESS.md); a pin for each documented refusal (#68)
+-- origin: a column of an enclosing row in a VALUES list was refused as one the frontend could
+--   not resolve, and pinned as that refusal (#68). The list is lowered where it stands since
+--   #546, so the pair is lowered, and no prover may prove it
 -- witness: t = {(1, 1, 2)}: A tests 1 IN (2, 1) and returns 1, B tests 1 = 2 and returns no rows
 create table "t" ("id" INTEGER, "a" INTEGER, "b" INTEGER);
 SELECT id FROM t WHERE a IN (VALUES (t.b), (1));
