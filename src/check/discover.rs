@@ -257,6 +257,25 @@ fn rows(n: u32) -> String {
     format!("{n} row{}", if n == 1 { "" } else { "s" })
 }
 
+/// Whether a run that did not name cvc5 has a sqleq-cvc5 to ask: where [`discover_cvc5`] would find
+/// one, or `None` where it would not. `--portfolio` asks cvc5 when it is there, and the cvc5 axes
+/// build from a checkout only, so a build without them is no error. A choice that names a missing
+/// file is one all the same (`--cvc5-bin`, `$SQLEQ_CVC5_BIN`); a `--bin-dir` that holds no
+/// sqleq-cvc5 is a directory without one, and nothing outside it is asked in its place.
+pub fn find_cvc5(flag: Option<&str>, bin_dir: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(p) = explicit("sqleq-cvc5", flag, "")? {
+        return Ok(Some(p));
+    }
+    if let Some(d) = bin_dir {
+        let p = Path::new(d).join("sqleq-cvc5");
+        return Ok(is_exe(&p).then(|| path_str(&abspath(&p))));
+    }
+    if let Some(p) = explicit("sqleq-cvc5", None, "SQLEQ_CVC5_BIN")? {
+        return Ok(Some(p));
+    }
+    Ok(which("sqleq-cvc5").or_else(|| newest(&target_builds("sqleq-cvc5"))).map(|p| path_str(&abspath(&p))))
+}
+
 /// sqleq-cvc5: explicit override -> `--bin-dir` -> `$SQLEQ_CVC5_BIN` -> PATH -> this repo's own
 /// build. The binary carries the cvc5 library it was built against in its rpath (see
 /// `build.rs`), so no library path is set here. Each `--cvc5-opt` must be `NAME=VALUE`.

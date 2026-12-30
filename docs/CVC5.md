@@ -2,9 +2,9 @@
 
 `sqleq-cvc5` encodes a lowered pair as an SMT problem over [cvc5](https://cvc5.github.io/)'s theory
 of bags of tuples -- or, as an approximation, of sets of tuples -- and asks cvc5 for a model. It is
-the `cvc5` axis, an experimental one ([below](#running-it)): `sqleq-check --cvc5` asks it about
+the `cvc5` axis ([below](#running-it)): `sqleq-check --cvc5` asks it about
 every case that lowered, over the very `Input` JSON `sqleq-solver` and the QED prover read, and
-`--portfolio` asks it beside them. It follows the
+`--portfolio` asks it beside sqleq-solver whenever the binary is found. It follows the
 Java translator of the LPAR'24 work on relations and tables in cvc5 (`Cvc5AbstractTranslator`,
 `Cvc5BagsTranslator` and `Cvc5SetsTranslator` in the `spes` repository), operator for operator,
 but reads this repository's IR instead of Calcite plans.
@@ -110,8 +110,10 @@ sqleq-check --cvc5 --cvc5-mem-gib 8 --expect report-only pairs/
 # Set semantics, and a cvc5 option:
 sqleq-check --cvc5 --cvc5-semantics sets --expect report-only pairs/
 sqleq-check --cvc5 --cvc5-opt bags-deq-decompose=false --expect report-only pairs/
-# In a portfolio, where a cvc5 proof against a fuzz counterexample, or a cvc5 model against a
-# sqleq-solver proof, is an alarm, and neither decides a verdict on its own:
+# In a portfolio, where a cvc5 proof decides a verdict as sqleq-solver's does, and a cvc5 proof
+# against a fuzz counterexample, or a cvc5 model against a sqleq-solver proof, is an alarm. A
+# portfolio asks cvc5 without being told to when it finds sqleq-cvc5:
+sqleq-check --portfolio --expect report-only -v pairs/
 sqleq-check --portfolio --axes sqleq-solver,cvc5,fuzz --expect report-only -v pairs/
 ```
 
@@ -128,19 +130,54 @@ Outside `--portfolio`, the axis runs in a pass of its own after the frontend's, 
 process per case, `-j` wide: the driver is cheap to start, and cvc5 often does not notice its time
 limit ([below](#known-limits)), so a process that ends itself at the limit, and that the harness
 can kill, is the only reliable cap. Under `--portfolio` it runs
-beside the other backends within the case's deadline. Its answers never move the exit code of
-`--expect equivalent` or `report-only`, except through an alarm; under `--expect pinned` its pins
+beside the other backends within the case's deadline. Outside `--portfolio` its answers never move
+the exit code of `--expect equivalent` or `report-only`, except through an alarm: there it is a
+second opinion beside sqleq-solver. Under `--expect pinned` its pins
 are checked like any axis's, and are bags answers: a pinned run refuses `--cvc5-semantics sets`
 (exit 2).
 
-**The axis is experimental.** Its bag reasoning lives in an unreleased branch of cvc5
-([above](#building-it)), and its proofs are not checked. So a cvc5 `proved` is reported, and
-against a sqleq-fuzz counterexample it is an alarm, like any prover's; but it decides no
-`--portfolio` verdict (a pair only cvc5 proves is `undecided`, and so is one only cvc5 left
-running at the deadline, which is not re-run) and is no evidence for a pinned
-pair's truth (`src/check/suite.rs`, `evidence_equivalent`), until the bag work is in a cvc5
-release and the axis has been cross-checked against sqleq-fuzz. A `model` likewise decides nothing
-alone: it refutes the plan, which lacks the constraints the frontend does not carry, not the pair.
+### What a proof counts for
+
+**A cvc5 `proved` under bags is a prover's proof.** Under `--portfolio` it decides the verdict: a
+pair only cvc5 proves is `equivalent` (`equivalent-unordered` for `proved-unordered`), the
+verdict's `by` names `cvc5`, and `--expect equivalent` passes on it. A case on which cvc5 alone
+was cut off is a `timeout`, re-run like any other. A `proved` pin is evidence for a pinned pair's
+truth (`src/check/suite.rs`, `evidence_equivalent`). Against a sqleq-fuzz counterexample it is an
+alarm, like any prover's.
+
+A portfolio whose backends are left to the default asks cvc5 **when `sqleq-cvc5` is found** (the
+lookup of `--cvc5-bin` above). The cvc5 axes build from a checkout only, so where the binary is
+missing such a portfolio runs without it and says so, on stderr and in the summary (`without cvc5`;
+`cvc5_not_found` in the JSON report's `meta.portfolio`): a pair only cvc5 proves is `undecided`
+there. `--cvc5`, or `cvc5` in `--axes`, makes the missing binary a setup error instead, and an
+`--axes` list that leaves cvc5 out asks none.
+
+What the proof rests on, so that it can be weighed:
+
+* **sqleq's encoding of the plan** (`src/cvc5/`, [below](#the-encoding)), under the readings
+  listed in [What the encoding approximates](#what-the-encoding-approximates). They cost
+  proofs, or widen what a proof is about. Two of them once did more, and cvc5 proved pairs
+  PostgreSQL tells apart; each is now closed off before a proof is reported:
+  - *A sum over a `numeric` was a sum of reals*, and `NaN` and the infinities are not reals.
+    The question a proof answers now leaves such a sum uninterpreted
+    ([below](#a-sum-over-a-numeric-is-not-the-reals-in-a-proof)).
+  - *cvc5's alphabet ends at U+2FFFF*, and PostgreSQL's does not. A string literal near that
+    end is refused, so a pair cannot spell its way to it
+    ([below](#what-the-encoding-approximates)). What is left of this reading: a proof holds of
+    every database with at most 1,504 distinct characters above the pair's own.
+
+  It shares the frontend with every other prover, so a lowering bug is not caught by it.
+* **cvc5's bag reasoning at a pinned commit of a branch no cvc5 release has yet**
+  ([above](#building-it)). `build.rs` refuses a library that `tools/build_cvc5.sh` built at
+  another commit.
+* **No proof is checked.** cvc5's `unsat` is taken as it is, as sqleq-solver takes Z3's.
+* **The cross-check is sqleq-fuzz.** A proof beside an executed counterexample is an alarm in
+  every mode, and CI runs the pinned pairs on this axis, none of whose non-equivalent pairs it
+  may prove.
+
+Not a proof: `proved-sets` (the set approximation claims nothing about the pair), and anything
+the bounded search says ([below](#the-cvc5-bounded-axis-small-databases)). A `model` decides nothing alone either: it
+refutes the plan, which lacks the constraints the frontend does not carry, not the pair.
 
 The binary speaks `IrDriver`'s contract -- `sqleq-cvc5 <jobs.jsonl> <results.jsonl>
 [--timeout-ms=N]` -- with `--semantics`, `--opt`, `--smt2=DIR` (each problem as SMT-LIB, for the
@@ -236,8 +273,10 @@ database was `unsat`. A `no-model` is true of one bound only, so a pair's pin ca
 on a line of its own, `-- cvc5-bound: N`, which `--bless` writes and `--expect pinned` asks the pair
 at. The axis shares `--cvc5-bin`,
 `--cvc5-opt`, `--cvc5-timeout` and `--cvc5-mem-gib` with it, always encodes under bags, and reads
-the same job: under `--portfolio` both run beside the other backends on each case. Like the cvc5
-axis it decides no verdict alone: a pair only it refutes is `undecided`.
+the same job: under `--portfolio` both run beside the other backends on each case. It is
+experimental and decides no verdict: a pair only it refutes is `undecided`, its `no-model` and its
+`proved-literal` are no evidence, and a case on which it alone ran out of time is `undecided`,
+not `timeout`. A portfolio asks it only when it is named (`--cvc5-bounded`, or `--axes`).
 
 ## The encoding
 
@@ -513,10 +552,10 @@ A proof holds, and a model is a database, under these readings of the IR's types
   `x + 1 > x` hold of every real and fail at them; and its division rounds to a scale a rational
   does not have. So `+`, `-`, `*`, `/` and unary `-` over a REAL are uninterpreted functions, of
   which the encoding keeps only that a sum and a product commute. Integer arithmetic is cvc5's own.
-  `SUM` over a REAL is still a sum of reals, associative and commutative as `numeric`'s is; a proof
-  that rests on the value of a sum over rows holding `NaN` or opposite infinities is beyond this
-  reading. A real has no scale either, and a `numeric(p, s)` column stores only numbers of its
-  own: a model's rows hold those ([above](#what-a-columns-declared-type-holds)).
+  `SUM` over a REAL is a sum of reals in the question a model answers, and in a proof it is not
+  ([below](#a-sum-over-a-numeric-is-not-the-reals-in-a-proof)). A real has no scale either,
+  and a `numeric(p, s)` column stores only numbers of its own: a model's rows hold those
+  ([above](#what-a-columns-declared-type-holds)).
 * `VARCHAR` is a cvc5 string, so `=` is identity: a deterministic collation. Its order is code
   point order only where the frontend emitted a native comparison, which it does under the `C` and
   `POSIX` collations alone (`src/collation.rs`); `MIN`, `MAX` and a row slice ordered by a string
@@ -526,9 +565,15 @@ A proof holds, and a model is a database, under these readings of the IR's types
   cvc5's `str.to_upper` maps ASCII, Postgres maps by the collation's locale. A character above
   U+2FFFF, the end of SMT-LIB's alphabet, is refused: cvc5 would keep its `\u{..}` escape as text,
   and the character and the text of its escape would be one string. The database's strings are
-  drawn from the same alphabet, which Postgres's is not (it runs to U+10FFFF), so a proof may rest
-  on there being no character above U+2FFFF: `s COLLATE "C" >= '\u{2FFFF}'` and
-  `s LIKE '\u{2FFFF}%'` agree on every cvc5 string and not on `'\u{30000}'`. At its other end the
+  drawn from the same alphabet, which Postgres's is not (it runs to U+10FFFF), and a literal at
+  its end let a proof rest on that: `s COLLATE "C" >= '\u{2FFFF}'` and `s LIKE '\u{2FFFF}%'`
+  agree on every cvc5 string and not on `'\u{30000}'`, and cvc5 proved them one. So a literal
+  stops at U+2FA1F, where the characters Unicode assigns in that plane end, and one with any of
+  the 1,504 characters above it is refused as well. Above every character a pair spells the
+  alphabet then has 1,504 more at least, which the encoding tells apart by their order and
+  identity alone, as PostgreSQL does the ones it has there. A proof holds of every database with
+  no more distinct characters than that above the pair's own; to rest on there being no more, a
+  proof would have to count them. At its other end the
   alphabet is wider than an engine's: it has U+0000, which PostgreSQL's text does not hold, and
   the surrogates U+D800 to U+DFFF, which are no characters. A proof over the wider alphabet is a
   proof; a model with such a string is not a database, and is asked for again without them (see
@@ -539,6 +584,38 @@ A proof holds, and a model is a database, under these readings of the IR's types
   annotation on a value the encoding computed from typed operands -- a `COALESCE` over a REAL and
   an INTEGER, which the frontend cannot type -- keeps the computed sort.
 * A `NULL` literal the frontend typed by default takes the sort it is wanted at.
+
+### A sum over a `numeric` is not the reals' in a proof
+
+Over the reals, `x + y < y` whenever `x < 0`. A `numeric` holds `NaN`, `Infinity` and
+`-Infinity` besides, and there the sum of `-1` and `NaN`, or of the two infinities, is `NaN`,
+which PostgreSQL orders above every number. cvc5, adding reals, proved this pair, and PostgreSQL
+tells its two queries apart on the row `(1, -1, 'NaN')`:
+
+```sql
+SELECT id FROM t WHERE x < 0 AND y > 0
+                   AND (SELECT SUM(v) FROM (SELECT x AS v UNION ALL SELECT y) u) < y;
+SELECT id FROM t WHERE x < 0 AND y > 0;
+```
+
+So the question a proof answers folds each `SUM` and `AVG` over a REAL by `numeric:+`, the
+uninterpreted function the binary `+` over a REAL already is, and the driver asks it first. All
+the encoding then knows of a `numeric` is its `=`, its order and the numbers the pair spells,
+and each of those holds of `NaN` and the infinities as it does of a number above, or below,
+every other number in the database. `unsat` there is the proof.
+
+Where that question is not proved, the driver asks the reals' own, within what is left of the
+time: a database of numbers is a database, its sums are sums of reals, and a model of it is a
+`model` as it was. `unsat` of the reals' question is `no-proof`, with the note `the queries
+agree where every number summed is finite, and the proof rests on the arithmetic of the sum,
+...` and what cvc5 said to the first question.
+
+A problem with no such sum is asked once, as before, and a sum of integers is no such sum: it
+has no `NaN`. The bounded search asks the reals' question alone, since what it says of a size
+is no proof either way. What this costs is the proofs that need the arithmetic of the sum
+(`SUM` over `VALUES (1.5), (2.5)` against `4`), and, for a pair with such a sum that is not
+proved, the time of the first question, which cvc5 does not always answer within its limit: such
+a pair can be a `timeout` where it was `no-proof`.
 
 These are the readings under which `proved` is a proof. They, and the constraints the plan lacks,
 are why a `sat` is a `model` and not a `counterexample`: it is a database under them, and
@@ -690,7 +767,7 @@ Any other text, and the conversion of a value that is not a literal, stays unint
   `COUNT`, `MIN`/`MAX` over a sort with no order cvc5 knows, a row slice under possible ties (no key
   of the rows among the `ORDER BY` keys), of a computed size, whose `OFFSET + LIMIT` overflows an
   i64, or under set semantics, `INTERSECT ALL` and `EXCEPT ALL` under set semantics, a string
-  literal with a character above U+2FFFF, a set operation over branches of different row sorts,
+  literal with a character above U+2FA1F, a set operation over branches of different row sorts,
   arithmetic or an order comparison over an opaque sort, and `SUM` or `AVG` over a sort cvc5 has
   no addition for (an interval, an amount of money, the result of a function the encoding leaves
   uninterpreted such as `abs(n)` or `round(n)`; #418).

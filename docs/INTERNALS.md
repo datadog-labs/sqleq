@@ -10,7 +10,7 @@ subprocess. The frontend parses
 a SQL pair, resolves names and types, and lowers it to the `Relation`/`Expr` IR the provers read —
 `sqleq-solver`, a Rust rewrite of SQLSolver and the default prover, through the jobs
 `src/sqlsolver.rs` packages that IR into, the QED prover directly, and `sqleq-cvc5`, the
-experimental axis that encodes the same IR over cvc5's bags or sets of tuples. The other backends
+axis that encodes the same IR over cvc5's bags or sets of tuples. The other backends
 read the pair themselves:
 `sqleq-fuzz` runs the two statements on PostgreSQL looking for a counterexample and uses no part
 of the frontend, and `sqleq-lean` parses with the frontend's parser but builds its own Lean terms.
@@ -69,7 +69,7 @@ subprocess, so it needs none of their features and imports none of their modules
 | `src/check/discover.rs` | finding each backend binary, and noticing one built from older sources |
 | `src/check/inputs.rs` | which files are cases, what each is called, and whether a pair is `x` against `x` |
 | `src/check/case.rs` | one case through the frontend and, when asked, the QED prover, and its SQLSolver job packaged |
-| `src/check/axes/{fuzz,solver,cvc5,lean}.rs` | the axes that run after the frontend's pass: `sqleq-fuzz`, the SQLSolver axis (`sqleq-solver`, the default prover, or the JVM fork), the experimental cvc5 axis (`sqleq-cvc5`, one process per case), and `sqleq-lean` |
+| `src/check/axes/{fuzz,solver,cvc5,lean}.rs` | the axes that run after the frontend's pass: `sqleq-fuzz`, the SQLSolver axis (`sqleq-solver`, the default prover, or the JVM fork), the cvc5 axes (`sqleq-cvc5`, one process per case), and `sqleq-lean` |
 | `src/check/portfolio.rs` | `--portfolio`: every backend at once on each case, under one deadline, and one combined verdict |
 | `src/check/suite.rs` | the pinned-pair header grammar, lint, judgement and `--bless` behind `--expect pinned` |
 | `src/check/pinned.rs` | each axis's answer reduced to the one word a pin records |
