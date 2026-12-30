@@ -75,6 +75,14 @@ the command line, the IR or the library's API.
   are stated in.
   See `docs/SOUNDNESS.md`, "Shapes that look like something simpler", and `docs/CVC5.md`.
 
+- **The provers read an `INSERT` whose `VALUES` rows hold a query.** `INSERT INTO t (k, v)
+  VALUES (1, (SELECT max(a) FROM u))` lowered to a `values` node with a query in a cell, which
+  sqleq-solver and cvc5 refuse (`values-nonliteral`). Such a list is now a `UNION ALL` of
+  one-row projections (see #546 under Fixed), which both read: the statement is proved against
+  `INSERT INTO t (k, v) SELECT 1, (SELECT max(a) FROM u)`, which is the same plan, and against
+  its rows written in another order or under another column order, and is not proved against
+  the same statement over `max(b)`.
+
 - **The SQLite dialect reads a column outside the `GROUP BY` that the keys determine** (#484).
   SQLite takes such a column from one row of the group, so the query has one answer where every
   row of a group has the same value there. That is read where the column is equal to a key in
@@ -798,6 +806,30 @@ the command line, the IR or the library's API.
   proofs among them, and says what the bridge was.
 
 ### Fixed
+
+- **A query in a `VALUES` cell is numbered after the rows that enclose the list** (#546). A
+  `VALUES` cell was lowered in an empty scope, which is right for a literal and wrong for a
+  query: under an enclosing query the plan numbers a query's columns after the enclosing row's,
+  and the one in the cell numbered its own from 0, onto them. `SELECT x.k, (SELECT c FROM (VALUES
+  (COALESCE((SELECT max(a) FROM u), 0))) AS w(c)) FROM x` and the same over `max(b)` so both
+  read `x`'s columns in the cell, and sqleq-solver and QED proved the pair, which PostgreSQL
+  tells apart on `x = {(1, 1)}`, `u = {(5, 7)}`. A list with a cell that names a column or
+  holds a query is now lowered where it stands, each row as the `FROM`-less `SELECT` of its
+  cells (a projection over `singleton`) and the list as their `UNION ALL`, in the types the
+  list gives its columns. A cell may name a column of an enclosing row, which was refused as
+  unresolved (`x.v IN (VALUES (x.k), (1))`), and an aggregate in such a cell is refused
+  (`aggregate in a VALUES list`). A list of closed cells is the `values` node it was, and a
+  list at the top of a statement was numbered right already. See `docs/SOUNDNESS.md`, "Shapes
+  that look like something simpler".
+
+- **A `LIMIT` or `OFFSET` count that holds a query is refused under an enclosing query** (#547).
+  The count is lowered in an empty scope too, and a query in it was numbered from 0 the same
+  way. QED proved `SELECT x.k, (SELECT count(*) FROM (SELECT a FROM u LIMIT (SELECT max(a) FROM
+  u u2)) s) FROM x` against the same over `max(b)`, which return `(1, 1)` and `(1, 0)` on `x =
+  {(1, 1)}`, `u = {(1, 0)}`, and proves them numbered right as well. A count that names a column
+  or holds a query, in a query that another encloses, is now refused (`LIMIT/OFFSET count that
+  holds a query or names a column, in a query that another encloses`), in every dialect. A
+  closed count there, and any count where nothing encloses the query, are lowered as before.
 
 - **A value an `UPDATE` or an `INSERT` stores is no longer compared by `=` alone where the
   statement or the table reads it again** (#534). The two sides' stored rows are compared by

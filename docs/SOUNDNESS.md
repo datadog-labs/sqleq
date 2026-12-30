@@ -1147,6 +1147,24 @@ what it is or refused:
   reaches. A name that misses a relation holding such a column is refused rather than looked for
   further out, since Postgres may have given the column exactly that name; a `GROUP BY` name is
   refused then too, rather than read as a select-list alias.
+- **A query under another is numbered after the rows that enclose it, wherever it stands** (#546,
+  #547). A query inside another may read the enclosing rows, so the plan numbers its columns
+  after theirs. Two places lowered an expression as if nothing enclosed it, on the grounds that
+  the expression cannot name a column of its own query: a cell of a `VALUES` list, and a `LIMIT`
+  or `OFFSET` count. Neither can, and both may hold a query, which was then numbered from 0, onto
+  the columns of the enclosing row. Under a query over `x`, `(VALUES (COALESCE((SELECT max(a)
+  FROM u), 0)))` and the same list over `max(b)` both read `x`'s columns, and sqleq-solver and
+  QED proved the two.
+  A `VALUES` list with a cell that names a column or holds a query is now lowered as what
+  Postgres says it is: each row the `FROM`-less `SELECT` of its cells, the list their `UNION
+  ALL`, in the scope the list stands in and in the types the list gives its columns. A cell may
+  name a column of an enclosing row, as in Postgres, and not one of a sibling in the same
+  `FROM`; an aggregate in such a cell is refused. A list whose cells are all closed is the
+  prover's `Values`, as before.
+  A count that names a column or holds a query is refused where another query encloses its own,
+  and lowered as before where none does. It is not renumbered: QED proves two such counts that
+  read two columns to be one count even when they are numbered as it reads them, and
+  sqleq-solver and cvc5 refused every slice probed in that place.
 - **An unquoted `current_role`, `current_schema` or `system_user` is refused** (#372). Postgres
   reads each as the session's value (the role's name, the schema a name is created in, the
   authenticated user), whatever columns the tables have; the frontend's parser reads it as a

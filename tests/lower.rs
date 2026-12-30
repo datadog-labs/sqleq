@@ -835,6 +835,110 @@ fn refuses_fromless_select_with_a_where() {
     refused(&same("SELECT 1 WHERE 1 = 1"), "FROM-less SELECT with WHERE");
 }
 
+/// Two tables of two integer columns each, for the tests on what a query under another may read:
+/// under a row of `x`, the columns of `u` are the third and the fourth.
+const XU: &str = r#"create table "x" ("k" INTEGER, "v" INTEGER); create table "u" ("a" INTEGER, "b" INTEGER);"#;
+
+/// A pair over [`XU`].
+fn xu(q0: &str, q1: &str) -> String {
+    format!("{XU}\n{q0};\n{q1};")
+}
+
+/// The columns that the projections straight over a scan of `u` (the second table of [`XU`]) read.
+fn read_off_u(v: &serde_json::Value) -> Vec<u64> {
+    let over_u = |p: &serde_json::Value| p["source"] == serde_json::json!({ "scan": 1 });
+    let mut read: Vec<u64> = collect_field(v, "project")
+        .iter()
+        .filter(|p| over_u(p))
+        .flat_map(|p| collect_field(&p["target"], "column"))
+        .filter_map(|c| c.as_u64())
+        .collect();
+    read.sort_unstable();
+    read
+}
+
+/// #546: a `VALUES` cell that holds a query or names a column is lowered where the list stands,
+/// as the `FROM`-less `SELECT` of the row's cells is. Lowered in an empty scope, the query in the
+/// cell numbered its columns from 0, onto the columns of the row that encloses the list.
+#[test]
+fn a_values_cell_that_is_not_closed_is_lowered_where_the_list_stands() {
+    let cell = |c: &str| format!(r#"COALESCE((SELECT max("u"."{c}") FROM "u"), 0)"#);
+    let under = |derived: &str| format!(r#"SELECT "x"."k", (SELECT "c" FROM ({derived}) AS "w"("c")) FROM "x""#);
+    // One row is the `FROM`-less `SELECT` of its cells, plan for plan, under an enclosing row.
+    let v = ok(&xu(&under(&format!("VALUES ({})", cell("a"))), &under(&format!("SELECT {}", cell("a")))));
+    assert_eq!(v["queries"][0], v["queries"][1], "{v}");
+    assert!(find_with_field(&v["queries"][0], "values").is_none(), "{v}");
+    // So the query in the cell reads the columns of its own table, which come after the two of
+    // the enclosing row, and two cells that read two of them are two plans.
+    let v = ok(&xu(&under(&format!("VALUES ({})", cell("a"))), &under(&format!("VALUES ({})", cell("b")))));
+    assert_eq!((read_off_u(&v["queries"][0]), read_off_u(&v["queries"][1])), (vec![2], vec![3]), "{v}");
+    // Two levels down they come after the enclosing row's and the sibling's.
+    let deep = |c: &str| {
+        format!(r#"SELECT "x"."k", (SELECT max("c") FROM "x" "s", (VALUES ({})) AS "w"("c")) FROM "x""#, cell(c))
+    };
+    let v = ok(&xu(&deep("a"), &deep("b")));
+    assert_ne!(v["queries"][0], v["queries"][1], "{v}");
+    assert_eq!((read_off_u(&v["queries"][0]), read_off_u(&v["queries"][1])), (vec![2], vec![3]), "{v}");
+
+    // A cell may name a column of an enclosing row, and several rows are their `UNION ALL`.
+    let v = ok(&xu(
+        r#"SELECT "k" FROM "x" WHERE "v" IN (VALUES ("x"."k" + 1), ("x"."k"))"#,
+        r#"SELECT "k" FROM "x" WHERE "v" IN (SELECT "x"."k" + 1 UNION ALL SELECT "x"."k")"#,
+    ));
+    assert_eq!(v["queries"][0], v["queries"][1], "{v}");
+    assert!(find_with_field(&v["queries"][0], "union").is_some(), "{v}");
+    // The list's columns keep one type each: an integer beside a numeric is converted to it.
+    let v = ok(&xu(r#"SELECT "k" FROM "x" WHERE "v" IN (VALUES ("x"."k"), (1.5))"#, "SELECT 1"));
+    assert!(find_op(&v["queries"][0], "CAST").is_some(), "{v}");
+    assert!(find_with_field(&v["queries"][0], "values").is_none(), "{v}");
+    // A column of a sibling in the same `FROM` is not in scope, as in Postgres.
+    assert!(lower_sql(&xu(r#"SELECT 1 FROM "x", (VALUES ("x"."k")) AS "w"("c")"#, "SELECT 1")).is_err());
+    // An aggregate in a cell has no rows of the list's own to fold over.
+    refused(
+        &xu(r#"SELECT (SELECT "c" FROM (VALUES (max("x"."k"))) AS "w"("c")) FROM "x""#, "SELECT 1"),
+        "aggregate in a VALUES list",
+    );
+
+    // At the top of a statement one row of aggregates over one source is the one aggregation (#415).
+    let v = ok(&xu(
+        r#"VALUES ((SELECT min("a") FROM "u"), (SELECT max("b") FROM "u"))"#,
+        r#"SELECT min("a"), max("b") FROM "u""#,
+    ));
+    assert_eq!(v["queries"][0], v["queries"][1], "{v}");
+    // A closed list is still the prover's `Values`.
+    let v = ok(&xu("SELECT * FROM (VALUES (1, 'x'), (2, 'y')) AS w(c, d)", "SELECT 1"));
+    assert!(find_with_field(&v["queries"][0], "values").is_some(), "{v}");
+}
+
+/// #547: a `LIMIT`/`OFFSET` count is lowered in an empty scope, which is the scope of a count only
+/// where nothing encloses its query. One that holds a query or names a column is refused under an
+/// enclosing query.
+#[test]
+fn a_count_that_is_not_closed_is_refused_under_an_enclosing_query() {
+    let under = |slice: &str| {
+        format!(r#"SELECT "x"."k", (SELECT count(*) FROM (SELECT "a" FROM "u" {slice}) "s") FROM "x""#)
+    };
+    for slice in [
+        r#"LIMIT (SELECT max("a") FROM "u" "u2")"#,
+        r#"OFFSET (SELECT max("a") FROM "u" "u2")"#,
+        r#"LIMIT 1 OFFSET (SELECT max("a") FROM "u" "u2")"#,
+        r#"LIMIT CASE WHEN EXISTS (SELECT 1 FROM "u" "u2") THEN 1 ELSE 0 END"#,
+        r#"LIMIT "x"."k""#,
+    ] {
+        refused(&xu(&under(slice), "SELECT 1"), "LIMIT/OFFSET count that holds a query or names a column");
+    }
+    // A closed count is the same count wherever its query stands.
+    for slice in ["LIMIT 2", "LIMIT 1 + 1 OFFSET 1", "OFFSET 3"] {
+        ok(&xu(&under(slice), "SELECT 1"));
+    }
+    // And where nothing encloses the query, the query in its count numbers its columns from 0.
+    let top = |c: &str| format!(r#"SELECT "a" FROM "u" LIMIT (SELECT max("u2"."{c}") FROM "u" "u2")"#);
+    let v = ok(&xu(&top("a"), &top("b")));
+    let counts: Vec<_> = (0..2).map(|i| v["queries"][i]["sort"]["limit"].clone()).collect();
+    assert_eq!((read_off_u(&counts[0]), read_off_u(&counts[1])), (vec![0], vec![1]), "{v}");
+    ok(&xu(r#"SELECT count(*) FROM (SELECT "a" FROM "u" LIMIT (SELECT max("b") FROM "u" "u2")) "s""#, "SELECT 1"));
+}
+
 #[test]
 fn a_fromless_select_over_a_subquery_or_an_outer_column_projects_over_singleton() {
     // The prover evaluates a `Values` row's content one level *above* the row itself, so a

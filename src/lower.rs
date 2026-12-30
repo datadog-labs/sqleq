@@ -1007,7 +1007,7 @@ pub(crate) fn lower_query_ordered<'o>(
     };
     let rel = match grouped_slice_widened(fns, q) {
         Some(wide) => trimmed_slice(cat, fns, &wide, &[], out_cols.len())?.0,
-        None => apply_pagination(cat, fns, q, body, &out_cols, sortable.as_ref())?,
+        None => apply_pagination(cat, fns, q, body, &out_cols, sortable.as_ref(), &[])?,
     };
     Ok((rel, out_cols.into_iter().map(|(_, ty)| ty).collect(), side))
 }
@@ -1229,7 +1229,7 @@ fn lower_query_ctx(cat: &Catalog, fns: &Fns, q: &Query, outer: &[Binding]) -> Re
         return trimmed_slice(cat, fns, &wide, outer, width);
     }
     let (rel, out_cols, sortable) = lower_query_body(cat, fns, q, outer)?;
-    let rel = apply_pagination(cat, fns, q, rel, &out_cols, sortable.as_ref())?;
+    let rel = apply_pagination(cat, fns, q, rel, &out_cols, sortable.as_ref(), outer)?;
     Ok((rel, out_cols))
 }
 
@@ -1399,9 +1399,10 @@ fn apply_pagination(
     rel: Value,
     out_cols: &OutCols,
     sortable: Option<&SortScope>,
+    outer: &[Binding],
 ) -> Result<Value> {
     refuse_distinct_on_over_dropped_order(q)?;
-    let Some((limit, offset)) = row_slice(cat, fns, q)? else {
+    let Some((limit, offset)) = row_slice(cat, fns, q, outer)? else {
         if crate::dialect::current().pick(ByDialect { postgres: false, mysql: true, sqlite: false }) {
             mysql_unsliced_order(cat, fns, q, out_cols, sortable)?;
         }
@@ -1898,6 +1899,7 @@ fn row_slice(
     cat: &Catalog,
     fns: &Fns,
     q: &Query,
+    outer: &[Binding],
 ) -> Result<Option<(Option<Value>, Option<Value>)>> {
     use sqlparser::ast::LimitClause;
 
@@ -1909,13 +1911,13 @@ fn row_slice(
             if !limit_by.is_empty() {
                 return Err(unsupported("LIMIT ... BY"));
             }
-            limit = l.as_ref().map(|l| count(cat, fns, l)).transpose()?;
-            offset = o.as_ref().map(|o| count(cat, fns, &o.value)).transpose()?;
+            limit = l.as_ref().map(|l| count(cat, fns, l, outer)).transpose()?;
+            offset = o.as_ref().map(|o| count(cat, fns, &o.value, outer)).transpose()?;
         }
         // MySQL `LIMIT offset, limit`.
         Some(LimitClause::OffsetCommaLimit { offset: o, limit: l }) => {
-            limit = Some(count(cat, fns, l)?);
-            offset = Some(count(cat, fns, o)?);
+            limit = Some(count(cat, fns, l, outer)?);
+            offset = Some(count(cat, fns, o, outer)?);
         }
     }
 
@@ -1934,7 +1936,7 @@ fn row_slice(
         }
         // Bare `FETCH FIRST ROW ONLY` means one row.
         limit = Some(match &f.quantity {
-            Some(e) => count(cat, fns, e)?,
+            Some(e) => count(cat, fns, e, outer)?,
             None => json!({ "operator": "1", "operand": [], "type": "INTEGER" }),
         });
     }
@@ -2012,7 +2014,20 @@ pub(crate) fn drops_subquery_order(q: &Query) -> bool {
 /// weaker proof — it is a `SortDiffers` panic inside z3 the moment congruence asserts the two sides'
 /// counts equal (the prover's absent-offset default is an `Int` literal, so even one side suffices).
 /// Refusing is the conservative direction and keeps a frontend gap from presenting as a prover crash.
-fn count(cat: &Catalog, fns: &Fns, e: &Expr) -> Result<Value> {
+///
+/// SOUNDNESS GUARD (#547): the empty scope is the right one only where nothing encloses the query.
+/// A count may hold a query (`LIMIT (SELECT max(a) FROM u)`), and under an enclosing query, whose
+/// rows `outer` is, that query numbers its own columns after theirs. Lowered here it numbered them
+/// from 0, onto the enclosing row's columns. A count that is not closed is refused there, not
+/// renumbered: QED proves two such counts that read different columns one count even when they
+/// are numbered as it reads them, and sqleq-solver and cvc5 refused every slice probed in that
+/// place.
+fn count(cat: &Catalog, fns: &Fns, e: &Expr, outer: &[Binding]) -> Result<Value> {
+    if !outer.is_empty() && !is_closed(e) {
+        return Err(unsupported(
+            "LIMIT/OFFSET count that holds a query or names a column, in a query that another encloses",
+        ));
+    }
     let v = lower_expr(cat, &Scope::empty(), fns, e)?;
     match ty_of(&v).as_str() {
         "INTEGER" => Ok(v),
@@ -2356,21 +2371,50 @@ fn lower_setexpr_ctx(
             };
             Ok((rel, lcols, None))
         }
-        SetExpr::Values(v) => lower_values(cat, fns, v).map(|(r, c)| (r, c, None)),
+        SetExpr::Values(v) => lower_values(cat, fns, v, outer).map(|(r, c)| (r, c, None)),
         other => Err(unsupported(format!("query body {other:?}"))),
     }
 }
 
-/// `VALUES (...), (...)` -> a prover `Values` relation.
-fn lower_values(cat: &Catalog, fns: &Fns, v: &Values) -> Result<(Value, OutCols)> {
+/// `VALUES (...), (...)` -> a prover `Values` relation, where every cell is closed.
+///
+/// SOUNDNESS GUARD (#546): a cell that names a column or holds a query is not a `Values` cell.
+/// It is evaluated where the list stands, with the rows of every enclosing query in scope, and a
+/// query inside it numbers its own columns after theirs. Lowered in an empty scope, as a closed
+/// cell is, the query inside `VALUES (COALESCE((SELECT max(a) FROM u), 0))` numbered `u`'s
+/// columns from 0, which under a query over `x` are `x`'s: the two plans for `max(a)` and
+/// `max(b)` both read `x`'s first column, and the provers proved them one.
+///
+/// So a list with such a cell is what Postgres says it is, each row the `FROM`-less `SELECT` of
+/// its cells and the list their `UNION ALL`: a projection over the one-row `singleton` for each
+/// row, lowered in the enclosing scope as [`lower_fromless_select`] lowers its own, in the types
+/// the list gives its columns. `outer` is that scope: the bindings a `SELECT` standing where the
+/// list stands would see.
+fn lower_values(cat: &Catalog, fns: &Fns, v: &Values, outer: &[Binding]) -> Result<(Value, OutCols)> {
     if v.rows.is_empty() {
         return Err(unsupported("empty VALUES"));
     }
-    let empty = Scope::empty();
+    let closed = v.rows.iter().flat_map(|row| row.iter()).all(is_closed);
+    let scope = match closed {
+        true => Scope::empty(),
+        false => Scope {
+            binds: outer.to_vec(),
+            inner_count: 0,
+            base: Scope::outer_width(outer),
+            merged: Vec::new(),
+            merged_outer: false,
+            retyped: Vec::new(),
+            coalesced: Vec::new(),
+        },
+    };
+    // As in a `FROM`-less `SELECT`: an aggregate in a row has no rows of its own to fold over.
+    if !closed && v.rows.iter().flat_map(|row| row.iter()).any(|e| contains_agg(fns, e)) {
+        return Err(unsupported("aggregate in a VALUES list"));
+    }
     let mut content: Vec<Vec<Value>> = v
         .rows
         .iter()
-        .map(|row| row.iter().map(|e| lower_expr(cat, &empty, fns, e)).collect::<Result<Vec<_>>>())
+        .map(|row| row.iter().map(|e| lower_expr(cat, &scope, fns, e)).collect::<Result<Vec<_>>>())
         .collect::<Result<Vec<_>>>()?;
     if content.iter().any(|row| row.len() != content[0].len()) {
         return Err(schema("VALUES lists must all be the same length"));
@@ -2415,7 +2459,19 @@ fn lower_values(cat: &Catalog, fns: &Fns, v: &Values) -> Result<(Value, OutCols)
     }
     let out_cols: OutCols =
         schema_tys.iter().enumerate().map(|(i, t)| (unnamed(i), t.clone())).collect();
-    Ok((json!({ "values": { "schema": schema_tys, "content": content } }), out_cols))
+    if closed {
+        return Ok((json!({ "values": { "schema": schema_tys, "content": content } }), out_cols));
+    }
+    // One row is the `FROM`-less `SELECT` of its cells, and is read as that is.
+    if let ([row], true) = (content.as_slice(), outer.is_empty()) {
+        if let Some(group) = row_of_aggregates(row) {
+            return Ok((group, out_cols));
+        }
+    }
+    // The IR's `union` takes two branches: the rows are added one at a time, in their order.
+    let rows = content.into_iter().map(|row| json!({ "project": { "target": row, "source": "singleton" } }));
+    let list = rows.reduce(|list, row| json!({ "union": [list, row] })).expect("the list has a row");
+    Ok((list, out_cols))
 }
 
 /// Whether `cell` takes any type a column needs without a conversion: a NULL is the null of any
