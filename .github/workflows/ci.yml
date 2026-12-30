@@ -25,8 +25,7 @@
 # build: the frontend, sqleq-fuzz, sqleq-solver and sqleq-cvc5. The last reads the run's findings
 # and not its exit code, because some pairs cvc5 never answers in time; its job says how. The
 # `sqleq-lean` job checks the Lean pins through that crate's own integration test. The QED prover
-# and the JVM fork of SQLSolver are never installed here, so their pins are checked where those
-# tools exist -- see tests/pairs/README.md.
+# is never installed here, so its pins are checked where it is -- see tests/pairs/README.md.
 #
 # `licenses` builds nothing. It checks that every dependency is under a permissive licence and
 # that LICENSE-3rdparty.csv still matches Cargo.lock, so a dependency cannot change without its

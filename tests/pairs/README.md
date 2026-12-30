@@ -27,11 +27,8 @@ row slice and `DISTINCT ON`: a non-equivalent pair that no prover may prove.
 # `cargo build --release` builds the four binaries they need: sqleq-check, the frontend,
 # sqleq-fuzz and sqleq-solver.
 sqleq-check --expect pinned --axes frontend,fuzz,sqleq-solver tests/pairs examples/*.sql
-# The axes CI does not install (one SQLSolver per run). qed needs the prover, found as
-# docs/check.md says; sqlsolver-jvm needs the fork, named by --sqlsolver-tree or
-# $SQLEQ_SQLSOLVER, and $SQLEQ_SQLSOLVER_DEPS:
+# The axis CI does not install: qed needs the prover, found as docs/check.md says.
 sqleq-check --expect pinned --axes qed tests/pairs examples/*.sql
-sqleq-check --expect pinned --axes sqlsolver-jvm tests/pairs examples/*.sql
 # The Lean axis, which needs `lake` on PATH; CI checks its pins with `cargo test --features lean`:
 sqleq-check --expect pinned --axes lean tests/pairs examples/*.sql
 # The cvc5 axis, which needs sqleq-cvc5 built by `sh tools/build_cvc5.sh` (docs/CVC5.md). Its
@@ -56,7 +53,6 @@ diff.
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: proved !known-unsound
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: a boolean in the SELECT list was read two-valued, as if NULL were false
@@ -132,15 +128,16 @@ nothing and changing what is refused moves a pin.
 | `frontend` | `emit`, `emit-reflexive` (the two sides lowered to the same IR), `reflexive` (refused, but the two sides normalize to the same tree: settled without a plan), `emit-reflexive-unordered`, `reflexive-unordered` (the same two, of a pair whose results are not shown to come in one order), `refuse:parse`, `refuse:unsupported`, `refuse:schema`, `refuse:parameter-misaligned` |
 | `fuzz` | `counterexample`, `counterexample-order` (an instance on which the two sides return the same rows, and one of them in an order the other's `ORDER BY` rules out), `no-counterexample`, `no-counterexample-unordered` (no rows that differ and no two lists told apart, for a pair the frontend does not show ordered alike), `counterexample-gather`, `no-counterexample-gather` (the first two, for a pair it ran under the gather rule), `param-misaligned`, `not-comparable`, `nondet-skip`, `no-schema`, `no-tables`, `error` |
 | `qed` | `proved`, `proved-literal` (proved, from the same IR on both sides), `proved-unordered`, `proved-literal-unordered` (the same two, of the rows alone), `no-proof`, `no-plan` (the frontend produced no plan: it refused, timed out or failed; or the plan has a node QED's IR cannot read, `INTERSECT ALL` or `EXCEPT ALL`, and was not handed to it), `panic`, `error` |
-| `sqleq-solver`, `sqlsolver-jvm` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `no-proof`, `unsupported` (the bridge could not express the plan), `no-plan`, `error` |
+| `sqleq-solver` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `no-proof`, `unsupported` (it could not translate the plan), `no-plan`, `error` |
 | `cvc5` | `proved`, `proved-literal`, `proved-unordered`, `proved-literal-unordered`, `model` (a database on which cvc5's encodings of the two plans differ: a refutation of the plan under its own reading, which lacks the constraints the frontend does not carry, so an equivalent pair may carry one), `no-proof`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md). The pins are answers under bag semantics; `--expect pinned` refuses `--cvc5-semantics sets`, whose `proved-sets` and `model-sets` claim and refute nothing. Its `proved` is a prover's proof: evidence for a pair's truth, what a portfolio verdict can rest on, and an alarm against a refutation. |
 | `cvc5-bounded` | `proved-literal`, `proved-literal-unordered`, `model` (as `cvc5`'s, with at most the bound's rows in each table the queries read), `no-model` (no database that small tells the two plans apart: **no proof**), `unknown`, `unsupported`, `no-plan`, `error` — see [CVC5.md](../../docs/CVC5.md#the-cvc5-bounded-axis-small-databases). A `no-model` holds of one bound only, so the pin's bound is on a `cvc5-bound:` line beside it. |
 | `lean` | `proved-gather`, `no-witness` (proved, but possibly vacuously), `proved-gather-generated`, `no-witness-generated` (the same, under the weaker claim for generated cells), `proved-gather-computed`, `no-witness-computed` (the same, for cells that compute their value), `unsupported`, `invalid-sql`, `error` — see [LEAN.md](../../docs/LEAN.md) |
 
-`sqleq-solver` is the Rust rewrite of SQLSolver in this repository, and `sqlsolver-jvm` the original,
-kept as its cross-check; a `!known-unsound` pin on `sqlsolver-jvm` is one of that fork's known false
-proofs. `sqlsolver-rust`, `sqleq-solver`'s axis before it was renamed, is still read in an `expect`
-line and in `--axes`, and a pin `--bless` rewrites gets the new name.
+`sqleq-solver` is the Rust rewrite of SQLSolver in this repository. `sqlsolver-rust`, its axis
+before it was renamed, is still read in an `expect` line and in `--axes`, and a pin `--bless`
+rewrites gets the new name. `sqlsolver-jvm`, the axis that asked the original SQLSolver through a
+JVM bridge, is gone ([SQLSOLVER.md](../../docs/SQLSOLVER.md#the-original-sqlsolver-and-the-bridge-that-was-here)):
+an `expect sqlsolver-jvm` line is a header error that says to delete it.
 
 `timeout` and `missing` are never pinnable: they say the run got no answer, not what the answer was.
 
@@ -204,8 +201,8 @@ Lean's answers and `sqleq-fuzz`'s `-gather` ones are ordinary pins.
 ## `!known-unsound`
 
 A soundness bug that is not fixed yet is pinned by a person, never by `--bless`: write the line
-with the contradicting answer and the marker, and say in the pair's comment which component is
-wrong. The run then passes while the bug reproduces, and fails the run that fixes it, until
+with the contradicting answer and the marker (`-- expect qed: proved !known-unsound` on a pair
+whose truth is `not-equivalent`), and say in the pair's comment which component is wrong. The run then passes while the bug reproduces, and fails the run that fixes it, until
 `--bless` drops the marker. A marker can therefore never outlive its bug unnoticed. One marker
 covers one axis's line, and a marker on an answer that contradicts nothing is a header error.
 
@@ -226,14 +223,12 @@ covers one axis's line, and a marker on an answer that contradicts nothing is a 
 
 ## Last review on every axis
 
-The `qed` and `sqlsolver-jvm` pins are checked only where those tools are installed, so they can
+The `qed` pins are checked only where the QED prover is installed, so they can
 drift between reviews. The last time every axis was blessed together:
 
 * **qed** — [qed-solver/prover](https://github.com/qed-solver/prover) with its empty-grouping-set
   fix applied, on Z3 5.1.0 and cvc5 1.4.1. A build without that fix proves
   `aggregates/scalar_agg_empty_group.sql`, and the run fails there, as it should.
-* **sqlsolver-jvm** — the unpublished fork described in [SQLSOLVER.md](../../docs/SQLSOLVER.md),
-  at its revision `8c5548b` (a commit of that fork, not of this repository).
 * **sqleq-solver**, **frontend**, **fuzz**, **lean** — this tree; the solver on Z3 5.1.0 and Lean on
   the toolchain `lean/lean-toolchain` names, as in CI.
 * **cvc5** — `sqleq-cvc5` of this tree on the `bags-algebra-partition` branch of cvc5 at the commit

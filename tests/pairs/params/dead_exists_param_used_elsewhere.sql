@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: unsupported
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: a parameter dead on one side counts where the other side uses it, so the pair aligns and

@@ -31,7 +31,7 @@ See [DESIGN.md](DESIGN.md) for why the frontend refuses what it cannot lower.
 | `src/params.rs` | `$N` handling and the misalignment check ([SOUNDNESS.md](SOUNDNESS.md)) |
 | `src/verify.rs` | re-derives the de-Bruijn invariants on every lowering — a second net under the soundness argument |
 | `src/corpus.rs` | the corpus CSV reader and `--csv` batch driver: row *n* is case `pair{n:04}`, lowered against its own DDL; `sqleq-check --corpus` reads rows through it |
-| `src/sqlsolver.rs` | packages a lowered plan as the job both SQLSolver implementations read, `sqleq-solver` and the JVM fork, with the schema as MySQL DDL ([SQLSOLVER.md](SQLSOLVER.md)) |
+| `src/sqlsolver.rs` | packages a lowered plan as the job `sqleq-solver` and `sqleq-cvc5` read, with the schema as MySQL DDL, as the original SQLSolver took it ([SQLSOLVER.md](SQLSOLVER.md)) |
 | `src/ir.rs` | the IR read back: the `Input` JSON as typed Rust, shape-checked, tier 0 (`identical_sides`), and the list of a pair's goals (`goals`). `sqleq-solver` and `sqleq-cvc5` both read plans through it; no feature gates it |
 
 | test | what |
@@ -69,7 +69,7 @@ subprocess, so it needs none of their features and imports none of their modules
 | `src/check/discover.rs` | finding each backend binary, and noticing one built from older sources |
 | `src/check/inputs.rs` | which files are cases, what each is called, and whether a pair is `x` against `x` |
 | `src/check/case.rs` | one case through the frontend and, when asked, the QED prover, and its SQLSolver job packaged |
-| `src/check/axes/{fuzz,solver,cvc5,lean}.rs` | the axes that run after the frontend's pass: `sqleq-fuzz`, the SQLSolver axis (`sqleq-solver`, the default prover, or the JVM fork), the cvc5 axes (`sqleq-cvc5`, one process per case), and `sqleq-lean` |
+| `src/check/axes/{fuzz,solver,cvc5,lean}.rs` | the axes that run after the frontend's pass: `sqleq-fuzz`, the SQLSolver axis (`sqleq-solver`, the default prover), the cvc5 axes (`sqleq-cvc5`, one process per case), and `sqleq-lean` |
 | `src/check/portfolio.rs` | `--portfolio`: every backend at once on each case, under one deadline, and one combined verdict |
 | `src/check/suite.rs` | the pinned-pair header grammar, lint, judgement and `--bless` behind `--expect pinned` |
 | `src/check/pinned.rs` | each axis's answer reduced to the one word a pin records |
@@ -81,7 +81,6 @@ subprocess, so it needs none of their features and imports none of their modules
 | `tests/check/real_cases.rs` | the hygiene gate over every committed pair: it lints, carries the licence, and names nothing from a corpus or a machine |
 | `tests/check/real_solver.rs` | the SQLSolver pass against the real `sqleq-solver`; skips without a build unless `$SQLEQ_SOLVER_BIN` is set |
 | `tests/check/real_cvc5.rs` | the cvc5 axis against the real `sqleq-cvc5`; skips without a build unless `$SQLEQ_CVC5_BIN` is set |
-| `tools/sqlsolver/` | our side of the IR bridge to the JVM SQLSolver, `sqleq-solver`'s backup cross-check: `IrToRel.java` builds the plan pair, `IrDriver.java` runs it; `sqleq-check --sqlsolver-jvm` compiles both ([SQLSOLVER.md](SQLSOLVER.md)) |
 
 Running the provers and `sqleq-fuzz` over one corpus and cross-tabulating the answers is what
 produces the table [VALIDATION.md](VALIDATION.md) describes, including the cell that is a soundness
@@ -92,14 +91,13 @@ the run; `--corpus` points it, or any other run, at a corpus CSV instead of pair
 
 A Rust rewrite of SQLSolver's proof engine, and the prover `sqleq-check` asks by default. It is the
 `solver` feature, on by default; its first build compiles Z3 from source. It reads the same `Input`
-JSON the QED prover gets, through `src/ir.rs`, and answers in the
-JVM driver's row format, so the original SQLSolver, kept as its backup cross-check, can be swapped
-in. What it rewrites, and where it deliberately differs from the original, is in
-[SQLSOLVER.md](SQLSOLVER.md).
+JSON the QED prover gets, through `src/ir.rs`, and answers in the row format of the driver that
+once ran the original SQLSolver in its place. What it rewrites, and where it deliberately differs
+from the original, is in [SQLSOLVER.md](SQLSOLVER.md).
 
 | path | what |
 |---|---|
-| `src/bin/sqleq-solver.rs` | the binary, behind `IrDriver`'s command line and job/result JSONL |
+| `src/bin/sqleq-solver.rs` | the binary: a file of jobs in, a file of result rows out |
 | `src/solver/{translate,uterm}.rs` | the typed IR's translation into U-expressions |
 | `src/solver/{normalize,ic,alpha}.rs` | normalization, integrity-constraint rewrites, and the alpha-equivalence decision |
 | `src/solver/{prove,setsolver}.rs` | the decision ladder, and the Z3 set solver as its last rung |
@@ -113,12 +111,12 @@ The lowered IR as an SMT problem over cvc5's theory of bags (or sets) of tuples,
 Java translator: the `cvc5` feature, off by default because it links a cvc5 library.
 `sh tools/build_cvc5.sh` builds the cvc5 branch it needs and the axis. It reads the IR through
 `src/ir.rs`, as `sqleq-solver` does, so the two axes read one plan one way without the cvc5 build
-compiling Z3, and answers in `IrDriver`'s row format with a `model` on `NEQ`.
+compiling Z3, and answers in `sqleq-solver`'s row format with a `model` on `NEQ`.
 [CVC5.md](CVC5.md) has the encoding and its readings of the types.
 
 | path | what |
 |---|---|
-| `src/bin/sqleq-cvc5.rs` | the binary, behind `IrDriver`'s command line and job/result JSONL, plus `--plan`, `--semantics`, `--opt` and `--smt2` |
+| `src/bin/sqleq-cvc5.rs` | the binary, behind `sqleq-solver`'s command line and job/result JSONL, plus `--plan`, `--semantics`, `--opt` and `--smt2` |
 | `src/cvc5/translate.rs` | the encoding: sorts, tables and their constraints, each relational operator, expressions under three-valued logic, subqueries, and the model read back |
 | `build.rs` | with the `cvc5` feature, puts `CVC5_LIB_DIR` in the binary's rpath, when that directory exists |
 | `tests/cvc5/encoding.rs` | the encoding end to end over hand-built IR: proofs, exact and candidate models, refusals, and where bags and sets part |
@@ -148,6 +146,6 @@ proves one class of `INSERT` pair under the gather rule and has the Lean kernel 
 
 ## Repository tools (`tools/`)
 
-See [`tools/README.md`](../tools/README.md): the licence-file generator and its CI check, the IR
-bridge sources above, and `lean_replay.py`, which replays the Lean axis's proved pairs on a real
+See [`tools/README.md`](../tools/README.md): the licence-file generator and its CI check, and
+`lean_replay.py`, which replays the Lean axis's proved pairs on a real
 Postgres.

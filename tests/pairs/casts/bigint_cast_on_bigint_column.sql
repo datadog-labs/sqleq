@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: proved
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: proved
 -- expect cvc5: proved
 -- expect lean: unsupported
 -- origin: sqleq-fuzz compared result cells by DuckDB type, so an identity cast changed the cell (#6)

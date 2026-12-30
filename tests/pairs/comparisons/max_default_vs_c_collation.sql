@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect sqlsolver-jvm: no-proof
 -- expect lean: unsupported
 -- origin: a false proof on 39ed3eb: sqleq-solver read MAX over text and a C-collation > as one uninterpreted order, so it matched the extremum
 --   with the anti-join that spells it out under another collation. MAX reads the database's default collation

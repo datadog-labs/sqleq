@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: no-plan
 -- expect sqleq-solver: no-plan
--- expect sqlsolver-jvm: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
 -- origin: a row-locking clause was dropped, so the two sides lowered alike (#16)

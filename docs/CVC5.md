@@ -179,7 +179,7 @@ Not a proof: `proved-sets` (the set approximation claims nothing about the pair)
 the bounded search says ([below](#the-cvc5-bounded-axis-small-databases)). A `model` decides nothing alone either: it
 refutes the plan, which lacks the constraints the frontend does not carry, not the pair.
 
-The binary speaks `IrDriver`'s contract -- `sqleq-cvc5 <jobs.jsonl> <results.jsonl>
+The binary speaks `sqleq-solver`'s contract -- `sqleq-cvc5 <jobs.jsonl> <results.jsonl>
 [--timeout-ms=N]` -- with `--semantics`, `--opt`, `--smt2=DIR` (each problem as SMT-LIB, for the
 `cvc5` binary) and `--plan FILE` (one `Input` JSON, the row on stdout) besides; `sqleq-cvc5 --help`
 is `src/main.rs`'s module doc.

@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: unsupported
--- expect sqlsolver-jvm: no-proof
 -- expect cvc5: unsupported
 -- expect lean: unsupported
 -- origin: DISTINCT inside an IN subquery was stripped even under LIMIT, where it decides which rows the LIMIT keeps

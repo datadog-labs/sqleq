@@ -8,7 +8,6 @@
 -- expect fuzz: counterexample
 -- expect qed: no-plan
 -- expect sqleq-solver: no-plan
--- expect sqlsolver-jvm: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
 -- origin: issue #163: a call of a function named `<` was lowered as the comparison `<`

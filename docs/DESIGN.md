@@ -14,8 +14,8 @@ predates this repository. What was cut had stopped carrying information: a stage
 finished (the Java parser retired first, the Python preprocessor not long after), effort estimates
 spent, risks resolved, a "recommended next action" long since taken, and a coverage baseline several
 corpus revisions stale. The scope was narrower than what shipped, too — the proposal was a frontend
-for one prover. `sqleq` now hands this IR to the QED prover and to `sqleq-solver` (and to the JVM
-SQLSolver, its cross-check); `sqleq-fuzz` reads no IR at all, and the Lean axis, which proves one
+for one prover. `sqleq` now hands this IR to the QED prover, to `sqleq-solver` and to
+`sqleq-cvc5`; `sqleq-fuzz` reads no IR at all, and the Lean axis, which proves one
 class of `INSERT` pair, reads the frontend's parse tree rather than its IR.
 
 ---

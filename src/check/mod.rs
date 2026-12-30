@@ -26,9 +26,7 @@
 //! sqleq-solver is a Rust rewrite of SQLSolver's proof engine, and the prover the default
 //! `--expect equivalent` policy reads. `--qed` adds the QED prover as a **second opinion** on the
 //! same cases, over the very `Input` JSON sqleq-solver is handed; with `--axes` leaving sqleq-solver
-//! out, the QED prover is the run's prover instead. `--sqlsolver-jvm` asks the original SQLSolver
-//! through the bridge in `tools/sqlsolver/` in sqleq-solver's place, a deprecated backup cross-check
-//! that never decides the policy. Outside `--portfolio` and `--expect pinned` a second opinion never
+//! out, the QED prover is the run's prover instead. Outside `--portfolio` and `--expect pinned` a second opinion never
 //! changes the exit code, because it answers a different question. Two things must be read off the
 //! provers carefully, and the summary says both:
 //!

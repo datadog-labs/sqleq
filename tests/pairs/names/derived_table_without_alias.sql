@@ -8,7 +8,6 @@
 -- expect fuzz: no-counterexample
 -- expect qed: proved
 -- expect sqleq-solver: proved
--- expect sqlsolver-jvm: proved
 -- expect cvc5: proved
 -- expect lean: unsupported
 -- origin: issue #192: a derived table with no alias, valid since Postgres 16, was refused
