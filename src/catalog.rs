@@ -621,8 +621,9 @@ pub fn parse_declare(line: &str) -> Option<(String, FnDecl)> {
 ///
 /// Not read as a domain, so that a column of it keeps the domain's name, a type the frontend does not
 /// know: a name created twice, a domain with a `COLLATE` (under which its `=` need not be its base
-/// type's), and a name Postgres predefines a type under ([`PG_CATALOG_TYPES`]), which it resolves to
-/// `pg_catalog`'s type first.
+/// type's), a name Postgres predefines a type under ([`PG_CATALOG_TYPES`]), which it resolves to
+/// `pg_catalog`'s type first, and a name something else of the DDL makes a type under
+/// ([`Domains::resolve`]).
 ///
 /// A domain's `DEFAULT` is what a column of it with no default of its own stores when an `INSERT`
 /// omits it, so a `nextval()` there is the `INSERT` reduction's business as much as a column's
@@ -662,14 +663,20 @@ pub(crate) const PG_CATALOG_TYPES: [&str; 80] = [
     "tsvector", "txid_snapshot", "uuid", "varbit", "varchar", "xid", "xid8", "xml",
 ];
 
+/// The domains of `information_schema` (Postgres 17 and 18): each over a scalar, where every other
+/// type of that schema is a view's or a table's row type.
+const INFORMATION_SCHEMA_DOMAINS: [&str; 5] =
+    ["cardinal_number", "character_data", "sql_identifier", "time_stamp", "yes_or_no"];
+
 /// The key a type's name is looked up under: its last part, lower-cased, as a table's is.
 fn domain_key(name: &ObjectName) -> String {
     obj_name(name).rsplit('.').next().unwrap_or_default().to_lowercase()
 }
 
 /// The row types a DDL declares, each by the key a column's type or a cast's target spells it with
-/// ([`domain_key`]): a composite type (`CREATE TYPE pt AS (x int, y int)`), and every table and view,
-/// whose rows have a type of the relation's own name.
+/// ([`domain_key`]): a composite type (`CREATE TYPE pt AS (x int, y int)`), every table and view,
+/// whose rows have a type of the relation's own name, and a domain over any of them, or over a
+/// domain over one.
 ///
 /// A value of one is a row, and a row's null tests are not a scalar's
 /// ([`crate::types::RECORD`]). So a column declared as one, or as an array of one, is typed `RECORD`
@@ -677,43 +684,110 @@ fn domain_key(name: &ObjectName) -> String {
 /// refused (`lower::row_typed_cast`).
 ///
 /// Read off the whole DDL, as the domains are, and on the side that refuses more: a name two
-/// schemas declare, one of them as a row type, is one. Not a name Postgres predefines a type under
-/// ([`PG_CATALOG_TYPES`]), which it resolves to `pg_catalog`'s type first. A `CREATE TYPE` the
-/// parser rejected is read off its words: `CREATE TYPE name AS (`.
+/// schemas declare, one of them as a row type, is one, and so is a domain any creation of which
+/// is over one. That holds for a domain [`Domains::resolve`] does not follow to its base, which
+/// keeps the domain's name: one created twice, or under a name Postgres predefines a type under.
+/// A `CREATE TYPE` the parser rejected is read off its words, `CREATE TYPE name AS (`, and a
+/// `CREATE DOMAIN` it rejected (as it does one with `NOT NULL`) is over a row type where its text
+/// names one.
+///
+/// A name Postgres predefines a type under ([`PG_CATALOG_TYPES`]) is that type where it is written
+/// with no schema or through `pg_catalog`, whatever the DDL declares: Postgres looks a bare name
+/// up in `pg_catalog` first, so beside `CREATE TABLE point (…)` a column written `point` is still
+/// the geometric type. Written through another schema (`public.point`) it is the table's row
+/// type (#549), as it is to the Lean axis's reader (`lean::schema::Schema::row_type`).
 #[derive(Clone, Debug, Default)]
-pub struct RowTypes(Vec<String>);
+pub struct RowTypes {
+    /// The keys of the row types, a name Postgres predefines a type under among them.
+    keys: Vec<String>,
+    /// Whether a `CREATE DOMAIN` whose name the reader could not read names a row type: any name
+    /// may then be that domain's.
+    any: bool,
+}
 
 impl RowTypes {
     fn of(ddl: &[Ddl]) -> RowTypes {
-        let mut keys: Vec<String> = Vec::new();
+        let mut rows = RowTypes::default();
         for d in ddl {
             match d {
                 Ddl::Parsed(Statement::CreateType {
                     name,
                     representation: Some(UserDefinedTypeRepresentation::Composite { .. }),
-                }) => keys.push(domain_key(name)),
-                Ddl::Parsed(Statement::CreateTable(ct)) => keys.push(domain_key(&ct.name)),
-                Ddl::Parsed(Statement::CreateView(v)) => keys.push(domain_key(&v.name)),
+                }) => rows.keys.push(domain_key(name)),
+                Ddl::Parsed(Statement::CreateTable(ct)) => rows.keys.push(domain_key(&ct.name)),
+                Ddl::Parsed(Statement::CreateView(v)) => rows.keys.push(domain_key(&v.name)),
                 Ddl::Parsed(_) => {}
                 Ddl::Rejected(sql) => {
-                    keys.extend(rejected_row_type(sql));
-                    keys.extend(crate::rejected_ddl::read(sql).into_iter().filter_map(|r| match r {
+                    rows.keys.extend(rejected_row_type(sql));
+                    rows.keys.extend(crate::rejected_ddl::read(sql).into_iter().filter_map(|r| match r {
                         Rejection::Created(name) | Rejection::CreatedTemp(name) => Some(domain_key(&name)),
                         _ => None,
                     }));
                 }
             }
         }
-        keys.retain(|k| !k.is_empty() && !PG_CATALOG_TYPES.contains(&k.as_str()));
-        keys.sort();
-        keys.dedup();
-        RowTypes(keys)
+        rows.keys.retain(|k| !k.is_empty());
+        // The domains over them, whatever the order of the DDL: a domain can be over a domain.
+        loop {
+            let before = (rows.keys.len(), rows.any);
+            for d in ddl {
+                match d {
+                    Ddl::Parsed(Statement::CreateDomain(dom)) if rows.names(&dom.data_type) => {
+                        rows.add(domain_key(&dom.name));
+                    }
+                    Ddl::Parsed(_) => {}
+                    Ddl::Rejected(sql) => {
+                        for r in crate::rejected_ddl::read(sql) {
+                            match r {
+                                Rejection::CreatedDomain(name) if rows.named_in(sql) => rows.add(domain_key(&name)),
+                                Rejection::AnyDomain if rows.named_in(sql) => rows.any = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if before == (rows.keys.len(), rows.any) {
+                break;
+            }
+        }
+        rows.keys.sort();
+        rows.keys.dedup();
+        rows
+    }
+
+    fn add(&mut self, key: String) {
+        if !key.is_empty() && !self.keys.contains(&key) {
+            self.keys.push(key);
+        }
+    }
+
+    /// Whether a type whose last name is `key`, lower-cased, written through `schema` (as
+    /// Postgres folds it) or through none, is a row type.
+    fn has(&self, key: &str, schema: Option<&str>) -> bool {
+        let catalog = matches!(schema, None | Some("pg_catalog"));
+        if catalog && PG_CATALOG_TYPES.contains(&key) {
+            return false;
+        }
+        // Every relation of the system catalogs has a row type (`pg_class`): what `pg_catalog`
+        // holds under a `pg_` name and predefines no type under, and all of `information_schema`
+        // but its five domains.
+        if catalog && key.starts_with("pg_") {
+            return true;
+        }
+        if schema == Some("information_schema") {
+            return !INFORMATION_SCHEMA_DOMAINS.contains(&key);
+        }
+        self.any || self.keys.iter().any(|k| k == key)
     }
 
     /// Whether `dt`, a column's declared type or a cast's target, is a row type or an array of one.
     pub fn names(&self, dt: &DataType) -> bool {
         match dt {
-            DataType::Custom(name, modifiers) => modifiers.is_empty() && self.0.contains(&domain_key(name)),
+            DataType::Custom(name, modifiers) => {
+                let schema = name.0.len().checked_sub(2).and_then(|i| name.0[i].as_ident()).map(crate::dml::fold_ident);
+                modifiers.is_empty() && self.has(&domain_key(name), schema.as_deref())
+            }
             DataType::Array(
                 ArrayElemTypeDef::SquareBracket(elem, _)
                 | ArrayElemTypeDef::AngleBracket(elem)
@@ -723,12 +797,23 @@ impl RowTypes {
         }
     }
 
-    /// The same for a type spelled as text, as a declared function's return type is: its last part,
-    /// unquoted and in lower case, an array's element included.
+    /// The same for a type spelled as text, as a declared function's return type is: its last part
+    /// and the schema before it, unquoted and in lower case, an array's element included.
     pub fn names_spelled(&self, spelled: &str) -> bool {
         let elem = spelled.trim().trim_end_matches("[]").trim();
-        let last = elem.rsplit('.').next().unwrap_or(elem).trim_matches('"').to_lowercase();
-        self.0.contains(&last)
+        let mut parts = elem.rsplit('.').map(|p| p.trim().trim_matches('"').to_lowercase());
+        let last = parts.next().unwrap_or_default();
+        self.has(&last, parts.next().as_deref())
+    }
+
+    /// Whether the text of a statement the parser rejected names a row type: any of its words, a
+    /// dotted name read as a type's is ([`RowTypes::names_spelled`]). A word that is no type's
+    /// name and is spelled as a row type's (`VALUE` beside a table `value`) counts, which refuses
+    /// more.
+    fn named_in(&self, sql: &str) -> bool {
+        sql.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '"')))
+            .filter(|w| !w.is_empty())
+            .any(|w| self.names_spelled(w))
     }
 }
 
@@ -918,12 +1003,22 @@ impl Domains {
 
     /// The type a column declared as `dt` holds: `dt`, or the type the domain it names is over,
     /// followed through a domain over a domain.
+    ///
+    /// A name is looked up by its last part, so it is followed only where that part is the
+    /// domain's alone. Where something else of the DDL makes a type under it in any schema, a
+    /// `CREATE TYPE`, a table or a view, the column may be of that type, and keeps its name:
+    /// beside `CREATE DOMAIN s1.d AS integer`, a column `s2.d` of the range `s2.d` was an
+    /// integer, whose `=` is identity where a `numeric` range's is not (#550).
     pub fn resolve<'a>(&'a self, mut dt: &'a DataType) -> &'a DataType {
         // A domain over itself is not one Postgres creates; the bound keeps such an input finite,
         // and leaves its column the domain's name.
         for _ in 0..=self.bases.len() {
             let DataType::Custom(name, modifiers) = dt else { break };
-            match self.bases.get(&domain_key(name)) {
+            let key = domain_key(name);
+            if self.any_other || self.others.contains(&key) {
+                break;
+            }
+            match self.bases.get(&key) {
                 Some(Some(base)) if modifiers.is_empty() => dt = base,
                 _ => break,
             }
@@ -2039,8 +2134,9 @@ impl Builder {
             let data_type = self.domains.resolve(&c.data_type);
             let rendered = data_type.to_string();
             // A row type of the DDL's own, or an array of one, is a row and not a value of a type
-            // the frontend does not know ([`RowTypes`]).
-            let ty = match self.rows.names(data_type) {
+            // the frontend does not know ([`RowTypes`]): asked of the type as it is written too,
+            // which may be a row type under a domain's name.
+            let ty = match self.rows.names(&c.data_type) || self.rows.names(data_type) {
                 true => crate::types::RECORD.to_string(),
                 false => column_type(data_type),
             };
