@@ -9,6 +9,7 @@
 -- expect qed: proved
 -- expect sqleq-solver: proved
 -- expect cvc5: proved
+-- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: issue #237: sqleq-solver proved this guard over an integer column and not over a
 --   timestamptz one

@@ -9,6 +9,7 @@
 -- expect qed: no-proof
 -- expect sqleq-solver: proved
 -- expect cvc5: proved
+-- expect lean: unsupported
 -- origin: two sums over "t" against two that match no one to one: each side is the table, split
 --   at another value
 -- argument: on every row exactly one of d > n and (d > n) IS NOT TRUE holds, whatever n is, so

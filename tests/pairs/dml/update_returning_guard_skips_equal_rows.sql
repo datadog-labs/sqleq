@@ -9,6 +9,7 @@
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect cvc5: model
+-- expect lean: unsupported
 -- origin: a pair of two goals, of which the first holds: the two leave one table, and a prover
 --   that answers the plan's goals one by one must not call the pair proved on the first
 -- witness: t = {(1, 1, 2)}: both leave t as it is, and A returns one row where B returns none

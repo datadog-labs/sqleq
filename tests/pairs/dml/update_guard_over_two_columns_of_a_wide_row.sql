@@ -9,6 +9,7 @@
 -- expect qed: proved
 -- expect sqleq-solver: proved
 -- expect cvc5: proved
+-- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: issue #237: sqleq-solver proved this guard over two columns once any of three other
 --   nullable columns was dropped from the table, and not over the table as it is
