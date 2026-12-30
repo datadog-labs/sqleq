@@ -61,7 +61,7 @@ class Sqleq(unittest.TestCase):
     def test_a_pair_the_frontend_does_not_lower_is_not_taken_by_a_prover(self):
         refused = {"status": "refused", "lowered": False, "lower_wall": 0.01, "refuse_kind": "unsupported",
                    "message": "unsupported: window function (OVER)\nmore"}
-        for axis in ("sqleq-solver", "qed", "cvc5", "cvc5-bounded"):
+        for axis in ("sqleq-solver", "cvc5", "cvc5-bounded"):
             verdict, seconds, more = sqleq.answer_of(axis, refused)
             self.assertEqual((verdict, seconds, more["raw"]), ("UNSUPPORTED", 0.01, "frontend refused"))
             self.assertEqual(more["note"], "unsupported: window function (OVER)")
@@ -75,7 +75,6 @@ class Sqleq(unittest.TestCase):
 
     def test_the_seconds_are_the_lowering_and_the_axiss_own(self):
         self.assertEqual(sqleq.answer_of("sqleq-solver", lowered(s_bucket="proved", s_ms=500))[:2], ("EQ", 0.75))
-        self.assertEqual(sqleq.answer_of("qed", lowered(status="provable", prove_wall=1.5))[:2], ("EQ", 1.75))
         self.assertEqual(sqleq.answer_of("cvc5", lowered(c_bucket="proved", c_ms=1000))[:2], ("EQ", 1.25))
         self.assertEqual(sqleq.answer_of("cvc5-bounded", lowered(b_bucket="no-model", b_ms=250, b_raw={"bound": 40}))[:2], ("BOUNDED", 0.5))
         self.assertEqual(sqleq.answer_of("fuzz", lowered(f_verdict="no-counterexample", f_ms=1500))[:2], ("UNKNOWN", 1.5))
@@ -87,8 +86,6 @@ class Sqleq(unittest.TestCase):
         self.assertEqual([said("sqleq-solver", s_bucket=b)[0] for b in ("proved", "proved-literal", "no-proof", "timeout", "unsupported", "error", None)],
                          ["EQ", "EQ", "UNKNOWN", "TIMEOUT", "UNSUPPORTED", "ERROR", "ERROR"])
         self.assertEqual(said("sqleq-solver", s_bucket="proved-literal"), ("EQ", "proved-literal"))
-        self.assertEqual([said("qed", status=s)[0] for s in ("provable", "unprovable", "timeout", "refused", "panic", "error")],
-                         ["EQ", "UNKNOWN", "TIMEOUT", "UNSUPPORTED", "ERROR", "ERROR"])
         self.assertEqual([said("cvc5", c_bucket=b)[0] for b in ("proved", "proved-literal", "model", "timeout", "no-proof", "unknown", "unsupported", "error")],
                          ["EQ", "EQ", "NEQ", "TIMEOUT", "UNKNOWN", "UNKNOWN", "UNSUPPORTED", "ERROR"])
         self.assertEqual(said("cvc5", c_bucket="error", c_note="TIMEOUT after the grace")[0], "TIMEOUT")
@@ -131,7 +128,7 @@ class Sqleq(unittest.TestCase):
             verdict, _, more = sqleq.answer_of(axis, lowered(order=order, **row))
             return verdict, more["raw"], more["note"], more["order"]
         proofs = [("sqleq-solver", {"s_bucket": "proved-unordered"}), ("sqleq-solver", {"s_bucket": "proved-literal-unordered"}),
-                  ("qed", {"status": "provable-unordered"}), ("cvc5", {"c_bucket": "proved-unordered"}),
+                  ("cvc5", {"c_bucket": "proved-unordered"}),
                   ("cvc5", {"c_bucket": "proved-literal-unordered"}), ("cvc5-bounded", {"b_bucket": "proved-literal-unordered"})]
         self.assertIn("EQ-UNORDERED", rows.VERDICTS)
         for axis, row in proofs:
@@ -170,7 +167,7 @@ class Sqleq(unittest.TestCase):
     def test_a_plan_with_the_sort_keys_in_it_is_a_proof_of_the_lists_and_its_model_no_answer(self):
         keys = {"finding": "keys"}
         # the plan carries the values the two queries sort by: a proof of it is of the two lists
-        for axis, row in (("sqleq-solver", {"s_bucket": "proved"}), ("qed", {"status": "provable"}), ("cvc5", {"c_bucket": "proved"}),
+        for axis, row in (("sqleq-solver", {"s_bucket": "proved"}), ("cvc5", {"c_bucket": "proved"}),
                           ("cvc5-bounded", {"b_bucket": "proved-literal", "b_raw": {"bound": 3}})):
             self.assertEqual(sqleq.answer_of(axis, lowered(order=keys, **row))[0], "EQ", axis)
         self.assertEqual(sqleq.answer_of("sqleq-solver", lowered(order=keys, s_bucket="no-proof"))[0], "UNKNOWN")
@@ -209,14 +206,13 @@ class Sqleq(unittest.TestCase):
         self.assertEqual(sqleq.order_instance("t=[('1')]"), "t=[('1')]")
 
     def test_sqleq_check_is_asked_as_run_sqleq_sh_asks_it(self):
-        env = {"SQLEQ_BIN": "/b", "QED_PROVER": "/q/prover", "QED_SOLVERS": "/q/solvers", "CVC5_BOUND": "40"}
+        env = {"SQLEQ_BIN": "/b", "CVC5_BOUND": "40"}
         head = ["/b/sqleq-check", "--expect", "report-only", "--no-retry", "-q", "-t"]
-        self.assertEqual(sqleq.command("sqleq-solver", env), (head + ["10", "-j", "1", "--axes", "frontend,sqleq-solver", "--bin-dir", "/b",
-                                                                     "--sqleq-solver-bin", "/b/sqleq-solver", "--sqleq-solver-jobs", "1"], None))
-        self.assertEqual(sqleq.command("qed", env), (head + ["10", "-j", "1", "--axes", "frontend,qed", "--bin-dir", "/b", "--prover", "/q/prover"], "/q/solvers"))
-        self.assertEqual(sqleq.command("cvc5", env)[0][5:], ["-t", "10.5", "-j", "1", "--axes", "frontend,cvc5", "--bin-dir", "/b", "--cvc5-bin", "/b/sqleq-cvc5"])
-        self.assertEqual(sqleq.command("cvc5-bounded", env)[0][-2:], ["--cvc5-bound", "40"])
-        self.assertEqual(sqleq.command("fuzz", env)[0][5:], ["-t", "10", "-j", "1", "--axes", "fuzz", "--bin-dir", "/b"])
+        self.assertEqual(sqleq.command("sqleq-solver", env), head + ["10", "-j", "1", "--axes", "frontend,sqleq-solver", "--bin-dir", "/b",
+                                                                    "--sqleq-solver-bin", "/b/sqleq-solver", "--sqleq-solver-jobs", "1"])
+        self.assertEqual(sqleq.command("cvc5", env)[5:], ["-t", "10.5", "-j", "1", "--axes", "frontend,cvc5", "--bin-dir", "/b", "--cvc5-bin", "/b/sqleq-cvc5"])
+        self.assertEqual(sqleq.command("cvc5-bounded", env)[-2:], ["--cvc5-bound", "40"])
+        self.assertEqual(sqleq.command("fuzz", env)[5:], ["-t", "10", "-j", "1", "--axes", "fuzz", "--bin-dir", "/b"])
         with self.assertRaises(KeyError):
             sqleq.command("cvc5-bounded", {**env, "CVC5_BOUND": ""})   # a bound nobody said is no bound
 

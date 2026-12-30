@@ -25,6 +25,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import slots   # noqa: E402
 
+# "qed" is sqleq_qed, a step no pass runs any more (sqleq-check has no QED prover): a pass that
+# ran it still merges with its rows
 JSONL = ["fuzz", "sqleq-solver", "qed", "cvc5", "cvc5-bounded", "qed_original",
          "polygon", "sqlution", "sqlwitness", "parseval"]
 

@@ -5,7 +5,7 @@
 # Copyright 2026-Present Datadog, Inc.
 
 # run_sqleq.sh SET AXIS: one sqleq solver on one set, into $RUNS/SET/AXIS.jsonl (resumes).
-#   AXIS = sqleq-solver | qed | cvc5 | cvc5-bounded | fuzz
+#   AXIS = sqleq-solver | cvc5 | cvc5-bounded | fuzz
 #   CASES=DIR overrides the set's cases (a sample's copy).
 # A set that MySQL judges is read in MySQL's spelling, DIR's sibling cases-mysql: its files say
 # `-- dialect: mysql`, so sqleq reads the pair as MySQL does, and sqleq-fuzz runs it on MySQL.
@@ -39,8 +39,6 @@ case $AXIS in
   # sqleq-check runs one sqleq-solver driver unless told otherwise: with $J of them, this solver
   # works under the load every other one has, $J pairs at once
   sqleq-solver) extra="--sqleq-solver-bin $SQLEQ_BIN/sqleq-solver --sqleq-solver-jobs $J" ;;
-  # the prover qed_original runs too ($QED_PROVER, which sqleq-check reads), with its z3 and cvc5
-  qed) extra="--prover $QED_PROVER"; PATH=$QED_SOLVERS:$PATH; export PATH ;;
   fuzz) extra=""; TT=$FUZZ_T ;;   # the truth's counterexamples, not a solver in the tables
   *) echo "unknown axis $AXIS" >&2; exit 2 ;;
 esac

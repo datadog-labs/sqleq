@@ -1,6 +1,6 @@
 # VeriEQL comparison
 
-Eleven solvers on VeriEQL's three benchmark sets and, when named, three of SQLution's. Result: a
+Ten solvers on VeriEQL's three benchmark sets and, when named, three of SQLution's. Result: a
 page with an answer table per set (proved, refuted, no counterexample up to k rows, gave up, timeout,
 unsupported, error, wrong proofs) and cactus plots, unsat and sat apart.
 
@@ -58,7 +58,6 @@ and for ParSEval, whose pin moved since, the ones its own lock file names.
 | `sqlsolver_original` | SQLSolver (Java), its own Calcite front end, behind the input layer of `patches/sqlsolver-sqleq-input.patch`: not SQLSolver as shipped ([below](#what-the-patches-change)) |
 | `sqleq_sqlsolver` | `sqleq-solver`, sqleq's rewrite of SQLSolver's prover, on sqleq's frontend |
 | `qed_original` | QED's prover with its own parser, which reads each pair in a JVM of its own |
-| `sqleq_qed` | the same QED prover (`$QED_PROVER`) on sqleq's frontend |
 | `sqleq_cvc5` | cvc5 (pinned by `tools/build_cvc5.sh`), a proof over tables of any size |
 | `sqleq_cvc5_bounded` | cvc5 looking for a counterexample of at most k rows a table, k = 0, 1, 2, … until the time is up |
 | `verieql` | VeriEQL in its own timeout mode: bound 1, 2, 3, … until the time is up |
@@ -66,6 +65,10 @@ and for ParSEval, whose pin moved since, the ones its own lock file names.
 | `sqlution` | SQLution (VLDB 2027), bounded verification: bound 1, 2, 3, … until the time is up, behind `patches/sqlution-sqleq-input.patch`: not SQLution as shipped ([below](#what-the-patches-change)) |
 | `sqlwitness` | SQLWitness (SIGMOD 2027), counterexamples it generates and confirms on PostgreSQL 17 |
 | `parseval` | ParSEval (PVLDB 2025) as of v1.1.0, its rewrite: databases built to cover the branches of the two queries, each checked on PostgreSQL 17 |
+
+Runs from before sqleq-check dropped the QED prover have an eleventh, `sqleq_qed`: that prover on
+sqleq's frontend. No run starts it any more; `compare.py` and the page still show it for a run
+that has its rows.
 
 The last four only refute, and each has its own runner, `run_TOOL.sh SET`, which writes one line a
 pair in one format:
@@ -114,10 +117,9 @@ directory's runs; [`bench/suite/`](../suite/README.md) says what it does about e
   claim past `T` is turned into a timeout afterwards from each tool's own clock. `qed_original`
   has `T` to parse and then `T` to prove. Its parser starts anew for every pair, since in a JVM
   that has parsed other pairs its answer depends on which they were; the classes it loads for
-  the parse are then inside its time, as SQLSolver's are. `sqleq_qed` leaves QED's limit per SMT call at its
-  default 10 s, where `qed_original` sets it to `T`. cvc5's own limit is `T` only up to `T` = 16 s.
-  SQLWitness and ParSEval each run all their workers on one PostgreSQL server. Only SQLution's JVM
-  has a memory limit, and nothing records CPU time.
+  the parse are then inside its time, as SQLSolver's are. cvc5's own limit is `T` only up to
+  `T` = 16 s. SQLWitness and ParSEval each run all their workers on one PostgreSQL server. Only
+  SQLution's JVM has a memory limit, and nothing records CPU time.
 - **The constraints differ by tool.** VeriEQL and Polygon read VeriEQL's own constraint list. The
   others read the case file, which leaves out what a `CREATE TABLE` cannot state
   (`manifest.jsonl` says which, pair by pair). Each runner then drops or adds what its tool cannot
