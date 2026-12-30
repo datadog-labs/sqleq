@@ -103,7 +103,7 @@ engines agree.
 
 ## What is not here yet
 
-- **The tools.** The eleven solvers of [`bench/verieql-comparison/`](../verieql-comparison/README.md)
+- **The tools.** The ten solvers of [`bench/verieql-comparison/`](../verieql-comparison/README.md)
   are not run from here. Its replay and its tables do go through `validate.py` and
   `engine_accepts.py`, on the engine `suites.toml` names for each set, Spider excepted: its case
   files are not yet written for SQLite. [`bench/suite/`](../suite/README.md) runs the tools over

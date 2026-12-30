@@ -40,18 +40,6 @@ family = "sqlsolver"
 starts = "a sqleq-check a pair, whose start is not counted; in it the frontend and a solver process"
 startup_in_limit = false
 
-[sqleq_qed]
-driver = "sqleq.py"
-option = "qed"
-items = "cases"
-python = "python3"
-needs = ["SQLEQ_BIN", "QED_PROVER", "QED_SOLVERS"]
-reads = { postgres = "postgres", mysql = "mysql", sqlite = "sqlite", calcite = "postgres", standard = "postgres", cockroach = "postgres", spark = "mysql" }
-answers = ["EQ"]
-family = "qed"
-starts = "a sqleq-check a pair, whose start is not counted; in it the frontend and a prover process"
-startup_in_limit = false
-
 [sqleq_cvc5]
 driver = "sqleq.py"
 option = "cvc5"
