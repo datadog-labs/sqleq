@@ -3748,6 +3748,13 @@ fn factor_instance(cat: &Catalog, fns: &Fns, tf: &TableFactor, offset: usize, ou
                 rel,
             ))
         }
+        // A call over closed arrays is a relation by now (`unnest::rows`). What is left names a
+        // column, or is an array in a spelling that pass does not read, or is in a pair that pass
+        // is not run on: another dialect's, or one lowered against no declared catalog.
+        TableFactor::UNNEST { .. } => Err(unsupported(
+            "unnest in a FROM, which is read only over parameters cast to arrays of a predefined type or over \
+             ARRAY[..] of constants, in Postgres and against a declared catalog",
+        )),
         other => Err(unsupported(format!("FROM factor {other:?}"))),
     }
 }

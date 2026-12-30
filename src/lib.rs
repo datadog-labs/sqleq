@@ -82,6 +82,7 @@ pub mod split;
 /// into a job for `sqleq-solver`.
 pub mod sqlsolver;
 mod types;
+mod unnest;
 mod verify;
 
 // The typed reader of the IR this frontend lowers to. sqleq-solver and sqleq-cvc5 both read plans
@@ -2092,6 +2093,14 @@ fn parse_input(
     // strip after this point can, and `params::mentioned` documents what that cost when the check read
     // the trees instead.
     let seen = params::mentioned(&queries);
+    // After `params::mentioned`, which is to read the `$N` of an array this writes into a table's
+    // name, and before every pass that reads a `FROM`: a call of `unnest` over closed arrays is
+    // the relation its rows are ([`unnest::rows`]). Where the lowering reads the declared catalog,
+    // which is where the table of an array is declared; and Postgres's `unnest`, no other
+    // dialect's.
+    if resolve && dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
+        unnest::rows(&mut catalog, &mut queries)?;
+    }
     // Before `strip_schema`, which would otherwise turn `part_16.c` into something a CTE named `c`
     // captures.
     normalize::inline_ctes(&mut queries);

@@ -9,6 +9,21 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`unnest` of closed arrays in a `FROM` is read as its rows.** A table function in a `FROM`
+  was refused, and with it the batch shapes that key a statement by arrays: `WHERE (a, b) IN
+  (SELECT * FROM unnest($1::int[], $2::text[]))`, a join with `unnest($1::bigint[]) AS u (id)`.
+  A call whose arguments name no column is now a relation of the pair. Over parameters cast to
+  array types it is a scan of a table the plan declares for the call, with the position as its
+  key and one column for each array; the table is named by the call, so one call is one table on
+  both sides, and it is tied to nothing else: not to another call over the same parameters and
+  not to `= ANY($n)`, which costs proofs and no soundness. Over `ARRAY[..]` constructors of
+  constants and parameters it is the `VALUES` list of the elements, a shorter array padded with
+  `NULL`. `WITH ORDINALITY` is read in both. A cvc5 model of a plan that reads a parameter's
+  table is a candidate, since the plan does not hold the table to the parameter (`left_out`).
+  PostgreSQL only, and under a declared or seeded catalog; an array that names a column, a call
+  that mixes the two kinds, an element type the DDL declares and a call in a select list stay
+  refused. See "The rows of an array" in `docs/SOUNDNESS.md`; the pairs are in
+  `tests/pairs/unnest`.
 - **The provers cross-check the gather family.** An `INSERT … VALUES` against an `INSERT` over
   `unnest` of parameters has `$1` as a value on one side and an array on the other, and is
   refused with `$N` bound alike. Under the gather rule, the binding Lean proves such a pair
