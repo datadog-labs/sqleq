@@ -6,7 +6,7 @@
 
 """sqleq's own rows: `sqleq-check` on a pair's case file, one of its axes a row of the results.
 
-    python3 -I drivers/sqleq.py AXIS IN.jsonl OUT.jsonl     # AXIS: sqleq-solver | qed | cvc5 | cvc5-bounded | fuzz
+    python3 -I drivers/sqleq.py AXIS IN.jsonl OUT.jsonl     # AXIS: sqleq-solver | cvc5 | cvc5-bounded | fuzz
 
 An item is `{"case", "path", "dialect", "as"}`: the case file in the suite, the dialect its
 header names, and the dialect sqleq reads it as. A pair in a dialect sqleq-check has no reading
@@ -21,18 +21,17 @@ the options ../../verieql-comparison/run_sqleq.sh gives it:
 | AXIS         | more options                                              | the answer, of sqleq-check's row |
 |--------------|-----------------------------------------------------------|----------------------------------|
 | sqleq-solver | `--sqleq-solver-bin`, `--sqleq-solver-jobs 1`             | `s_bucket`: proved, proved-literal EQ; no-proof UNKNOWN; timeout; unsupported |
-| qed          | `--prover $QED_PROVER`, `$QED_SOLVERS` first on PATH      | `status`: provable EQ; unprovable UNKNOWN; timeout; refused UNSUPPORTED |
 | cvc5         | `--cvc5-bin`, `-t` such that cvc5's own limit is T (T + 0.5) | `c_bucket`: proved, proved-literal EQ; model NEQ; no-proof, unknown UNKNOWN; timeout; unsupported |
 | cvc5-bounded | the same, and `--cvc5-bound $CVC5_BOUND`                  | `b_bucket`: model NEQ; no-model BOUNDED; timeout or unknown with every database up to k >= 1 rows a table ruled out BOUNDED, else TIMEOUT or UNKNOWN; proved-literal EQ; unsupported |
 | fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; counterexample-order NEQ or UNKNOWN (below); no-counterexample, no-counterexample-unordered UNKNOWN; timeout; error ENGINE-REFUSED, UNSUPPORTED or ERROR (below); any other word UNSUPPORTED |
 
-A pair the frontend does not lower is UNSUPPORTED for the four provers (TIMEOUT or ERROR when the
+A pair the frontend does not lower is UNSUPPORTED for the three provers (TIMEOUT or ERROR when the
 frontend ran out of time or failed), with the frontend's reason in `note`. Anything else is ERROR.
 sqleq-check's own word is `raw`.
 
 **A proof of the rows alone.** Where a query ends in an `ORDER BY` and sqleq does not show the two
 results come in one order, its proof's word ends in `-unordered` (`proved-unordered`,
-`proved-literal-unordered`, `provable-unordered`) and its row's `order` says why. The answer is
+`proved-literal-unordered`) and its row's `order` says why. The answer is
 EQ-UNORDERED, a verdict of its own, whatever the reason: the same rows the same number of times,
 and nothing about their order. `note` has the word and the reason, and `order` the reason alone
 (`one-side`: one query ends in an `ORDER BY` and the other in none, where the suite compares no
@@ -55,7 +54,7 @@ the fuzzer does not read the pair (`DECLINED`), with its reason; and ERROR for a
 one the queries raise on the rows.
 
 `seconds` is sqleq-check's count, as ../../verieql-comparison/compare.py reads it: the lowering
-(`lower_wall`) and the axis's own time (`s_ms`, `prove_wall`, `c_ms`, `b_ms`); for the fuzzer its
+(`lower_wall`) and the axis's own time (`s_ms`, `c_ms`, `b_ms`); for the fuzzer its
 process's time (`f_ms`), its database server's start included. The start of sqleq-check and of
 the solver's process is not in it; it is in the row's `wall_seconds`. The pair is killed with all
 it started at T + GRACE.
@@ -89,7 +88,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rows   # noqa: E402
 
-AXES = ("sqleq-solver", "qed", "cvc5", "cvc5-bounded", "fuzz")
+AXES = ("sqleq-solver", "cvc5", "cvc5-bounded", "fuzz")
 READ = ("postgres", "mysql", "sqlite")   # the dialects sqleq-check reads by a file's own header
 MOST_ROWS = 10000              # of a counterexample written as statements
 
@@ -157,16 +156,6 @@ def ans_sqleq_solver(r):
     verdict = {"proved": "EQ", "proved-literal": "EQ", "no-proof": "UNKNOWN", "timeout": "TIMEOUT",
                "unsupported": "UNSUPPORTED"}.get(b, "ERROR")
     return verdict, _seconds(r, "s_ms", 1000), {"raw": b, "note": r.get("s_note") or ""}
-
-
-def ans_qed(r):
-    s = r.get("status")
-    alone = rows_alone(s, r)
-    if alone:
-        return alone[0], _seconds(r, "prove_wall", 1), {"raw": s, "order": alone[2], "note": alone[1]}
-    verdict = {"provable": "EQ", "unprovable": "UNKNOWN", "timeout": "TIMEOUT", "refused": "UNSUPPORTED"}.get(s, "ERROR")
-    note = "" if verdict in ("EQ", "UNKNOWN") else rows.first(r.get("message") or r.get("q_tail") or "")
-    return verdict, _seconds(r, "prove_wall", 1), {"raw": s, "note": note}
 
 
 def ans_cvc5(r):
@@ -270,7 +259,7 @@ def ans_fuzz(r):
     return verdict, float(r.get("f_ms") or 0) / 1000, {"raw": w, "note": note}
 
 
-ANSWER = {"sqleq-solver": ans_sqleq_solver, "qed": ans_qed, "cvc5": ans_cvc5, "cvc5-bounded": ans_bounded, "fuzz": ans_fuzz}
+ANSWER = {"sqleq-solver": ans_sqleq_solver, "cvc5": ans_cvc5, "cvc5-bounded": ans_bounded, "fuzz": ans_fuzz}
 
 
 def answer_of(axis, r):
@@ -536,13 +525,11 @@ def cvc5_budget(t):
 
 
 def command(axis, env):
-    """(sqleq-check's command line but for the pair, what goes first on PATH) for the axis."""
+    """sqleq-check's command line for the axis, but for the pair."""
     bin_dir = need(env, "SQLEQ_BIN")
-    limit, more, path = rows.T, [], None
+    limit, more = rows.T, []
     if axis == "sqleq-solver":
         more = ["--sqleq-solver-bin", os.path.join(bin_dir, "sqleq-solver"), "--sqleq-solver-jobs", "1"]
-    elif axis == "qed":
-        more, path = ["--prover", need(env, "QED_PROVER")], need(env, "QED_SOLVERS")
     elif axis in ("cvc5", "cvc5-bounded"):
         limit, more = cvc5_budget(rows.T), ["--cvc5-bin", os.path.join(bin_dir, "sqleq-cvc5")]
         if axis == "cvc5-bounded":
@@ -550,7 +537,7 @@ def command(axis, env):
     axes = "fuzz" if axis == "fuzz" else f"frontend,{axis}"
     cmd = [os.path.join(bin_dir, "sqleq-check"), "--expect", "report-only", "--no-retry", "-q", "-t", f"{limit:g}", "-j", "1",
            "--axes", axes, "--bin-dir", bin_dir] + more
-    return cmd, path
+    return cmd
 
 
 def main():
@@ -559,13 +546,11 @@ def main():
     axis = sys.argv.pop(1)
     env = {k: v for k, v in os.environ.items() if v or k not in ("SQLEQ_PG_BIN", "SQLEQ_MYSQL_URL")}   # unset, not empty
     try:
-        cmd, path = command(axis, env)
+        cmd = command(axis, env)
     except KeyError as e:
         sys.exit(f"sqleq.py: {e.args[0]} is not set")
     if not os.path.isfile(cmd[0]):
         sys.exit(f"sqleq.py: no {cmd[0]}")
-    if path:
-        env["PATH"] = path + ":" + env.get("PATH", "/usr/bin:/bin")
 
     def answer(item):
         work = tempfile.mkdtemp(prefix="sqleq-")

@@ -8,7 +8,7 @@
 
     python3 -I make_cases.py leetcode            # into $CASES_ROOT/leetcode/
     python3 -I make_cases.py calcite             # calcite and literature: cases/all/<index>.sql
-    sqleq-check --expect report-only --cvc5 --qed --sqleq-solver --axes frontend,fuzz \\
+    sqleq-check --expect report-only --cvc5 --sqleq-solver --axes frontend,fuzz \\
         --jsonl target/verieql/leetcode/run.jsonl target/verieql/leetcode/cases
 
 The input is `experiments/2025_10_31/SET.out` of https://github.com/VeriEQL/VeriEQL at the

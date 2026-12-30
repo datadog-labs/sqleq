@@ -86,7 +86,7 @@ for set in $SETS; do
   # 3. the truth's counterexamples: sqleq-fuzz, on that engine
   stamp "fuzz $set"; sh "$BENCH/run_sqleq.sh" "$set" fuzz
   # 4. the solvers
-  for ax in sqleq-solver qed cvc5 cvc5-bounded; do stamp "$ax $set"; sh "$BENCH/run_sqleq.sh" "$set" "$ax"; done
+  for ax in sqleq-solver cvc5 cvc5-bounded; do stamp "$ax $set"; sh "$BENCH/run_sqleq.sh" "$set" "$ax"; done
   stamp "sqlsolver_original $set"; sh "$BENCH/run_sqlsolver.sh" "$set"
   stamp "qed_original $set"; python3 -I "$BENCH/qed_original.py" "$set" "$T" "$J" > "$RUNS/$set/qed_original.log" 2>&1
   stamp "verieql $set"; sh "$BENCH/verieql_run.sh" "$set"

@@ -26,7 +26,7 @@ mkdir -p "$RUNS/$SET" "$TMPDIR"
 [ "$J" = 1 ] || { echo "slot_step.sh: J is $J, not 1: config.local.sh sets it; write J=\${J:-N} there" >&2; exit 2; }
 [ "$RUNS" = "$W/runs" ] || { echo "slot_step.sh: RUNS is $RUNS: config.local.sh sets it" >&2; exit 2; }
 case $STEP in
-  fuzz|sqleq-solver|qed|cvc5|cvc5-bounded) sh "$BENCH/run_sqleq.sh" "$SET" "$STEP" ;;
+  fuzz|sqleq-solver|cvc5|cvc5-bounded) sh "$BENCH/run_sqleq.sh" "$SET" "$STEP" ;;
   sqlsolver_original) sh "$BENCH/run_sqlsolver.sh" "$SET" ;;
   qed_original) python3 -I "$BENCH/qed_original.py" "$SET" "$T" "$J" > "$RUNS/$SET/qed_original.log" 2>&1 ;;
   verieql) sh "$BENCH/verieql_run.sh" "$SET" ;;
