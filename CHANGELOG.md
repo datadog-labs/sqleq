@@ -42,6 +42,20 @@ the command line, the IR or the library's API.
   `tests/fuzz/sqlite_engine.rs` asks SQLite 3.55.0 of each reading; see `docs/SOUNDNESS.md`,
   "A column outside `GROUP BY`".
 
+- **`sqleq-solver` proves a `CASE` against the `UNION ALL` of its branches.** `SELECT CASE WHEN
+  d > 0 THEN c ELSE d END FROM t` against `SELECT c FROM t WHERE d > 0 UNION ALL SELECT d FROM t
+  WHERE (d > 0) IS NOT TRUE` is one sum over `t` on one side and two on the other, and the bag
+  congruence rung matched sums of terms one to one only. Sums of terms it cannot match that way
+  are now compared row by row where every summand is a sum over the same rows: renamed to one
+  set of vars, with the same tables in each, the two sides must count the same at every row,
+  which Z3 decides as an equality of two integer sums of 0/1 terms. That also proves one split of
+  a table against another, a table against its split, three branches, a split of a join over
+  the same join, and an `UPDATE` (one `CASE` over the table) against the rows it writes under
+  `UNION ALL` with the rows it leaves. A split that drops the rows whose `d` is NULL, counts a
+  row twice, returns another value in a branch or uses `UNION` is not proved, and neither is a
+  summand that reads a table twice or joins on another column, nor a row deleted and inserted
+  again against the row updated. See [SQLSOLVER.md](docs/SQLSOLVER.md).
+
 - **The SQLite dialect reads a comparison of two kinds, by affinity** (#484). SQLite converts
   one side of a comparison by the affinity of the other before it compares: a column has the
   affinity of its declared type, and a value that is computed or written out has none. Over
@@ -732,6 +746,22 @@ the command line, the IR or the library's API.
   proofs among them, and says what the bridge was.
 
 ### Fixed
+
+- **`sqleq-solver`: a proof no longer comes and goes with the number of a parameter.** `UPDATE t
+  SET c = $2 WHERE id = $1` against the same statement with `AND c IS DISTINCT FROM $2` was proved
+  for some numberings of the two parameters and not for others, and never without the `WHERE`,
+  where `c` may be NULL. The guarded side stores `CASE WHEN … THEN $2 ELSE c END`, whose nullness
+  is a sum with one term per branch that yields NULL. The encoding read a selection only where
+  every guard was a single 0/1 term, so that sum made the whole value an uninterpreted function
+  of its summands, equal on the two sides only where both listed them in one order; the order is
+  the normalizer's, which follows the names in the terms, a parameter's number among them. A
+  guard that is a sum of 0/1 terms is now read as "one of them holds", with the obligation that
+  no two hold at once proved alongside the claim (`Encoder::with_sum_guards`); where that
+  reading fails a question, it is asked again as before. The pair is proved under every numbering
+  tried (`$1` to `$9`, a key parameter numbered before or after), for an integer and a text
+  column, nullable or not, with `WHERE id = $1`, `WHERE id > $1` and without. The same pair
+  guarded by `c <> $2`, by another column, by another parameter or by `IS NOT DISTINCT FROM` is
+  not proved. See [SQLSOLVER.md](docs/SQLSOLVER.md).
 
 - **cvc5: two false proofs, found before its proof was let decide a verdict.** Both were readings
   `docs/CVC5.md` listed, and each let cvc5 prove a pair PostgreSQL 17 tells apart.
