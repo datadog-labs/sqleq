@@ -1163,8 +1163,8 @@ what it is or refused:
   prover's `Values`, as before.
   A count that names a column or holds a query is refused where another query encloses its own,
   and lowered as before where none does. It is not renumbered: QED proves two such counts that
-  read two columns to be one count even when they are numbered as it reads them, and no other
-  prover reads a slice in that place.
+  read two columns to be one count even when they are numbered as it reads them, and
+  sqleq-solver and cvc5 refused every slice probed in that place.
 - **An unquoted `current_role`, `current_schema` or `system_user` is refused** (#372). Postgres
   reads each as the session's value (the role's name, the schema a name is created in, the
   authenticated user), whatever columns the tables have; the frontend's parser reads it as a

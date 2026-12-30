@@ -2019,8 +2019,9 @@ pub(crate) fn drops_subquery_order(q: &Query) -> bool {
 /// A count may hold a query (`LIMIT (SELECT max(a) FROM u)`), and under an enclosing query, whose
 /// rows `outer` is, that query numbers its own columns after theirs. Lowered here it numbered them
 /// from 0, onto the enclosing row's columns. A count that is not closed is refused there, not
-/// renumbered: QED proves two such counts that read different columns one count even when they are
-/// numbered as it reads them, and no other prover reads a slice in that place.
+/// renumbered: QED proves two such counts that read different columns one count even when they
+/// are numbered as it reads them, and sqleq-solver and cvc5 refused every slice probed in that
+/// place.
 fn count(cat: &Catalog, fns: &Fns, e: &Expr, outer: &[Binding]) -> Result<Value> {
     if !outer.is_empty() && !is_closed(e) {
         return Err(unsupported(
