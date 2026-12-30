@@ -165,6 +165,12 @@ fn guards(ids: &[u32], body: &UTerm) -> HashMap<u32, Vec<String>> {
     out
 }
 
+/// A summand as [`Congruence::pointwise`] compares it: its 0/1 factors, and the rest.
+type Summand = (Vec<UTerm>, Vec<UTerm>);
+/// The vars a summand sums over, each with its width and the tables that guard it
+/// ([`Congruence::scan`]).
+type Rows = Vec<(u32, (Option<usize>, Vec<String>))>;
+
 /// Whether base var `id` occurs in `t`, bound or not.
 fn mentions(t: &UTerm, id: u32) -> bool {
     fn var(v: &UVar, id: u32) -> bool {
@@ -307,7 +313,7 @@ impl Congruence<'_> {
             return false;
         }
         let Some((rows, _)) = self.scan(&xs[0]) else { return false };
-        let read = |t: &UTerm| -> Option<(Vec<UTerm>, Vec<UTerm>)> {
+        let read = |t: &UTerm| -> Option<Summand> {
             let (vars, mut body) = self.scan(t)?;
             if vars.len() != rows.len() {
                 return None;
@@ -329,7 +335,7 @@ impl Congruence<'_> {
             }
             Some(factors(&body).into_iter().partition(is_zero_one))
         };
-        let sides: Option<Vec<Vec<(Vec<UTerm>, Vec<UTerm>)>>> =
+        let sides: Option<Vec<Vec<Summand>>> =
             [xs, ys].iter().map(|ts| ts.iter().map(|t| read(t)).collect()).collect();
         let Some(sides) = sides else { return false };
         // The factors that are not 0/1 are the same in every summand, in some order.
@@ -343,7 +349,7 @@ impl Congruence<'_> {
             return false;
         }
         let ctx: Vec<UTerm> = shared.iter().filter(|m| matches!(m, UTerm::Table { .. })).cloned().collect();
-        let products = |side: &[(Vec<UTerm>, Vec<UTerm>)]| -> Vec<Vec<UTerm>> { side.iter().map(|(bs, _)| bs.clone()).collect() };
+        let products = |side: &[Summand]| -> Vec<Vec<UTerm>> { side.iter().map(|(bs, _)| bs.clone()).collect() };
         self.equal_counts(&ctx, &products(&sides[0]), &products(&sides[1]))
     }
 
@@ -359,8 +365,7 @@ impl Congruence<'_> {
     /// * `t(out) · b` is `Σ_x t(x) · [x = out] · b`. A branch that returns whole rows of a table,
     ///   as the rows an `UPDATE` leaves are, has the output row for its row, and no sum is left.
     ///   `x` is [`WHOLE_ROW`], as wide as the output row, and `[x = out]` is column by column.
-    #[allow(clippy::type_complexity)]
-    fn scan(&self, t: &UTerm) -> Option<(Vec<(u32, (Option<usize>, Vec<String>))>, UTerm)> {
+    fn scan(&self, t: &UTerm) -> Option<(Rows, UTerm)> {
         let fs = factors(t);
         let mut sums = fs.iter().enumerate().filter(|(_, f)| matches!(f, UTerm::Sum { .. }));
         let (ids, body): (Vec<u32>, UTerm) = match (sums.next(), sums.next()) {

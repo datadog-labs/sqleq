@@ -8,6 +8,7 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
+-- expect cvc5: model
 -- origin: the near miss of case_vs_union_all_of_its_branches.sql: a prover that compares the two
 --   sides row by row must count the row neither branch keeps
 -- witness: t = {(1, NULL)}: A returns one row, NULL, and B none, since NULL <= 0 is unknown

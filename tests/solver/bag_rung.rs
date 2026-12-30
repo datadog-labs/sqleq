@@ -118,14 +118,14 @@ fn a_guard_on_the_stored_value_is_proved_however_the_parameters_are_numbered() {
     // a parameter is its name, and the order of the normalized terms follows names: with a
     // nullable `c` the proof once came and went with `n`.
     let numbered: Vec<(u32, u32)> = (1..=9).map(|n| (n, if n == 1 { 2 } else { 1 })).chain([(2, 7), (5, 7)]).collect();
-    for c in 1..G.len() {
+    for (c, &ty) in G.iter().enumerate().skip(1) {
         for &(n, m) in &numbered {
             // The columns that are NOT NULL were proved under every numbering: three stand for all.
             if c > 2 && ![1, 2, 5].contains(&n) {
                 continue;
             }
             for hit in hits(m) {
-                let distinct = pred("IS DISTINCT FROM", vec![g(c), param(n, G[c])]);
+                let distinct = pred("IS DISTINCT FROM", vec![g(c), param(n, ty)]);
                 let (a, b) = (update_g(c, n, hit.clone(), None), update_g(c, n, hit, Some(distinct)));
                 assert!(proved(&pair(guarded(), a.clone(), b.clone())), "column {c}, ${n}, key ${m}: not proved:\n{a}\n{b}");
             }
