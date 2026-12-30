@@ -721,6 +721,22 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-solver`: a proof no longer comes and goes with the number of a parameter.** `UPDATE t
+  SET c = $2 WHERE id = $1` against the same statement with `AND c IS DISTINCT FROM $2` was proved
+  for some numberings of the two parameters and not for others, and never without the `WHERE`,
+  where `c` may be NULL. The guarded side stores `CASE WHEN … THEN $2 ELSE c END`, whose nullness
+  is a sum with one term per branch that yields NULL. The encoding read a selection only where
+  every guard was a single 0/1 term, so that sum made the whole value an uninterpreted function
+  of its summands, equal on the two sides only where both listed them in one order; the order is
+  the normalizer's, which follows the names in the terms, a parameter's number among them. A
+  guard that is a sum of 0/1 terms is now read as "one of them holds", with the obligation that
+  no two hold at once proved alongside the claim (`Encoder::with_sum_guards`); where that
+  reading fails a question, it is asked again as before. The pair is proved under every numbering
+  tried (`$1` to `$9`, a key parameter numbered before or after), for an integer and a text
+  column, nullable or not, with `WHERE id = $1`, `WHERE id > $1` and without. The same pair
+  guarded by `c <> $2`, by another column, by another parameter or by `IS NOT DISTINCT FROM` is
+  not proved. See [SQLSOLVER.md](docs/SQLSOLVER.md).
+
 - **cvc5: two false proofs, found before its proof was let decide a verdict.** Both were readings
   `docs/CVC5.md` listed, and each let cvc5 prove a pair PostgreSQL 17 tells apart.
   *A sum over a `numeric` was a sum of reals.* `x + y < y` holds of every two reals with `x < 0`,
@@ -764,22 +780,6 @@ the command line, the IR or the library's API.
   ran. On the Postgres and the DuckDB engines; the MySQL and SQLite engines bind no parameter.
   Two pins, `like_param_against_equality` and `like_param_against_equality_in_a_delete`. See
   [A `LIKE` parameter may be a pattern](docs/fuzz.md#a-like-parameter-may-be-a-pattern).
-
-- **`sqleq-solver`: a proof no longer comes and goes with the number of a parameter.** `UPDATE t
-  SET c = $2 WHERE id = $1` against the same statement with `AND c IS DISTINCT FROM $2` was proved
-  for some numberings of the two parameters and not for others, and never without the `WHERE`,
-  where `c` may be NULL. The guarded side stores `CASE WHEN … THEN $2 ELSE c END`, whose nullness
-  is a sum with one term per branch that yields NULL. The encoding read a selection only where
-  every guard was a single 0/1 term, so that sum made the whole value an uninterpreted function
-  of its summands, equal on the two sides only where both listed them in one order; the order is
-  the normalizer's, which follows the names in the terms, a parameter's number among them. A
-  guard that is a sum of 0/1 terms is now read as "one of them holds", with the obligation that
-  no two hold at once proved alongside the claim (`Encoder::with_sum_guards`); where that
-  reading fails a question, it is asked again as before. The pair is proved under every numbering
-  tried (`$1` to `$9`, a key parameter numbered before or after), for an integer and a text
-  column, nullable or not, with `WHERE id = $1`, `WHERE id > $1` and without. The same pair
-  guarded by `c <> $2`, by another column, by another parameter or by `IS NOT DISTINCT FROM` is
-  not proved. See [SQLSOLVER.md](docs/SQLSOLVER.md).
 
 - **`sqleq-frontend` reads a pair file's `-- catalog:` header** (#519). Only `sqleq-check` read
   it, and turned it into `--infer` or `--infer-seeded` for the frontend. Run by hand on a file
