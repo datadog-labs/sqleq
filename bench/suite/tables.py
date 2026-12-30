@@ -63,6 +63,10 @@ sets have is counted in both):
     problem_stats.tsv       set, tool: directories, those with a decided pair, those decided
                             throughout, the share of pairs decided, and the mean share a directory
     identical.tsv           set, tool: the pairs whose two queries are one text, by outcome
+    dialects.tsv            set, dialect, tool, pairs, and the pairs of each outcome: the pairs by
+                            the dialect their case file names. Where every tool is handed the
+                            same text (a pass of a selection of the suite), it shows what a tool
+                            does with pairs written in a dialect that is not its own
     disagreements.jsonl     every answer something contradicts, for a person to close: a proof
                             against a witness or a label, a counterexample the engine does not
                             confirm, a label a confirmed counterexample contradicts, a claim of a
@@ -104,7 +108,7 @@ def proves(rec):
 
 
 FILES = ("truth.tsv", "outcomes.tsv", "cross.tsv", "resources.tsv", "problems.tsv", "problem_stats.tsv", "identical.tsv",
-         "disagreements.jsonl")
+         "dialects.tsv", "disagreements.jsonl")
 
 
 def lines(path):
@@ -326,6 +330,19 @@ def compute(pass_dir, out):
             got = collections.Counter(s.outcome(tool, case) for case in s.cases if case in same)
             rows.append((s.name, tool, len(s.cases), len(same)) + tuple(got[o] for o in OUTCOMES))
     tsv(os.path.join(out, "identical.tsv"), ("set", "tool", "pairs", "identical") + OUTCOMES, rows)
+
+    written = collections.Counter()   # (set, dialect, tool, outcome) -> pairs
+    for s in sets:
+        for case in s.cases:
+            dialect = items.dialect(os.path.join(run["suite"], "sets", s.name, "cases", case))
+            for tool in s.records:
+                outcome = s.outcome(tool, case)
+                written[(s.name, dialect, tool, outcome)] += 1
+                written[("*", dialect, tool, outcome)] += 1
+    tsv(os.path.join(out, "dialects.tsv"), ("set", "dialect", "tool", "pairs") + OUTCOMES,
+        [(n, d, t, sum(written[(n, d, t, o)] for o in OUTCOMES)) + tuple(written[(n, d, t, o)] for o in OUTCOMES)
+         for n in names for d in sorted({k[1] for k in written if k[0] == n}) for t in tools
+         if any(written[(n, d, t, o)] for o in OUTCOMES)])
 
     with open(os.path.join(out, "disagreements.jsonl"), "w", encoding="utf-8") as f:
         for s in sets:
