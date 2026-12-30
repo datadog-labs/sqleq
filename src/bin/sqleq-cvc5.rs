@@ -17,10 +17,12 @@
 //! `schemas`. Each result line, appended and flushed per row, is `{name, verdict, ms, killed,
 //! literal?, refused?, error?, model?, counterexample?, semantics}` in `sqleq-solver`'s vocabulary:
 //! `EQ` for `unsat` (`literal: true` when the two IR trees are identical, tier 0, which is never a
-//! proof), `NEQ` for `sat` -- with the model's tables as `model`, one line of them as
-//! `counterexample`, and `model_exact`, true when the problem had no uninterpreted symbol and the
-//! plan lacks no constraint of the DDL that the model's rows may break (#462), so that the model is
-//! a database of the pair and nothing more; `model_inexact` says why when it is false -- `UNKNOWN` for cvc5's `unknown`, `NOTRANS` when the plan was not
+//! proof), `NEQ` for `sat` -- with the model's tables and the values of the pair's parameters as
+//! `model`, one line of them as `counterexample` (`t=[(1,0)]; $1=0`), and `model_exact`, true when
+//! the problem had no uninterpreted symbol but the parameters, the plan lacks no constraint of the
+//! DDL that the model's rows may break (#462), and each parameter can be bound to its value (#510),
+//! so that the model is a database of the pair with a binding and nothing more; `model_inexact` says
+//! why when it is false -- `UNKNOWN` for cvc5's `unknown`, `NOTRANS` when the plan was not
 //! encoded (`refused` says why, in `sqleq-solver`'s spelling where the reason is the IR reader's),
 //! `ERROR` when a cvc5 call failed, `HANG`, and `TRANSLATED` under `--dry-run`. Progress goes to
 //! stderr as `name verdict Nms`.
@@ -33,6 +35,12 @@
 //! caller answers by resuming on a fresh process over the rows not yet written. The grace is
 //! 250 ms unless given. It is there for a cvc5 that is on its way back at the limit, not for an
 //! answer: every check seen to come back later than that came back `unknown`.
+//!
+//! A row whose model is a candidate for its parameters' values alone has its answer, and cvc5 is
+//! then asked for a model with other values ([`rebind`]). The row waits for it for half of its time
+//! left and a second at most, with no grace, and does not ask where that is under 100 ms. Where the
+//! check runs on past that, the row is written with the candidate, and the process exits with status
+//! 3 as after a `HANG`. Under `--bound` the model found may have more rows than the candidate had.
 //!
 //! `--semantics` picks bags (the default: SQL's own) or sets; each `--opt` is a further cvc5
 //! `set-option`, `--opt=bags-deq-decompose=false` say; `--smt2=DIR` also writes each row's
@@ -79,7 +87,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sqleq::cvc5::{check, check_bounded_with, smt2, Bounded, Failure, Model, Options, Outcome, Semantics};
+use sqleq::cvc5::{check, check_bounded_with, rebind, smt2, Bounded, Failure, Options, Outcome, Semantics, Witness};
 use sqleq::ir::{self, Input};
 use sqleq::ir::identical_sides;
 
@@ -107,11 +115,12 @@ struct Row {
     #[serde(skip_serializing_if = "Option::is_none")]
     incomparable: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<Model>,
-    /// Whether the problem had no uninterpreted symbol, so that `model` is a database and nothing
-    /// more, and the plan lacks no constraint the model's rows may break; under a symbol the model
-    /// also fixes that symbol's values, and with a constraint left out the engine may refuse its
-    /// rows: either way it is only a candidate.
+    model: Option<Witness>,
+    /// Whether the problem had no uninterpreted symbol but its parameters, so that `model` is a
+    /// database and their values and nothing more, the plan lacks no constraint the model's rows
+    /// may break, and each parameter can be bound to its value; under another symbol the model also
+    /// fixes that symbol's values, and with a constraint left out the engine may refuse its rows:
+    /// either way it is only a candidate.
     #[serde(skip_serializing_if = "Option::is_none")]
     model_exact: Option<bool>,
     /// Why `model_exact` is false, in words that follow "candidate model, ".
@@ -194,11 +203,39 @@ fn usage_error(arg: &str) -> ! {
 }
 
 /// Why a model is a candidate and not a database of the pair: the constraints the plan lacks of
-/// the tables it holds rows of, or else the uninterpreted symbols it also values.
-fn inexact(model: &Model) -> String {
-    match model.left_out.as_slice() {
-        [] => "under uninterpreted symbols".to_string(),
-        lacks => format!("the plan lacks {}", lacks.join("; ")),
+/// the tables it holds rows of, or else the uninterpreted symbols it also values and the parameters
+/// whose type may not hold their value.
+fn inexact(model: &Witness) -> String {
+    if !model.left_out.is_empty() {
+        return format!("the plan lacks {}", model.left_out.join("; "));
+    }
+    let unfit: Vec<String> = model.parameters.iter().filter(|p| !p.fits).map(|p| p.to_string()).collect();
+    let symbols = model.uninterpreted.then(|| "under uninterpreted symbols".to_string());
+    let values = (!unfit.is_empty()).then(|| format!("with a value its parameter's type may not hold, {}", unfit.join(", ")));
+    symbols.into_iter().chain(values).collect::<Vec<_>>().join(" and ")
+}
+
+/// The most time a row that has a candidate waits for [`rebind`] to find a model.
+const REBIND: Duration = Duration::from_secs(1);
+
+/// The least time worth a try: in less, cvc5 finds little, and a busy machine makes it late.
+const REBIND_LEAST: Duration = Duration::from_millis(100);
+
+/// Until when a row started at `t0` waits for [`rebind`], and the time cvc5 is given, in
+/// milliseconds: half of what is left of the row's time, and less than that, for cvc5 to be back
+/// while the row waits. `None` where too little is left to ask.
+fn rebind_time(cap_ms: Option<u64>, t0: Instant) -> Option<(Instant, u64)> {
+    let now = Instant::now();
+    let left = cap_ms.map_or(Duration::MAX, |cap| Duration::from_millis(cap).saturating_sub(now - t0));
+    let wait = (left / 2).min(REBIND);
+    (wait >= REBIND_LEAST).then(|| (now + wait, wait.as_millis() as u64 * 3 / 4))
+}
+
+/// Whether [`rebind`] may find a model where this answer has a candidate.
+fn rebindable(done: &Done) -> bool {
+    match done {
+        Done::Outcome(Ok(Outcome::Different { model, .. })) | Done::Bounded(Ok(Bounded::Different { model, .. })) => model.rebindable(),
+        _ => false,
     }
 }
 
@@ -401,6 +438,10 @@ fn too_deep(name: String, sem: Semantics) -> Row {
 /// One job: tier 0 on the raw JSON, then the encoding and cvc5 on a thread of its own, waited for
 /// up to the cap plus the grace period. Returns the row and whether the row hung: cvc5 was still
 /// running then, on a thread nothing can stop, so the caller ends the process.
+///
+/// A model that is a candidate for its parameters' values alone is the row's answer when it comes,
+/// and the thread then looks for an exact one ([`rebind`]). The row takes that one if it comes in
+/// time, and else what it has, so a search that runs on does not cost it the first.
 fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     let t0 = Instant::now();
     let sem = cfg.opts.semantics;
@@ -463,6 +504,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     let opts = cfg.opts.clone();
     let dry = cfg.dry;
     let smt2_dir = cfg.smt2_dir.clone();
+    let cap_ms = cfg.cap_ms;
     let stem = slug(&name);
     let worker = std::thread::Builder::new().stack_size(WORKER_STACK).spawn(move || {
         let done = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -476,7 +518,19 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
                 .unwrap_or_else(|| "panic".into());
             (Done::Panic(msg), None)
         });
-        let _ = tx.send(done);
+        let (done, goal) = done;
+        let time = if rebindable(&done) { rebind_time(cap_ms, t0) } else { None };
+        let _ = tx.send((done, goal.clone(), time.map(|(until, _)| until)));
+        let Some((until, limit)) = time else { return };
+        let Some((_, input)) = plans.iter().find(|(name, _)| *name == goal) else { return };
+        let found = rebind(input, &Options { timeout_ms: Some(limit), ..opts });
+        if let Some((model, rows)) = found.filter(|_| Instant::now() < until) {
+            let better = match rows {
+                None => Done::Outcome(Ok(Outcome::Different { model, exact: true })),
+                Some(rows) => Done::Bounded(Ok(Bounded::Different { model, exact: true, rows })),
+            };
+            let _ = tx.send((better, goal, None));
+        }
     });
     if let Err(e) = worker {
         row.error = Some(format!("cannot start a worker thread: {e}"));
@@ -489,7 +543,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         Some(b) => rx.recv_timeout(b).ok(),
     };
     row.ms = t0.elapsed().as_millis();
-    let Some((done, goal)) = got else {
+    let Some((mut done, goal, until)) = got else {
         row.verdict = "HANG";
         row.killed = true;
         row.bound = u32::try_from(reached.load(Ordering::Relaxed)).ok();
@@ -497,6 +551,15 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     };
     row.goal = goal;
     row.killed = cfg.cap_ms.is_some_and(|c| row.ms > u128::from(c));
+    let mut hung = false;
+    if let Some(until) = until {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok((better, ..)) => done = better,
+            Err(mpsc::RecvTimeoutError::Timeout) => hung = true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+        row.ms = t0.elapsed().as_millis();
+    }
     match done {
         Done::Translated => row.verdict = "TRANSLATED",
         Done::Panic(msg) => row.error = Some(msg),
@@ -551,7 +614,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
             row.killed = true;
         }
     }
-    (row, false)
+    (row, hung)
 }
 
 /// The answer to a job's plans, and the goal it is about where it is about one: the plan itself

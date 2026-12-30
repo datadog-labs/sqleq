@@ -10,22 +10,23 @@ Java translator of the LPAR'24 work on relations and tables in cvc5 (`Cvc5Abstra
 but reads this repository's IR instead of Calcite plans.
 
 Two of its answers are claims, which is what sets it apart from the SQLSolver axes. `unsat` is a
-proof of equivalence under the encoding: `proved`. `sat` comes with a model, a database on which
-cvc5's encodings of the two queries differ: `model`. The second refutes **the plan**, not the pair:
-it is a database under the encoding's readings of the types ([below](#what-the-encoding-approximates))
-and under the plan's constraints alone, and the frontend drops the constraints it cannot carry (an
-expression or opclass unique index, the NULLs a `UNIQUE NULLS NOT DISTINCT` keeps apart, a
-`DEFERRABLE` or `NOT VALID` `CHECK` or foreign key, see
+proof of equivalence under the encoding: `proved`. `sat` comes with a model, a database (and a
+value for each parameter) on which cvc5's encodings of the two queries differ: `model`. The second
+refutes **the plan**, not the pair: it is a database under the encoding's readings of the types
+([below](#what-the-encoding-approximates)) and under the plan's constraints alone, and the frontend
+drops the constraints it cannot carry (an expression or opclass unique index, the NULLs a `UNIQUE
+NULLS NOT DISTINCT` keeps apart, a `DEFERRABLE` or `NOT VALID` `CHECK` or foreign key, see
 [SOUNDNESS.md](SOUNDNESS.md#check-and-foreign-key-constraints)). The driver checks it against the
 assertions, by the value cvc5 gives each of them in the model ([Known limits](#known-limits)), but
 it is not an executed counterexample as `sqleq-fuzz`'s is, and the harness keeps the two words
 apart: a `model` contradicts a proof over the same plan -- that is an alarm, and the cross-check
 this axis adds -- and decides no portfolio verdict on its own. It is claimed only of an **exact**
-model. One found under an uninterpreted function also fixes that function's values, which the real
-one may not take ([below](#uninterpreted-symbols)). One that holds rows of a table whose
-constraints did not all reach the plan may be a database the DDL forbids
-([below](#constraints-the-plan-lacks)). Each is reported as a candidate under `no-proof`, with
-the reason.
+model, which where the plan has parameters is a database and a value for each of them
+([below](#a-parameter-is-a-value-to-bind)). One found under an uninterpreted function also fixes
+that function's values, which the real one may not take ([below](#uninterpreted-symbols)). One that
+holds rows of a table whose constraints did not all reach the plan may be a database the DDL
+forbids ([below](#constraints-the-plan-lacks)). Each is reported as a candidate under `no-proof`,
+with the reason.
 
 ## Building it
 
@@ -202,8 +203,8 @@ each given an even part of what is left when it starts. On the bounded axis `BOU
 | `proved` | `EQ` | `unsat`: no database the encoding admits distinguishes the two queries. |
 | `proved-literal` | `EQ`, `literal` | The two IR trees were identical (tier 0); never a proof. |
 | `proved-unordered`, `proved-literal-unordered` | the same two | The same two, of a pair in which a query ends in an `ORDER BY` the frontend does not show the same on both sides (the plan's `order`): the encoding has no final ordering, so the claim is of the rows ([check.md](check.md#the-order-of-the-rows)). |
-| `model` | `NEQ` with an exact model | `sat`: a database on which the two encodings differ, with no uninterpreted symbol in the problem and no constraint the plan lacks that its rows may break. Refutes the plan (the suite's `ir` binding): an alarm against a proof over the same plan; no verdict on its own. Where the plan carries the pair's sort keys as columns (the frontend's finding `keys`, [SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)), the two queries may differ on it in a key alone, and the note says so. |
-| `no-proof` | `UNKNOWN`; `NEQ` with a model that is not exact; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, or one whose rows may break a constraint the plan lacks (`tests/pairs/constraints/expression_unique_index.sql`, equivalent through a unique index the plan does not carry, is one), kept in the note as a candidate with the reason; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER); or a column of a date, a time or a timestamp on one side against one of another type on the other, which share the sort `Int` but which Postgres never compares (below). |
+| `model` | `NEQ` with an exact model | `sat`: a database, and for each parameter of the plan a value its type holds, on which the two encodings differ, with no uninterpreted symbol in the problem but the parameters and no constraint the plan lacks that its rows may break. Refutes the plan (the suite's `ir` binding): an alarm against a proof over the same plan; no verdict on its own. Where the plan carries the pair's sort keys as columns (the frontend's finding `keys`, [SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)), the two queries may differ on it in a key alone, and the note says so. |
+| `no-proof` | `UNKNOWN`; `NEQ` with a model that is not exact; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, one that binds a parameter to a value its type may not hold, or one whose rows may break a constraint the plan lacks (`tests/pairs/constraints/expression_unique_index.sql`, equivalent through a unique index the plan does not carry, is one), kept in the note as a candidate with the reason; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER); or a column of a date, a time or a timestamp on one side against one of another type on the other, which share the sort `Int` but which Postgres never compares (below). |
 | `unsupported` | `NOTRANS`, `NOIR` | The plan was not encoded: the reason, in `sqleq-solver`'s spelling where it is the IR reader's (`correlated`, `unsupported-sort`, `aggregate:ARRAY_AGG`), else `unsupported:<what>`. |
 | `timeout` | `HANG`, or anything but a claim cut off at the cap | |
 | `error` | `ERROR`, or the driver died | A cvc5 call failed, or cvc5 aborted: a model that failed its own check ends the process, which is recorded here rather than as a `model`. |
@@ -263,7 +264,7 @@ sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 
 |---|---|---|
 | `model` | `NEQ` with an exact model | As the cvc5 axis's `model`, with at most `N` rows in each table the queries read: the same refutation of the plan, an alarm against a proof over it. |
 | `no-model` | `BOUNDED` | No database of at most `N` rows in each table the queries read, and the rows above in the tables a reference reaches, tells the two encodings apart. **Not a proof**: a pair may differ only on more rows. |
-| `unknown` | `UNKNOWN`; `NEQ` with a model that is not exact, or with no model | cvc5 gave up on some size (the note says up to which size every database was `unsat`), or a candidate model (under uninterpreted symbols, or of a plan that lacks a constraint its rows may break), or rows the encoding cannot compare. |
+| `unknown` | `UNKNOWN`; `NEQ` with a model that is not exact, or with no model | cvc5 gave up on some size (the note says up to which size every database was `unsat`), or a candidate model (under uninterpreted symbols, with a parameter bound to a value its type may not hold, or of a plan that lacks a constraint its rows may break), or rows the encoding cannot compare. |
 | `proved-literal` | `EQ`, `literal` | The two plans are one. |
 | `proved-literal-unordered` | `EQ`, `literal` | The two plans are one, and the two queries are not shown to return their rows in one order (as the cvc5 axis's). |
 
@@ -696,6 +697,57 @@ two as functions it names (`q_conv_date_timestamp`, `q_arith_add_date_integer`).
 
 Any other text, and the conversion of a value that is not a literal, stays uninterpreted.
 
+### A parameter is a value to bind
+
+The frontend writes `$1` as the call `QP1(0)`, and the encoding declares it as it does any
+function it does not interpret, over the nullable sorts. But no real function stands behind it that
+might not take the value cvc5 picks: the caller may bind a parameter to any value of its type, NULL
+included. So a parameter leaves the model exact, and the model gives its value beside the
+database (#510):
+
+```sql
+CREATE TABLE orders (id INTEGER NOT NULL, total INTEGER NOT NULL, UNIQUE (id));
+SELECT id FROM orders WHERE total > $1;
+SELECT id FROM orders WHERE total >= $1;   -- model: orders=[(1,0)]; $1=0
+```
+
+With `$1 = -1` the same database does not tell the two apart. The values follow the tables in
+`counterexample`, and are the `parameters` of `model` in the driver's row:
+`[{"name": "$1", "value": "0"}]`, with `null` for NULL. They are written of a candidate too, except
+for a parameter the plan has only in the spelling of an opaque value (`length($1)` with nothing
+that types `$1`), which the encoding reads as one symbol.
+
+The plan does not say which of the engine's types a parameter has. One that is `INTEGER` to the
+plan is a `smallint` to PostgreSQL where its first use is beside a `smallint` column, and then
+`$1 > 32767` holds of no binding; the encoding, whose integers have no bounds, has one. So a
+model is exact only where each parameter's value is one that every such type holds:
+
+* `INTEGER` and `REAL`: a `smallint`'s. A `REAL` one may be an integer to PostgreSQL, as in
+  `a + 0 = $1 OR $1 = 0.5`, where one half is no value to bind.
+* `VARCHAR`: a string PostgreSQL's text holds.
+* `DATE`, `TIME` and `TIMESTAMP`: one in PostgreSQL's range, so no time before midnight.
+
+Where a model has another value, and is a candidate for that alone, the problem is asked again with
+every parameter held to those values. The row waits for that for half of what is left of its time
+and a second at most, and the problem is not asked again where that is less than 100 ms. Only an
+exact model is taken from there, which under a bound may have more rows than the first. No model
+there is no proof, since the parameter may hold more, and the first model stays, a candidate
+(`candidate model, with a value its parameter's type may not hold, $1=40000: ...`), though the
+parameter may well be an `integer`. The driver has the first model before it asks again, and writes
+it where cvc5 does not come back in time.
+
+An exact model with times may be no database as it stands, with a parameter or without. The plan
+does not say a time's unit or a column's precision, so a `time(0)` may round away what the model
+tells apart. And the encoding puts no range on a `TIME` column: it may hold -1, and
+`sum(at) < sum(DISTINCT at)`, which holds of no times, has a model.
+
+A parameter of an opaque type (a `uuid`, a float) is a value of an uninterpreted sort, and its
+model is a candidate as any other over that sort is.
+
+As every model, one with a binding is of the plan. PostgreSQL types a parameter at its first use,
+and where the plan does not have that use (the `ORDER BY` of a subquery, a CTE nothing reads) it may
+give the parameter another type, and the binding need not tell the pair itself apart.
+
 ## Known limits
 
 * **cvc5 does not hold itself to its time limit, so the driver does** (#514). cvc5 is given the
@@ -710,8 +762,9 @@ Any other text, and the conversion of a value that is not a literal, stays unint
   `unknown`, so waiting for one buys nothing. So the driver ends the row itself: `--grace-ms`
   after the limit (250 ms unless given) it writes the row as `HANG` and exits 3, as
   `sqleq-solver` does, for a caller to resume on a fresh process, since a thread inside cvc5
-  cannot be stopped and a process can. `sqleq-check` gives a case's driver its time less two
-  such graces, at most half a second, and kills the process at the case's deadline as the
+  cannot be stopped and a process can. It exits 3 as well where the second question about a
+  parameter runs on, with the first answer written. `sqleq-check` gives a case's driver its time
+  less two such graces, at most half a second, and kills the process at the case's deadline as the
   backstop. A `HANG` is a `timeout` like cvc5's own. On the bounded axis it keeps what the
   search had ruled out, `after none with at most k rows a table`.
 * **A model's strings are the engine's, and are written whole** (#463). Where an order asks for

@@ -8,7 +8,7 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: no-proof
+-- expect cvc5: model
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: issue #382: a parameter may be bound to NULL, and sqleq-fuzz never bound one, so a rewrite that holds

@@ -8,7 +8,7 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: no-proof
+-- expect cvc5: model
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: issue #237's negative: the guard reads a column the update does not set, so it skips

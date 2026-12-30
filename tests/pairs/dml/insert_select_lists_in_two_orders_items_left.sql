@@ -8,7 +8,7 @@
 -- expect fuzz: counterexample
 -- expect qed: no-proof
 -- expect sqleq-solver: no-proof
--- expect cvc5: no-proof
+-- expect cvc5: model
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: the near miss of insert_select_lists_in_two_orders.sql: the lists are swapped and the

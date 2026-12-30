@@ -480,6 +480,20 @@ the command line, the IR or the library's API.
   `--qed`. The summary's `proved by` line counts cvc5 beside the other provers. Outside
   `--portfolio` nothing changes: `--expect equivalent` reads sqleq-solver, and cvc5 and the QED
   prover are second opinions.
+- **A `model` of `sqleq-cvc5` says what the pair's parameters are bound to** (#510). A pair with a
+  `$N` never had one: the parameter was an uninterpreted symbol like an unknown function, so the
+  database cvc5 found was a candidate, and the value that made it tell the two queries apart was
+  not printed. No function stands behind a parameter, and the caller may bind it to any value of
+  its type, so the database with that value is now a `model`: `total > $1` against `total >= $1`
+  answers `orders=[(1,0)]; $1=0`. The values are written after the tables in `counterexample` and
+  as `parameters` in the row's `model`, of a candidate too unless the plan has the parameter only
+  in the spelling of an opaque value (`length($1)`). A model stays a candidate where cvc5 finds
+  no value within a second that the parameter's type is sure to hold, since the plan does not say
+  the type (`$1=40000` where `$1` may be a `smallint`), and under any other uninterpreted symbol.
+  The problem cvc5 is given first is unchanged, and no proof is taken from the one that asks for
+  another value, so no proof changes. See `docs/CVC5.md`, "A parameter is a value to bind". In the
+  library, the `model` of `Outcome::Different` and `Bounded::Different` is a `Witness`: the `Model`
+  it was is its `database`, beside its `parameters`.
 
 - **`--infer` and `--infer-seeded` against a pair file's `-- catalog:` header are a usage error**
   (#519). `sqleq-frontend --infer` on a file headed `-- catalog: inferred-seeded` lowered it
