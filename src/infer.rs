@@ -1735,6 +1735,7 @@ pub fn build_inferred(
             // No DDL was read, so no column's default is known. The synthesized table holds only
             // the columns the queries name, so an `INSERT` here cannot omit one anyway.
             row_determined: vec![false; n],
+            omitted: vec![crate::catalog::Omitted::Unknown; n],
             keys: Vec::new(),
             primary_key: Vec::new(),
             // No DDL was read, so no trigger is known; no DML reduction runs on this catalog.

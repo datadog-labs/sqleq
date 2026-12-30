@@ -1180,23 +1180,51 @@ what it is or refused:
   elsewhere takes it as a table named `ONLY` with the alias `t`, which would resolve to a table or CTE
   named `only`. Postgres reserves the word, so an unquoted `ONLY` as a relation name is refused.
 - **`DEFAULT` is a keyword.** In `UPDATE … SET a = DEFAULT`, or a `VALUES` row of an `INSERT`, it
-  stands for the column's default, which the reductions do not model, so it is refused rather than
-  read as a column named `default`.
+  stands for the column's default, and is never read as a column named `default`. A cell of an
+  `INSERT`'s own `VALUES` rows is read as the value the DDL gives its column (see the `INSERT`
+  entry below), and refused where the DDL states no one value. Anywhere else it is refused: an
+  `UPDATE`'s `SET`, whose reduction does not model a default, and every place Postgres does not
+  take the keyword in.
 - **The target of a `DELETE` or `UPDATE` always names the table.** A `WITH` binding of the same name
   would be inlined over it by the reduction, so `WITH t AS (…) DELETE FROM t`, which empties `t`, is
   refused rather than lowered as a filtered delete.
 - **An `INSERT` is compared by the bag it adds, so what it stores must be a function of the rows it
-  lists.** A pair of `INSERT`s into one table under one column list reduces to their two sources
-  (`dml::insert_pair`): bag addition is cancellative, so the final tables agree exactly when the
-  added bags do. That holds only if every column the list omits gets a value fixed by the row — no
-  default, a literal, or a clock function, which takes one value per statement and is read, as
-  everywhere in the pipeline, as one value shared by both sides. A `nextval()` default numbers rows
-  by *position*, whether the column has it from its `CREATE TABLE`, a later `SET DEFAULT`, a
-  `SERIAL` (quoted or not), an identity column, or its domain's `DEFAULT`. The same two rows inserted
-  in two orders have equal source bags and leave different tables. So an `INSERT` omitting such a
-  column is refused, and so are `ON CONFLICT`, `DEFAULT VALUES`, an `INSERT` with no column list,
-  two lists that differ in content or order, and a `RETURNING` that is not the same list on both
-  sides.
+  lists.** A pair of `INSERT`s into one table reduces to the two bags they add (`dml::insert_pair`):
+  bag addition is cancellative, so the final tables agree exactly when the added bags do. The bags
+  are compared over the columns either statement writes:
+  - *Which columns a statement writes* is its column list, or without one the table's first
+    columns in the DDL's order, as many as its source has. That number must be in the statement's
+    text (a `VALUES` row, a list of expressions, `SELECT *` from one declared table), or the pair
+    is refused. A list that is not as long as its source, and a source wider than the table, are
+    statements Postgres rejects, and are refused as such.
+  - *Two statements with one list in one order* are compared by their sources as they stand.
+    Otherwise each side's columns are put in the DDL's order, so `(id, a) VALUES (1, 2)` and
+    `(a, id) VALUES (2, 1)` add the same row.
+  - *A column one side writes and the other leaves out* is compared, with the value the DDL gives
+    it on the side that leaves it out: NULL where the column has no default and its type is no
+    domain, or its own default, written in the row in the default's place
+    (`catalog::stated_default`). That is done only where the default written in a row stores what
+    the default stores. Postgres reads a string literal when it parses the statement it is in, as
+    the type it is coerced to: the `CREATE TABLE` for a default, the `INSERT` for a cell. So
+    `DEFAULT 'now'` for a timestamp column is the time the table was made, and a time written
+    without a zone is read in the zone of the session that made the table. A default is therefore
+    taken where it is a number, a boolean or NULL (under a sign or a cast), a string read as a
+    type whose input reads nothing but the string (an integer, a numeric, a float, a string, a
+    boolean, `json`, `jsonb`, `uuid`, or an array of one of them), or a clock function. A clock
+    function takes one value per statement and is read, as everywhere in the pipeline, as one
+    value shared by both sides. Where the DDL states no such value (a string a date or time type
+    reads, a sequence, an identity or generated column, a domain's default, a default the reader
+    could not parse), the pair is refused. A `VALUES` cell `DEFAULT` is that same value, under the
+    same refusal.
+  - *A column both sides leave out* is not compared, which is sound only if what it stores is
+    fixed by the row: no default, a literal, a clock function, or a domain's default of those
+    kinds. A `nextval()` default numbers rows by *position*, whether the column has it from its
+    `CREATE TABLE`, a later `SET DEFAULT`, a `SERIAL` (quoted or not), an identity column, or its
+    domain's `DEFAULT`. The same two rows inserted in two orders have equal source bags and leave
+    different tables. So an `INSERT` omitting such a column is refused.
+
+  Also refused: `ON CONFLICT`, `DEFAULT VALUES`, and a `RETURNING` that is not the same list on
+  both sides.
 - **A trigger or rule is outside the DML reductions.** All three compare what the two statements
   write, which is what the table stores only if nothing else acts on the statement. A `BEFORE` row
   trigger rewrites or skips the row (`NEW.id := nextval(…)` makes two `INSERT`s of one bag in two

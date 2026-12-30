@@ -147,8 +147,15 @@ fn set_to_default_is_refused_not_read_as_a_column() {
     let ddl = r#"create table "t" ("id" INTEGER, "a" INTEGER DEFAULT 0, "default" INTEGER);"#;
     refused(&format!("{ddl}\nUPDATE \"t\" SET \"a\" = DEFAULT;\nUPDATE \"t\" SET \"a\" = \"default\";"), "DEFAULT");
     refused(&format!("{ddl}\nUPDATE t SET a = DEFAULT WHERE id = 1;\nUPDATE t SET a = 0 WHERE id = 1;"), "DEFAULT");
-    // In a `VALUES` row of an `INSERT`, and in any case.
-    refused(&format!("{ddl}\nINSERT INTO t (id, a) VALUES (1, default);\nINSERT INTO t (id, a) VALUES (1, 0);"), "DEFAULT");
+    // In a `VALUES` row of an `INSERT` it is the keyword too, in any case: the value the DDL gives
+    // the column (`dml::insert_pair`), and not the column named `default`.
+    assert!(identical(
+        &format!("{ddl}\nINSERT INTO t (id, a) VALUES (1, default);\nINSERT INTO t (id, a) VALUES (1, 0);"),
+        CatalogSource::Declared
+    ));
+    // Nowhere else in an `INSERT`: Postgres takes the keyword as a whole cell of `VALUES` only.
+    refused(&format!("{ddl}\nINSERT INTO t (id, a) VALUES (1, default + 1);\nINSERT INTO t (id, a) VALUES (1, 1);"), "DEFAULT");
+    refused(&format!("{ddl}\nINSERT INTO t (id, a) SELECT 1, default;\nINSERT INTO t (id, a) VALUES (1, 0);"), "DEFAULT");
     // Control: the quoted name and the qualified one are the column, as in Postgres.
     assert!(identical(
         &format!("{ddl}\nUPDATE t SET a = \"default\";\nUPDATE t SET a = t.\"default\";"),

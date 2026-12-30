@@ -167,6 +167,7 @@ fn ddl_from_ir(input: &Value) -> (String, bool) {
             // Post-reduction: this catalog exists to render DDL for the bridge, so nothing reads
             // it. The conservative value costs nothing here.
             row_determined: vec![false; n_declared],
+            omitted: vec![crate::catalog::Omitted::Unknown; n_declared],
             keys,
             primary_key: Vec::new(),
             has_trigger: false,
