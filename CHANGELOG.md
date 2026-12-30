@@ -807,6 +807,33 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A row type written through its schema is a row, whatever its name** (#549). The frontend
+  kept the row types of a DDL by their last name and dropped every name Postgres predefines a
+  type under, since a bare `point` is the geometric type whatever the DDL declares. Written
+  through its schema the name is the DDL's: beside `CREATE TABLE public.point (x int, y int)` a
+  column `p public.point` holds rows, and it was read as a value of a type the frontend does not
+  know, a scalar. QED, sqleq-solver and cvc5 proved `WHERE p IS NULL` against `WHERE NOT (p IS
+  NOT NULL)`, which PostgreSQL 17 and 18 tell apart on the row `(1, NULL)`, neither NULL nor NOT
+  NULL. The same held of a composite type and of a view under such a name, of a cast to one, and
+  of a domain over a row type that the frontend does not follow to its base: one created under
+  two schemas, one under a predefined name, and in a schema file one the parser rejects (it
+  rejects a domain with `NOT NULL`). All are now rows, and a query that reads one is refused as
+  any row is. A name written bare or through `pg_catalog` is read as before. And a column of a
+  system catalog's row type (`pg_class`, `information_schema.tables`), which no DDL declares, is
+  a row too. See `docs/SOUNDNESS.md`, "A row is not a scalar".
+
+- **A type that shares its last name with a domain of another schema is not read as the
+  domain's base type** (#550). A column's type is followed to a domain's base by the last part
+  of its name, and was wherever one `CREATE DOMAIN` had that part. So beside `CREATE DOMAIN s1.d
+  AS integer`, a column of the range `s2.d` (`CREATE TYPE s2.d AS RANGE (subtype = numeric)`)
+  was an integer, whose `=` is identity. QED, sqleq-solver and cvc5 proved `SELECT a.p::text
+  FROM items a JOIN items b ON a.p = b.q` against the same query returning `b.q::text`, which
+  PostgreSQL 17 and 18 tell apart on the equal ranges `[1.0,2.0)` and `[1.00,2.00)`; a table's
+  row type under the domain's name was an integer the same way. A name that anything else of
+  the DDL makes a type under, in any schema, is no longer followed: the column keeps its name,
+  a type the frontend does not know, or is a row where the name is a row type's. That costs the
+  proofs over a domain whose name a table, a view or a `CREATE TYPE` of the DDL shares.
+
 - **A query in a `VALUES` cell is numbered after the rows that enclose the list** (#546). A
   `VALUES` cell was lowered in an empty scope, which is right for a literal and wrong for a
   query: under an enclosing query the plan numbers a query's columns after the enclosing row's,

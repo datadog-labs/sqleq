@@ -587,10 +587,17 @@ type's. Both provers read REAL as exact rational arithmetic and any type's `=` a
     (`json_to_record`, `jsonb_populate_record`, `pg_input_error_info` and the rest of `pg_proc`'s
     list).
 
-  Which types are row types is what the pair's DDL says. A type no DDL declares is a name like
-  any other, read as a scalar, and so is every type where the catalog is inferred from the
-  queries alone (`--infer`), which reads no DDL. A function a user defines that returns a row is a
-  name like any other too.
+  Which types are row types is what the pair's DDL says, and the system catalogs, every relation
+  of which has one (`pg_class`, `information_schema.tables`). A name Postgres predefines a type
+  under (`point`, `box`, `text`) is that type where it is written bare or through `pg_catalog`,
+  which is where Postgres looks a bare name up first, and the DDL's row type where it is written
+  through another schema: beside `CREATE TABLE public.point (..)` a column `p point` is the
+  geometric type and a column `p public.point` a row (#549). A domain is over a row type where
+  any creation of its name is, in any schema, whether or not the frontend follows that domain to
+  its base, and a `CREATE DOMAIN` the parser rejects is where its text names one. A type no DDL
+  declares is a name like any other, read as a scalar, and so is every type where the catalog is
+  inferred from the queries alone (`--infer`), which reads no DDL. A function a user defines that
+  returns a row is a name like any other too.
 - **`avg` and `sum` over an integer are `numeric`s.** Postgres's `avg` over `smallint`, `integer` or `bigint`
   returns `numeric`, so its result is REAL, not the integer its operand is: the mean of `{0, 1}` is
   `0.5`, and an integer mean would make `avg(a) = 0` the same filter as `avg(a) < 1 AND avg(a) > -1`.
@@ -633,7 +640,10 @@ type's. Both provers read REAL as exact rational arithmetic and any type's `=` a
   domain too. What a domain adds, a `CHECK` or a `NOT NULL`, only narrows the values the column
   holds, and reading the base type quantifies over more of them. A domain with a `COLLATE`, a name
   created twice and one Postgres predefines a type under are not read, and their columns are of a
-  type the frontend does not know. A domain's `DEFAULT` is not read.
+  type the frontend does not know. Neither is a name that something else of the DDL makes a type
+  under, in any schema: the reader goes by the last part of a name, and beside `CREATE DOMAIN
+  s1.d AS integer` a column of the range `s2.d` is no integer (#550). A domain's `DEFAULT` is
+  not read.
 - **An untyped literal takes the type of what it meets.** Postgres reads `'01'` in `a = '01'`
   over an INTEGER `a` as the integer 1, and `'yes'` against a BOOLEAN as `true`. The frontend does
   the same, in comparisons, in `CASE` branches and in arithmetic, rather than comparing `a::text`

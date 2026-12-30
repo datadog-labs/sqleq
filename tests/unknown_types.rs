@@ -298,6 +298,14 @@ fn a_domain_is_its_base_type() {
         r#"create domain "d" as text collate "C"; create table "t" ("id" INTEGER, "a" d, "b" d);"#,
         r#"create domain "d" as text; create domain "d" as numeric; create table "t" ("id" INTEGER, "a" d, "b" d);"#,
         r#"create domain "numrange" as text; create table "t" ("id" INTEGER, "a" numrange, "b" numrange);"#,
+        // One whose name another schema declares a type under, which the column may be of (#550):
+        // a range over `numeric` is no integer, and its `=` is not identity.
+        r#"create domain s1.d as integer; create type s2.d as range (subtype = numeric);
+           create table "t" ("id" INTEGER, "a" s2.d, "b" s2.d);"#,
+        r#"create type s2.d as enum ('x', 'y'); create domain s1.d as integer;
+           create table "t" ("id" INTEGER, "a" s2.d, "b" s2.d);"#,
+        r#"create domain s1.d as integer; create type s2.d as range (subtype = numeric);
+           create table "t" ("id" INTEGER, "a" s1.d, "b" s1.d);"#,
     ] {
         refused(ddl, CAST_A, CAST_B, UNKNOWN);
     }
