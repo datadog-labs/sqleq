@@ -15,7 +15,7 @@ use std::time::Instant;
 use crate::ByDialect;
 use crate::check::axes::{cvc5, fuzz, lean, solver};
 use crate::check::case::{run_case, status_rank, Case, Stage, ERROR, LOWERED, PANIC, PROVABLE, TIMEOUT};
-use crate::check::cli::{primary_prover, resolve_axes, Args, Expect};
+use crate::check::cli::{default_portfolio, primary_prover, resolve_axes, with_cvc5, Args, Expect};
 use crate::check::discover::{self, Cvc5Driver, SsDriver};
 use crate::check::inputs::{
     collect_inputs, common_root, corpus_items, dialect_of, display_name, read_names, suffix, Item, Written,
@@ -37,12 +37,25 @@ pub struct Env {
     pub fuzz: Option<String>,
     pub lean: Option<String>,
     pub items: Vec<Item>,
+    /// A portfolio whose backends were left to the default found no sqleq-cvc5, and runs without
+    /// cvc5: said once on stderr and in the report, so the run's verdicts are not read as cvc5's.
+    pub cvc5_not_found: bool,
 }
 
 /// Every check that can fail before a case runs. An error here is exit code 2: a missing tool is
 /// not a failed case.
 pub fn setup(args: &Args) -> Result<Env, String> {
-    let axes = resolve_axes(args)?;
+    let mut axes = resolve_axes(args)?;
+    // A portfolio asks cvc5 when it is there: the cvc5 axes build from a checkout only, so a
+    // default that needed sqleq-cvc5 would stop every other build's portfolio. Naming the axis
+    // (`--cvc5`, `--axes`) still makes a missing binary the setup error it is below.
+    let mut cvc5_not_found = false;
+    if default_portfolio(args) && !axes.contains(&"cvc5") {
+        match discover::find_cvc5(args.cvc5_bin.as_deref(), args.bin_dir.as_deref())? {
+            Some(_) => axes = with_cvc5(&axes),
+            None => cvc5_not_found = true,
+        }
+    }
     let pinned = args.expect == Expect::Pinned;
     if args.portfolio {
         // A pin is an axis's answer, reproducible run to run; a portfolio answer is bought with a
@@ -57,11 +70,11 @@ pub fn setup(args: &Args) -> Result<Env, String> {
                         than the case; ask --sqleq-solver, or the JVM fork without --portfolio"
                 .into());
         }
-        // cvc5 is not among them: the axis is experimental, so its proof decides no verdict, and its
-        // model refutes the plan rather than the pair.
-        if !axes.iter().any(|a| ["qed", "sqleq-solver", "fuzz", "lean"].contains(a)) {
-            return Err("error: --portfolio needs a backend that can decide: qed, sqleq-solver, fuzz or lean \
-                        (cvc5 decides nothing on its own)"
+        // cvc5-bounded is not among them: its `no-model` is no proof, and its model refutes the
+        // plan rather than the pair.
+        if !axes.iter().any(|a| ["qed", "sqleq-solver", "cvc5", "fuzz", "lean"].contains(a)) {
+            return Err("error: --portfolio needs a backend that can decide: qed, sqleq-solver, cvc5, fuzz or \
+                        lean (cvc5-bounded decides nothing on its own)"
                 .into());
         }
     }
@@ -250,7 +263,13 @@ pub fn setup(args: &Args) -> Result<Env, String> {
             eprintln!("warning: {why}; its answers may not be this tree's");
         }
     }
-    Ok(Env { axes, frontend, prover, ss, cvc5, cvc5_bounded, fuzz, lean, items })
+    if cvc5_not_found {
+        eprintln!(
+            "note: sqleq-cvc5 was not found, so this portfolio runs without cvc5 (build it as docs/CVC5.md says, \
+             or name the backends with --axes)"
+        );
+    }
+    Ok(Env { axes, frontend, prover, ss, cvc5, cvc5_bounded, fuzz, lean, items, cvc5_not_found })
 }
 
 /// GiB as bytes, for an address-space cap.
@@ -929,7 +948,7 @@ pub fn main(args: Args) -> i32 {
             report::print_lean(c, &cases, st);
         }
         if args.portfolio {
-            report::print_portfolio(c, &cases, &backends(&axes), args.timeout, retried);
+            report::print_portfolio(c, &cases, &backends(&axes), args.timeout, retried, env.cvc5_not_found);
         } else {
             report::print_alarms(c, &cases, &alarms);
         }
@@ -981,7 +1000,9 @@ pub fn main(args: Args) -> i32 {
             total: pinned.len(),
             blessed: blessed.clone(),
         }),
-        portfolio: args.portfolio.then(|| PortfolioMeta::of(&cases, &backends(&axes), args.timeout, retried)),
+        portfolio: args
+            .portfolio
+            .then(|| PortfolioMeta::of(&cases, &backends(&axes), args.timeout, retried, env.cvc5_not_found)),
         findings: pinned_mode.then(|| {
             let mut out = Vec::new();
             for p in &pinned {

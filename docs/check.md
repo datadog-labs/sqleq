@@ -30,10 +30,11 @@ only the frontend's library, to read a corpus CSV exactly as the frontend reads 
 - `sqleq-solver` — the prover, asked by default. `cargo build --release` builds it too, as the
   default `solver` feature; its first build compiles Z3 from source.
 - For the axes that ask them, and only then: `qed-prover`, the external QED prover binary, for
-  `--qed` and the default portfolio; `sqleq-fuzz`, which `cargo build --release` builds (the
+  `--qed`; `sqleq-fuzz`, which `cargo build --release` builds (the
   default `fuzz` feature); `sqleq-lean` and `sqleq-cvc5`, built with `--features lean` and
   `--features cvc5` (`sqleq-cvc5` needs a cvc5 library first, which `sh tools/build_cvc5.sh`
-  builds: see [`docs/CVC5.md`](CVC5.md)); and the JVM fork for `--sqlsolver-jvm`.
+  builds: see [`docs/CVC5.md`](CVC5.md)); and the JVM fork for `--sqlsolver-jvm`. A portfolio
+  asks cvc5 when `sqleq-cvc5` is found, and runs without it when it is not.
 
 Each binary is looked up in this order, and the first that is found wins:
 
@@ -174,14 +175,14 @@ sqleq-check --keep ./work rewrites/
 | `--no-retry` | Don't re-run transient failures at the end. |
 | `--retry-timeout S` / `--retry-smt-timeout MS` / `--retry-jobs N` | The retry pass's own budget and parallelism, a second, longer tier (defaults: `--timeout`, `--smt-timeout`, and 1 — serially). `--retry-timeout` takes what `-t` takes. |
 | `--sqleq-solver` | Ask `sqleq-solver`, a Rust rewrite of SQLSolver's proof engine — see [The prover](#the-prover-sqleq-solver). It is asked by default, so the flag only adds it to an `--axes` list. |
-| `--qed` | Also ask the QED prover, as a second opinion set against sqleq-solver's proofs — see [Second opinion](#second-opinion-the-qed-prover). The same as adding `qed` to `--axes`. While sqleq-solver is asked, it never changes the exit code outside `--portfolio` and `--expect pinned`, unless its proof is half of an [alarm](#alarms). |
+| `--qed` | Also ask the QED prover, as a second opinion set against sqleq-solver's proofs — see [Second opinion](#second-opinion-the-qed-prover). The same as adding `qed` to `--axes`. It is asked only on request, a portfolio included. While sqleq-solver is asked, it never changes the exit code outside `--portfolio` and `--expect pinned`, unless its proof is half of an [alarm](#alarms). |
 | `--sqleq-solver-bin PATH` | The `sqleq-solver` binary ([lookup order](#requirements)). |
 | `--sqleq-solver-timeout MS` | Per-row cap for sqleq-solver (default: `-t` in ms). Its own, because the provers are not comparably fast. Under `--portfolio` it is also capped by what is left of the case's deadline. |
 | `--sqleq-solver-jobs N` | sqleq-solver drivers side by side (default 1, the reproducible choice). Not used under `--portfolio`, which runs it per case. |
 | `--sqleq-solver-mem-gib G` / `--qed-mem-gib G` | Cap each sqleq-solver driver's or the QED prover's (z3 and cvc5 included) address space, as `ulimit -v` does. |
 | `--sqlsolver-jvm` | Ask the original SQLSolver in sqleq-solver's place, as a JVM fork through `tools/sqlsolver/IrDriver`: `sqleq-solver`'s backup cross-check, and deprecated. Same jobs, same result rows, same buckets, but it never decides `--expect equivalent`: add `--qed` for a prover that does, or use `report-only` or `pinned`. Not with `--sqleq-solver` or `--portfolio`. |
 | `--sqlsolver-tree DIR` | With `--sqlsolver-jvm`: the fork to run it from, either as this flag or as `$SQLEQ_SQLSOLVER`. |
-| `--cvc5` | Also ask `sqleq-cvc5`, the lowered plan encoded over cvc5's bags or sets of tuples — see [The cvc5 axis](#the-cvc5-axis). Its `proved` is a proof under that encoding, half of an [alarm](#alarms) against a sqleq-fuzz counterexample, and its `model` a refutation of the plan, half of one against a proof over the same plan; neither decides a verdict while the axis is experimental, so it never changes the exit code but by an alarm or a pin. The same as adding `cvc5` to `--axes`. |
+| `--cvc5` | Also ask `sqleq-cvc5`, the lowered plan encoded over cvc5's bags or sets of tuples — see [The cvc5 axis](#the-cvc5-axis). Its `proved` is a proof under that encoding: under `--portfolio` it decides the verdict as sqleq-solver's does, and against a sqleq-fuzz counterexample it is half of an [alarm](#alarms). Its `model` is a refutation of the plan, half of an alarm against a proof over the same plan, and decides nothing alone. Outside `--portfolio` it is a second opinion, so it never changes the exit code but by an alarm or a pin. The same as adding `cvc5` to `--axes`; a portfolio asks it without the flag when the binary is found. |
 | `--cvc5-bounded` | Also ask `sqleq-cvc5 --bound`: every table the queries read a bag of 0 to `--cvc5-bound` symbolic rows, the smaller databases first, for a small database on which the two plans differ — see [The cvc5 axis](#the-cvc5-axis). The same as adding `cvc5-bounded` to `--axes`. |
 | `--cvc5-bound N` | The most rows a table the queries read holds under `--cvc5-bounded` (default 3). Under `--expect pinned` a pair with a `-- cvc5-bound: N` line is asked at that bound instead, the one its pin was blessed at; `--bless` writes the line. |
 | `--cvc5-bin PATH` | The `sqleq-cvc5` binary ([lookup order](#requirements)). |
@@ -464,7 +465,7 @@ many of the pairs whose two queries differ it proved.
 goal within the case's time, as `sqleq-solver` is ([CVC5.md](CVC5.md#running-it)):
 
 ```
-  cvc5 axis  — sqleq-cvc5 (bags), over the lowered IR; experimental
+  cvc5 axis  — sqleq-cvc5 (bags), over the lowered IR
   ────────────────────────────────────────
   proved                   <n>
   model                    <n>
@@ -472,7 +473,7 @@ goal within the case's time, as `sqleq-solver` is ([CVC5.md](CVC5.md#running-it)
   unsupported              <n>
   timeout                  <n>
   ────────────────────────────────────────
-  cvc5 proved   <n>/<N>  (<p>%)   pairs whose two queries differ; decides no verdict
+  cvc5 proved   <n>/<N>  (<p>%)   pairs whose two queries differ
   model                         <case>  — emp=[(0,'',NULL,...)]
 ```
 
@@ -487,12 +488,13 @@ is not an executed counterexample as sqleq-fuzz's is; the report never calls it 
 cvc5's `unknown`, a model found under uninterpreted symbols (kept in the note as a candidate), or
 two queries whose rows the encoding cannot compare.
 
-The axis is **experimental**: its bag reasoning lives in an unreleased branch of cvc5 and its
-proofs are not checked. So `proved` is reported, and is an alarm against a sqleq-fuzz
-counterexample, but it decides no verdict, under `--portfolio` or `--expect equivalent`, and counts
-as evidence for no pinned pair's truth, until the bag work is in a cvc5 release and the axis has
-been cross-checked against sqleq-fuzz. Under `--portfolio` a case only cvc5 left unanswered is
-`undecided`, never `timeout`, and is not re-run. Under `--cvc5-semantics sets` the answers are `proved-sets` and
+**A `proved` under bags is a prover's proof.** Under `--portfolio` it decides the verdict like
+sqleq-solver's, and a case on which cvc5 alone was cut off is a `timeout`, re-run like any other;
+a `proved` pin is evidence for a pinned pair's truth; and against a sqleq-fuzz counterexample it
+is an alarm. Without `--portfolio` it is a second opinion: `--expect equivalent` reads
+sqleq-solver, and a cvc5 proof does not move the exit code. Its bag reasoning is that of a cvc5
+built at a pinned commit of a branch no cvc5 release has yet, and no proof is checked;
+[`docs/CVC5.md`](CVC5.md#what-a-proof-counts-for) says what the proof rests on. Under `--cvc5-semantics sets` the answers are `proved-sets` and
 `model-sets`: about an approximation under which duplicates collapse (`UNION ALL` and `UNION` are
 one set), so they neither claim nor refute anything about the pair, and `--expect pinned` refuses
 the flag (exit 2), since the pins are bags answers.
@@ -500,7 +502,8 @@ the flag (exit 2), since the pins are bags answers.
 `--cvc5-bounded` adds the **cvc5-bounded** axis: the same plan, with every table the queries read a
 bag of exactly 0, 1, ... up to `--cvc5-bound` symbolic rows, the smaller databases first. Its `model` is the cvc5
 axis's, found on a database that small; `no-model` says there is none that small, and is **no
-proof**; `unknown` is cvc5 giving up on some size. Its section of the report has the same layout,
+proof**; `unknown` is cvc5 giving up on some size. The search is experimental and decides no
+verdict, and a portfolio asks it only when it is named. Its section of the report has the same layout,
 headed `cvc5-bounded axis`. [`docs/CVC5.md`](CVC5.md#the-cvc5-bounded-axis-small-databases) has
 the encoding.
 
@@ -525,16 +528,21 @@ sqleq-check --portfolio --lean --expect report-only -t 30 --json out.json --corp
 ```
 
 `--portfolio` runs the backends side by side on each case instead of axis by axis. sqleq-fuzz and
-Lean start as soon as the case does, beside the frontend; sqleq-solver and the QED prover start the
-moment the frontend has lowered the pair and packaged its job. All of them share the case's one
+Lean start as soon as the case does, beside the frontend; sqleq-solver, cvc5 and the QED prover
+start the moment the frontend has lowered the pair and packaged its job. All of them share the case's one
 `--timeout`: each is given what is left of it, and whatever is still running when it passes is
 killed with its process group. **No backend is stopped because another answered.** A proof and a
 counterexample on the same pair mean one of the two backends is wrong, and a run that stopped at the
 first answer could not see it.
 
-It asks `frontend`, `sqleq-solver`, `qed` and `fuzz` unless `--axes` names others; `--lean` adds the
-Lean axis, and `--cvc5` the cvc5 axis, which can raise an alarm but decides nothing on its own
-([The cvc5 axis](#the-cvc5-axis)). Each case gets one verdict, read off the same per-axis answers `--expect pinned` judges,
+It asks `frontend`, `sqleq-solver` and `fuzz`, and `cvc5` beside them **when `sqleq-cvc5` is
+found** ([lookup order](#requirements)), unless `--axes` names others. The cvc5 axes build from a
+checkout only, so where the binary is missing the portfolio runs without cvc5 and says so, on
+stderr and in the summary (`without cvc5`; `cvc5_not_found` in `meta.portfolio`): a pair only cvc5
+proves is `undecided` there. `--cvc5` asks for it by name, which makes a missing binary a setup
+error (exit 2); an `--axes` list is exact. `--qed` adds the QED prover, which is asked only on
+request, `--lean` the Lean axis, and `--cvc5-bounded` the bounded search, which can raise an alarm
+but decides nothing ([The cvc5 axis](#the-cvc5-axis)). Each case gets one verdict, read off the same per-axis answers `--expect pinned` judges,
 through the suite's own tables of which answer claims, evidences or refutes equivalence under which
 parameter binding:
 
@@ -542,13 +550,13 @@ parameter binding:
 |---|---|
 | `alarm` | Under one parameter binding, a backend claims equivalence and another refutes it — in practice, a prover proved the pair (or the frontend found its two sides one query) and sqleq-fuzz found a counterexample, or, over the same plan, cvc5 found a `model`. One of them is wrong. |
 | `not-equivalent` | sqleq-fuzz found an instance on which the two sides differ: in their rows (`counterexample`), or, with the same rows, in the order they come in (`counterexample-order`, [The order of the rows](#the-order-of-the-rows)). |
-| `equivalent` | sqleq-solver or the QED prover proved the pair (`proved` or `proved-literal`), or the frontend found its two sides one query — lowered to the same IR (`emit-reflexive`), or refused but normalized to the same tree (`reflexive`) — under index binding: the claim `provable` makes. |
+| `equivalent` | sqleq-solver, cvc5 or the QED prover proved the pair (`proved` or `proved-literal`), or the frontend found its two sides one query — lowered to the same IR (`emit-reflexive`), or refused but normalized to the same tree (`reflexive`) — under index binding: the claim `provable` makes. |
 | `equivalent-unordered` | The same, of a case whose results are not shown to come in the same order: the answers end in `-unordered`, and the pair is proved to return the same rows ([The order of the rows](#the-order-of-the-rows)). Decisive, so the case is not re-run; not `equivalent`, so `--expect equivalent` fails on it. |
 | `not-equivalent-gather` | sqleq-fuzz found an instance on which the two sides differ under the gather rule (`counterexample-gather`), and nothing was decided under index binding. |
 | `equivalent-gather` | Only Lean proved it, under the gather rule. A different claim from `equivalent` — see [`docs/LEAN.md`](LEAN.md). |
 | `equivalent-gather-generated` | Only Lean proved it, under the gather rule's weaker generated form. |
 | `equivalent-gather-computed` | Only Lean proved it, under that form for `VALUES` cells that compute a value (`proved-gather-computed`): the `unnest` side is given what the cells evaluated to. |
-| `timeout` | Nothing decisive, and some backend (the frontend included) was still running at the deadline. More time might decide it. A case only cvc5 left running is `undecided`: its answer could not have decided it. |
+| `timeout` | Nothing decisive, and some backend (the frontend included) was still running at the deadline. More time might decide it. A case only the bounded search (`cvc5-bounded`) left running is `undecided`: its answer could not have decided it. |
 | `undecided` | Nothing decisive, and every backend finished. |
 
 Lean's `no-witness` is a kernel proof that may be vacuous, so it is never evidence of equivalence:
@@ -561,8 +569,8 @@ relation between the two sides' parameters, so beside a Lean proof it makes the 
 says. Neither `timeout` nor `undecided` says the pair is not equivalent.
 
 **The verdict decides the exit code.** `--expect equivalent` (the default) passes only when every
-case is `equivalent`, so a proof from sqleq-solver or the QED prover, or the frontend's reflexivity,
-counts, and a Lean proof or an experimental cvc5 proof does not. `--expect report-only` passes unless some case is an `alarm`, which fails every
+case is `equivalent`, so a proof from sqleq-solver, cvc5 or the QED prover, or the frontend's reflexivity,
+counts, and a Lean proof does not. `--expect report-only` passes unless some case is an `alarm`, which fails every
 run, as it does [without `--portfolio`](#alarms). `--expect pinned` and `--sqlsolver-jvm` do not combine with it (exit 2): a pin must not depend
 on a time budget, and a JVM started per case would cost more than the case.
 
@@ -572,12 +580,14 @@ pairs shown equivalent; a note under the table says how many there are and what 
 Output: the per-axis tables as without it, then a `Portfolio` table — the verdict counts,
 `capability` (`equivalent` among the pairs whose two queries differ, the refused pairs found
 reflexive left out), which prover the proofs came from (`proved by` names only the provers that
-ran: `qed alone`, `sqleq-solver alone` and `both` when both did, one count when one did) and how
+ran, of sqleq-solver, cvc5 and the QED prover: each one `alone` and `both` when two did, `more than
+one` in place of `both` when all three did, one count when one did) and how
 many rest on reflexivity alone, the time to the first decisive answer against the case's wall time,
 which backends were cut off, and every alarm by name. Each case's line says which backends its
 verdict rests on and when each answered. `--json` adds a `portfolio` object to each case
 (`verdict`, `by`, `pending`, `done`, `first_s`, `retried`) and `meta.portfolio` (`deadline_s`,
-`backends`, `counts`, `alarms`, `retried`); `--csv` appends `p_verdict`, `p_by`, `p_pending`,
+`backends`, `counts`, `alarms`, `retried`, and `cvc5_not_found` when a default portfolio found no
+`sqleq-cvc5`); `--csv` appends `p_verdict`, `p_by`, `p_pending`,
 `p_first_s` and `p_retried`.
 
 Three things to know before reading one:
@@ -587,8 +597,8 @@ Three things to know before reading one:
   here runs per case beside the others rather than in the [separate
   pass](#the-prover-sqleq-solver) a run without `--portfolio` gives it. Read `timeout` as "not within this budget"; compare
   or pin axes without `--portfolio`.
-- **`-j` still counts cases.** Each one runs every asked backend at once, and the QED prover runs z3
-  and cvc5 besides, so lower `-j` when `timeout` shows up where a lighter run decides.
+- **`-j` still counts cases.** Each one runs every asked backend at once, and the QED prover, when
+  it is asked, runs z3 and cvc5 besides, so lower `-j` when `timeout` shows up where a lighter run decides.
 - **A case left without a verdict is re-run once** — one that ended `timeout`, or `undecided` after
   a prover crash, an error, or a sqleq-solver error or missing answer — unless `--no-retry`. The
   re-run uses the retry pass's budget and parallelism (`--retry-timeout`, `--retry-jobs`; serially by
@@ -604,8 +614,8 @@ against a cvc5 `model`, which refutes the plan they were reached on; or a Lean p
 (`proved-gather` or `no-witness`, or either one's `-generated` or `-computed` form) against a
 sqleq-fuzz `counterexample-gather`; or a proof or that finding in its plain form, which claims
 the order of the rows as well, against a sqleq-fuzz `counterexample-order` (an `-unordered` form
-claims the rows alone, and meets it in no alarm). cvc5's own `proved` counts here, experimental as it is: it is a
-claim, and a counterexample beside it is worth knowing about. Every run that asks
+claims the rows alone, and meets it in no alarm). cvc5's own `proved` counts here as any prover's
+does. Every run that asks
 both sides compares them, with or without `--portfolio`, by the same rule its `alarm` verdict uses,
 and under the same parameter binding only. Each alarm is printed by name with the answers that met,
 `--json` lists the cases in `meta.alarms`, and **an alarm fails the run whatever `--expect` says**,
@@ -699,10 +709,10 @@ Two things a pin depends on, though neither is particular to this policy:
   gather rule's shape under that rule, as `counterexample-gather` or `no-counterexample-gather`,
   and those are the answers a `binding: gather` pin judges against its truth.
 * **The cvc5 axis.** Its pins are answers under bags, the default; `--expect pinned` refuses
-  `--cvc5-semantics sets` (exit 2), whose answers are about an approximation. Its `proved` is
-  experimental, so it is no evidence for a case's `truth:`, though on a non-equivalent pair it
-  contradicts it as any prover's would; its `model`, a refutation of the plan, contradicts no
-  truth, and is an alarm against a proof over the same plan instead.
+  `--cvc5-semantics sets` (exit 2), whose answers are about an approximation. Its `proved` is a
+  prover's proof: under the index binding it is evidence for a case's `truth:`, and on a
+  non-equivalent pair it contradicts it as any prover's would. Its `model`, a refutation of the
+  plan, contradicts no truth, and is an alarm against a proof over the same plan instead.
 * **The cvc5-bounded axis.** A pin is an answer at one bound, since a pair with no model of 1 row
   may have one of 3, so the bound goes beside it on a line of its own. `--bless` writes it, the
   default included, and `--expect pinned` asks the pair at that bound, whatever `--cvc5-bound`
