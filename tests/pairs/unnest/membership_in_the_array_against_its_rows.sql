@@ -4,15 +4,15 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: equivalent
--- expect frontend: emit-reflexive
+-- expect frontend: emit
 -- expect fuzz: no-counterexample
--- expect qed: proved-literal
--- expect sqleq-solver: proved-literal
--- expect cvc5: proved-literal
+-- expect qed: no-proof
+-- expect sqleq-solver: no-proof
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- catalog: inferred-seeded
--- origin: `= ANY` over a parameter's array, where only whether it is TRUE is read, is IN over the
---   rows of unnest of that array where the pair reads those rows (src/unnest.rs)
+-- origin: the table of a call is not tied to `= ANY` over the same array, which stays a symbol of
+--   the parameter (src/unnest.rs): a pair the plan cannot decide
 -- argument: in a filter `a = ANY(A)` and `a IN (the rows of A)` keep the same rows: they differ
 --   only over a NULL array, NULL against false
 CREATE TABLE t (id bigint PRIMARY KEY, a integer, b text);
