@@ -947,10 +947,14 @@ impl VisitorMut for Strip {
 /// `NOT NULL` is not; `FALSE IS NULL` is FALSE while `NULL IS NULL` is TRUE; a projection, a
 /// `CASE` result and a boolean aggregate all report the value itself rather than testing it.
 ///
-/// A `CASE` *condition* would in fact be safe by the same argument -- NULL and FALSE both take the
-/// `ELSE` branch -- and is left out because nothing needs it. That is the one place it would matter:
-/// [`dml::reduce`][crate::dml] turns an `UPDATE`'s `WHERE` into a `CASE` condition, so this pass sees
-/// no `UPDATE` predicates. No corpus row is affected, and a missed rewrite costs a refusal.
+/// Two conditions an expression itself tests are such positions too, by the same argument and
+/// wherever the expression stands: the condition of a `WHEN` in a `CASE` with no operand, since
+/// NULL and FALSE both leave the branch untaken, and the `FILTER (WHERE ..)` of an aggregate, since
+/// a row is given to the aggregate only where the condition is TRUE. Both are read
+/// ([`each_tested_leaf`]). The first is what [`dml::reduce`][crate::dml] turns an `UPDATE`'s
+/// `WHERE` into, and an `UPDATE`'s predicate is a filter as a `DELETE`'s is. Every such position
+/// is walked by one function ([`each_truth_leaf`]), which [`crate::unnest`] walks them with as
+/// well.
 ///
 /// Runs after [`strip_in_exists_distinct`], which will already have removed a bare `DISTINCT` from
 /// the subquery. `Distinct::Distinct` is accepted here anyway so the two passes are order-independent
@@ -1031,6 +1035,9 @@ impl VisitorMut for UnnestInToAny<'_> {
     /// walk entered it, before it reached any expression of that query, so what arrives here is
     /// what that rewrite left.
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        // The conditions `e` tests first, as a query's filters are: the walk reaches a
+        // condition's own expressions after this, with what the filter reading left.
+        each_tested_leaf(e, &mut |leaf| rewrite_truth_leaf(leaf, self.fns));
         rewrite_quantified_srf(e, self.fns);
         ControlFlow::Continue(())
     }
@@ -1122,16 +1129,23 @@ fn srf_array(q: &Query, fns: &HashMap<String, FnDecl>) -> Option<Expr> {
 
 /// Apply the rewrite to every filter this set expression owns directly.
 fn rewrite_filters(body: &mut SetExpr, fns: &HashMap<String, FnDecl>) {
+    each_filter_leaf(body, &mut |leaf| rewrite_truth_leaf(leaf, fns));
+}
+
+/// Call `f` on each expression of the filters `body` owns directly that stands where only whether
+/// it is TRUE is read ([`each_truth_leaf`]): of the `WHERE`, the `HAVING` and every join's `ON` of
+/// each `SELECT` of `body`, through its set operations.
+pub(crate) fn each_filter_leaf(body: &mut SetExpr, f: &mut dyn FnMut(&mut Expr)) {
     match body {
         SetExpr::Select(select) => {
             for e in [select.selection.as_mut(), select.having.as_mut()].into_iter().flatten() {
-                rewrite_in_filter(e, fns);
+                each_truth_leaf(e, f);
             }
-            select.from.iter_mut().for_each(|twj| rewrite_join_filters(twj, fns));
+            select.from.iter_mut().for_each(|twj| each_join_filter_leaf(twj, f));
         }
         SetExpr::SetOperation { left, right, .. } => {
-            rewrite_filters(left, fns);
-            rewrite_filters(right, fns);
+            each_filter_leaf(left, f);
+            each_filter_leaf(right, f);
         }
         // `SetExpr::Query` is a `Query` and is reached by `pre_visit_query` in its own right, so
         // descending here would process it twice. Everything else owns no filter of its own.
@@ -1140,16 +1154,16 @@ fn rewrite_filters(body: &mut SetExpr, fns: &HashMap<String, FnDecl>) {
 }
 
 /// The `ON` conditions of one FROM item, those of its parenthesized joins included.
-fn rewrite_join_filters(twj: &mut TableWithJoins, fns: &HashMap<String, FnDecl>) {
+fn each_join_filter_leaf(twj: &mut TableWithJoins, f: &mut dyn FnMut(&mut Expr)) {
     if let TableFactor::NestedJoin { table_with_joins, .. } = &mut twj.relation {
-        rewrite_join_filters(table_with_joins, fns);
+        each_join_filter_leaf(table_with_joins, f);
     }
     for join in &mut twj.joins {
         if let TableFactor::NestedJoin { table_with_joins, .. } = &mut join.relation {
-            rewrite_join_filters(table_with_joins, fns);
+            each_join_filter_leaf(table_with_joins, f);
         }
         if let Some(e) = join_on_mut(&mut join.join_operator) {
-            rewrite_in_filter(e, fns);
+            each_truth_leaf(e, f);
         }
     }
 }
@@ -1171,14 +1185,49 @@ fn join_on_mut(op: &mut JoinOperator) -> Option<&mut Expr> {
     }
 }
 
-/// Descend a filter through the connectives that preserve "is this TRUE", rewriting what matches.
-fn rewrite_in_filter(e: &mut Expr, fns: &HashMap<String, FnDecl>) {
+/// Call `f` on each expression that stands, as `e` does, where only whether a value is TRUE is
+/// read: `e` itself, or the operands of its `AND`s and `OR`s, through parentheses. An `AND` is
+/// TRUE exactly where both operands are and an `OR` where one is, so what an operand is where it
+/// is not TRUE, FALSE or NULL, does not show above it. Anything else ends the descent: under a
+/// `NOT` or an `IS NULL` the two show.
+pub(crate) fn each_truth_leaf(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     match e {
         Expr::BinaryOp { op: BinaryOperator::And | BinaryOperator::Or, left, right } => {
-            rewrite_in_filter(left, fns);
-            rewrite_in_filter(right, fns);
+            each_truth_leaf(left, f);
+            each_truth_leaf(right, f);
         }
-        Expr::Nested(inner) => rewrite_in_filter(inner, fns),
+        Expr::Nested(inner) => each_truth_leaf(inner, f),
+        leaf => f(leaf),
+    }
+}
+
+/// [`each_truth_leaf`] over the conditions `e` itself tests, wherever `e` stands:
+///
+/// * the condition of each `WHEN`, where `e` is a `CASE` with no operand: a branch is taken where
+///   its condition is TRUE and passed over where it is FALSE or NULL. With an operand a `WHEN`
+///   holds a value to compare, and no condition;
+/// * the `FILTER (WHERE ..)` of a call: the aggregate is given the rows whose condition is TRUE,
+///   and neither those where it is FALSE nor those where it is NULL.
+pub(crate) fn each_tested_leaf(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    match e {
+        Expr::Case { operand: None, conditions, .. } => {
+            for when in conditions {
+                each_truth_leaf(&mut when.condition, f);
+            }
+        }
+        Expr::Function(call) => {
+            if let Some(filter) = call.filter.as_mut() {
+                each_truth_leaf(filter, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What the filter reading does to one expression that stands where only whether it is TRUE is
+/// read ([`each_truth_leaf`]). See [`unnest_in_to_any`].
+fn rewrite_truth_leaf(e: &mut Expr, fns: &HashMap<String, FnDecl>) {
+    match e {
         Expr::In { expr, target: InTarget::Subquery(subquery), negated: false, global: false } => {
             if let Some(arg) = sole_unnest_arg(subquery, fns) {
                 *e = Expr::AnyOp {
@@ -3484,15 +3533,72 @@ mod tests {
                 "SELECT x FROM a WHERE (x = ANY(q_op_srf_unnest($1))) IS NOT NULL",
             ),
             ("SELECT x IN (SELECT unnest($1)) FROM a", "SELECT x = ANY(q_op_srf_unnest($1)) FROM a"),
+            // What a `CASE` compares or returns is a value: its operand, the `WHEN` of an operand
+            // and a result.
             (
-                "SELECT x FROM a WHERE CASE WHEN x IN (SELECT unnest($1)) THEN 1 ELSE 2 END = 1",
-                "SELECT x FROM a WHERE CASE WHEN x = ANY(q_op_srf_unnest($1)) THEN 1 ELSE 2 END = 1",
+                "SELECT CASE x IN (SELECT unnest($1)) WHEN true THEN 1 ELSE 2 END FROM a",
+                "SELECT CASE x = ANY(q_op_srf_unnest($1)) WHEN true THEN 1 ELSE 2 END FROM a",
+            ),
+            (
+                "SELECT CASE true WHEN x IN (SELECT unnest($1)) THEN 1 ELSE 2 END FROM a",
+                "SELECT CASE true WHEN x = ANY(q_op_srf_unnest($1)) THEN 1 ELSE 2 END FROM a",
+            ),
+            (
+                "SELECT CASE WHEN y > 0 THEN x IN (SELECT unnest($1)) ELSE x IN (SELECT unnest($2)) END FROM a",
+                "SELECT CASE WHEN y > 0 THEN x = ANY(q_op_srf_unnest($1)) ELSE x = ANY(q_op_srf_unnest($2)) END FROM a",
             ),
             (
                 "SELECT x FROM a WHERE coalesce(x IN (SELECT unnest($1)), false)",
                 "SELECT x FROM a WHERE coalesce(x = ANY(q_op_srf_unnest($1)), false)",
             ),
             ("SELECT bool_and(x IN (SELECT unnest($1))) FROM a", "SELECT bool_and(x = ANY(q_op_srf_unnest($1))) FROM a"),
+        ] {
+            assert_eq!(anyed(sql), want);
+        }
+    }
+
+    /// The condition of a `WHEN` is read as a filter is, wherever its `CASE` stands: a branch is
+    /// taken where its condition is TRUE, and NULL and FALSE both pass it over. An `UPDATE`'s
+    /// `WHERE` is such a condition by the time the pass runs. So is an aggregate's `FILTER`.
+    #[test]
+    fn rewrites_in_the_conditions_an_expression_tests() {
+        for (sql, want) in [
+            (
+                "SELECT CASE WHEN x IN (SELECT unnest($1)) THEN 1 ELSE 2 END FROM a",
+                "SELECT CASE WHEN x = ANY($1) THEN 1 ELSE 2 END FROM a",
+            ),
+            (
+                "SELECT x FROM a WHERE CASE WHEN x IN (SELECT unnest($1)) THEN 1 ELSE 2 END = 1",
+                "SELECT x FROM a WHERE CASE WHEN x = ANY($1) THEN 1 ELSE 2 END = 1",
+            ),
+            // Every `WHEN`, through the connectives a filter is read through.
+            (
+                "SELECT CASE WHEN y > 0 AND (x = ANY (SELECT unnest($1)) OR z = 2) THEN 1 WHEN x IN (SELECT unnest($2)) THEN 2 END FROM a",
+                "SELECT CASE WHEN y > 0 AND (x = ANY($1) OR z = 2) THEN 1 WHEN x = ANY($2) THEN 2 END FROM a",
+            ),
+            // A `CASE` in a result is a `CASE` of its own.
+            (
+                "SELECT CASE WHEN y > 0 THEN CASE WHEN x IN (SELECT unnest($1)) THEN 1 END END FROM a",
+                "SELECT CASE WHEN y > 0 THEN CASE WHEN x = ANY($1) THEN 1 END END FROM a",
+            ),
+            // An aggregate's `FILTER` is a condition of the same kind.
+            (
+                "SELECT count(*) FILTER (WHERE x IN (SELECT unnest($1)) AND y > 0) FROM a",
+                "SELECT count(*) FILTER (WHERE x = ANY($1) AND y > 0) FROM a",
+            ),
+            (
+                "SELECT sum(y) FILTER (WHERE NOT (x IN (SELECT unnest($1)))) FROM a",
+                "SELECT sum(y) FILTER (WHERE NOT (x = ANY(q_op_srf_unnest($1)))) FROM a",
+            ),
+            // Not under a NOT, nor where the condition's own value is read.
+            (
+                "SELECT CASE WHEN NOT (x IN (SELECT unnest($1))) THEN 1 END FROM a",
+                "SELECT CASE WHEN NOT (x = ANY(q_op_srf_unnest($1))) THEN 1 END FROM a",
+            ),
+            (
+                "SELECT CASE WHEN (x IN (SELECT unnest($1))) IS NULL THEN 1 END FROM a",
+                "SELECT CASE WHEN (x = ANY(q_op_srf_unnest($1))) IS NULL THEN 1 END FROM a",
+            ),
         ] {
             assert_eq!(anyed(sql), want);
         }

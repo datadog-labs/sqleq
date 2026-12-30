@@ -22,7 +22,8 @@ row slice and `DISTINCT ON`: a non-equivalent pair that no prover may prove.
 Those under `unnest/` are the pairs of the rule that reads `unnest` of closed arrays in a `FROM` as
 its rows ([SOUNDNESS.md](../../docs/SOUNDNESS.md#the-rows-of-an-array-unnest-in-a-from)): pairs the
 provers decide, near-misses none may prove, equivalent pairs the plan cannot decide because it
-ties a call's table to nothing else, and the calls that stay refused.
+ties a call's table to `= ANY` over the call's array and to nothing else, and the calls that stay
+refused.
 
 ## Running them
 

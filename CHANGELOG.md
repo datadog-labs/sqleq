@@ -9,14 +9,27 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`= ANY` over a parameter's array is membership in the rows of `unnest` of it.** `WHERE id =
+  ANY($1::bigint[])` and `WHERE id IN (SELECT * FROM unnest($1::bigint[]))` are one statement
+  under two spellings, and were a pair no prover could decide: the first asked a symbol of the
+  parameter and the second the table the plan declares for the call. In a pair that reads the
+  call's rows, `x = ANY($n::T[])` is now `x IN` the elements of that table wherever only whether
+  it is TRUE is read: a filter, the condition of a `WHEN`, which is what an `UPDATE`'s `WHERE`
+  is read as, and an aggregate's `FILTER`. The two differ only over a `NULL` array, `NULL`
+  against FALSE, which no such position tells apart; under a `NOT`, as `<> ALL` and wherever the
+  value is returned they stay two terms, and so does an array under another element type than
+  the call's. `IN (SELECT unnest(A))`, which was read as `= ANY(A)` in a filter, is read so in
+  the condition of a `WHEN` and in a `FILTER` as well, so `UPDATE … WHERE x IN (SELECT
+  unnest($1))` against `UPDATE … WHERE x = ANY($1)` is decided. See "The rows of an array" in
+  `docs/SOUNDNESS.md`.
 - **`unnest` of closed arrays in a `FROM` is read as its rows.** A table function in a `FROM`
   was refused, and with it the batch shapes that key a statement by arrays: `WHERE (a, b) IN
   (SELECT * FROM unnest($1::int[], $2::text[]))`, a join with `unnest($1::bigint[]) AS u (id)`.
   A call whose arguments name no column is now a relation of the pair. Over parameters cast to
   array types it is a scan of a table the plan declares for the call, with the position as its
   key and one column for each array; the table is named by the call, so one call is one table on
-  both sides, and it is tied to nothing else: not to another call over the same parameters and
-  not to `= ANY($n)`, which costs proofs and no soundness. Over `ARRAY[..]` constructors of
+  both sides, and it is not tied to another call over the same parameters, which costs proofs
+  and no soundness. Over `ARRAY[..]` constructors of
   constants and parameters it is the `VALUES` list of the elements, a shorter array padded with
   `NULL`. `WITH ORDINALITY` is read in both. A cvc5 model of a plan that reads a parameter's
   table is a candidate, since the plan does not hold the table to the parameter (`left_out`).

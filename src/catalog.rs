@@ -365,12 +365,9 @@ impl Catalog {
         types: &[String],
         untied: &str,
     ) -> std::result::Result<Vec<String>, String> {
-        let columns: Vec<String> = std::iter::once("ordinality".to_string())
-            .chain((1..=types.len()).map(|j| format!("__sqleq_e{j}")))
-            .collect();
-        if let Some(i) = self.find(&[name.to_string()]) {
-            let t = &self.tables[i];
-            return match t.stated.other.iter().any(|(what, _)| what == untied) && t.cols.len() == columns.len() {
+        let columns = Self::rows_columns(types.len());
+        if self.find(&[name.to_string()]).is_some() {
+            return match self.declared_rows(name, untied) == Some(types.len()) {
                 true => Ok(columns),
                 false => Err(format!("{name} is already another table")),
             };
@@ -390,8 +387,19 @@ impl Catalog {
         Ok(columns)
     }
 
-    /// [`Catalog::find`] for a reference as written. Nothing for a name with a part that is not an
-    /// identifier, since no declaration has one.
+    /// The names of the columns of a table [`Catalog::declare_rows`] declares for `arrays` arrays:
+    /// the position, then each array's elements.
+    pub(crate) fn rows_columns(arrays: usize) -> Vec<String> {
+        std::iter::once("ordinality".to_string()).chain((1..=arrays).map(|j| format!("__sqleq_e{j}"))).collect()
+    }
+
+    /// How many arrays the table `name` holds the rows of, where [`Catalog::declare_rows`] has
+    /// declared it with this `untied`; `None` where it has not.
+    pub(crate) fn declared_rows(&self, name: &str, untied: &str) -> Option<usize> {
+        let t = &self.tables[self.find(&[name.to_string()])?];
+        t.stated.other.iter().any(|(what, _)| what == untied).then(|| t.cols.len().saturating_sub(1))
+    }
+
     pub fn find_name(&self, name: &ObjectName) -> Option<usize> {
         rel_path(name).and_then(|p| self.find(&p))
     }
