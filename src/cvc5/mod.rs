@@ -26,4 +26,7 @@
 
 pub mod translate;
 
-pub use translate::{check, check_bounded, check_bounded_with, smt2, Bounded, Failure, Model, Options, Outcome, Refusal, Semantics};
+pub use translate::{
+    check, check_asking, check_bounded, check_bounded_with, smt2, sources_at, Ask, Bounded, Failure, Model, Options,
+    Outcome, Refusal, Semantics,
+};

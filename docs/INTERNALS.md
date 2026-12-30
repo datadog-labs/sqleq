@@ -119,7 +119,7 @@ compiling Z3, and answers in `sqleq-solver`'s row format with a `model` on `NEQ`
 
 | path | what |
 |---|---|
-| `src/bin/sqleq-cvc5.rs` | the binary, behind `sqleq-solver`'s command line and job/result JSONL, plus `--plan`, `--semantics`, `--opt` and `--smt2` |
+| `src/bin/sqleq-cvc5.rs` | the binary, behind `sqleq-solver`'s command line and job/result JSONL, plus `--plan`, `--semantics`, `--opt` and `--smt2`; it starts itself with `--sources` to ask about the sources of two row slices in a process it can end |
 | `src/cvc5/translate.rs` | the encoding: sorts, tables and their constraints, each relational operator, expressions under three-valued logic, subqueries, and the model read back |
 | `build.rs` | with the `cvc5` feature, puts `CVC5_LIB_DIR` in the binary's rpath, when that directory exists |
 | `tests/cvc5/encoding.rs` | the encoding end to end over hand-built IR: proofs, exact and candidate models, refusals, and where bags and sets part |

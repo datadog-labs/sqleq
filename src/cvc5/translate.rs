@@ -252,19 +252,28 @@ pub enum Outcome {
 ///
 /// The sources are asked about in this thread, under a limit of their own that is cvc5's to
 /// keep. cvc5 acts on a limit only while it searches, so sources it is still preprocessing at
-/// theirs take the pair's time with them: a caller that holds a pair to its time holds the
-/// process to it, as the driver does.
+/// theirs take the pair's time with them. A caller that can end a process asks about them in one
+/// ([`check_asking`]), as the driver does.
 pub fn check(input: &Input, opts: &Options) -> R<Outcome> {
-    check_at(input, opts, 0)
+    check_asking(input, opts, &[], None)
 }
 
-/// The longest one pair of sources is asked about, in milliseconds: half of what is left of the
-/// pair's time, and this at most. Two sources cvc5 does not prove equal in it are seldom proved
-/// in more, and the pair's own question comes after them.
-const SOURCES_MS: u64 = 5_000;
+/// Asks whether the two sources at a path are proved to return the same bag, within so many
+/// milliseconds: what [`check_asking`] hands the question to. The path names the sources from the
+/// pair first given, a step for each pair of row slices gone into ([`sources_at`]). The pair that
+/// is passed is the one at that path, for an asker to tell from what is found there elsewhere.
+pub type Ask<'a> = &'a dyn Fn(&[(usize, usize)], &Input, u64) -> bool;
 
-/// [`check`] for a pair met `depth` sub-proofs deep.
-fn check_at(input: &Input, opts: &Options, depth: usize) -> R<Outcome> {
+/// [`check`], with each pair of sources handed to `ask` and not asked about in this thread: by a
+/// caller that asks somewhere it can stop, in a process of its own say, so that the sources are
+/// held to their limit whatever cvc5 is doing at it. `input` is the pair at `path` from the pair
+/// first given, itself under no path, and `ask` is handed the paths below it. With no `ask` the
+/// sources are asked about in this thread, as [`check`] asks, the pair being as many sub-proofs
+/// deep as `path` is long.
+///
+/// What `ask` answers is taken as it is: it must say `true` only of two sources proved to return
+/// the same bag under `opts`, and may say `false` of any.
+pub fn check_asking(input: &Input, opts: &Options, path: &[(usize, usize)], ask: Option<Ask>) -> R<Outcome> {
     if opts.semantics != Semantics::Bags {
         return solve(input, opts, None, &mut Held::default());
     }
@@ -272,17 +281,41 @@ fn check_at(input: &Input, opts: &Options, depth: usize) -> R<Outcome> {
     let left = || opts.timeout_ms.map(|ms| ms.saturating_sub(t0.elapsed().as_millis() as u64).max(1));
     let reader = crate::opaque::Reader {
         refuses: &|r, base, schemas| unread_slice(r, base, schemas, opts.semantics),
-        proves: &|sources, depth| {
+        proves: &|sources, _, at| {
             let ms = left().map_or(SOURCES_MS, |ms| (ms / 2).clamp(1, SOURCES_MS));
-            let o = Options { timeout_ms: Some(ms), ..opts.clone() };
-            matches!(check_at(sources, &o, depth), Ok(Outcome::Equivalent))
+            let below: Vec<(usize, usize)> = path.iter().copied().chain([at]).collect();
+            match ask {
+                Some(ask) => ask(&below, sources, ms),
+                None => {
+                    let o = Options { timeout_ms: Some(ms), ..opts.clone() };
+                    matches!(check_asking(sources, &o, &below, None), Ok(Outcome::Equivalent))
+                }
+            }
         },
     };
-    let abstracted = crate::opaque::abstract_opaque(input, depth, &reader);
+    let abstracted = crate::opaque::abstract_opaque(input, path.len(), &reader);
     // What the sources took is taken off the pair's time, whether or not they were proved equal.
     let o = Options { timeout_ms: left(), ..opts.clone() };
     solve(abstracted.as_ref().unwrap_or(input), &o, None, &mut Held::default())
 }
+
+/// The pair at `path` from `input`: at each step `(i, j)`, the sources of the `i`-th row slice of
+/// the first query and the `j`-th of the second, among the slices [`check`] takes for the same
+/// slice of the same rows, in the order they are met. `None` where a step names no two such
+/// slices. The pair [`Ask`] is handed with that path, so that whoever is asked finds it again.
+pub fn sources_at(input: &Input, opts: &Options, path: &[(usize, usize)]) -> Option<Input> {
+    let refuses = |r: &Relation, base: usize, schemas: &[Schema]| unread_slice(r, base, schemas, opts.semantics);
+    let mut at = input.clone();
+    for &(i, j) in path {
+        at = crate::opaque::sources(&at, &refuses, i, j)?;
+    }
+    Some(at)
+}
+
+/// The longest one pair of sources is asked about, in milliseconds: half of what is left of the
+/// pair's time, and this at most. Two sources cvc5 does not prove equal in it are seldom proved
+/// in more, and the pair's own question comes after them.
+const SOURCES_MS: u64 = 5_000;
 
 /// What the tables of a problem are held to beyond what the plan's types say, each a fact of
 /// every database an engine holds: see [`solve`].

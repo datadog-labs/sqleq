@@ -181,8 +181,10 @@ refutes the plan, which lacks the constraints the frontend does not carry, not t
 
 The binary speaks `sqleq-solver`'s contract -- `sqleq-cvc5 <jobs.jsonl> <results.jsonl>
 [--timeout-ms=N]` -- with `--semantics`, `--opt`, `--smt2=DIR` (each problem as SMT-LIB, for the
-`cvc5` binary) and `--plan FILE` (one `Input` JSON, the row on stdout) besides; `sqleq-cvc5 --help`
-is `src/main.rs`'s module doc.
+`cvc5` binary) and `--plan FILE` (one `Input` JSON, or `-` for the standard input, the row on
+stdout) besides; `sqleq-cvc5 --help` is `src/main.rs`'s module doc. `--sources` is the binary's
+own flag, with which it starts itself to ask about the sources of two row slices
+([below](#a-row-slice-with-no-term)).
 
 A plan may state its pair as a list of goals beside its two queries (`goals`, `src/ir.rs`): an
 `UPDATE … RETURNING` pair has two, the table left and the rows returned, which the two queries
@@ -555,12 +557,14 @@ and this axis reads it so where it has nothing better (`src/opaque.rs`, which th
 
 - each slice with no term under constant counts is paired with one on the other side that has
   the same keys, `LIMIT` and `OFFSET`, one to one;
-- the two sources are asked about as a pair of their own, within half of what is left of the
-  pair's time and five seconds at most, and are the same rows where cvc5 proves it (two sources
-  that are one plan need no question). That limit is cvc5's own, which it acts on only while it
-  searches ([Known limits](#known-limits), #514): sources it is still preprocessing at the
-  limit take the pair's time with them, and the pair ends as `timeout` where it was refused at
-  once;
+- the two sources are asked about as a pair of their own, within half of what is left of the pair's
+  time and five seconds at most, and are the same rows where cvc5 proves it (two sources that are
+  one plan need no question). The driver asks in a process of its own, itself started again on the
+  plan with `--sources`, and ends that process shortly after the limit. cvc5 acts on a limit only
+  while it searches ([Known limits](#known-limits), #514), so sources it is still preprocessing at
+  theirs would take the pair's time with them if they were asked about in the pair's own thread
+  (#562), as the library's `check` asks; `check_asking` hands the question to its caller, which is
+  what the driver calls;
 - both slices are then one table, `#opaque0`, with the keys and the `NOT NULL` columns the
   source's rows are known to have, and the pair is asked about over it.
 
@@ -746,11 +750,13 @@ Any other text, and the conversion of a value that is not a literal, stays unint
   after the limit is given up by cvc5 itself, and every check seen to come back late came back
   `unknown`, so waiting for one buys nothing. So the driver ends the row itself: `--grace-ms`
   after the limit (250 ms unless given) it writes the row as `HANG` and exits 3, as
-  `sqleq-solver` does, for a caller to resume on a fresh process, since a thread inside cvc5
-  cannot be stopped and a process can. `sqleq-check` gives a case's driver its time less two
-  such graces, at most half a second, and kills the process at the case's deadline as the
-  backstop. A `HANG` is a `timeout` like cvc5's own. On the bounded axis it keeps what the
-  search had ruled out, `after none with at most k rows a table`.
+  `sqleq-solver` does, for a caller to resume on a fresh process, since a thread inside cvc5 cannot
+  be stopped and a process can. For the same reason the driver asks about the sources of two row
+  slices in a process of its own, which it ends shortly after their limit ([A row slice with no
+  term](#a-row-slice-with-no-term), #562). `sqleq-check` gives a case's driver its time less two
+  such graces, at most half a second, and kills the process at the case's deadline as the backstop.
+  A `HANG` is a `timeout` like cvc5's own. On the bounded axis it keeps what the search had ruled
+  out, `after none with at most k rows a table`.
 * **A model's strings are the engine's, and are written whole** (#463). Where an order asks for
   the least string above `'a'`, cvc5 answers `'a'` followed by U+0000: `s > 'a'` and `s >= 'b'`
   under `COLLATE "C"` differed on a row PostgreSQL cannot hold, and so did `s > 'a'` and
