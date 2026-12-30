@@ -8,7 +8,8 @@
 //! A call over parameters cast to array types is a scan of a table the plan declares for it,
 //! keyed by position; a call over `ARRAY[..]` constructors of constants is the `VALUES` list of
 //! its rows. These pin what the frontend writes for each, the names Postgres gives the rows, and
-//! what stays refused; they run no prover. The pairs in `tests/pairs/unnest/` run every axis.
+//! what stays refused, and where `= ANY` over a parameter's array is read as membership in the
+//! call's rows; they run no prover. The pairs in `tests/pairs/unnest/` run every axis.
 
 use serde_json::Value;
 use sqleq::{lower_with, lower_with_dialect, CatalogSource, Dialect, FrontendError};
@@ -280,6 +281,106 @@ fn a_call_in_a_delete_or_an_update_is_read_where_the_statement_is() {
         "UPDATE t SET b = 'k' WHERE t.id IN (SELECT x FROM unnest($1::bigint[]) AS u (x))",
     );
     assert_eq!(declared(&v).len(), 1);
+}
+
+/// Whether query `side` of the plan reads parameter `n` itself, and not only a table of its rows.
+fn reads(v: &Value, side: usize, n: u32) -> bool {
+    v["queries"][side].to_string().contains(&format!("QP{n}"))
+}
+
+const IN_ROWS: &str = "SELECT id FROM t WHERE a IN (SELECT * FROM unnest($1::integer[]))";
+
+#[test]
+fn membership_in_the_array_is_membership_in_its_rows_where_only_true_is_read() {
+    // `= ANY` over the array against `IN` over the call's rows: one plan, which names no
+    // parameter, in each position that reads only whether the test is TRUE.
+    for (a, b) in [
+        // A filter, through AND, OR and parentheses, under either spelling of the quantifier.
+        ("SELECT id FROM t WHERE a = ANY($1::integer[])", IN_ROWS),
+        (
+            "SELECT id FROM t WHERE (a = SOME(CAST($1 AS int4[])) OR b = 'x') AND id > 0",
+            "SELECT id FROM t WHERE (a IN (SELECT * FROM unnest($1::int[])) OR b = 'x') AND id > 0",
+        ),
+        // A join's ON, an outer join's too, and a HAVING.
+        (
+            "SELECT t.id, s.id FROM t LEFT JOIN t AS s ON s.a = t.a AND s.id = ANY($1::bigint[])",
+            "SELECT t.id, s.id FROM t LEFT JOIN t AS s ON s.a = t.a AND s.id IN (SELECT * FROM unnest($1::bigint[]))",
+        ),
+        (
+            "SELECT a FROM t GROUP BY a HAVING a = ANY($1::integer[])",
+            "SELECT a FROM t GROUP BY a HAVING a IN (SELECT * FROM unnest($1::integer[]))",
+        ),
+        // The filter of a subquery, wherever the subquery stands.
+        (
+            "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t AS s WHERE s.id = t.id AND s.a = ANY($1::integer[]))",
+            "SELECT id FROM t WHERE NOT EXISTS \
+             (SELECT 1 FROM t AS s WHERE s.id = t.id AND s.a IN (SELECT * FROM unnest($1::integer[])))",
+        ),
+        // A DELETE, and an UPDATE, whose WHERE is the condition of a WHEN by then.
+        ("DELETE FROM t WHERE id = ANY($1::bigint[])", "DELETE FROM t WHERE id IN (SELECT * FROM unnest($1::bigint[]))"),
+        (
+            "UPDATE t SET b = 'k' WHERE id = ANY($1::bigint[]) RETURNING id",
+            "UPDATE t SET b = 'k' WHERE id IN (SELECT * FROM unnest($1::bigint[])) RETURNING id",
+        ),
+        // The condition of a WHEN and an aggregate's FILTER, wherever they stand.
+        (
+            "SELECT CASE WHEN a = ANY($1::integer[]) THEN 1 ELSE 0 END FROM t",
+            "SELECT CASE WHEN a IN (SELECT * FROM unnest($1::integer[])) THEN 1 ELSE 0 END FROM t",
+        ),
+        (
+            "SELECT count(*) FILTER (WHERE a = ANY($1::integer[])) FROM t",
+            "SELECT count(*) FILTER (WHERE a IN (SELECT * FROM unnest($1::integer[]))) FROM t",
+        ),
+        // `IN (SELECT unnest(A))` is read as `= ANY(A)` in these positions, so it is this test.
+        ("SELECT id FROM t WHERE a IN (SELECT unnest($1::integer[]))", IN_ROWS),
+    ] {
+        let v = plan(a, b);
+        assert_eq!(v["queries"][0], v["queries"][1], "{a}\n{b}");
+        assert_eq!(declared(&v).len(), 1, "{a}\n{b}");
+        assert!(!reads(&v, 0, 1), "{a}");
+    }
+}
+
+#[test]
+fn membership_in_the_array_stays_the_arrays_wherever_else() {
+    let unread = |a: &str, b: &str| {
+        let v = plan(a, b);
+        assert!(reads(&v, 0, 1), "{a}");
+        assert_ne!(v["queries"][0], v["queries"][1], "{a}\n{b}");
+    };
+    // Where the value of the test is read, a NULL array shows: NULL from the first, which has
+    // no rows for the second, and FALSE from that.
+    unread("SELECT t.a = ANY($1::integer[]) FROM t", "SELECT t.a IN (SELECT * FROM unnest($1::integer[])) FROM t");
+    unread(
+        "SELECT id FROM t WHERE NOT (a = ANY($1::integer[]))",
+        "SELECT id FROM t WHERE a NOT IN (SELECT * FROM unnest($1::integer[]))",
+    );
+    unread("SELECT id FROM t WHERE a <> ALL($1::integer[])", "SELECT id FROM t WHERE a NOT IN (SELECT * FROM unnest($1::integer[]))");
+    unread(
+        "SELECT id FROM t WHERE (a = ANY($1::integer[])) IS NULL",
+        "SELECT id FROM t WHERE (a IN (SELECT * FROM unnest($1::integer[]))) IS NULL",
+    );
+    unread(
+        "SELECT CASE WHEN id > 0 THEN a = ANY($1::integer[]) END FROM t",
+        "SELECT CASE WHEN id > 0 THEN a IN (SELECT * FROM unnest($1::integer[])) END FROM t",
+    );
+    // The pair has another table than this array's: of another element type, of a type with a
+    // modifier, of a call over two arrays. And a parameter under no cast states no element type.
+    unread("SELECT id FROM t WHERE a = ANY($1::bigint[])", IN_ROWS);
+    unread(
+        "SELECT id FROM t WHERE b = ANY($1::varchar(3)[])",
+        "SELECT id FROM t WHERE b IN (SELECT * FROM unnest($1::varchar[]))",
+    );
+    unread(
+        "SELECT id FROM t WHERE a = ANY($1::integer[]) AND $2::text[] IS NOT NULL",
+        "SELECT id FROM t WHERE a IN (SELECT x FROM unnest($1::integer[], $2::text[]) AS u (x, y))",
+    );
+    unread("SELECT id FROM t WHERE a = ANY($1)", IN_ROWS);
+    // And a pair no FROM of which calls `unnest` has no table: the test is the array's.
+    let q = "SELECT id FROM t WHERE a = ANY($1::integer[])";
+    let v = plan(q, q);
+    assert!(declared(&v).is_empty(), "{:#}", v["schemas"]);
+    assert!(reads(&v, 0, 1));
 }
 
 #[test]

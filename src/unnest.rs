@@ -31,13 +31,26 @@
 //! A prover that proves two queries equal over every table of the plan's schemas proves them
 //! equal over the rows the arrays really have, which are one such table: its rows have distinct
 //! positions, none `NULL`, and elements of the stated type. Nothing more is assumed of it, and
-//! nothing ties it to the array: not to another call that names one of the same parameters, and
-//! not to `= ANY($n)`, which stays the uninterpreted symbol it was. That costs proofs and can
+//! but for the one tie below nothing ties it to the array: not another call that names one of
+//! the same parameters, and no other expression over a parameter. That costs proofs and can
 //! cost no soundness, since every such tie only narrows the tables a proof is about.
 //!
 //! It does make a *model* unreliable: a table and a parameter that no database gives together.
 //! So the table says so ([`untied`], a `left_out` entry no number of rows escapes), and a cvc5
 //! model that reads it is a candidate and not a database of the pair.
+//!
+//! # The one tie: membership, where only TRUE is read
+//!
+//! ```sql
+//! DELETE FROM t WHERE id = ANY($1::bigint[]);
+//! DELETE FROM t WHERE id IN (SELECT * FROM unnest($1::bigint[]));
+//! ```
+//!
+//! Where the pair has the table of `unnest($n::T[])`, a test `x = ANY($n::T[])` that stands
+//! where only whether it is TRUE is read (a filter, the condition of a `WHEN`, an aggregate's
+//! `FILTER`) is written as `x IN` the elements of that table ([`member`]). Over the rows the
+//! array really has the two keep the same rows. Anywhere else, and in a pair no `FROM` of which
+//! calls `unnest` over that one array, `= ANY($n)` stays the symbol of the parameter it was.
 //!
 //! # What is left refused
 //!
@@ -52,8 +65,8 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    ArrayElemTypeDef, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, Query, SetExpr, Statement, TableAlias,
-    TableFactor, UnaryOperator, Value, VisitMut, VisitorMut,
+    ArrayElemTypeDef, BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, InTarget, Query,
+    SetExpr, Statement, TableAlias, TableFactor, UnaryOperator, Value, VisitMut, VisitorMut,
 };
 
 use crate::catalog::Catalog;
@@ -325,7 +338,7 @@ fn relation(cat: &mut Catalog, tf: &TableFactor) -> Result<Option<TableFactor>> 
         format!("(VALUES {})", values(&lists, call.ordinality))
     } else if params.len() == args.len() {
         let call_text = spelled(&params);
-        let table = format!("{TABLE}_{:016x}", digest(&call_text));
+        let table = table_of(&call_text);
         // The columns are declared by the spelling the table is named by, so the table is the
         // same whichever spelling of the call declares it.
         let types: Vec<String> = params.iter().map(|(_, elem)| spelling(elem)).collect();
@@ -369,15 +382,83 @@ impl VisitorMut for Rows<'_> {
     }
 }
 
+/// The name of the table of a call over parameters, by the call spelled one way ([`spelled`]).
+fn table_of(call: &str) -> String {
+    format!("{TABLE}_{:016x}", digest(call))
+}
+
+/// `x = ANY($n::T[])` as `x IN` the rows of `unnest($n::T[])`, where `e` is the first and the
+/// pair has the table of the second: some `FROM` of it calls `unnest` over that one array.
+///
+/// For an expression that stands where only whether it is TRUE is read
+/// (`normalize::each_truth_leaf`). There the two are one predicate over the rows the array really
+/// has: they are the same value over every array that is not NULL, an array of more dimensions
+/// included, since `ANY` ranges over its elements as `unnest` flattens it; and over a NULL array
+/// the first is NULL and the second FALSE, the array having no rows, which are both not TRUE.
+/// So a proof over every table covers the statement as it is written.
+///
+/// One value on the left: a row there compares with rows of as many columns, which this table
+/// has not.
+fn member(cat: &Catalog, e: &mut Expr) {
+    let Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } = e else { return };
+    if matches!(strip(left), Expr::Tuple(_)) {
+        return;
+    }
+    let Some(Arg::Param(n, elem)) = arg(right) else { return };
+    let call = spelled(&[(n, elem)]);
+    let table = table_of(&call);
+    if cat.declared_rows(&table, &untied(&call)) != Some(1) {
+        return;
+    }
+    let element = &Catalog::rows_columns(1)[1];
+    let text = format!("SELECT 1 WHERE 1 IN (SELECT {element} FROM {table})");
+    let Ok(mut parsed) = crate::parse::sql(&crate::DIALECT, &text) else { return };
+    let Some(Statement::Query(q)) = parsed.pop() else { return };
+    let SetExpr::Select(select) = *q.body else { return };
+    let Some(Expr::In { target: target @ InTarget::Subquery(_), negated: false, global: false, .. }) = select.selection
+    else {
+        return;
+    };
+    *e = Expr::In { expr: left.clone(), target, negated: false, global: false };
+}
+
+/// [`member`] wherever it applies: the filters of every query, and the conditions every
+/// expression itself tests (`normalize::each_tested_leaf`).
+struct Link<'a> {
+    cat: &'a Catalog,
+}
+
+impl VisitorMut for Link<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        crate::normalize::each_filter_leaf(&mut q.body, &mut |leaf| member(self.cat, leaf));
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        crate::normalize::each_tested_leaf(e, &mut |leaf| member(self.cat, leaf));
+        ControlFlow::Continue(())
+    }
+}
+
 /// Write, in the place of each call of `unnest` in a `FROM` whose arguments are closed arrays,
 /// the relation its rows are (the module docs), declaring in `cat` the table of a call over
 /// parameters. A call the rewrite does not read is left as it is.
+///
+/// Then, where the pair has the table of `unnest($n::T[])`, a test `x = ANY($n::T[])` that only
+/// filters is membership in that table ([`member`]): the one tie between a call's rows and
+/// another expression over its parameter that the plan states.
 pub(crate) fn rows(cat: &mut Catalog, queries: &mut [Query]) -> Result<()> {
     let mut rows = Rows { cat };
     for q in queries.iter_mut() {
         if let ControlFlow::Break(e) = VisitMut::visit(q, &mut rows) {
             return Err(e);
         }
+    }
+    let mut link = Link { cat };
+    for q in queries.iter_mut() {
+        let _ = VisitMut::visit(q, &mut link);
     }
     Ok(())
 }

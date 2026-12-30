@@ -1022,10 +1022,14 @@ what it is or refused:
   `jsonb` or `json` argument is one a symbol reads, and is refused as any such read is
   ([above](#values-that--calls-equal-and-that-are-still-two-values)): `[1.0]` and `[1.00]` are
   equal and their elements' texts are not.
-  In a filter (`WHERE`, `HAVING`, a join's `ON`, under `AND` and `OR` only) `x IN (SELECT
-  unnest(A))` and `x = ANY (SELECT unnest(A))` are `x = ANY(A)` itself: the two differ only over a
-  NULL `A`, FALSE against NULL, and a filter keeps a row for neither. Anywhere else they are two
-  terms, as they are two values.
+  Where only whether it is TRUE is read, `x IN (SELECT unnest(A))` and `x = ANY (SELECT
+  unnest(A))` are `x = ANY(A)` itself: the two differ only over a NULL `A`, FALSE against NULL.
+  Such a position is a filter (`WHERE`, `HAVING`, a join's `ON`), which keeps a row for neither;
+  the condition of a `WHEN` in a `CASE` with no operand, whose branch is taken for neither,
+  wherever the `CASE` stands; and an aggregate's `FILTER`, which gives the aggregate the row for
+  neither; each under `AND` and `OR` only. An `UPDATE`'s `WHERE` is the condition of a `WHEN` by
+  the time it is read, so it is one of them, as a `DELETE`'s is a filter. Anywhere else the two
+  are two terms, as they are two values.
   Refused as before: a subquery with a `FROM`, where the function runs once for each row; `EXISTS`,
   which asks whether the function returned a row at all (`regexp_matches` returns none where
   nothing matches); a row on the left; any other function, and any other expression over the call.
@@ -1455,15 +1459,40 @@ nothing else in the plan:
 - not to another call that names one of the same parameters: `unnest($1::int[])` and
   `unnest($1::int[], $2::text[])` are two tables, and so are `unnest($1::int[])` and
   `unnest($1::bigint[])`;
-- not to any other expression over the parameter: `= ANY($1)` stays the uninterpreted symbol it
-  was, and `$1 IS NULL` says nothing of the table's rows;
+- not to any other expression over the parameter, but for the one tie below: `cardinality($1)`
+  and `$1 IS NULL` say nothing of the table's rows;
 - and its positions are a key, not the numbers 1, 2, … without a gap.
 
 Each of these ties would only narrow the tables a proof is about, so leaving one out costs proofs
-and no soundness. `a = ANY($1::int[])` against `a IN (SELECT * FROM unnest($1::int[]))` in a
-filter is an equivalent pair the plan cannot decide
-(`tests/pairs/unnest/membership_in_the_array_against_its_rows.sql`), and the count of a call over
-two arrays against the greater of the two arrays' counts is another.
+and no soundness. The count of a call over two arrays against the greater of the two arrays'
+counts is an equivalent pair the plan cannot decide, and `a = ANY($1::int[]) AND
+cardinality($1::int[]) > 0` against `a IN (SELECT * FROM unnest($1::int[]))` is another
+(`tests/pairs/unnest/membership_and_the_number_of_elements.sql`).
+
+**The one tie: membership, where only TRUE is read.** A statement keyed by one array is written
+both ways, `WHERE id = ANY($1::bigint[])` and `WHERE id IN (SELECT * FROM unnest($1::bigint[]))`.
+Where the pair has the table of `unnest($n::T[])`, some `FROM` of it calling `unnest` over that
+one array, `x = ANY($n::T[])` is written as `x IN` the elements of that table, in the positions
+that read only whether the test is TRUE: a filter (`WHERE`, `HAVING`, a join's `ON`), the
+condition of a `WHEN` in a `CASE` with no operand, which is where an `UPDATE`'s `WHERE` is read,
+and an aggregate's `FILTER`, each under `AND` and `OR` only. Over the rows the array really has,
+the two are one predicate there. Over an array that is not `NULL` they are one value: TRUE where
+some element equals `x`, else `NULL` where `x` or an element is `NULL`, else FALSE; an array of
+more dimensions included, since `ANY` ranges over every element as `unnest` flattens them. Over
+a `NULL` array the first is `NULL` and the second FALSE, the call having no rows, and neither is
+TRUE. So a proof of the pair so written, which holds over every table, is a proof of the pair as
+it stands.
+
+The tie is to that table and no other. The array's element type must be the call's, a modifier
+included: `b = ANY($1::varchar(3)[])` compares with elements cut to three characters, which the
+rows of `unnest($1::varchar[])` are not. A call over more arrays is another table, though its
+first column would do (`membership_against_the_first_array_of_a_zip.sql`, an equivalent pair
+left undecided). A parameter under no cast states no element type, and a row on the left
+compares with rows; both are left. And wherever the value of the test is read (under a `NOT`,
+as `<> ALL`, under `IS NULL`, as a select item, as the result of a `WHEN` or as an argument of a
+call) `= ANY($n)` stays the symbol of the parameter it was, since there a `NULL` array shows
+(`any_of_a_null_array_is_null.sql`, `membership_under_a_not_shows_a_null_array.sql`). A pair
+that calls `unnest` over the array nowhere has no table, and its `= ANY` is lowered as it was.
 
 **A model over the table is a candidate.** A table and a parameter that no database gives
 together make a model of the plan that is no database of the pair. The table's schema therefore

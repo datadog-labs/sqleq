@@ -807,9 +807,11 @@ jobs:
       # against the `UNION ALL` of its branches, which sqleq-solver decides and cvc5 does not in a
       # minute. And from 27 to 30 with three of tests/pairs/unnest, 25 in all: a join or a
       # membership test against the rows of an array, which cvc5 does not answer in 400 seconds.
+      # And from 30 to 31 with one more of them, 26 in all: an UPDATE whose WHERE is a NOT over
+      # such a test.
       - name: pinned pairs (cvc5)
         env:
-          MAX_TIMEOUTS: "30"
+          MAX_TIMEOUTS: "31"
         run: |
           set -uo pipefail
           test -x target/debug/sqleq-cvc5
