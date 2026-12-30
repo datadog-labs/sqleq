@@ -239,8 +239,49 @@ pub enum Outcome {
 }
 
 /// Encode `input` under `opts` and ask cvc5.
+///
+/// A row slice the encoding has no term for under constant counts (one under set semantics, under
+/// keys that leave rows tied, or by a count that is no constant) is first taken for the same slice
+/// of the same rows on the other side, where it is one ([`crate::opaque`]): the two sources are
+/// asked about as a pair of their own, and where cvc5 proves them to return the same bag, both
+/// slices are read as one table that may hold anything its source's facts allow. A proof over
+/// that table is a proof. A model over it is a candidate, the table being held to none of the
+/// rows a slice returns (its `left_out` entry says so). Only under bag semantics: two sources
+/// that return the same set of rows need not slice alike. Where some such slice has no partner,
+/// the pair is encoded as it stands, and refused if a slice of it has no term.
+///
+/// The sources are asked about in this thread, under a limit of their own that is cvc5's to
+/// keep. cvc5 acts on a limit only while it searches, so sources it is still preprocessing at
+/// theirs take the pair's time with them: a caller that holds a pair to its time holds the
+/// process to it, as the driver does.
 pub fn check(input: &Input, opts: &Options) -> R<Outcome> {
-    solve(input, opts, None, &mut Held::default())
+    check_at(input, opts, 0)
+}
+
+/// The longest one pair of sources is asked about, in milliseconds: half of what is left of the
+/// pair's time, and this at most. Two sources cvc5 does not prove equal in it are seldom proved
+/// in more, and the pair's own question comes after them.
+const SOURCES_MS: u64 = 5_000;
+
+/// [`check`] for a pair met `depth` sub-proofs deep.
+fn check_at(input: &Input, opts: &Options, depth: usize) -> R<Outcome> {
+    if opts.semantics != Semantics::Bags {
+        return solve(input, opts, None, &mut Held::default());
+    }
+    let t0 = std::time::Instant::now();
+    let left = || opts.timeout_ms.map(|ms| ms.saturating_sub(t0.elapsed().as_millis() as u64).max(1));
+    let reader = crate::opaque::Reader {
+        refuses: &|r, base, schemas| unread_slice(r, base, schemas, opts.semantics),
+        proves: &|sources, depth| {
+            let ms = left().map_or(SOURCES_MS, |ms| (ms / 2).clamp(1, SOURCES_MS));
+            let o = Options { timeout_ms: Some(ms), ..opts.clone() };
+            matches!(check_at(sources, &o, depth), Ok(Outcome::Equivalent))
+        },
+    };
+    let abstracted = crate::opaque::abstract_opaque(input, depth, &reader);
+    // What the sources took is taken off the pair's time, whether or not they were proved equal.
+    let o = Options { timeout_ms: left(), ..opts.clone() };
+    solve(abstracted.as_ref().unwrap_or(input), &o, None, &mut Held::default())
 }
 
 /// What the tables of a problem are held to beyond what the plan's types say, each a fact of
@@ -1441,13 +1482,18 @@ impl Encoder {
     /// A row slice, `OFFSET o LIMIT l` under an `ORDER BY` whose keys contain a key of the rows: no
     /// two rows tie, so every row has its place, the number of rows sorted before it, and the slice
     /// keeps the rows placed in [o, o + l). Under ties the slice would depend on the order the rows
-    /// come in, and is refused; so is a slice of a computed size, and one under set semantics. For
+    /// come in, and is refused; so is one under set semantics. For
     /// `ORDER BY k LIMIT 2` over `rows`, k column 0, ascending and NULLs last,
     /// `(bag.filter (lambda ((x T)) (and (>= (bag.fold (lambda ((z T) (a Int)) (+ a 1)) 0 E) 0)
     /// (< (bag.fold (lambda ((z T) (a Int)) (+ a 1)) 0 E) 2))) rows)` with `E`, the rows before x,
     /// `(bag.filter (lambda ((y T)) (ite (nullable.is_null ((_ tuple.select 0) y)) false (ite
     /// (nullable.is_null ((_ tuple.select 0) x)) true (< (nullable.val ((_ tuple.select 0) y))
     /// (nullable.val ((_ tuple.select 0) x)))))) rows)`.
+    ///
+    /// A count is a constant, or in PostgreSQL an integer no row changes ([`Encoder::slice_count`]):
+    /// `LIMIT $1`. PostgreSQL reads a NULL `LIMIT` as none and a NULL `OFFSET` as 0, and raises on
+    /// a negative count, so a run that answers has none wherever it computes the slice; the term
+    /// then keeps the rows its bounds say, which is some value where none is asked for.
     fn row_slice(
         &mut self,
         source: &Relation,
@@ -1457,26 +1503,18 @@ impl Encoder {
         base: usize,
         schemas: &[Schema],
     ) -> R<Rel> {
-        let constant = |e: Option<&Expr>| -> R<Option<i64>> {
-            match e {
-                None => Ok(None),
-                Some(Expr::Literal { value, .. }) => {
-                    value.trim().parse::<i64>().map(Some).map_err(|_| TranslateError::UnsupportedSort.into())
-                }
-                Some(_) => Err(TranslateError::UnsupportedSort.into()),
-            }
-        };
-        let off = constant(offset)?.unwrap_or(0);
-        let lim = constant(limit)?;
-        let sorted: BTreeSet<usize> = keys.iter().map(|k| k.column as usize).collect();
-        let unique = relation_keys(source, base, schemas).iter().any(|k| k.iter().all(|c| sorted.contains(c)));
-        if self.sem != Semantics::Bags || !unique {
+        if self.sem != Semantics::Bags || !untied(source, keys, base, schemas) {
+            return Err(TranslateError::UnsupportedSort.into());
+        }
+        // Read before the rows are: a slice with a count that has no term is refused as it was.
+        let constants = constant_counts(offset, limit);
+        if constants.is_none() && !self.dialect.pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
             return Err(TranslateError::UnsupportedSort.into());
         }
         let rows = self.rel(source, base, schemas)?.term;
         let elem = self.elem_of(&rows)?;
         let x = self.var(elem.clone(), "x")?;
-        let y = self.var(elem, "y")?;
+        let y = self.var(elem.clone(), "y")?;
         // y sorts before x: lexicographically by the keys, each in its direction and nulls order
         let mut before = self.tm.mk_false();
         for key in keys.iter().rev() {
@@ -1507,21 +1545,68 @@ impl Encoder {
         let count = self.lambda(&[z, a], step)?;
         let zero = self.tm.mk_integer(0);
         let place = self.tm.mk_term(Kind::BagFold, &[count, zero, earlier])?;
-        let first = self.tm.mk_integer(off);
-        let mut kept = vec![self.tm.mk_term(Kind::Geq, &[place.clone(), first])?];
-        if let Some(l) = lim {
-            // SOUNDNESS: `off + l` wraps in a release build, and a wrapped bound would make
-            // `LIMIT 9223372036854775807 OFFSET 1` an empty slice, equal to `WHERE false`. A
-            // slice whose end has no i64 is refused instead.
-            let end = off
-                .checked_add(l)
-                .ok_or_else(|| unsupported(format!("a row slice whose bound OFFSET {off} + LIMIT {l} overflows")))?;
-            let end = self.tm.mk_integer(end);
-            kept.push(self.tm.mk_term(Kind::Lt, &[place, end])?);
-        }
+        let kept = match constants {
+            Some((off, lim)) => {
+                let first = self.tm.mk_integer(off);
+                let mut kept = vec![self.tm.mk_term(Kind::Geq, &[place.clone(), first])?];
+                if let Some(l) = lim {
+                    // SOUNDNESS: `off + l` wraps in a release build, and a wrapped bound would make
+                    // `LIMIT 9223372036854775807 OFFSET 1` an empty slice, equal to `WHERE false`. A
+                    // slice whose end has no i64 is refused instead.
+                    let overflows =
+                        || unsupported(format!("a row slice whose bound OFFSET {off} + LIMIT {l} overflows"));
+                    let end = off.checked_add(l).ok_or_else(overflows)?;
+                    let end = self.tm.mk_integer(end);
+                    kept.push(self.tm.mk_term(Kind::Lt, &[place, end])?);
+                }
+                kept
+            }
+            None => {
+                // A count reads no row: the variable stands where a row of its scope would.
+                let row = Row { var: self.var(elem, "c")?, base, nonnull: Vec::new() };
+                // `OFFSET NULL` skips no row, as no `OFFSET` does.
+                let first = match self.slice_count(offset, &row, schemas)? {
+                    None => self.tm.mk_integer(0),
+                    Some(o) => {
+                        let none = self.is_null(o.clone())?;
+                        let skipped = self.val(o)?;
+                        let zero = self.tm.mk_integer(0);
+                        self.ite(none, zero, skipped)?
+                    }
+                };
+                let mut kept = vec![self.tm.mk_term(Kind::Geq, &[place.clone(), first.clone()])?];
+                // `LIMIT NULL` keeps every row from there, as no `LIMIT` does. The integers are
+                // unbounded here, so the end has a value whatever the two counts are.
+                if let Some(l) = self.slice_count(limit, &row, schemas)? {
+                    let none = self.is_null(l.clone())?;
+                    let many = self.val(l)?;
+                    let end = self.tm.mk_term(Kind::Add, &[first, many])?;
+                    let within = self.tm.mk_term(Kind::Lt, &[place, end])?;
+                    kept.push(self.or(vec![none, within])?);
+                }
+                kept
+            }
+        };
         let body = self.and(kept)?;
         let q = self.lambda(&[x], body)?;
         Ok(Rel { term: self.tm.mk_term(self.filter_kind(), &[q, rows])? })
+    }
+
+    /// A count of a row slice that is no constant, as a nullable integer: an integer expression
+    /// that reads no column and holds no query, `$1` or `$1 + 1`. `None` for no count. Anything
+    /// else is refused: a count of another type is rounded to one by the engine, and a count that
+    /// reads an enclosing row or a query is another slice for each row.
+    fn slice_count(&mut self, count: Option<&Expr>, row: &Row, schemas: &[Schema]) -> R<Option<Term>> {
+        match count {
+            None => Ok(None),
+            Some(Expr::Literal { value, .. }) => {
+                let n = value.trim().parse::<i64>().map_err(|_| Failure::from(TranslateError::UnsupportedSort))?;
+                let n = self.tm.mk_integer(n);
+                Ok(Some(self.some(n)?))
+            }
+            Some(e) if e.ty() == Type::Integer && reads_no_row(e) => Ok(Some(self.expr(e, row, schemas)?)),
+            Some(_) => Err(TranslateError::UnsupportedSort.into()),
+        }
     }
 
     /// The two branches of a set operation, which cvc5 needs over one tuple sort.
@@ -3801,6 +3886,54 @@ impl Encoder {
 enum Side {
     Left,
     Right,
+}
+
+/// Whether the keys of a row slice over `source` leave no two of its rows tied: they contain a
+/// key of the rows.
+fn untied(source: &Relation, keys: &[SortKey], base: usize, schemas: &[Schema]) -> bool {
+    let sorted: BTreeSet<usize> = keys.iter().map(|k| k.column as usize).collect();
+    relation_keys(source, base, schemas).iter().any(|k| k.iter().all(|c| sorted.contains(c)))
+}
+
+/// The counts of a row slice where each one written is an integer constant: the `OFFSET`, 0 where
+/// there is none, and the `LIMIT`.
+fn constant_counts(offset: Option<&Expr>, limit: Option<&Expr>) -> Option<(i64, Option<i64>)> {
+    let constant = |e: Option<&Expr>| match e {
+        None => Some(None),
+        Some(Expr::Literal { value, .. }) => value.trim().parse::<i64>().ok().map(Some),
+        Some(_) => None,
+    };
+    Some((constant(offset)?.unwrap_or(0), constant(limit)?))
+}
+
+/// Whether `r`, at level `base`, is a row slice the encoding has no term for under constant
+/// counts: one that keeps some rows and not others, under set semantics, under keys that leave
+/// rows tied, or by a count that is no constant. These are the slices [`check`] first takes for
+/// the same slice on the other side. A slice by a count no row changes has a term
+/// ([`Encoder::row_slice`]), which is asked for only where it has no partner: cvc5 proves little
+/// of two folds over two sources, and everything of one table.
+fn unread_slice(r: &Relation, base: usize, schemas: &[Schema], sem: Semantics) -> bool {
+    match r {
+        // `LIMIT 0` keeps no row, whatever the order; no count keeps every row.
+        Relation::Sort { limit: Some(Expr::Literal { value, .. }), .. } if value.trim() == "0" => false,
+        Relation::Sort { offset: None, limit: None, .. } => false,
+        Relation::Sort { source, offset, limit, keys } => {
+            sem != Semantics::Bags
+                || !untied(source, keys, base, schemas)
+                || constant_counts(offset.as_ref(), limit.as_ref()).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` reads no column and holds no query: its value is one for every row.
+fn reads_no_row(e: &Expr) -> bool {
+    match e {
+        Expr::Column { .. } | Expr::Subquery { .. } => false,
+        Expr::Literal { .. } => true,
+        Expr::Cast { operand, .. } => reads_no_row(operand),
+        Expr::Call { operand, .. } => operand.iter().all(reads_no_row),
+    }
 }
 
 fn arith_kind(op: &str) -> Kind {

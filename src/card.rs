@@ -23,7 +23,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::solver::ir::{Expr, JoinKind, Relation, Schema, Type};
+use crate::ir::{Expr, JoinKind, Relation, Schema, Type};
 
 /// What a slice does to its source: nothing ([`Slice::Identity`]), remove every row
 /// ([`Slice::Empty`]), or something that depends on the rows and their order ([`Slice::Opaque`]).
@@ -384,7 +384,7 @@ pub fn shape(r: &Relation, base: usize, schemas: &[Schema]) -> Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solver::ir::Input;
+    use crate::ir::Input;
     use serde_json::{json, Value};
 
     /// `t(k INTEGER NOT NULL, a INTEGER, b INTEGER NOT NULL, c INTEGER NOT NULL)`, keys `(k)` and
@@ -484,6 +484,8 @@ mod tests {
     /// What the analysis claims holds on concrete databases that keep the keys: each relation is
     /// translated and evaluated on random small contents of `t` and `u`, and one it calls at most
     /// one row never has two.
+    // Checked against sqleq-solver's own evaluator, so only where that is built.
+    #[cfg(feature = "solver")]
     #[test]
     fn at_most_one_row_holds_on_databases_that_keep_the_keys() {
         use crate::solver::eval::{Db, Env};

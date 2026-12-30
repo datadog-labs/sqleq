@@ -7,7 +7,7 @@
 -- expect frontend: emit
 -- expect fuzz: counterexample
 -- expect sqleq-solver: no-proof
--- expect cvc5: unsupported
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: issue #416, the control: the slice's column is nullable, so the table that stands for it keeps it

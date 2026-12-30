@@ -449,6 +449,92 @@ fn a_string_literal_beyond_ascii_is_one_string() {
     }
 }
 
+/// `ORDER BY a LIMIT limit` (and `OFFSET offset`) over `source`, `a` its column 0.
+fn page(source: Value, limit: Value, offset: Option<Value>) -> Value {
+    let mut sort = json!({ "source": source, "collation": [[0, "INTEGER", "ASCENDING NULLS LAST"]], "limit": limit });
+    if let Some(offset) = offset {
+        sort["offset"] = offset;
+    }
+    json!({ "sort": sort })
+}
+
+fn param(n: u32) -> Value {
+    call(&format!("QP{n}"), "INTEGER", vec![lit("0", "INTEGER")])
+}
+
+#[test]
+fn the_same_row_slice_of_sources_proved_equal_is_one_table() {
+    // `t(a, b)` has no key, so `ORDER BY a` leaves rows tied, and the count is a parameter: a
+    // slice with no term. The same slice on both sides, over one source written two ways.
+    let above = filter(scan(0), pred(">", vec![col(0, "INTEGER"), lit("1", "INTEGER")]));
+    let below = filter(scan(0), pred("<", vec![lit("1", "INTEGER"), col(0, "INTEGER")]));
+    for limit in [param(1), lit("2", "INTEGER")] {
+        let (l, r) = (page(above.clone(), limit.clone(), None), page(below.clone(), limit.clone(), None));
+        assert_eq!(run(Semantics::Bags, t(), l.clone(), r.clone()), Ok(Outcome::Equivalent), "{limit}");
+        // What is computed over the two slices is computed over the one table.
+        let ids = |q: Value| project(q, vec![col(0, "INTEGER")]);
+        assert_eq!(run(Semantics::Bags, t(), ids(l.clone()), ids(r.clone())), Ok(Outcome::Equivalent), "{limit}");
+        // Two sources that return the same set of rows need not slice alike.
+        assert_eq!(
+            run(Semantics::Sets, t(), l, r),
+            Err(Failure::Refused(Refusal::Ir(TranslateError::UnsupportedSort))),
+            "{limit}"
+        );
+    }
+}
+
+#[test]
+fn a_row_slice_with_no_partner_is_refused_as_it_was() {
+    let refused = Err(Failure::Refused(Refusal::Ir(TranslateError::UnsupportedSort)));
+    let all = filter(scan(0), lit("true", "BOOLEAN"));
+    let some = filter(scan(0), pred(">", vec![col(0, "INTEGER"), lit("1", "INTEGER")]));
+    // On one side only.
+    assert_eq!(run(Semantics::Bags, t(), page(scan(0), param(1), None), scan(0)), refused);
+    // Two counts, two orders, or a count against a count and an `OFFSET`.
+    assert_eq!(run(Semantics::Bags, t(), page(scan(0), param(1), None), page(all.clone(), param(2), None)), refused);
+    let by_b = json!([[1, "VARCHAR", "ASCENDING NULLS LAST"]]);
+    let by_b = json!({ "sort": { "source": all.clone(), "collation": by_b, "limit": param(1) } });
+    assert_eq!(run(Semantics::Bags, t(), page(scan(0), param(1), None), by_b), refused);
+    assert_eq!(run(Semantics::Bags, t(), page(scan(0), param(1), None), page(all, param(1), Some(param(2)))), refused);
+    // Sources cvc5 does not prove equal, which they are not.
+    assert_eq!(run(Semantics::Bags, t(), page(scan(0), param(1), None), page(some, param(1), None)), refused);
+}
+
+#[test]
+fn a_model_over_the_table_of_a_row_slice_is_a_candidate() {
+    // The same slice on both sides, and a filter over it on one: cvc5 tells them apart with rows
+    // of the table that stands for the slice, which the slice may not return.
+    let slice = || page(scan(0), lit("2", "INTEGER"), None);
+    let positive = filter(slice(), pred(">", vec![col(0, "INTEGER"), lit("0", "INTEGER")]));
+    match run(Semantics::Bags, t(), slice(), positive) {
+        Ok(Outcome::Different { exact: false, model }) => {
+            assert!(model.left_out.iter().any(|what| what.contains("row slice")), "{:?}", model.left_out);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_row_slice_by_a_parameter_has_a_term_where_no_two_rows_tie() {
+    // `k` is a key, so `ORDER BY k` places every row. `LIMIT $1` against `LIMIT $1 OFFSET 0`:
+    // two slices, no partner (one has an `OFFSET`), and the same rows.
+    let keyed = || vec![table("t", &["INTEGER"], &[false], &[&[0]])];
+    let limit = page(scan(0), param(1), None);
+    let from_zero = page(scan(0), param(1), Some(lit("0", "INTEGER")));
+    assert_eq!(run(Semantics::Bags, keyed(), limit.clone(), from_zero), Ok(Outcome::Equivalent));
+    // A NULL count keeps every row, so the slice is not the empty one: a candidate at most, the
+    // parameter being a symbol.
+    let none = filter(scan(0), lit("false", "BOOLEAN"));
+    match run(Semantics::Bags, keyed(), limit.clone(), none) {
+        Ok(Outcome::Different { exact: false, .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    // A count that is no integer has none: the engine rounds it to one.
+    let refused = Err(Failure::Refused(Refusal::Ir(TranslateError::UnsupportedSort)));
+    let real = call("QP1", "REAL", vec![lit("0", "INTEGER")]);
+    assert_eq!(run(Semantics::Bags, keyed(), page(scan(0), real, None), scan(0)), refused);
+}
+
 #[test]
 fn a_row_slice_whose_bound_overflows_is_refused() {
     // `ORDER BY k LIMIT 9223372036854775807 OFFSET 1` over a key: `OFFSET + LIMIT` has no i64, and

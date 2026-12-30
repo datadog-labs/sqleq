@@ -7,7 +7,7 @@
 -- expect frontend: emit
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: proved
--- expect cvc5: unsupported
+-- expect cvc5: proved
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: issue #416: the table for a slice both sides hold had no key, so IN against a join was lost with the

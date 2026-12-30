@@ -7,7 +7,7 @@
 -- expect frontend: emit
 -- expect fuzz: no-counterexample
 -- expect sqleq-solver: proved
--- expect cvc5: unsupported
+-- expect cvc5: proved
 -- expect lean: unsupported
 -- catalog: inferred-seeded
 -- origin: issue #416: sqleq-solver's table for a slice both sides hold had every column nullable, so NOT IN

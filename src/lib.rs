@@ -93,12 +93,18 @@ pub mod ir;
 // build opt-in. Each binary in `src/bin/` is a thin `main` over its module. `check` runs the others
 // as subprocesses and imports none of them, so it needs no feature.
 pub mod check;
+// What sqleq-solver and sqleq-cvc5 both ask of a plan beyond reading it: which relations return at
+// most one row (`card`), and the congruence for the nodes a prover cannot read (`opaque`).
+#[cfg(any(feature = "solver", feature = "cvc5"))]
+pub mod card;
 #[cfg(feature = "cvc5")]
 pub mod cvc5;
 #[cfg(feature = "fuzz")]
 pub mod fuzz;
 #[cfg(feature = "lean")]
 pub mod lean;
+#[cfg(any(feature = "solver", feature = "cvc5"))]
+pub mod opaque;
 #[cfg(feature = "solver")]
 pub mod solver;
 
