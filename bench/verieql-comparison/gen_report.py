@@ -77,6 +77,11 @@ def _engines_text():
 _fill = {s: _size(s) for s, _ in ALL_SETS}
 _fill["engines"] = _engines_text()
 _fill.update(seed=os.environ.get("SEED", ""), t=os.environ.get("T", "10"), sqleq=_sqleq_commit(), sets=_sets_text())
+# the solvers this run has, and how many of them read the pairs through sqleq's frontend: four in
+# a run from when sqleq-check had the QED prover (sqleq_qed), three since
+_ran = {k for ss in S["sets"].values() for k in ss["solvers"]}
+N_SQLEQ = "zero one two three four".split()[sum(1 for k in ("sqleq_sqlsolver", "sqleq_qed", "sqleq_cvc5", "sqleq_cvc5_bounded") if k in _ran)]
+_fill.update(sqleq_n=N_SQLEQ)
 _left = S["sets"].get("spider", {}).get("left_out", {}).get("same_text")
 _fill.update(spider_left_out=f"{_left['n']:,}" if _left else "none")
 _sampled = any(ss.get("pairs_in_set", ss["pairs"]) != ss["pairs"] for ss in S["sets"].values())
@@ -85,9 +90,11 @@ META["judged"] = META["judged"].format(**_fill)
 META["truth"] = META["truth"].format(**_fill)
 for _s in META["solvers"].values():
     _s["build"] = _s["build"].format(**_fill)
-# a caveat is a string, or {"sets": [...], "text": ...}: shown when the run has one of those sets
+# a caveat is a string, or {"sets": [...], "text": ...}, shown when the run has one of those sets,
+# or {"solvers": [...], "text": ...}, shown when it has one of those solvers
 META["caveats"] = [(c if isinstance(c, str) else c["text"]).format(**_fill) for c in META["caveats"]
-                   if (_sampled or "{seed}" not in str(c)) and (isinstance(c, str) or any(x in S["sets"] for x in c["sets"]))]
+                   if (_sampled or "{seed}" not in str(c))
+                   and (isinstance(c, str) or any(x in S["sets"] for x in c.get("sets", ())) or any(x in _ran for x in c.get("solvers", ())))]
 OUT = os.environ["REPORT"]
 os.makedirs(OUT, exist_ok=True)
 os.makedirs(OUT, exist_ok=True)
@@ -301,7 +308,7 @@ def reject_html(ss):
     return f'''
   <h3>Why sqleq rejects pairs</h3>
   <div class="two">
-    <div><h4>sqleq's frontend refuses {n(r["frontend"])} pairs, for all four of its solvers:</h4>
+    <div><h4>sqleq's frontend refuses {n(r["frontend"])} pairs, for all {N_SQLEQ} of its solvers:</h4>
       <table class="grid pairwise"><tbody>{rows}</tbody></table></div>
     <div><h4>Of the pairs it reads, each prover refuses some more:</h4>
       <table class="grid pairwise"><tbody>{prov}</tbody></table>

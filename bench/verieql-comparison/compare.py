@@ -51,6 +51,8 @@ SETS = [s for s in ALL_SETS if os.path.isdir(f"{RUNS}/{s}") and os.path.exists(f
 # tools with a runner of their own (run_TOOL.sh), each writing $RUNS/SET/TOOL.jsonl in one format:
 # {"case", "verdict": EQ|NEQ|BOUNDED|UNKNOWN|TIMEOUT|UNSUPPORTED|ERROR, "k", "seconds", "cex", "note"}
 TOOLS = ["polygon", "sqlution", "sqlwitness", "parseval"]
+# sqleq_qed, the QED prover on sqleq's frontend, is a solver no run has any more (sqleq-check has
+# no QED prover): it stays in these lists for the runs that have its rows, and counts in no other
 SOLVERS = ["sqlsolver_original", "sqleq_sqlsolver", "qed_original", "sqleq_qed",
            "sqleq_cvc5", "sqleq_cvc5_bounded", "verieql"] + TOOLS + [
            "sqleq_cvc5_nocons", "sqleq_cvc5_bounded_nocons"]   # the last two: a cvc5 run without CHECK/FK, if there is one
@@ -139,6 +141,7 @@ def ans_sqleq_solver(r):
 
 
 def ans_qed(r):
+    """A row of sqleq_qed, in a run from when sqleq-check had the QED prover."""
     if not lowered(r):
         return "unsupported", None
     s = r.get("status")

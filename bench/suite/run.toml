@@ -25,7 +25,7 @@ sets = [
     "wetune-issues-mysql", "wetune-issues-postgres",
 ]
 tools = [
-    "sqleq_sqlsolver", "sqleq_qed", "sqleq_cvc5", "sqleq_cvc5_bounded", "sqleq_fuzz",
+    "sqleq_sqlsolver", "sqleq_cvc5", "sqleq_cvc5_bounded", "sqleq_fuzz",
     "verieql", "polygon", "sqlsolver", "sqlution", "qed", "spes", "sqlwitness", "parseval", "lasso",
 ]
 t = 10

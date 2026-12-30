@@ -62,7 +62,7 @@ SLOT_MEM=${SLOT_MEM:-16G}              # memory a slot, swap off
 SLOT_PIN=${SLOT_PIN:-cgroup}           # cgroup | taskset | none
 SLOT_SEED=${SLOT_SEED:-$SEED}          # the deal of the pairs to the slots
 SLOT_TMPROOT=${SLOT_TMPROOT:-/tmp/b}   # a short path: unix sockets live under it
-SLOT_STEPS=${SLOT_STEPS:-fuzz sqleq-solver qed cvc5 cvc5-bounded sqlsolver_original qed_original verieql polygon sqlution sqlwitness parseval}
+SLOT_STEPS=${SLOT_STEPS:-fuzz sqleq-solver cvc5 cvc5-bounded sqlsolver_original qed_original verieql polygon sqlution sqlwitness parseval}
 STAGES=${STAGES:-slice run merge tables}
 export SLOT_CORES SLOT_MEM SLOT_PIN   # provenance.py writes them down
 stage() { case " $STAGES " in *" $1 "*) return 0 ;; esac; return 1; }
