@@ -3,16 +3,16 @@
 [SQLSolver](https://github.com/SJTU-IPADS/SQLSolver) (SIGMOD 2024, Apache 2.0) is a SQL equivalence
 prover built independently of QED. **`sqleq-solver`** is a Rust rewrite of its proof engine
 ([below](#sqleq-solver)) and the axis of the same name: it reads the `Input` JSON the frontend
-lowers to, the same the QED prover gets, needs no JVM, and is the prover `sqleq-check` asks by
+lowers to, the QED prover's plan format, needs no JVM, and is the prover `sqleq-check` asks by
 default. `sqleq-check` does not ask the original: the JVM bridge that once ran it as a cross-check
 of the port is gone ([below](#the-original-sqlsolver-and-the-bridge-that-was-here)).
 
 Outside `--portfolio`, `sqleq-solver` is the **run's prover**: the default `--expect equivalent`
-policy passes only when it proves every case. The QED prover, asked with `--qed`, is then a
+policy passes only when it proves every case. cvc5, asked with `--cvc5`, is then a
 **second opinion**, reported beside it in a table of its own, and the exit code of `--expect
 equivalent` or `report-only` does not depend on it. A second opinion's proof against a `sqleq-fuzz`
 counterexample on the same pair is still an alarm, which fails every run. Two modes count every
-prover alike. Under `--portfolio`, a proof from `sqleq-solver` or the QED prover is evidence like
+prover alike. Under `--portfolio`, a proof from `sqleq-solver` or cvc5 is evidence like
 any other: it can make a case `equivalent`, and the combined verdict decides the exit code. Under
 `--expect pinned`, every axis's pin is checked, so a moved answer fails the run. The point of having
 more than one prover is that provers of different construction, reading the same IR, check each
@@ -77,8 +77,8 @@ An `EQ` can come from a proof or from the two sides being one plan already, and 
 worth the same. On its SQL-text entry point the original answers the second kind first: before it
 solves anything, `getVerifyResult` asks `PlanSupport.isLiteralEq`, which compares the plan trees
 assembled from the two texts. An `EQ` from there says the two queries are the same query — not that
-the prover related two different ones. Counting those as capability repeats the mistake the qed
-axis's own reflexivity check exists to avoid.
+the prover related two different ones. Counting those as capability repeats the mistake the
+harness's own reflexivity check exists to avoid.
 
 `sqleq-solver` asks that question itself, as a tier 0 before any solving: it compares the two raw
 IR trees and labels an `EQ` from there `"literal": true`. `proved` means the solver proved it;
@@ -100,7 +100,7 @@ Where it shows them the same, or neither query ends in one, the bucket is `prove
 ## The SQLSolver pass in `sqleq-check`
 
 Without `--portfolio`, `sqleq-check` asks `sqleq-solver` about every pair in a run in a pass of its
-own, after the frontend's and, when asked, the QED prover's. Two things shape it:
+own, after the frontend's. Two things shape it:
 
 1. **The driver halts itself** on a row that will not stop, after writing that row, so something
    has to notice the missing answers and resume on a fresh process. A per-case call has nowhere to
@@ -112,7 +112,7 @@ own, after the frontend's and, when asked, the QED prover's. Two things shape it
 
 So `run_case` does one SQLSolver-axis thing — it packages the plan, while the case's working
 directory still exists — and a single pass at the end asks the driver about every job.
-The packaging cost is discounted from the case wall time, so a run's frontend and QED timings stay
+The packaging cost is discounted from the case wall time, so a run's frontend timings stay
 comparable to one without the SQLSolver axis.
 
 `sqleq-check --portfolio` is the one exception, and gives up the second point on purpose: it
@@ -415,8 +415,8 @@ constant, and a free constant shared by both sides is exactly parameter semantic
 becomes `∀ params. Q₁(params) ≡ Q₂(params)`. It must never degrade to substituting a literal, which
 would prove equivalence at one value and claim it for all.
 
-Binding is **by index** — `$1` on the left is `$1` on the right — the same choice the qed and fuzz
-axes make. See [SOUNDNESS.md](SOUNDNESS.md).
+Binding is **by index** — `$1` on the left is `$1` on the right — the same choice the cvc5 and
+fuzz axes make. See [SOUNDNESS.md](SOUNDNESS.md).
 
 ### The schema is MySQL-dialect DDL
 
@@ -472,8 +472,8 @@ tables share a name is refused outright.
 Upstream SQLSolver re-derives a plan by parsing SQL text with Calcite/Babel in MySQL dialect, and
 on our SQL that parser, not the prover, is where it mostly lost. The bridge removed the round trip:
 `sqleq-frontend --sqlsolver --ir <input.json>` emits `{name, ir, schema}`, where `ir` is the same
-`Input` JSON the qed axis consumes; `IrToRel` turned it into a Calcite `RelNode` pair directly, and
+`Input` JSON the QED prover's axis consumed; `IrToRel` turned it into a Calcite `RelNode` pair directly, and
 `IrDriver` handed that pair to the `Verification.verify(RelNode, RelNode, Schema)` overload. No SQL
-text was on the path, and the QED prover and the original read the same bytes. `sqleq-solver` reads
-them too, which is the point that stays: re-lowering the SQL for another prover would put a second
+text was on the path, and the QED prover, an axis then, and the original read the same bytes.
+`sqleq-solver` reads them too, which is the point that stays: re-lowering the SQL for another prover would put a second
 lowering between the two axes, and let them drift.

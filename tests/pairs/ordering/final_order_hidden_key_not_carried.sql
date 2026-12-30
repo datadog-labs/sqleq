@@ -6,7 +6,6 @@
 -- truth: equivalent
 -- expect frontend: emit
 -- expect fuzz: no-counterexample-unordered
--- expect qed: proved-unordered
 -- expect sqleq-solver: proved-unordered
 -- expect cvc5: proved-unordered
 -- expect lean: unsupported

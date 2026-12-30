@@ -6,7 +6,6 @@
 -- truth: equivalent
 -- expect frontend: emit
 -- expect fuzz: no-counterexample
--- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect lean: unsupported
 -- origin: FOREIGN KEY constraints reach the plan, as references sqleq-cvc5 asserts

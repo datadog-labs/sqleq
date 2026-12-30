@@ -87,28 +87,6 @@ pub fn discover_frontend(flag: Option<&str>, bin_dir: Option<&str>) -> Result<St
         .to_string())
 }
 
-/// qed-prover: explicit override -> `$QED_PROVER` -> PATH -> the newest Nix-wrapped prover (it
-/// carries z3 + cvc5 on its own PATH), useful when not inside the dev shell.
-pub fn discover_prover(flag: Option<&str>) -> Result<String, String> {
-    if let Some(p) = explicit("qed-prover", flag, "QED_PROVER")? {
-        return Ok(p);
-    }
-    if let Some(p) = which("qed-prover") {
-        return Ok(path_str(&abspath(&p)));
-    }
-    let store: Vec<PathBuf> = std::fs::read_dir("/nix/store")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains("-qed-prover"))
-        .map(|e| e.path().join("bin").join("qed-prover"))
-        .collect();
-    if let Some(p) = newest(&store) {
-        return Ok(path_str(&p));
-    }
-    Err("error: could not find 'qed-prover'. Enter the QED Nix shell, or pass --prover/$QED_PROVER.".to_string())
-}
-
 /// sqleq-fuzz: explicit override -> `--bin-dir` -> `$SQLEQ_FUZZ` -> PATH -> this repo's own build.
 pub fn discover_fuzz(flag: Option<&str>, bin_dir: Option<&str>) -> Result<String, String> {
     if let Some(p) = chosen("sqleq-fuzz", flag, bin_dir, "SQLEQ_FUZZ")? {

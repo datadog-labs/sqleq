@@ -26,8 +26,7 @@ Things that are working as intended, and not vulnerabilities:
   equivalent to running that SQL — and `sqleq-check --portfolio` runs `sqleq-fuzz` by default, as
   does any run whose `--axes` names `fuzz`.
 * **`sqleq-check` starts other programs.** It runs every backend as a subprocess: `sqleq-frontend`,
-  the QED prover (`--prover`, `$QED_PROVER`, `PATH`, or the newest Nix-built prover in
-  `/nix/store`), `sqleq-solver`, `sqleq-cvc5`, `sqleq-fuzz` and `sqleq-lean`, each found as
+  `sqleq-solver`, `sqleq-cvc5`, `sqleq-fuzz` and `sqleq-lean`, each found as
   [CONTRIBUTING.md](CONTRIBUTING.md) describes. `sqleq-lean` runs `lake` (`$LAKE`, or the one on `PATH`), which builds the `lean/` package
   and runs `lean` on the files it generates. The frontend itself runs nothing.
 * **Writes outside an output directory you named.** Temporary directories under `$TMPDIR`, removed

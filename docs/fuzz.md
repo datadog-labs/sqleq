@@ -2,10 +2,10 @@
 
 A **license-clean concrete differential tester** — the `fuzz` axis of `sqleq`, and the only axis
 that can *refute*. It is a SQL non-equivalence disprover, and so also an independent
-oracle/soundness check on the axes that prove under the same parameter binding it tests: the
-[QED](https://github.com/qed-solver/prover) prover, `sqleq-solver` (a Rust rewrite of SQLSolver)
-and `sqleq-cvc5`. The approach has already earned its keep: an earlier
-prototype of it found a genuine soundness bug in the QED prover.
+oracle/soundness check on the axes that prove under the same parameter binding it tests:
+`sqleq-solver` (a Rust rewrite of SQLSolver) and `sqleq-cvc5`. The approach has already earned
+its keep: an earlier prototype of it found a genuine soundness bug in the
+[QED](https://github.com/qed-solver/prover) prover, an axis at the time.
 
 It is normally run through [`sqleq-check`](check.md), as `--axes fuzz` or beside
 the provers under `--portfolio`; the [Usage](#usage) below is for running it on its own.

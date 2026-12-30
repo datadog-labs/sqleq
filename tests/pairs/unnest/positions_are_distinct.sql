@@ -6,7 +6,6 @@
 -- truth: equivalent
 -- expect frontend: emit
 -- expect fuzz: no-tables
--- expect qed: proved
 -- expect sqleq-solver: proved
 -- expect cvc5: proved
 -- expect lean: unsupported

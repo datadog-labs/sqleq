@@ -5,10 +5,9 @@
 
 //! The SQLSolver axis: `sqleq-solver`, the default prover.
 //!
-//! SQLSolver is an equivalence prover independent of the QED prover, not a variant of it.
-//! sqleq-solver rewrites its proof engine in Rust and reads our lowered `Input` directly, so the
-//! question asked here is literally the one the QED prover is asked, when it is.
-//! `docs/SQLSOLVER.md` describes it and where it differs from the original.
+//! SQLSolver is an equivalence prover of its own (SIGMOD 2024). sqleq-solver rewrites its proof
+//! engine in Rust and reads our lowered `Input` directly, the plan every axis that reads one is
+//! handed. `docs/SQLSOLVER.md` describes it and where it differs from the original.
 //!
 //! Two properties of that prover shape the code below, and together they are why this is one
 //! batched pass at the end rather than a call inside `run_case`:

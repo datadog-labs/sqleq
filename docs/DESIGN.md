@@ -1,8 +1,8 @@
 # Design decisions behind the Rust frontend
 
 **Status:** history, kept for the reasoning. It predates `sqleq-solver`: where it speaks of *the
-prover*, it means the QED prover, which is now an optional second opinion beside `sqleq-solver`, the
-default prover.
+prover*, it means the QED prover, which `sqleq-check` no longer asks: `sqleq-solver` is the
+default prover, and reads the same plan format.
 
 A premise and four decisions shaped `sqleq-frontend`, and this is the only place the *arguments* for
 them are written down. That is the whole reason this file still exists. It does **not** describe the
@@ -14,7 +14,7 @@ predates this repository. What was cut had stopped carrying information: a stage
 finished (the Java parser retired first, the Python preprocessor not long after), effort estimates
 spent, risks resolved, a "recommended next action" long since taken, and a coverage baseline several
 corpus revisions stale. The scope was narrower than what shipped, too — the proposal was a frontend
-for one prover. `sqleq` now hands this IR to the QED prover, to `sqleq-solver` and to
+for one prover. `sqleq` now hands this IR to `sqleq-solver` and to
 `sqleq-cvc5`; `sqleq-fuzz` reads no IR at all, and the Lean axis, which proves one
 class of `INSERT` pair, reads the frontend's parse tree rather than its IR.
 

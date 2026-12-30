@@ -16,9 +16,6 @@ use serde_json::Value;
 struct Portfolio<'a> {
     f: &'a Fakes,
     env: Vec<(&'a str, String)>,
-    /// Ask the QED prover too (`--qed`): it is asked on request, and most cases here are about a
-    /// portfolio that holds it.
-    qed: bool,
     /// Hand the run a sqleq-cvc5 (`--cvc5-bin`), which a portfolio whose backends are left to the
     /// default then asks. Without it the run is given a `--bin-dir` that holds none, so what it
     /// finds does not depend on what this machine has built.
@@ -27,17 +24,10 @@ struct Portfolio<'a> {
 
 impl<'a> Portfolio<'a> {
     fn new(f: &'a Fakes) -> Portfolio<'a> {
-        let mut p = Portfolio { f, env: Vec::new(), qed: true, cvc5: true };
+        let mut p = Portfolio { f, env: Vec::new(), cvc5: true };
         p.set("FAKE_ARGV", &f.argv_log.to_string_lossy());
-        p.set("FAKE_QED", "no-proof").set("FAKE_SS", "NEQ").set("FAKE_FUZZ", "NO-COUNTEREXAMPLE");
+        p.set("FAKE_SS", "NEQ").set("FAKE_FUZZ", "NO-COUNTEREXAMPLE");
         p.set("FAKE_CVC5", "UNKNOWN");
-        p
-    }
-
-    /// The portfolio as it is when nothing is added to it: no `--qed`.
-    fn plain(f: &'a Fakes) -> Portfolio<'a> {
-        let mut p = Portfolio::new(f);
-        p.qed = false;
         p
     }
 
@@ -50,13 +40,8 @@ impl<'a> Portfolio<'a> {
     fn run(&self, extra: &[&str]) -> Ran {
         let f = self.f;
         let mut argv: Vec<String> = vec![s("--portfolio"), s("-j"), s("1")];
-        // A case that names its backends names them all: `--qed` would add one to the list.
-        if self.qed && !extra.contains(&"--axes") {
-            argv.push(s("--qed"));
-        }
         for (flag, bin) in [
             ("--frontend", &f.frontend),
-            ("--prover", &f.prover),
             ("--sqleq-solver-bin", &f.solver),
             ("--fuzz-bin", &f.fuzz),
             ("--lean-bin", &f.lean),
@@ -109,7 +94,7 @@ fn setup() -> Fakes {
 fn the_backends_run_at_once() {
     let f = setup();
     let mut p = Portfolio::new(&f);
-    p.set("FAKE_QED_SLEEP", "3").set("FAKE_SS_SLEEP", "3").set("FAKE_FUZZ_SLEEP", "3");
+    p.set("FAKE_CVC5_SLEEP", "3").set("FAKE_SS_SLEEP", "3").set("FAKE_FUZZ_SLEEP", "3");
     let t0 = Instant::now();
     let (ran, case) = p.case(&["--expect", "report-only"]);
     let wall = t0.elapsed().as_secs_f64();
@@ -120,7 +105,7 @@ fn the_backends_run_at_once() {
     // loaded machine from failing it.
     assert!(wall < 6.0, "the backends did not all run at once: {wall:.2}s");
     let done = case["portfolio"]["done"].as_object().unwrap();
-    for axis in ["frontend", "qed", "sqleq-solver", "fuzz"] {
+    for axis in ["frontend", "sqleq-solver", "cvc5", "fuzz"] {
         assert!(done.contains_key(axis), "{axis} has no answer time: {done:?}");
     }
 }
@@ -130,21 +115,21 @@ fn the_deadline_is_shared_and_kills_what_is_left() {
     let f = setup();
     let pids = f.path().join("pids");
     let mut p = Portfolio::new(&f);
-    p.set("FAKE_QED_SLEEP", "30").set("FAKE_SS", "EQ").set("FAKE_PIDS", &pids.to_string_lossy());
+    p.set("FAKE_SS_SLEEP", "30").set("FAKE_CVC5", "EQ").set("FAKE_PIDS", &pids.to_string_lossy());
     let t0 = Instant::now();
     // A 3s deadline, generous enough for the fakes that do answer to answer on a loaded machine; the
-    // prover sleeps 30s, so finishing in under 15s still says the deadline cut it off.
+    // solver sleeps 30s, so finishing in under 15s still says the deadline cut it off.
     let (ran, case) = p.case(&["-t", "3", "--no-retry"]);
     assert!(t0.elapsed().as_secs_f64() < 15.0, "the run outlived its deadline");
-    // sqleq-solver's proof decides the case even though the prover never answered.
+    // cvc5's proof decides the case even though sqleq-solver never answered.
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
     assert_eq!(verdict(&case), "equivalent");
-    assert_eq!(strings(&case["portfolio"]["by"]), ["sqleq-solver"]);
-    assert_eq!(strings(&case["portfolio"]["pending"]), ["qed"]);
-    assert_eq!(case["status"], "timeout");
+    assert_eq!(strings(&case["portfolio"]["by"]), ["cvc5"]);
+    assert_eq!(strings(&case["portfolio"]["pending"]), ["sqleq-solver"]);
+    assert_eq!(case["s_bucket"], "timeout");
     let pid: i32 = std::fs::read_to_string(&pids).unwrap().trim().parse().unwrap();
     // Running, as opposed to gone or a zombie. Polled for a while rather than checked once after a
-    // fixed pause, so a slow reap on a loaded machine is not a failure; a prover the deadline did
+    // fixed pause, so a slow reap on a loaded machine is not a failure; a solver the deadline did
     // not kill keeps sleeping through the whole wait and still fails.
     let alive = || {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -155,20 +140,20 @@ fn the_deadline_is_shared_and_kills_what_is_left() {
     while alive() && Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(!alive(), "the prover ({pid}) outlived the deadline");
+    assert!(!alive(), "the solver ({pid}) outlived the deadline");
 }
 
 #[test]
 fn nothing_decisive_by_the_deadline_is_a_timeout() {
     let f = setup();
     let mut p = Portfolio::new(&f);
-    p.set("FAKE_QED_SLEEP", "30").set("FAKE_SS_SLEEP", "30");
+    p.set("FAKE_SS_SLEEP", "30").set("FAKE_CVC5_SLEEP", "30");
     // 3s, not less: the frontend and the fuzz fake must still answer inside it for `pending` to be
     // exactly the two that sleep.
     let (ran, case) = p.case(&["-t", "3", "--no-retry", "--expect", "report-only"]);
     assert_eq!(ran.code, 0);
     assert_eq!(verdict(&case), "timeout");
-    assert_eq!(strings(&case["portfolio"]["pending"]), ["qed", "sqleq-solver"]);
+    assert_eq!(strings(&case["portfolio"]["pending"]), ["sqleq-solver", "cvc5"]);
     assert!(ran.out.contains("cut off"), "{}", ran.out);
 }
 
@@ -176,7 +161,7 @@ fn nothing_decisive_by_the_deadline_is_a_timeout() {
 fn a_proof_and_a_counterexample_are_an_alarm_that_fails_every_policy() {
     let f = setup();
     let mut p = Portfolio::new(&f);
-    p.set("FAKE_QED", "proved").set("FAKE_FUZZ", "NOT-EQUIVALENT");
+    p.set("FAKE_SS", "EQ").set("FAKE_FUZZ", "NOT-EQUIVALENT");
     let (ran, case) = p.case(&["--expect", "report-only"]);
     assert_eq!(verdict(&case), "alarm");
     assert_eq!(ran.code, 1, "an alarm fails even a report-only run");
@@ -202,9 +187,9 @@ fn either_prover_satisfies_expect_equivalent() {
     p.set("FAKE_SS", "EQ");
     let (ran, case) = p.case(&[]);
     assert_eq!((ran.code, verdict(&case)), (0, "equivalent"), "{}{}", ran.out, ran.err);
-    p.set("FAKE_SS", "NEQ").set("FAKE_QED", "proved");
+    p.set("FAKE_SS", "NEQ").set("FAKE_CVC5", "EQ");
     assert_eq!(p.run(&[]).code, 0);
-    p.set("FAKE_QED", "no-proof");
+    p.set("FAKE_CVC5", "UNKNOWN");
     assert_eq!(p.run(&[]).code, 1, "no proof, no pass");
 }
 
@@ -245,9 +230,9 @@ fn a_case_left_undecided_by_the_deadline_is_retried_serially() {
     let f = setup();
     let once = f.path().join("slept");
     let mut p = Portfolio::new(&f);
-    p.set("FAKE_QED", "proved").set("FAKE_QED_ONCE", &once.to_string_lossy());
+    p.set("FAKE_SS", "EQ").set("FAKE_SS_ONCE", &once.to_string_lossy());
     // The first attempt sleeps 30s and misses any deadline; the retry has the same 3s, enough for the
-    // frontend and the prover fake to answer on a loaded machine.
+    // frontend and the solver fake to answer on a loaded machine.
     let (ran, case) = p.case(&["-t", "3"]);
     assert_eq!((ran.code, verdict(&case)), (0, "equivalent"), "{}{}", ran.out, ran.err);
     assert_eq!(case["portfolio"]["retried"], true);
@@ -265,7 +250,7 @@ fn the_reports_carry_the_verdict() {
     assert_eq!(ran.code, 0);
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     assert_eq!(v["meta"]["portfolio"]["counts"]["equivalent"], 1);
-    assert_eq!(strings(&v["meta"]["portfolio"]["backends"]), ["fuzz", "qed", "sqleq-solver", "cvc5"]);
+    assert_eq!(strings(&v["meta"]["portfolio"]["backends"]), ["fuzz", "sqleq-solver", "cvc5"]);
     let text = std::fs::read_to_string(&csv).unwrap();
     let header = text.lines().next().unwrap();
     // The cvc5 axis's columns follow: this portfolio found a sqleq-cvc5 and asked it.
@@ -291,8 +276,6 @@ fn a_run_without_the_portfolio_writes_no_portfolio_fields() {
         "report-only",
         "--frontend",
         &f.frontend.to_string_lossy(),
-        "--prover",
-        &f.prover.to_string_lossy(),
         // A plain run asks sqleq-solver by default; CI's frontend job builds none.
         "--sqleq-solver-bin",
         &f.solver.to_string_lossy(),
@@ -381,11 +364,11 @@ fn a_proof_of_the_rows_alone_is_its_own_verdict_and_not_equivalent_enough() {
     let ran = p.run(&[]);
     assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
 
-    // The QED prover's proof is of the rows too.
-    p.set("FAKE_SS", "NEQ").set("FAKE_QED", "proved");
+    // cvc5's proof is of the rows too.
+    p.set("FAKE_SS", "NEQ").set("FAKE_CVC5", "EQ");
     let (ran, c) = p.case(&[]);
     assert_eq!((ran.code, verdict(&c)), (1, "equivalent-unordered"), "{}{}", ran.out, ran.err);
-    assert_eq!(c["status"], "provable-unordered", "{c}");
+    assert_eq!(c["c_bucket"], "proved-unordered", "{c}");
 
     // The rows are still claimed: a counterexample beside the proof is an alarm.
     p.set("FAKE_FUZZ", "NOT-EQUIVALENT").set("FAKE_FUZZ_ORDER", "");
@@ -409,7 +392,7 @@ fn a_proof_of_the_rows_alone_is_its_own_verdict_and_not_equivalent_enough() {
     p.set("FAKE_FUZZ", "NO-COUNTEREXAMPLE").set("FAKE_FUZZ_ARGV", &log.to_string_lossy());
     let (ran, c) = p.case(&["--order", "ignore"]);
     assert_eq!((ran.code, verdict(&c)), (0, "equivalent"), "{}{}", ran.out, ran.err);
-    assert_eq!(c["status"], "provable", "{c}");
+    assert_eq!(c["c_bucket"], "proved", "{c}");
     assert!(c.get("order").is_none(), "{c}");
     let argv = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(argv.lines().last().is_some_and(|l| l.contains("--order ignore")), "{argv}");
@@ -467,27 +450,27 @@ fn a_cvc5_model_is_a_candidate_and_contradicts_a_proof() {
     let mut p = Portfolio::new(&f);
     p.set("FAKE_CVC5", "NEQ");
     // Alone, a model decides nothing: it refutes the plan, which may lack a constraint the DDL has.
-    let (ran, case) = p.case(&["--axes", "qed,cvc5", "--expect", "report-only"]);
+    let (ran, case) = p.case(&["--axes", "sqleq-solver,cvc5", "--expect", "report-only"]);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
     assert_eq!(verdict(&case), "undecided");
     assert_eq!(case["c_bucket"], "model");
     assert_eq!(case["c_note"], "t=[(0)]");
 
-    p.set("FAKE_QED", "proved");
-    let (ran, case) = p.case(&["--axes", "qed,cvc5", "--expect", "report-only"]);
+    p.set("FAKE_SS", "EQ");
+    let (ran, case) = p.case(&["--axes", "sqleq-solver,cvc5", "--expect", "report-only"]);
     assert_eq!(ran.code, 1, "an alarm fails the run");
     assert_eq!(verdict(&case), "alarm");
 
     // A model under uninterpreted symbols decides nothing.
-    p.set("FAKE_QED", "no-proof").set("FAKE_CVC5_INEXACT", "1");
-    let (ran, case) = p.case(&["--axes", "qed,cvc5", "--expect", "report-only"]);
+    p.set("FAKE_SS", "NEQ").set("FAKE_CVC5_INEXACT", "1");
+    let (ran, case) = p.case(&["--axes", "sqleq-solver,cvc5", "--expect", "report-only"]);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
     assert_eq!(verdict(&case), "undecided");
     assert_eq!(case["c_bucket"], "no-proof");
 
     // Its proof is a prover's: alone it decides the case, and the verdict says it rests on it.
     p.set("FAKE_CVC5", "EQ").set("FAKE_CVC5_INEXACT", "");
-    let (ran, case) = p.case(&["--axes", "qed,cvc5", "--expect", "equivalent"]);
+    let (ran, case) = p.case(&["--axes", "sqleq-solver,cvc5", "--expect", "equivalent"]);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
     assert_eq!(verdict(&case), "equivalent");
     assert_eq!(strings(&case["portfolio"]["by"]), ["cvc5"]);
@@ -508,10 +491,9 @@ fn a_cvc5_model_is_a_candidate_and_contradicts_a_proof() {
 }
 
 /// What a portfolio asks when nothing names its backends: the frontend, sqleq-solver and the
-/// fuzzer, and cvc5 when a sqleq-cvc5 is there. The QED prover is asked on request, so a run with
-/// none installed is no setup error.
+/// fuzzer, and cvc5 when a sqleq-cvc5 is there.
 #[test]
-fn the_default_portfolio_asks_cvc5_when_it_is_found_and_no_qed_prover() {
+fn the_default_portfolio_asks_cvc5_when_it_is_found() {
     let f = setup();
     let meta = |p: &Portfolio, extra: &[&str]| -> (Ran, Value, Value) {
         let (ran, case) = p.case(extra);
@@ -520,12 +502,12 @@ fn the_default_portfolio_asks_cvc5_when_it_is_found_and_no_qed_prover() {
         (ran, case, out["meta"]["portfolio"].clone())
     };
     // A pair only cvc5 proves is `equivalent`, by cvc5, and passes the default policy.
-    let mut p = Portfolio::plain(&f);
-    p.set("FAKE_CVC5", "EQ").set("FAKE_QED", "proved");
+    let mut p = Portfolio::new(&f);
+    p.set("FAKE_CVC5", "EQ");
     let (ran, case, m) = meta(&p, &[]);
     assert_eq!((ran.code, verdict(&case)), (0, "equivalent"), "{}{}", ran.out, ran.err);
     assert_eq!(strings(&case["portfolio"]["by"]), ["cvc5"]);
-    assert_eq!(strings(&m["backends"]), ["fuzz", "sqleq-solver", "cvc5"], "no QED prover, however it would answer");
+    assert_eq!(strings(&m["backends"]), ["fuzz", "sqleq-solver", "cvc5"]);
     assert!(m.get("cvc5_not_found").is_none(), "{m}");
     assert!(!ran.err.contains("was not found"), "{}", ran.err);
     assert!(ran.out.contains("proved by     sqleq-solver alone 0 · cvc5 alone 1 · both 0"), "{}", ran.out);
@@ -550,12 +532,6 @@ fn the_default_portfolio_asks_cvc5_when_it_is_found_and_no_qed_prover() {
     p.cvc5 = true;
     let (_, _, m) = meta(&p, &["--axes", "frontend,sqleq-solver,fuzz", "--expect", "report-only"]);
     assert_eq!(strings(&m["backends"]), ["fuzz", "sqleq-solver"], "a list is exact");
-
-    // `--qed` adds the prover beside them.
-    let (ran, case, m) = meta(&p, &["--qed"]);
-    assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
-    assert_eq!(strings(&m["backends"]), ["fuzz", "qed", "sqleq-solver", "cvc5"]);
-    assert_eq!(strings(&case["portfolio"]["by"]), ["qed", "cvc5"]);
 }
 
 /// A pair the frontend lowers under the gather rule: what the provers say of its plan is a
@@ -564,7 +540,7 @@ fn the_default_portfolio_asks_cvc5_when_it_is_found_and_no_qed_prover() {
 #[test]
 fn a_proof_of_a_plan_lowered_under_the_gather_rule_decides_nothing_and_can_alarm() {
     let f = setup();
-    let mut p = Portfolio::plain(&f);
+    let mut p = Portfolio::new(&f);
     p.set("FAKE_FE_BINDING", "gather").set("FAKE_SS", "EQ").set("FAKE_SS_BINDING", "gather");
     p.set("FAKE_CVC5", "EQ").set("FAKE_CVC5_BINDING", "gather");
     p.set("FAKE_FUZZ", "NO-COUNTEREXAMPLE-GATHER").set("FAKE_LEAN", "unsupported");
@@ -620,7 +596,7 @@ fn a_proof_of_a_plan_lowered_under_the_gather_rule_decides_nothing_and_can_alarm
 #[test]
 fn one_plan_twice_under_the_gather_rule_is_not_equivalent() {
     let f = setup();
-    let mut p = Portfolio::plain(&f);
+    let mut p = Portfolio::new(&f);
     p.set("FAKE_SS", "EQ").set("FAKE_CVC5", "EQ");
     let plan = f.path().join("plan.json");
     let out = f.path().join("plan-out.json");

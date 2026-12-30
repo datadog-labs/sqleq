@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use crate::ByDialect;
 use crate::check::axes::{cvc5, fuzz, lean, solver};
-use crate::check::case::{run_case, status_rank, Case, Stage, ERROR, LOWERED, PANIC, PROVABLE, TIMEOUT};
+use crate::check::case::{run_case, status_rank, Case, Stage, ERROR, LOWERED, TIMEOUT};
 use crate::check::cli::{default_portfolio, primary_prover, resolve_axes, with_cvc5, Args, Expect};
 use crate::check::discover::{self, Cvc5Driver, SsDriver};
 use crate::check::inputs::{
@@ -29,7 +29,6 @@ use crate::check::util::round;
 pub struct Env {
     pub axes: Vec<&'static str>,
     pub frontend: Option<String>,
-    pub prover: Option<String>,
     pub ss: Option<SsDriver>,
     pub cvc5: Option<Cvc5Driver>,
     /// The cvc5-bounded axis's driver: sqleq-cvc5 under `--bound`.
@@ -67,9 +66,9 @@ pub fn setup(args: &Args) -> Result<Env, String> {
         }
         // cvc5-bounded is not among them: its `no-model` is no proof, and its model refutes the
         // plan rather than the pair.
-        if !axes.iter().any(|a| ["qed", "sqleq-solver", "cvc5", "fuzz", "lean"].contains(a)) {
-            return Err("error: --portfolio needs a backend that can decide: qed, sqleq-solver, cvc5, fuzz or \
-                        lean (cvc5-bounded decides nothing on its own)"
+        if !axes.iter().any(|a| ["sqleq-solver", "cvc5", "fuzz", "lean"].contains(a)) {
+            return Err("error: --portfolio needs a backend that can decide: sqleq-solver, cvc5, fuzz or lean \
+                        (cvc5-bounded decides nothing on its own)"
                 .into());
         }
     }
@@ -124,16 +123,14 @@ pub fn setup(args: &Args) -> Result<Env, String> {
         ));
     }
     if args.expect == Expect::Equivalent && !args.portfolio && primary_prover(&axes).is_none() {
-        return Err("error: --expect equivalent is a policy on the run's prover, sqleq-solver (or qed when \
-                    sqleq-solver is not asked), and this run asks neither; \
-                    add --sqleq-solver or --qed, or use --expect pinned or report-only"
+        return Err("error: --expect equivalent is a policy on the run's prover, sqleq-solver, and this run \
+                    does not ask it; add --sqleq-solver, or use --expect pinned or report-only"
             .into());
     }
     let has = |a: &str| axes.contains(&a);
     let bin_dir = args.bin_dir.as_deref();
     let frontend =
         if has("frontend") { Some(discover::discover_frontend(args.frontend.as_deref(), bin_dir)?) } else { None };
-    let prover = if has("qed") { Some(discover::discover_prover(args.prover.as_deref())?) } else { None };
     // Resolved before a single case runs, so a binary that is missing costs a second, not a full
     // pass.
     let ss = if has("sqleq-solver") {
@@ -262,7 +259,7 @@ pub fn setup(args: &Args) -> Result<Env, String> {
              or name the backends with --axes)"
         );
     }
-    Ok(Env { axes, frontend, prover, ss, cvc5, cvc5_bounded, fuzz, lean, items, cvc5_not_found })
+    Ok(Env { axes, frontend, ss, cvc5, cvc5_bounded, fuzz, lean, items, cvc5_not_found })
 }
 
 /// GiB as bytes, for an address-space cap.
@@ -503,9 +500,6 @@ pub fn main(args: Args) -> i32 {
         if let Some(f) = &env.frontend {
             println!("{}", c.dim(&format!("sqleq-frontend: {f}")));
         }
-        if let Some(p) = &env.prover {
-            println!("{}", c.dim(&format!("qed-prover:   {p}")));
-        }
         if let Some(d) = &env.ss {
             println!("{}", c.dim(&format!("{:<14}{}", "sqleq-solver:", d.location)));
         }
@@ -545,23 +539,16 @@ pub fn main(args: Args) -> i32 {
     let t0 = Instant::now();
     let stage = Stage {
         frontend: env.frontend.clone().unwrap_or_default(),
-        prover: env.prover.clone(),
         timeout: args.timeout,
-        smt_timeout_ms: args.smt_timeout,
         keep_dir: keep_dir.clone(),
         ss_dir: ss_dir.clone(),
         cvc5_dir: cvc5_dir.clone(),
         cvc5_axes: [env.cvc5.is_some(), env.cvc5_bounded.is_some()],
         catalog: args.catalog.map(|c| c.name().to_string()),
-        qed_mem: gib(args.qed_mem_gib),
         ordered,
     };
     // The retry pass's own tier: a longer budget, when one was given, for what the first ran out of.
-    let retry_stage = Stage {
-        timeout: args.retry_timeout.unwrap_or(args.timeout),
-        smt_timeout_ms: args.retry_smt_timeout.or(args.smt_timeout),
-        ..stage.clone()
-    };
+    let retry_stage = Stage { timeout: args.retry_timeout.unwrap_or(args.timeout), ..stage.clone() };
     // The pass after which a case says nothing more, and is written to `--jsonl`.
     let last_pass = if args.portfolio {
         "main"
@@ -581,7 +568,6 @@ pub fn main(args: Args) -> i32 {
     let pctx = portfolio::Ctx {
         axes: &axes,
         frontend: env.frontend.as_deref(),
-        prover: env.prover.as_deref(),
         ss: env.ss.as_ref(),
         ss_cap_ms: args.sqleq_solver_timeout.filter(|t| *t > 0),
         cvc5: env.cvc5.as_ref(),
@@ -591,18 +577,12 @@ pub fn main(args: Args) -> i32 {
         fuzz_seed: args.fuzz_seed,
         lean: env.lean.as_deref(),
         timeout: args.timeout,
-        smt_timeout_ms: args.smt_timeout,
         keep_dir: keep_dir.as_deref(),
         catalog: args.catalog.map(|c| c.name()),
-        qed_mem: gib(args.qed_mem_gib),
         ss_mem: gib(args.sqleq_solver_mem_gib),
         ordered,
     };
-    let retry_pctx = portfolio::Ctx {
-        timeout: args.retry_timeout.unwrap_or(args.timeout),
-        smt_timeout_ms: args.retry_smt_timeout.or(args.smt_timeout),
-        ..pctx
-    };
+    let retry_pctx = portfolio::Ctx { timeout: args.retry_timeout.unwrap_or(args.timeout), ..pctx };
     let run_one = |item: &Item| {
         if args.portfolio {
             portfolio::run_case(item, &pctx)
@@ -616,7 +596,7 @@ pub fn main(args: Args) -> i32 {
             && if args.portfolio {
                 portfolio::worth_retrying(case)
             } else {
-                [PANIC, TIMEOUT, ERROR].contains(&case.status.as_str()) && env.frontend.is_some()
+                [TIMEOUT, ERROR].contains(&case.status.as_str()) && env.frontend.is_some()
             }
     };
     if env.frontend.is_none() && !args.portfolio {
@@ -631,7 +611,7 @@ pub fn main(args: Args) -> i32 {
         run_all(&files, &run_one, args.jobs, |case| {
             let notable = match &case.portfolio {
                 Some(o) => o.verdict != portfolio::EQUIVALENT,
-                None => case.status != PROVABLE && case.status != LOWERED,
+                None => case.status != LOWERED,
             };
             if !pinned_mode && (args.verbose || (!args.quiet && notable)) {
                 report::print_line(c, &case, name_w);
@@ -648,7 +628,7 @@ pub fn main(args: Args) -> i32 {
     // Retry transient failures serially (no contention) -- a heavy case starved or OOM-killed under
     // -j shouldn't be misreported as a real failure. A refusal is deterministic, so it is never
     // retried.
-    let transient = |s: &str| [PANIC, TIMEOUT, ERROR].contains(&s);
+    let transient = |s: &str| [TIMEOUT, ERROR].contains(&s);
     let mut retried = 0;
     if !args.no_retry && args.portfolio {
         // The portfolio's own criterion: a case left without a verdict by the deadline or by a
@@ -712,9 +692,8 @@ pub fn main(args: Args) -> i32 {
 
     let wall = t0.elapsed().as_secs_f64();
 
-    // After the frontend's pass (and the QED prover's, when asked) and its retries, and timed
-    // apart from them: the SQLSolver axis is a question of its own, and the two must not be able to
-    // move each other's numbers.
+    // After the frontend's pass and its retries, and timed apart from them: the SQLSolver axis is
+    // a question of its own, and the two must not be able to move each other's numbers.
     let mut ss_stats = solver::Stats::default();
     if args.portfolio {
         // Every axis answered inside the case already; what is left is to count.
@@ -922,9 +901,9 @@ pub fn main(args: Args) -> i32 {
     } else {
         let primary = primary_prover(&axes);
         if env.frontend.is_some() {
-            report::print_summary(c, &cases, wall, primary);
+            report::print_summary(c, &cases, wall);
         }
-        report::print_sqlsolver(c, &cases, &ss_stats, primary, axes.contains(&"qed"));
+        report::print_sqlsolver(c, &cases, &ss_stats, primary);
         if let (Some(st), Some(d)) = (&cvc5_stats, &env.cvc5) {
             report::print_cvc5(c, &cases, st, &d.describe());
         }
@@ -947,10 +926,8 @@ pub fn main(args: Args) -> i32 {
     let meta = Meta {
         axes: axes.iter().map(|a| a.to_string()).collect(),
         frontend: env.frontend.clone(),
-        prover: env.prover.clone(),
         jobs: args.jobs,
         timeout_s: args.timeout,
-        smt_timeout_ms: args.smt_timeout,
         total: cases.len(),
         wall_s: round(wall, 3),
         decided_by: if args.portfolio { Some("portfolio".into()) } else { primary_prover(&axes).map(str::to_string) },
@@ -1055,11 +1032,10 @@ pub fn main(args: Args) -> i32 {
         // Blessing never clears an invariant, a timeout or a lint error, so a bless run that leaves
         // one of those behind still fails.
         Expect::Pinned => i32::from(!pinned.iter().all(|p| p.passed())),
-        // Every case must be proved -- by the run's prover: sqleq-solver, or the QED prover when
-        // sqleq-solver is not asked. The second opinion is deliberately not part of the policy:
-        // adding an axis must not be able to turn a red CI run green, and its `no-proof` is not a
-        // failure to begin with. (Its proof can still be half of an alarm, above, which turns a
-        // green run red.)
+        // Every case must be proved -- by the run's prover, sqleq-solver. A second opinion (cvc5)
+        // is deliberately not part of the policy: adding an axis must not be able to turn a red CI
+        // run green, and its `no-proof` is not a failure to begin with. (Its proof can still be
+        // half of an alarm, above, which turns a green run red.)
         Expect::Equivalent => {
             let primary = primary_prover(&axes).expect("checked at setup");
             i32::from(!cases.iter().all(|x| x.proved_by(primary)))

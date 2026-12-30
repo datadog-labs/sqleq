@@ -29,5 +29,5 @@ and DDL -- if there is one.
 
 <!--
 The sqleq commit and your OS. If the problem involves a backend that is not built from this
-repository, its version too: the QED prover's revision or the Lean toolchain.
+repository, its version too: the Lean toolchain, or the commit of the cvc5 library.
 -->

@@ -6,7 +6,6 @@
 -- truth: equivalent
 -- expect frontend: emit-reflexive-gather
 -- expect fuzz: no-counterexample-gather
--- expect qed: no-plan
 -- expect sqleq-solver: proved-literal-gather
 -- expect cvc5: proved-literal-gather
 -- expect lean: unsupported

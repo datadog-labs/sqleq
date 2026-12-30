@@ -6,7 +6,6 @@
 -- truth: not-equivalent
 -- expect frontend: emit
 -- expect fuzz: no-counterexample
--- expect qed: no-proof
 -- expect sqleq-solver: no-proof
 -- expect lean: unsupported
 -- origin: a false proof on 39ed3eb: sqleq-solver read MAX over text and a C-collation > as one uninterpreted order, so it matched the extremum

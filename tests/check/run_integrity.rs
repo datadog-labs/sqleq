@@ -26,7 +26,7 @@ impl<'a> Check<'a> {
     fn new(f: &'a Fakes) -> Check<'a> {
         let mut c = Check { f, frontend: f.frontend.clone(), lean: f.lean.clone(), env: Vec::new() };
         c.set("FAKE_ARGV", &f.argv_log.to_string_lossy());
-        c.set("FAKE_QED", "no-proof").set("FAKE_SS", "NEQ").set("FAKE_FUZZ", "NO-COUNTEREXAMPLE");
+        c.set("FAKE_SS", "NEQ").set("FAKE_CVC5", "UNKNOWN").set("FAKE_FUZZ", "NO-COUNTEREXAMPLE");
         c.set("FAKE_LEAN", "unsupported");
         c
     }
@@ -48,8 +48,8 @@ impl<'a> Check<'a> {
         let mut argv: Vec<String> = vec![s("-j"), s("1")];
         for (flag, bin) in [
             ("--frontend", &self.frontend),
-            ("--prover", &f.prover),
             ("--sqleq-solver-bin", &f.solver),
+            ("--cvc5-bin", &f.cvc5),
             ("--fuzz-bin", &f.fuzz),
             ("--lean-bin", &self.lean),
         ] {
@@ -95,31 +95,31 @@ fn frontend(dir: &Path, name: &str, body: &str, f: &Fakes) -> PathBuf {
 fn a_proof_and_a_counterexample_fail_a_run_without_portfolio_under_every_policy() {
     let f = neq_case();
     let mut c = Check::new(&f);
-    c.set("FAKE_QED", "proved").set("FAKE_FUZZ", "NOT-EQUIVALENT");
+    c.set("FAKE_SS", "EQ").set("FAKE_FUZZ", "NOT-EQUIVALENT");
     for policy in ["equivalent", "report-only"] {
-        let (ran, case, meta) = c.case(&["--axes", "frontend,qed,fuzz", "--expect", policy]);
-        assert_eq!(case["status"], "provable");
+        let (ran, case, meta) = c.case(&["--axes", "frontend,sqleq-solver,fuzz", "--expect", policy]);
+        assert_eq!(case["s_bucket"], "proved");
         assert_eq!(case["f_verdict"], "counterexample");
         assert_eq!(ran.code, 1, "--expect {policy}: an alarm fails the run\n{}{}", ran.out, ran.err);
         assert!(ran.out.contains("‼ alarm"), "{}", ran.out);
-        assert!(ran.out.contains("fuzz: counterexample, qed: proved"), "{}", ran.out);
+        assert!(ran.out.contains("fuzz: counterexample, sqleq-solver: proved"), "{}", ran.out);
         assert_eq!(meta["alarms"], serde_json::json!(["case.sql"]));
     }
 
     // Any claim of equivalence meets the counterexample: the second prover's proof ...
-    c.set("FAKE_QED", "no-proof").set("FAKE_SS", "EQ");
-    let ran = c.run(&["--axes", "frontend,sqleq-solver,fuzz", "--expect", "report-only"]);
+    c.set("FAKE_SS", "NEQ").set("FAKE_CVC5", "EQ");
+    let ran = c.run(&["--axes", "frontend,cvc5,fuzz", "--expect", "report-only"]);
     assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
-    assert!(ran.out.contains("sqleq-solver: proved"), "{}", ran.out);
+    assert!(ran.out.contains("cvc5: proved"), "{}", ran.out);
     // ... and the frontend's finding that the two sides are one query.
-    c.set("FAKE_SS", "NEQ").set("FAKE_FE_STATUS", "reflexive").set("FAKE_FE_NOTE", sqleq::REFLEXIVE_NOTE);
+    c.set("FAKE_CVC5", "UNKNOWN").set("FAKE_FE_STATUS", "reflexive").set("FAKE_FE_NOTE", sqleq::REFLEXIVE_NOTE);
     let ran = c.run(&["--axes", "frontend,fuzz", "--expect", "report-only"]);
     assert_eq!(ran.code, 1, "{}{}", ran.out, ran.err);
     assert!(ran.out.contains("frontend: reflexive"), "{}", ran.out);
 
     // The control: the counterexample alone is no alarm.
     c.unset("FAKE_FE_STATUS");
-    let (ran, _, meta) = c.case(&["--axes", "frontend,qed,fuzz", "--expect", "report-only"]);
+    let (ran, _, meta) = c.case(&["--axes", "frontend,sqleq-solver,cvc5,fuzz", "--expect", "report-only"]);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
     assert!(!ran.out.contains("alarm"), "{}", ran.out);
     assert!(meta.get("alarms").is_none(), "{meta}");
@@ -129,14 +129,14 @@ fn a_proof_and_a_counterexample_fail_a_run_without_portfolio_under_every_policy(
 fn a_pinned_alarm_fails_unless_its_wrong_side_is_pinned_known_unsound() {
     let f = Fakes::new();
     let mut c = Check::new(&f);
-    c.set("FAKE_QED", "proved").set("FAKE_FUZZ", "NOT-EQUIVALENT");
-    let axes = ["--expect", "pinned", "--axes", "frontend,qed,fuzz"];
+    c.set("FAKE_SS", "EQ").set("FAKE_FUZZ", "NOT-EQUIVALENT");
+    let axes = ["--expect", "pinned", "--axes", "frontend,sqleq-solver,fuzz"];
 
     // Stated under the gather binding, the pair has no index-binding truth for the two answers to
     // contradict: every pin holds, and the alarm is what is left to fail it.
     let gather = pair(
         &["-- truth: equivalent", "-- binding: gather", "-- origin: a test", "-- argument: because"],
-        &["-- expect frontend: emit", "-- expect fuzz: counterexample", "-- expect qed: proved"],
+        &["-- expect frontend: emit", "-- expect fuzz: counterexample", "-- expect sqleq-solver: proved"],
     );
     std::fs::write(&f.case, gather).unwrap();
     let ran = c.run(&axes);
@@ -145,7 +145,10 @@ fn a_pinned_alarm_fails_unless_its_wrong_side_is_pinned_known_unsound() {
     assert!(ran.out.contains("‼ alarm"), "{}", ran.out);
 
     // A known false proof, pinned as one, is that bug reproducing: the run passes as the pin does.
-    let known = pair(&NEQ_OK, &["-- expect frontend: emit", "-- expect fuzz: counterexample", "-- expect qed: proved !known-unsound"]);
+    let known = pair(
+        &NEQ_OK,
+        &["-- expect frontend: emit", "-- expect fuzz: counterexample", "-- expect sqleq-solver: proved !known-unsound"],
+    );
     std::fs::write(&f.case, known).unwrap();
     let ran = c.run(&axes);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
@@ -155,23 +158,23 @@ fn a_pinned_alarm_fails_unless_its_wrong_side_is_pinned_known_unsound() {
 // --- 2-4. --keep re-runs ---------------------------------------------------------------------------
 
 #[test]
-fn a_keep_rerun_does_not_read_the_previous_runs_prover_result() {
+fn a_keep_rerun_does_not_read_the_previous_runs_plan() {
     let f = neq_case();
     let mut c = Check::new(&f);
     let keep = f.path().join("keep");
     let k = keep.to_string_lossy().into_owned();
-    let args = ["--axes", "frontend,qed", "--expect", "report-only", "--no-retry", "--keep", &k];
-    c.set("FAKE_QED", "proved");
+    let args = ["--axes", "frontend", "--expect", "report-only", "--no-retry", "--keep", &k];
     let (_, case, _) = c.case(&args);
-    assert_eq!(case["status"], "provable");
+    assert_eq!(case["status"], "lowered");
+    assert!(keep.join("case.sql").join("case.json").exists(), "the plan is kept");
     std::fs::write(keep.join("case.sql").join("stray"), "").unwrap();
 
-    // Dies before writing a `.result`, as a z3 null dereference does.
-    c.set("FAKE_QED_SIGNAL", "SEGV");
+    // Exits before writing a plan, as a frontend killed on its way out does.
+    c.frontend = exe(&f.path().join("fe-none"), "exit 0");
     let (ran, case, _) = c.case(&args);
-    assert_eq!(case["status"], "panic", "{}{}", ran.out, ran.err);
-    assert_eq!(case["q_rc"], -11);
-    assert!(!keep.join("case.sql").join("case.result").exists(), "a result this run did not write");
+    assert_eq!(case["status"], "error", "{}{}", ran.out, ran.err);
+    assert_eq!(case["message"], "frontend exit 0 without writing a plan");
+    assert!(!keep.join("case.sql").join("case.json").exists(), "a plan this run did not write");
     assert!(!keep.join("case.sql").join("stray").exists(), "the case's directory is emptied first");
 }
 
@@ -267,7 +270,7 @@ fn a_packaging_failure_that_is_not_the_bridges_refusal_is_an_error() {
 fn a_frontend_crash_is_an_error_and_not_a_refusal() {
     let f = neq_case();
     let mut c = Check::new(&f);
-    let args = ["--axes", "frontend,qed", "--expect", "report-only", "--no-retry"];
+    let args = ["--axes", "frontend", "--expect", "report-only", "--no-retry"];
     let panic = "printf '%s\\n' \"thread 'main' panicked at src/x.rs:1:1:\" 'index out of bounds' \
                  'note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace' >&2; exit 101";
     for (label, body, says) in [
@@ -291,20 +294,21 @@ fn a_frontend_crash_is_an_error_and_not_a_refusal() {
 }
 
 #[test]
-fn a_frontend_crash_is_retried_like_a_prover_crash() {
+fn a_frontend_crash_is_retried_with_and_without_portfolio() {
     let f = neq_case();
     let mut c = Check::new(&f);
-    c.set("FAKE_QED", "proved");
+    c.set("FAKE_SS", "EQ");
     let marker = f.path().join("crashed-once");
     let body = format!("if [ ! -e '{m}' ]; then : > '{m}'; kill -ABRT $$; fi", m = marker.display());
     c.frontend = frontend(f.path(), "fe-once", &body, &f);
 
-    let (ran, case, _) = c.case(&["--axes", "frontend,qed", "--expect", "report-only"]);
+    let (ran, case, _) = c.case(&["--axes", "frontend,sqleq-solver", "--expect", "report-only"]);
     assert!(ran.out.contains("re-running 1 transient failure(s)"), "{}", ran.out);
-    assert_eq!(case["status"], "provable", "{}{}", ran.out, ran.err);
+    assert_eq!(case["status"], "lowered", "{}{}", ran.out, ran.err);
+    assert_eq!(case["s_bucket"], "proved", "the solver is asked about the plan of the re-run: {}{}", ran.out, ran.err);
 
     std::fs::remove_file(&marker).unwrap();
-    let (ran, case, _) = c.case(&["--portfolio", "--axes", "frontend,qed", "--expect", "report-only"]);
+    let (ran, case, _) = c.case(&["--portfolio", "--axes", "frontend,sqleq-solver", "--expect", "report-only"]);
     assert_eq!(verdict(&case), "equivalent", "{}{}", ran.out, ran.err);
     assert_eq!(case["portfolio"]["retried"], true);
 }
@@ -330,7 +334,7 @@ fn a_timeout_it_cannot_honour_is_a_usage_error() {
     let bad: [&[&str]; 6] =
         [&["-t", "nan"], &["-t", "0"], &["--timeout=-1"], &["--timeout=-inf"], &["--retry-timeout", "nan"], &["--retry-timeout", "0"]];
     for bad in bad {
-        let ran = c.run(&[&["--axes", "frontend,qed", "--expect", "report-only"][..], bad].concat());
+        let ran = c.run(&[&["--axes", "frontend,sqleq-solver", "--expect", "report-only"][..], bad].concat());
         assert_eq!(ran.code, 2, "{bad:?}: {}{}", ran.out, ran.err);
         assert!(ran.err.contains("expected a positive number of seconds"), "{bad:?}: {}", ran.err);
     }
@@ -340,8 +344,8 @@ fn a_timeout_it_cannot_honour_is_a_usage_error() {
 fn an_infinite_or_huge_timeout_is_no_deadline_in_every_mode() {
     let f = neq_case();
     let mut c = Check::new(&f);
-    c.set("FAKE_QED", "proved").set("FAKE_SS", "EQ").set("FAKE_LEAN", "proved-gather");
-    let every = "frontend,qed,sqleq-solver,fuzz,lean";
+    c.set("FAKE_SS", "EQ").set("FAKE_LEAN", "proved-gather");
+    let every = "frontend,sqleq-solver,fuzz,lean";
     for t in ["inf", "1e300"] {
         for mode in [&["--portfolio"][..], &[][..]] {
             let args = [mode, &["--axes", every, "--expect", "report-only", "-t", t][..]].concat();
@@ -349,7 +353,7 @@ fn an_infinite_or_huge_timeout_is_no_deadline_in_every_mode() {
             assert_eq!(ran.code, 0, "{args:?}: {}{}", ran.out, ran.err);
             assert_eq!(
                 (case["status"].as_str(), case["s_bucket"].as_str(), case["f_verdict"].as_str(), case["l_verdict"].as_str()),
-                (Some("provable"), Some("proved"), Some("no-counterexample"), Some("proved-gather")),
+                (Some("lowered"), Some("proved"), Some("no-counterexample"), Some("proved-gather")),
                 "{args:?}: {}{}",
                 ran.out,
                 ran.err

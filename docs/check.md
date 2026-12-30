@@ -4,7 +4,7 @@ The command-line entry point: `.sql` pairs (or a corpus CSV) in, verdicts and a 
 
 ```
 pair.sql ─┬─▶ sqleq-frontend ──▶ Input JSON ─┬─▶ sqleq-solver ─┐
-          │                                  └─▶ qed-prover ───┤
+          │                                  └─▶ sqleq-cvc5 ───┤
           ├─▶ sqleq-fuzz ──────────────────────────────────────┼─▶ report + exit code
           └─▶ sqleq-lean ──────────────────────────────────────┘
 ```
@@ -14,13 +14,13 @@ Point it at `.sql` files or directories; it lowers each, asks
 classifies the outcome, and prints a summary with timings — plus machine-readable JSON/CSV and
 CI-friendly exit codes. It also consumes **pre-parsed `.json`** plans directly (e.g. the QED
 prover's bundled `tests/calcite/` corpus), skipping the lowering stage. More axes can be asked about
-the same pairs: the [QED prover](#second-opinion-the-qed-prover),
+the same pairs: [cvc5](#the-cvc5-axis),
 [sqleq-fuzz](fuzz.md) and the [Lean axis](LEAN.md) — one after another, or
 [all at once on each pair](#portfolio-every-backend-at-once), for one combined verdict.
 
 Every backend runs as a subprocess, in a process group of its own, so `sqleq-check` needs none of
 their features: it builds with `--no-default-features`, and a timeout or a Ctrl-C kills a
-backend together with whatever it started (the QED prover's z3 and cvc5, Lean under `lake`). It uses
+backend together with whatever it started (Lean under `lake`). It uses
 only the frontend's library, to read a corpus CSV exactly as the frontend reads it.
 
 ## Requirements
@@ -29,9 +29,8 @@ only the frontend's library, to read a corpus CSV exactly as the frontend reads 
   `target/release/sqleq-check` and `target/release/sqleq-frontend`.
 - `sqleq-solver` — the prover, asked by default. `cargo build --release` builds it too, as the
   default `solver` feature; its first build compiles Z3 from source.
-- For the axes that ask them, and only then: `qed-prover`, the external QED prover binary, for
-  `--qed`; `sqleq-fuzz`, which `cargo build --release` builds (the
-  default `fuzz` feature); `sqleq-lean` and `sqleq-cvc5`, built with `--features lean` and
+- For the axes that ask them, and only then: `sqleq-fuzz`, which `cargo build --release` builds
+  (the default `fuzz` feature); `sqleq-lean` and `sqleq-cvc5`, built with `--features lean` and
   `--features cvc5` (`sqleq-cvc5` needs a cvc5 library first, which `sh tools/build_cvc5.sh`
   builds: see [`docs/CVC5.md`](CVC5.md)). A portfolio
   asks cvc5 when `sqleq-cvc5` is found, and runs without it when it is not.
@@ -42,7 +41,6 @@ Each binary is looked up in this order, and the first that is found wins:
 |---|---|---|---|---|
 | `sqleq-frontend` | `--frontend` | `--bin-dir` | `$SQLEQ_FRONTEND` | `PATH`, then this repo's `target/release` or `target/debug` build, whichever is newer |
 | `sqleq-solver` | `--sqleq-solver-bin` | `--bin-dir` | `$SQLEQ_SOLVER_BIN` | `PATH`, then the newer of this repo's two builds |
-| `qed-prover` | `--prover` | — | `$QED_PROVER` | `PATH`, then the newest wrapped prover under `/nix/store` (that wrapper carries z3 + cvc5 on its own `PATH`, so it works outside the Nix dev shell) |
 | `sqleq-fuzz` | `--fuzz-bin` | `--bin-dir` | `$SQLEQ_FUZZ` | `PATH`, then the newer of this repo's two builds |
 | `sqleq-lean` | `--lean-bin` | `--bin-dir` | `$SQLEQ_LEAN` | this repo's `target/release`, then `target/debug` |
 | `sqleq-cvc5` | `--cvc5-bin` | `--bin-dir` | `$SQLEQ_CVC5_BIN` | `PATH`, then the newer of this repo's two builds |
@@ -50,8 +48,8 @@ Each binary is looked up in this order, and the first that is found wins:
 A flag, a variable or a `--bin-dir` that names a missing or non-executable file is an error, never a
 fallback to another binary — except for `sqleq-lean`, where a `--lean-bin` or `$SQLEQ_LEAN` that
 names no executable falls through to the next candidate (`$SQLEQ_LEAN`, then the two builds; a
-`--lean-bin` skips `--bin-dir` either way). `--bin-dir` covers every binary but the QED prover, and is
-passed over for the one binary a flag names.
+`--lean-bin` skips `--bin-dir` either way). `--bin-dir` covers every binary, and is passed over
+for the one a flag names.
 
 ## Input format
 
@@ -63,7 +61,7 @@ frontend to the queries computing their effect, and the Lean axis reads `INSERT 
 pairs. A corpus needs no `.sql` files at all: see [Corpus runs](#corpus-runs).
 
 An already-lowered `.json` plan is also a first-class case: the harness skips the lowering stage and
-hands it straight to sqleq-solver, and to the QED prover when that is asked. That is how an archived
+hands it straight to sqleq-solver, and to cvc5 when that is asked. That is how an archived
 `Input` is re-checked. The axes that read SQL themselves, fuzz and Lean, pass a plan over.
 
 ### A pair written in MySQL
@@ -78,7 +76,6 @@ that it refuses the rest). The case's dialect then decides, for every axis, who 
 |---|---|
 | frontend | run with `--dialect mysql`; the plan it writes says `"dialect": "mysql"`, and a plan that names another dialect than its case is an `error`, not handed on |
 | `sqleq-solver`, `cvc5` | read the plan and repeat its dialect in their answer; a proof whose answer names another dialect than the case is an `error` |
-| `qed` | reads the plan as it is written, where a PostgreSQL plan's `numeric` arithmetic is [rewritten for it](#second-opinion-the-qed-prover): a `DECIMAL` has no `NaN`. It does not know the field, and does not need to: nothing in a MySQL plan carries a name whose PostgreSQL meaning differs |
 | `fuzz` | run with `--engine mysql`, on the server `SQLEQ_MYSQL_URL` names ([fuzz.md](fuzz.md#the-mysql-engine)). The engine is named from the case's dialect and nothing else, and the answer counts only when its `engine:` line names that engine, so a MySQL pair is never judged by Postgres or DuckDB, nor the reverse; a `sqleq-fuzz` built without the `mysql` feature answers `error`, and so does one that names another engine, or none, for a MySQL pair |
 | `lean` | not asked: it reads the pair's text as PostgreSQL, and answers `unsupported` |
 
@@ -126,7 +123,6 @@ the frontend reads, and that it refuses the rest). The axes are asked as for a M
 |---|---|
 | frontend | run with `--dialect sqlite`; the plan it writes says `"dialect": "sqlite"` |
 | `sqleq-solver`, `cvc5` | read the plan and repeat its dialect in their answer; a proof whose answer names another dialect than the case is an `error` |
-| `qed` | reads the plan as it is written, and does not know the field: nothing in a SQLite plan carries a name whose PostgreSQL meaning differs over typed rows |
 | `fuzz` | run with `--engine sqlite`, on the SQLite compiled into a `sqleq-fuzz` built with the `sqlite` feature ([fuzz.md](fuzz.md#the-sqlite-engine)); no server is needed. A `sqleq-fuzz` built without the feature answers `error`, and so does an answer that names another engine |
 | `lean` | not asked: it answers `unsupported` |
 
@@ -136,16 +132,16 @@ the frontend reads, and that it refuses the rest). The axes are asked as for a M
 # Validate a directory of known-equivalent rewrite pairs (CI):
 sqleq-check rewrites/         # exit 1 unless sqleq-solver proves every pair
 
-# The same, with the QED prover as a second opinion (the exit code is still sqleq-solver's):
-sqleq-check --qed rewrites/
+# The same, with cvc5 as a second opinion (the exit code is still sqleq-solver's):
+sqleq-check --cvc5 rewrites/
 
 # Report over a corpus, 8 workers, machine-readable output:
 sqleq-check --expect report-only -j 8 --json out.json corpus/
 
-# Verbose per-case output, 30s/case, and the QED prover too, each of its SMT requests cut to 5s:
-sqleq-check -v -t 30 --qed --smt-timeout 5000 rewrites/
+# Verbose per-case output, 30s/case:
+sqleq-check -v -t 30 rewrites/
 
-# Keep intermediates (.json/.result) for debugging, in one directory per case:
+# Keep intermediates (the plan, each backend's job and answer) for debugging, in one directory per case:
 sqleq-check --keep ./work rewrites/
 ```
 
@@ -154,32 +150,29 @@ sqleq-check --keep ./work rewrites/
 
 | Flag | Meaning |
 |------|---------|
-| `-j, --jobs N` | Parallel cases (default `min(8, ncpu)`). With the QED prover asked, each case runs z3+cvc5, so don't oversubscribe heavily. |
+| `-j, --jobs N` | Parallel cases (default `min(8, ncpu)`). |
 | `-t, --timeout S` | Per-case wall-clock budget in seconds (default 60): a positive number, or `inf` for no deadline. On timeout the whole process group is killed. Under `--portfolio`, the one deadline every backend on the case shares. NaN, zero or a negative number is a usage error. |
 | `--portfolio` | Run every asked backend on each case at once, within `-t`, and report one combined verdict per case — see [Portfolio](#portfolio-every-backend-at-once). |
-| `--smt-timeout MS` | The QED prover's cap per SMT request, set as `QED_SMT_TIMEOUT` (its default is 10000 ms). |
-| `--expect equivalent` | (default) Exit non-zero unless the run's prover proved **every** case: sqleq-solver (`proved` or `proved-literal`), or the QED prover (`provable`) when the axes leave sqleq-solver out. A run must ask one of the two; a second opinion never decides it. Under `--portfolio`, unless every case's verdict is `equivalent`. A proof of the rows alone (`proved-unordered`, `equivalent-unordered`, …) does not pass: see [The order of the rows](#the-order-of-the-rows). Neither does a proof of a plan lowered under the gather rule (`proved-gather`): see [A pair lowered under the gather rule](#a-pair-lowered-under-the-gather-rule). |
+| `--expect equivalent` | (default) Exit non-zero unless the run's prover, sqleq-solver, proved **every** case (`proved` or `proved-literal`). A run under this policy must ask it (exit 2 otherwise); a second opinion never decides it. Under `--portfolio`, unless every case's verdict is `equivalent`. A proof of the rows alone (`proved-unordered`, `equivalent-unordered`, …) does not pass: see [The order of the rows](#the-order-of-the-rows). Neither does a proof of a plan lowered under the gather rule (`proved-gather`): see [A pair lowered under the gather rule](#a-pair-lowered-under-the-gather-rule). |
 | `--order compare` | (default) A pair in which a query ends in an `ORDER BY` is answered about the two results as lists: where their order is not shown the same, every word that claims equivalence ends in `-unordered`. See [The order of the rows](#the-order-of-the-rows). |
 | `--order ignore` | Compare the rows alone, as before the rule: no word ends in `-unordered`, and the finding is not read. Not with `--expect pinned` (exit 2). |
 | `--expect report-only` | Exit 0 whatever the cases say; just report. An [alarm](#alarms) still exits 1. |
 | `--expect pinned` | Each case's header pins every axis's answer; exit non-zero on any movement. See [Pinned pairs](#pinned-pairs). |
-| `--axes LIST` | Which axes to run, comma-separated: `frontend`, `fuzz`, `qed`, `sqleq-solver`, `cvc5`, `cvc5-bounded`, `lean` (default `frontend,sqleq-solver`). A prover axis brings in `frontend`. `sqlsolver-rust`, sqleq-solver's axis before it was renamed, is still read as `sqleq-solver`. |
+| `--axes LIST` | Which axes to run, comma-separated: `frontend`, `fuzz`, `sqleq-solver`, `cvc5`, `cvc5-bounded`, `lean` (default `frontend,sqleq-solver`). A prover axis brings in `frontend`. `sqlsolver-rust`, sqleq-solver's axis before it was renamed, is still read as `sqleq-solver`. |
 | `--bless` | With `--expect pinned`: rewrite each case's `expect` lines for the axes that ran. Never pins an answer that contradicts the case's truth, nor a timeout. |
 | `--frontend PATH` | The `sqleq-frontend` binary ([lookup order](#requirements)). |
-| `--prover PATH` | The `qed-prover` binary ([lookup order](#requirements)). |
 | `--fuzz-bin PATH` | The `sqleq-fuzz` binary ([lookup order](#requirements)). |
 | `--fuzz-seed N` | The seed `sqleq-fuzz` draws its instances from (default 0). Another seed tries other instances, so it can refute a pair seed 0 finds no counterexample for. Refused with `--expect pinned`: the pins are answers at seed 0. |
 | `--bin-dir DIR` | Take sqleq-frontend, sqleq-fuzz, sqleq-solver, sqleq-cvc5 and sqleq-lean out of DIR, unless a flag names one. |
-| `--json FILE` / `--csv FILE` | Write structured results (full prover `Stats` per case in JSON). |
+| `--json FILE` / `--csv FILE` | Write structured results (each backend's whole answer per case in JSON). |
 | `--keep DIR` | Keep intermediates instead of using temp dirs: each case's in `DIR/<name>`, with every `/` in the name as `__`. That directory is emptied when the case starts, so a re-run never reads the answers a previous run left there. |
 | `--no-retry` | Don't re-run transient failures at the end. |
-| `--retry-timeout S` / `--retry-smt-timeout MS` / `--retry-jobs N` | The retry pass's own budget and parallelism, a second, longer tier (defaults: `--timeout`, `--smt-timeout`, and 1 — serially). `--retry-timeout` takes what `-t` takes. |
+| `--retry-timeout S` / `--retry-jobs N` | The retry pass's own budget and parallelism, a second, longer tier (defaults: `--timeout`, and 1 — serially). `--retry-timeout` takes what `-t` takes. |
 | `--sqleq-solver` | Ask `sqleq-solver`, a Rust rewrite of SQLSolver's proof engine — see [The prover](#the-prover-sqleq-solver). It is asked by default, so the flag only adds it to an `--axes` list. |
-| `--qed` | Also ask the QED prover, as a second opinion set against sqleq-solver's proofs — see [Second opinion](#second-opinion-the-qed-prover). The same as adding `qed` to `--axes`. It is asked only on request, a portfolio included. While sqleq-solver is asked, it never changes the exit code outside `--portfolio` and `--expect pinned`, unless its proof is half of an [alarm](#alarms). |
 | `--sqleq-solver-bin PATH` | The `sqleq-solver` binary ([lookup order](#requirements)). |
 | `--sqleq-solver-timeout MS` | Per-row cap for sqleq-solver (default: `-t` in ms). Its own, because the provers are not comparably fast. Under `--portfolio` it is also capped by what is left of the case's deadline. |
 | `--sqleq-solver-jobs N` | sqleq-solver drivers side by side (default 1, the reproducible choice). Not used under `--portfolio`, which runs it per case. |
-| `--sqleq-solver-mem-gib G` / `--qed-mem-gib G` | Cap each sqleq-solver driver's or the QED prover's (z3 and cvc5 included) address space, as `ulimit -v` does. |
+| `--sqleq-solver-mem-gib G` | Cap each sqleq-solver driver's address space, as `ulimit -v` does. |
 | `--cvc5` | Also ask `sqleq-cvc5`, the lowered plan encoded over cvc5's bags or sets of tuples — see [The cvc5 axis](#the-cvc5-axis). Its `proved` is a proof under that encoding: under `--portfolio` it decides the verdict as sqleq-solver's does, and against a sqleq-fuzz counterexample it is half of an [alarm](#alarms). Its `model` is a refutation of the plan, half of an alarm against a proof over the same plan, and decides nothing alone. Outside `--portfolio` it is a second opinion, so it never changes the exit code but by an alarm or a pin. The same as adding `cvc5` to `--axes`; a portfolio asks it without the flag when the binary is found. |
 | `--cvc5-bounded` | Also ask `sqleq-cvc5 --bound`: every table the queries read a bag of 0 to `--cvc5-bound` symbolic rows, the smaller databases first, for a small database on which the two plans differ — see [The cvc5 axis](#the-cvc5-axis). The same as adding `cvc5-bounded` to `--axes`. |
 | `--cvc5-bound N` | The most rows a table the queries read holds under `--cvc5-bounded` (default 3). Under `--expect pinned` a pair with a `-- cvc5-bound: N` line is asked at that bound instead, the one its pin was blessed at; `--bless` writes the line. |
@@ -202,19 +195,15 @@ sqleq-check --keep ./work rewrites/
 
 ## Status taxonomy
 
-Each case's `status` is the frontend's outcome, and the QED prover's verdict when that was asked.
-sqleq-solver's answer is a column of its own, `s_bucket` ([its buckets](#the-prover-sqleq-solver)).
+Each case's `status` is the frontend's outcome. sqleq-solver's answer is a column of its own,
+`s_bucket` ([its buckets](#the-prover-sqleq-solver)), and so is every other backend's.
 
 | Status | Meaning |
 |--------|---------|
-| `provable` | The QED prover proved the two queries equivalent. |
-| `provable-unordered` | The QED prover proved the two queries return the same rows, and the frontend does not show them ordered alike ([The order of the rows](#the-order-of-the-rows)). |
-| `unprovable` | The QED prover ran but could not prove equivalence. |
 | `refused` | The frontend would not lower the SQL: it exited 1 with its reason on stderr, as it does for every refusal. Sub-classified as `refuse_kind`: `parse` (Postgres's own grammar rejects the text), `unsupported` (Postgres accepts the SQL and we decline to lower it), `parameter-misaligned` (the two queries' `$N` do not line up), `schema` (Postgres rejects the SQL, as with an unknown table or column, or the input is not a pair: bad DDL, wrong number of queries). |
-| `panic` | The QED prover panicked/crashed on the case. |
-| `timeout` | Exceeded the per-case wall-clock budget. |
-| `error` | Anything else: an unreadable result, or a frontend that failed instead of refusing — a panic (exit 101), a signal (a stack overflow aborts), any other exit code, or no plan and no reason. The message names the exit code or the signal. Like a prover crash, it is retried, and `--bless` never pins it. |
-| `lowered` | The frontend lowered the pair, and the qed axis was not asked — so every case a default run lowers, sqleq-solver's answer being in `s_bucket`. When no asked axis needs the frontend (`--axes fuzz`, `--axes lean`), every case carries this status as a placeholder, with `lowered: false`. |
+| `timeout` | The frontend exceeded the per-case wall-clock budget. |
+| `error` | Anything else: a plan that names a dialect or a binding this build does not read, or a frontend that failed instead of refusing — a panic (exit 101), a signal (a stack overflow aborts), any other exit code, or no plan and no reason. The message names the exit code or the signal. It is retried, and `--bless` never pins it. |
+| `lowered` | The frontend lowered the pair; what the provers then said of it is in their own columns, sqleq-solver's in `s_bucket`. When no asked axis needs the frontend (`--axes fuzz`, `--axes lean`), every case carries this status as a placeholder, with `lowered: false`. |
 
 A refused case whose two sides normalize to the same query carries `reflexive: true` in the JSON: it
 is settled by reflexivity without being lowered. It stays `refused` here, so `--expect equivalent`
@@ -249,7 +238,6 @@ that claims equivalence says so:
 |---|---|---|
 | `sqleq-solver`, `cvc5` | `proved`, `proved-literal` | `proved-unordered`, `proved-literal-unordered` |
 | `cvc5-bounded` | `proved-literal` | `proved-literal-unordered` |
-| `qed` | `provable` (pinned as `proved`) | `provable-unordered` (pinned as `proved-unordered`) |
 | `frontend` | `emit-reflexive`, `reflexive` | `emit-reflexive-unordered`, `reflexive-unordered` |
 | `fuzz` | `no-counterexample` | `no-counterexample-unordered` |
 | `--portfolio` | `equivalent` | `equivalent-unordered` |
@@ -272,7 +260,7 @@ an order the other's `ORDER BY` rules out is a word of its own, `counterexample-
   comparison of the two orderings or the fuzzer's reading of the two lists is wrong.
 
 - **An `-unordered` word is no pass.** Under `--expect equivalent` (the default) a case passes on
-  `proved`, `proved-literal` or `provable`, and under `--portfolio` on `equivalent`. So a pair
+  `proved` or `proved-literal`, and under `--portfolio` on `equivalent`. So a pair
   whose two sides order their rows differently, or on one side only, exits 1 where it exited 0
   before the rule.
 - **It still claims the same rows.** One beside a `counterexample` or a cvc5 `model` is an
@@ -284,7 +272,7 @@ an order the other's `ORDER BY` rules out is a word of its own, `counterexample-
   `-unordered`, no sort key is put into a plan, and the exit code is as it was. It is passed
   down to `sqleq-frontend` and to `sqleq-fuzz`.
 
-> **`no-proof` and `unprovable` are not `non-equivalent`.** Neither prover is complete, so either
+> **`no-proof` is not `non-equivalent`.** No prover here is complete, so it
 > means "not proven equivalent" and nothing more. For a definite counterexample ask the `fuzz` axis
 > ([`src/fuzz/`](../src/fuzz/)), which evaluates both sides on random instances.
 
@@ -321,8 +309,6 @@ on the case says which pair it is of:
 - **Only from a driver that read the binding.** `sqleq-solver` and `sqleq-cvc5` echo the plan's
   binding on each row. A proof or a model whose row does not echo the binding of the plan the case
   handed over is an `error`, as an answer about another dialect is.
-- **The QED prover is not asked.** It reads no binding, so a plan lowered under the rule is not
-  handed to it: the case stays `lowered`, and its `qed` answer is `no-plan`.
 - **A pair the rule does not bind stays refused**, with the rule's reason after the shape's: a
   generated or computed cell, an element type that does not hold the column's every value, a
   parameter in a tail. sqleq-fuzz and sqleq-lean read the pair file themselves, as before.
@@ -338,8 +324,8 @@ optimization the pair was written to exercise. Proving those is still sound — 
 then prove — but the prover is confirming `x = x`, so counting them as capability overstates it by
 as much as such pairs are common.
 
-So the run's prover's figures come as two numbers, always together — in sqleq-solver's `Prover`
-section, or in the summary when the QED prover is the run's prover:
+So the run's prover's figures come as two numbers, always together, in sqleq-solver's `Prover`
+section:
 
 ```
   proved        <proved>/<cases>         (<pct>%)
@@ -349,7 +335,7 @@ section, or in the summary when the QED prover is the run's prover:
 
 `capability` is the one to quote. Each case carries `trivial` and `trivial_basis` in the JSON and
 CSV, and `meta.triviality` in the JSON holds the totals for the run's prover. `meta.decided_by`
-names the prover `--expect equivalent` read: `sqleq-solver`, `qed`, or `portfolio` under
+names the prover `--expect equivalent` read: `sqleq-solver`, or `portfolio` under
 `--portfolio`, where the combined verdict decides.
 
 Triviality is decided on the **lowered IR** — `queries[0] == queries[1]` in the plan handed to the
@@ -388,8 +374,8 @@ are the `s_bucket` column of the JSON and CSV:
 
 | bucket | meaning |
 |---|---|
-| `proved` | It proved the pair equivalent. The only bucket the [second opinion's](#second-opinion-the-qed-prover) table counts. |
-| `proved-literal` | Its tier 0: the two plans were *already identical*, so nothing had to be proved. A claim of equivalence like `proved` (`--expect equivalent` passes on it), but held apart from `proved` in the second opinion's table for the same reason this harness holds `trivial` apart from `capability`. |
+| `proved` | It proved the pair equivalent. |
+| `proved-literal` | Its tier 0: the two plans were *already identical*, so nothing had to be proved. A claim of equivalence like `proved` (`--expect equivalent` passes on it), but a word of its own for the same reason this harness holds `trivial` apart from `capability`. |
 | `proved-unordered`, `proved-literal-unordered` | The same two, of a case whose results are not shown to come in the same order: a proof of the rows ([The order of the rows](#the-order-of-the-rows)). `--expect equivalent` does not pass on either. |
 | `proved-gather`, `proved-literal-gather` | The same two, of a plan the frontend lowered under the gather rule: a proof of the pair that rule binds ([A pair lowered under the gather rule](#a-pair-lowered-under-the-gather-rule)). A cross-check: `--expect equivalent` does not pass on either, and neither decides a verdict. |
 | `no-proof` | It considered the pair and found no proof. |
@@ -418,8 +404,8 @@ Mechanics worth knowing before reading a slow run:
   ([SOUNDNESS.md](SOUNDNESS.md#shapes-that-look-like-something-simpler)). `sqleq-solver`
   answers each goal as a problem of its own, in order, and the case is `proved` where every goal
   is; otherwise the bucket is the first goal's that was not, and the driver's row names it
-  (`goal`). QED answers the plan's two queries, which state the same goals in
-  one `UNION ALL`.
+  (`goal`). The plan's two queries state the same goals in one `UNION ALL`, for a reader that
+  knows no goals.
 - `sqleq-solver` needs only its binary, which `cargo build --release` builds (the default `solver`
   feature): it compiles Z3 from source and links it in, so nothing is needed at run time (the first build needs
   cmake 3.26 or newer and a C++20 compiler whose standard library has `<format>`, such as GCC 13 or
@@ -427,59 +413,6 @@ Mechanics worth knowing before reading a slow run:
 
 See [`docs/SQLSOLVER.md`](SQLSOLVER.md) for what `sqleq-solver` rewrites, where it
 differs from the original, and the original's known false proofs.
-
-## Second opinion: the QED prover
-
-`--qed` (or `qed` in `--axes`) asks the QED prover about the same cases, over **the same lowered
-plan**, and sets its proofs against sqleq-solver's in a second table. Under `--expect equivalent`
-and `report-only` it never changes the exit code — that policy is sqleq-solver's, and adding an axis
-must not be able to turn a red run green — unless its proof meets a sqleq-fuzz counterexample on
-the same pair, an [alarm](#alarms). `--expect pinned` judges its pins like any other axis's, and
-under `--portfolio` its proof counts toward the combined verdict. Its answers are the case's
-`status` (`provable`, `unprovable`, `panic`, …), and its crashes and timeouts are retried at the
-end of the pass, with the `--retry-*` budget.
-
-**The same plan, but for arithmetic over a `numeric`.** The plan types a `numeric` REAL and keeps
-its `+`, `-`, `*` and `%` as operators. QED reads such an operator over the real numbers, where
-`x * 0 = 0` and `x + 1 > x`; a `numeric` has `NaN` and the infinities, where they fail
-([SOUNDNESS.md](SOUNDNESS.md#types-the-provers-would-read-with-the-wrong-arithmetic-or-the-wrong-equality)),
-and sqleq-solver and sqleq-cvc5 read the node as a function for that reason. So when a PostgreSQL
-plan has an arithmetic operator typed REAL, QED is asked about a copy of it, `<stem>.qed.json`
-beside `<stem>.json`, in which each one is the function the frontend names an operator it does not
-keep (`q_arith_mul_real_integer`, `q_arith_neg_real`), with the operands of `+` and `*` in one
-order, by their text, so that `amt + n` and `n + amt` stay one term. Its answer is the case's, in
-`<stem>.result` as ever; `--keep` keeps the copy too. A plan with no such operator, and a MySQL
-plan, are handed over as they are. A plan nested too deep to be read here, with a REAL in it, is
-not handed over at all: its `qed` answer is `no-plan`, with the reason in the note, as for a plan
-with a node QED's IR cannot read.
-
-```sh
-sqleq-check --expect report-only --qed -j 8 -t 30 corpus/
-```
-
-```
-  Second opinion  — the QED prover, over the same lowered IR
-  ────────────────────────────────────────
-  of pairs that differ     <n>
-  both provers             <n>
-  only sqleq-solver        <n>
-  only the QED prover      <n>   what the second opinion adds
-  neither                  <n>
-```
-
-The cells use **the same denominator as `capability`** — pairs whose two queries actually differ —
-and real proofs only (`proved`, not `proved-literal`), so the two tables can be read against each
-other. Under `only the QED prover` it names up to ten of those pairs: what sqleq-solver has yet to
-prove.
-
-**The two opinions share a frontend**, and the note under the tables says so. Both provers read
-the very `Input` JSON the frontend lowered — no SQL is emitted and nothing re-parses the case —
-which is what makes the comparison exact, and also what makes it *correlated*: a lowering bug
-yields the same wrong plan on both axes, so agreement corroborates the provers, not the lowering.
-
-**Without sqleq-solver** (`--axes frontend,qed`) the QED prover is the
-run's prover, as it was before sqleq-solver was the default: `--expect equivalent` reads its
-`provable`, and the summary carries its `proved` and `capability` lines.
 
 ## The cvc5 axis
 
@@ -506,7 +439,7 @@ two queries differ, checked by cvc5 against its own assertions: a refutation of 
 encoding's readings of the types (integers unbounded, numerics exact, opaque values compared by
 identity) and under the plan's constraints alone, claimed only when the problem had no
 uninterpreted symbol in it. It is an [alarm](#alarms) against a proof over the same plan, from
-sqleq-solver, the QED prover or the frontend's reflexivity, but decides no verdict on its own -- the
+sqleq-solver or the frontend's reflexivity, but decides no verdict on its own -- the
 frontend drops the constraints it cannot carry, so the database may be one the DDL forbids -- and it
 is not an executed counterexample as sqleq-fuzz's is; the report never calls it one. `no-proof` is
 cvc5's `unknown`, a model found under uninterpreted symbols (kept in the note as a candidate), or
@@ -516,7 +449,9 @@ two queries whose rows the encoding cannot compare.
 sqleq-solver's, and a case on which cvc5 alone was cut off is a `timeout`, re-run like any other;
 a `proved` pin is evidence for a pinned pair's truth; and against a sqleq-fuzz counterexample it
 is an alarm. Without `--portfolio` it is a second opinion: `--expect equivalent` reads
-sqleq-solver, and a cvc5 proof does not move the exit code. Its bag reasoning is that of a cvc5
+sqleq-solver, and a cvc5 proof does not move the exit code. The two provers read the very
+`Input` JSON the frontend lowered, so where they agree they corroborate each other and not the
+lowering: a lowering bug yields the same wrong plan for both. Its bag reasoning is that of a cvc5
 built at a pinned commit of a branch no cvc5 release has yet, and no proof is checked;
 [`docs/CVC5.md`](CVC5.md#what-a-proof-counts-for) says what the proof rests on. Under `--cvc5-semantics sets` the answers are `proved-sets` and
 `model-sets`: about an approximation under which duplicates collapse (`UNION ALL` and `UNION` are
@@ -552,7 +487,7 @@ sqleq-check --portfolio --lean --expect report-only -t 30 --json out.json --corp
 ```
 
 `--portfolio` runs the backends side by side on each case instead of axis by axis. sqleq-fuzz and
-Lean start as soon as the case does, beside the frontend; sqleq-solver, cvc5 and the QED prover
+Lean start as soon as the case does, beside the frontend; sqleq-solver and cvc5
 start the moment the frontend has lowered the pair and packaged its job. All of them share the case's one
 `--timeout`: each is given what is left of it, and whatever is still running when it passes is
 killed with its process group. **No backend is stopped because another answered.** A proof and a
@@ -564,8 +499,8 @@ found** ([lookup order](#requirements)), unless `--axes` names others. The cvc5 
 checkout only, so where the binary is missing the portfolio runs without cvc5 and says so, on
 stderr and in the summary (`without cvc5`; `cvc5_not_found` in `meta.portfolio`): a pair only cvc5
 proves is `undecided` there. `--cvc5` asks for it by name, which makes a missing binary a setup
-error (exit 2); an `--axes` list is exact. `--qed` adds the QED prover, which is asked only on
-request, `--lean` the Lean axis, and `--cvc5-bounded` the bounded search, which can raise an alarm
+error (exit 2); an `--axes` list is exact. `--lean` adds the Lean axis, and `--cvc5-bounded` the
+bounded search, which can raise an alarm
 but decides nothing ([The cvc5 axis](#the-cvc5-axis)). Each case gets one verdict, read off the same per-axis answers `--expect pinned` judges,
 through the suite's own tables of which answer claims, evidences or refutes equivalence under which
 parameter binding:
@@ -574,7 +509,7 @@ parameter binding:
 |---|---|
 | `alarm` | Under one parameter binding, a backend claims equivalence and another refutes it — in practice, a prover proved the pair (or the frontend found its two sides one query) and sqleq-fuzz found a counterexample, or, over the same plan, cvc5 found a `model`. One of them is wrong. |
 | `not-equivalent` | sqleq-fuzz found an instance on which the two sides differ: in their rows (`counterexample`), or, with the same rows, in the order they come in (`counterexample-order`, [The order of the rows](#the-order-of-the-rows)). |
-| `equivalent` | sqleq-solver, cvc5 or the QED prover proved the pair (`proved` or `proved-literal`), or the frontend found its two sides one query — lowered to the same IR (`emit-reflexive`), or refused but normalized to the same tree (`reflexive`) — under index binding: the claim `provable` makes. |
+| `equivalent` | sqleq-solver or cvc5 proved the pair (`proved` or `proved-literal`), or the frontend found its two sides one query — lowered to the same IR (`emit-reflexive`), or refused but normalized to the same tree (`reflexive`) — under index binding. |
 | `equivalent-unordered` | The same, of a case whose results are not shown to come in the same order: the answers end in `-unordered`, and the pair is proved to return the same rows ([The order of the rows](#the-order-of-the-rows)). Decisive, so the case is not re-run; not `equivalent`, so `--expect equivalent` fails on it. |
 | `not-equivalent-gather` | sqleq-fuzz found an instance on which the two sides differ under the gather rule (`counterexample-gather`), and nothing was decided under index binding. |
 | `equivalent-gather` | Only Lean proved it, under the gather rule. A different claim from `equivalent` — see [`docs/LEAN.md`](LEAN.md). |
@@ -598,7 +533,7 @@ cvc5 `model` of the plan it is an `alarm`
 nor `undecided` says the pair is not equivalent.
 
 **The verdict decides the exit code.** `--expect equivalent` (the default) passes only when every
-case is `equivalent`, so a proof from sqleq-solver, cvc5 or the QED prover, or the frontend's reflexivity,
+case is `equivalent`, so a proof from sqleq-solver or cvc5, or the frontend's reflexivity,
 counts, and a Lean proof does not. `--expect report-only` passes unless some case is an `alarm`, which fails every
 run, as it does [without `--portfolio`](#alarms). `--expect pinned` does not combine with it (exit 2): a pin must not depend
 on a time budget.
@@ -609,8 +544,8 @@ pairs shown equivalent; a note under the table says how many there are and what 
 Output: the per-axis tables as without it, then a `Portfolio` table — the verdict counts,
 `capability` (`equivalent` among the pairs whose two queries differ, the refused pairs found
 reflexive left out), which prover the proofs came from (`proved by` names only the provers that
-ran, of sqleq-solver, cvc5 and the QED prover: each one `alone` and `both` when two did, `more than
-one` in place of `both` when all three did, one count when one did) and how
+ran, of sqleq-solver and cvc5: each one `alone` and `both` when the two did, one count when one
+did) and how
 many rest on reflexivity alone, the time to the first decisive answer against the case's wall time,
 which backends were cut off, and every alarm by name. Each case's line says which backends its
 verdict rests on and when each answered. `--json` adds a `portfolio` object to each case
@@ -626,10 +561,10 @@ Three things to know before reading one:
   here runs per case beside the others rather than in the [separate
   pass](#the-prover-sqleq-solver) a run without `--portfolio` gives it. Read `timeout` as "not within this budget"; compare
   or pin axes without `--portfolio`.
-- **`-j` still counts cases.** Each one runs every asked backend at once, and the QED prover, when
-  it is asked, runs z3 and cvc5 besides, so lower `-j` when `timeout` shows up where a lighter run decides.
+- **`-j` still counts cases.** Each one runs every asked backend at once, so lower `-j` when
+  `timeout` shows up where a lighter run decides.
 - **A case left without a verdict is re-run once** — one that ended `timeout`, or `undecided` after
-  a prover crash, an error, or a sqleq-solver error or missing answer — unless `--no-retry`. The
+  a frontend error, or a sqleq-solver error or missing answer — unless `--no-retry`. The
   re-run uses the retry pass's budget and parallelism (`--retry-timeout`, `--retry-jobs`; serially by
   default), is kept only if it decides the case, and marks the case `retried`.
 
@@ -677,8 +612,8 @@ Each row reaches every backend that reads SQL through that backend's own corpus 
 - the frontend lowers it with `--csv`, handed the row as a one-row corpus, exactly as it lowers that
   row of the whole file — its DDL read leniently, statement by statement, where a `.sql` file's goes
   through a stricter reader. Its report says whether the row was emitted, refused, or refused but
-  settled by reflexivity (`reflexive`), with the refusal's kind and reason. The QED prover and
-  sqleq-solver then get the plan it lowered, as for a pair file;
+  settled by reflexivity (`reflexive`), with the refusal's kind and reason. sqleq-solver and
+  cvc5 then get the plan it lowered, as for a pair file;
 - sqleq-fuzz tests it with `row`, the code its `csv` mode runs on every row;
 - sqleq-lean is asked about all the rows at once, with `--csv` and `--names` — or, under
   `--portfolio`, about each row on its own as a one-row corpus.
@@ -692,11 +627,11 @@ What a long run needs:
   its last asked axis has answered, as the same object. `--resume` skips every case the file already
   holds, so a run that was stopped is finished by running it again. Without `--resume`, `--jsonl`
   starts its file afresh.
-- **Memory caps.** `--qed-mem-gib` and `--sqleq-solver-mem-gib` cap a backend's address space. A
+- **Memory caps.** `--sqleq-solver-mem-gib` and `--cvc5-mem-gib` cap a backend's address space. A
   sqleq-solver driver that dies on a row — out of memory under its cap, or a crash — has that row
   recorded as `error` (with `died` in `s_raw`) and goes on with the rest.
-- **A second tier.** `--retry-timeout`, `--retry-smt-timeout` and `--retry-jobs` give the retry pass
-  its own budget and parallelism, for the cases the first pass ran out of time or crashed on.
+- **A second tier.** `--retry-timeout` and `--retry-jobs` give the retry pass its own budget and
+  parallelism, for the cases the first pass ran out of time or crashed on.
 - **Parallel solver drivers.** `--sqleq-solver-jobs N` splits the rows across N drivers. One stays
   the default, because the per-row cap is load-sensitive.
 - **One directory of binaries.** `--bin-dir` takes every sibling binary from one build, so a run
@@ -706,9 +641,7 @@ What a long run needs:
   `trial_error` when only some trials compared both sides, `caveat` when sqleq-fuzz printed
   one, as it does when every trial compared the pair over an empty table, and `engine_refused` when
   the `error` is the engine's refusal of one of the two statements), `s_raw` (the solver's
-  row), `l_raw`
-  (the Lean record), and for a crashed prover `q_tail` (the end of its output) and `q_rc` (its exit
-  code, or minus the signal that ended it).
+  row) and `l_raw` (the Lean record).
 
 `--expect pinned` does not combine with `--corpus`: a pin lives in a pair file's header.
 
@@ -725,8 +658,8 @@ It prints one table of pins in place of the per-case lines.
 sqleq-check --expect pinned --axes frontend     tests/pairs examples/*.sql
 sqleq-check --expect pinned --axes fuzz         tests/pairs examples/*.sql
 sqleq-check --expect pinned --axes sqleq-solver tests/pairs examples/*.sql
-# After a change that moves answers: rewrite the pins, then review the diff (add qed, lean and
-# cvc5 where they are installed).
+# After a change that moves answers: rewrite the pins, then review the diff (add lean and cvc5
+# where they are built).
 sqleq-check --expect pinned --bless --axes frontend,fuzz,sqleq-solver tests/pairs examples/*.sql
 ```
 
@@ -793,17 +726,14 @@ proved to return the same rows whose order is not shown the same (an `-unordered
 
 - Each case runs in an isolated working directory, so identically-named files in different folders
   don't collide and a panic in one case can't affect others.
-- The `.result` JSON the QED prover writes is the source of truth for its verdict and timing
-  breakdown — its stdout `Debug` line has a known quirk where `provable`/`total_duration` are not
-  populated.
-- A zero exit from the frontend with no JSON on disk is still counted as `refused`. The exit code is
+- A zero exit from the frontend with no JSON on disk is an `error`. The exit code is
   reliable, but a case we cannot prove must never be silently dropped.
-- The frontend's and the QED prover's transient failures (`panic`/`timeout`/`error`) are retried
+- The frontend's transient failures (`timeout`/`error`) are retried
   once after the main pass, `--retry-jobs` at a time (serially by default), so a heavy case starved
   under `-j` isn't misreported. Refusals are deterministic and never retried.
 - `--json` writes `{meta, cases}`, one object per case with the fields of `Case` in
   [`src/check/case.rs`](../src/check/case.rs); `--csv` writes most of its scalar fields, one row per case (not
-  `path`, `lowered`, `reflexive`, `q_tail` or `q_rc`).
+  `path`, `lowered` or `reflexive`).
 
 ## Tests
 
