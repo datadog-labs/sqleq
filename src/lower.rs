@@ -868,6 +868,39 @@ pub(crate) fn set_returning_call(q: &Query) -> Option<String> {
     }
 }
 
+/// The first call of a [`SET_RETURNING_FUNCTIONS`] name in `e` that no query within `e` holds, by
+/// its qualified name, or `None`. For an expression of a statement's own lists (`dml::listed`),
+/// where Postgres accepts no such call: one in a subquery of the expression is that query's.
+pub(crate) fn set_returning_call_of(e: &Expr) -> Option<String> {
+    use sqlparser::ast::{Visit, Visitor};
+    /// How many queries hold the expression the walk is in.
+    struct Own(usize);
+    impl Visitor for Own {
+        type Break = String;
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<String> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<String> {
+            self.0 = self.0.saturating_sub(1);
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+            match e {
+                Expr::Function(f) if self.0 == 0 => {
+                    let (full, bare) = fn_names(f);
+                    if is_set_returning(&bare) { ControlFlow::Break(full) } else { ControlFlow::Continue(()) }
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    match e.visit(&mut Own(0)) {
+        ControlFlow::Break(name) => Some(name),
+        ControlFlow::Continue(()) => None,
+    }
+}
+
 /// SOUNDNESS GUARD (#323): the target of the first cast in `q` to a row type of the DDL's
 /// (`catalog::RowTypes`), as written, or `None`.
 ///

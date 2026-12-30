@@ -2048,6 +2048,11 @@ fn parse_input(
     // A `DELETE`, an `UPDATE` or an `INSERT` returns no list: the query it is reduced to has no
     // final ordering, whatever `ORDER BY` its source ends in ([`order`]).
     let returns_rows = !statements.iter().any(dml::is_dml);
+    // A set-returning call in a list of a statement that is no query's (`RETURNING`, `SET`), which
+    // Postgres does not accept. Asked here because the reduction writes those lists as a
+    // `SELECT`'s, where such a call is one `unnest::lift` reads; raised with the rest of `unread`
+    // below, as it was when the call was found there.
+    let listed_call = statements.iter().flat_map(dml::listed).find_map(lower::set_returning_call_of);
     let dml::Reduced { stores, goals } = dml::reduce(&catalog, &mut statements, which)?;
     // Then the normalizations, which are rewrites of a correct tree rather than repairs of a
     // wrong one — so each carries its equivalence argument and that argument's guards.
@@ -2068,14 +2073,22 @@ fn parse_input(
     // `$1::uuid::uuid` differently from the inner.
     normalize::collapse_repeated_casts(&mut statements);
     let mut queries = catalog::collect_queries(statements)?;
+    // Where a call of `unnest` over closed arrays is read as the relation its rows are
+    // ([`unnest::rows`], below): where the lowering reads the declared catalog, which is where the
+    // table of an array is declared; and Postgres's `unnest`, no other dialect's.
+    let arrays = resolve && dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false });
+    // Before the check below, which refuses a set-returning call left in an expression: such a
+    // call that is an item of a select list is the same call in the `FROM` ([`unnest::lift`]).
+    if arrays {
+        unnest::lift(&fns, &mut queries);
+    }
     // What changes a query's rows from a place the lowering does not read, asked of the trees before
     // the strips below erase it: a set-returning call left in an expression (an `ORDER BY` key
     // nothing takes a slice of is dropped unread), and an `ORDER BY` key that holds the query's only
     // aggregate. Not raised here: `lower_inner` raises it once the pair has otherwise lowered, so a
     // pair refused for another reason keeps that reason.
-    let unread = queries
-        .iter()
-        .find_map(lower::set_returning_call)
+    let unread = listed_call
+        .or_else(|| queries.iter().find_map(lower::set_returning_call))
         .map(|name| format!("set-returning function {name} in scalar position"))
         .or_else(|| queries.iter().find_map(|q| lower::order_by_changes_rows(&fns, q)))
         .or_else(|| {
@@ -2096,10 +2109,8 @@ fn parse_input(
     let seen = params::mentioned(&queries);
     // After `params::mentioned`, which is to read the `$N` of an array this writes into a table's
     // name, and before every pass that reads a `FROM`: a call of `unnest` over closed arrays is
-    // the relation its rows are ([`unnest::rows`]). Where the lowering reads the declared catalog,
-    // which is where the table of an array is declared; and Postgres's `unnest`, no other
-    // dialect's.
-    if resolve && dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
+    // the relation its rows are ([`unnest::rows`]).
+    if arrays {
         unnest::rows(&mut catalog, &mut queries)?;
     }
     // Before `strip_schema`, which would otherwise turn `part_16.c` into something a CTE named `c`

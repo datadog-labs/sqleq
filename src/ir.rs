@@ -691,7 +691,8 @@ pub struct Schema {
     /// unique index over part of the table. Also every entry of `violations`, `references` and
     /// `unique` that did not read here. No proof reads it, since a constraint left out only widens
     /// the databases a proof is about. `sqleq-cvc5` does: a model that holds [`LeftOut::rows`] rows
-    /// of the table may break the constraint, and is then a candidate, not a database of the pair.
+    /// of the table, or more, may break the constraint, and is then a candidate, not a database of
+    /// the pair.
     pub left_out: Vec<LeftOut>,
     /// Parallel to `types`, or shorter: what the column's declared type holds of the values its
     /// type here has (`"limits"`, #470). `None`, or past the end, is a column held to nothing.
@@ -736,7 +737,9 @@ impl Limit {
 }
 
 /// A constraint the plan does not carry: what it is, in words for a reader, and the fewest rows of
-/// the table that can break it -- one for a `CHECK` or a `FOREIGN KEY`, two for a uniqueness.
+/// the table that can break it -- one for a `CHECK` or a `FOREIGN KEY`, two for a uniqueness, and
+/// none for what ties the table to something else the plan values, which an empty table breaks
+/// as well as a full one: the rows of an array a parameter is given (`unnest`, in SOUNDNESS.md).
 /// `{"what": "..", "rows": n}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOut {
@@ -795,8 +798,10 @@ impl Schema {
                 a.iter()
                     .map(|e| LeftOut {
                         what: e.get("what").and_then(Value::as_str).unwrap_or("a constraint").to_string(),
-                        // An entry that does not say takes the fewest: any row may break it.
-                        rows: e.get("rows").and_then(Value::as_u64).unwrap_or(1).max(1),
+                        // An entry that does not say takes the fewest a constraint takes: any
+                        // row may break it. One that says none is not a constraint on the rows
+                        // alone, and no number of them escapes it.
+                        rows: e.get("rows").and_then(Value::as_u64).unwrap_or(1),
                     })
                     .collect()
             })

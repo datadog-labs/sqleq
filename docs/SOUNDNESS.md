@@ -141,7 +141,7 @@ two assumptions below, a false positive can only come from unfaithful lowering. 
 therefore **refuses** (returns an error) any construct it cannot lower faithfully — window
 functions (but for the one `RANK()` shape described below), `HAVING` it can't express, correlated columns it can't resolve,
 `LIKE ... ESCAPE`, set-returning functions (they expand one row into many, so modelling the call as
-a scalar understates cardinality; one shape is read, described below), `LATERAL` (but for the one form described below), `TABLESAMPLE`/`WITH ORDINALITY` (but for `unnest` of closed arrays in a `FROM`, [below](#the-rows-of-an-array-unnest-in-a-from)), `FETCH ... WITH
+a scalar understates cardinality; one shape is read, described below, and `unnest` of closed arrays as an item of a select list, [below](#the-rows-of-an-array-unnest-in-a-from)), `LATERAL` (but for the one form described below), `TABLESAMPLE`/`WITH ORDINALITY` (but for `unnest` of closed arrays in a `FROM`, [below](#the-rows-of-an-array-unnest-in-a-from)), `FETCH ... WITH
 TIES`, a `WITH` it cannot inline (`RECURSIVE`, or one with a data-modifying binding, at any level),
 etc. — rather than emitting best-effort IR. It never panics or exits on bad input: a statement whose
 expressions or set operations nest more than 1,024 levels deep, which the parser builds with a loop
@@ -1494,6 +1494,40 @@ call) `= ANY($n)` stays the symbol of the parameter it was, since there a `NULL`
 (`any_of_a_null_array_is_null.sql`, `membership_under_a_not_shows_a_null_array.sql`). A pair
 that calls `unnest` over the array nowhere has no table, and its `= ANY` is lowered as it was.
 
+**A call that is an item of a select list.** `SELECT a, unnest($1::int[]) FROM t` is the other
+spelling of `t` joined with the call's rows, and `INSERT INTO t (a, b) SELECT unnest($1::int[]),
+unnest($2::text[])` of an insert of the rows of `unnest($1::int[], $2::text[])`. Postgres
+computes a list that holds set-returning calls once for each row its `SELECT` has before the
+list, and returns that row once for each row of the longest call: the calls' values side by side,
+`NULL` where a call has run out, and the other items again in each. Over closed arrays the calls
+return the same rows for every row of the `SELECT`, and side by side those are the rows of one
+call of `unnest` over all the arrays. So `unnest::lift` moves the calls of a list into that
+`SELECT`'s `FROM` as one such call, each item reading its column of it under the name the item
+had (`unnest` where the statement gives none), and the rule above reads the call there. The
+list's rows are then the product of the `SELECT`'s rows with the call's, which is what one more
+`FROM` item is where the `SELECT` computes its list row by row. Postgres expands the calls after
+grouping, aggregates and window functions, and before `DISTINCT`, `ORDER BY` and `LIMIT`. So:
+
+- a `SELECT` with a `GROUP BY` or a `HAVING`, or with an aggregate or a window function anywhere
+  in its list, its `WHERE` or its `ORDER BY`, is left as it is: there the calls expand the
+  grouped rows, and a product in the `FROM` would be grouped and counted with them
+  (`refused_listed_call_beside_an_aggregate.sql`). An aggregate under a subquery can be the
+  `SELECT`'s own, so any is taken for one, and the `ORDER BY` written after the parentheses a
+  `SELECT` is in is that `SELECT`'s own
+  (`refused_listed_call_in_parentheses_under_an_aggregate_key.sql`);
+- `DISTINCT`, `ORDER BY` and `LIMIT` read the product as they read the expanded rows. `DISTINCT
+  ON`, which picks among them, is left;
+- a list with a bare `*` is left, since the `*` would read the call's columns with the `FROM`'s.
+
+Only an item that is the call itself is moved, alone or under an alias, and only where every
+such item of the list is over parameters cast to arrays, or every one over constructors. A call
+inside an expression of the list, in an `ORDER BY`, over an array that names a column, or beside
+a call that is left stays where it is, and a pair with a call left in an expression is refused as
+it was. A `RETURNING` list and a `SET` are lists of a statement and no query's: Postgres accepts
+no set-returning call in one, and the frontend refuses one there, asking the statement as it is
+written, since the reduction writes those lists as a `SELECT`'s. A query within one is a query,
+and a call in its list is read.
+
 **A model over the table is a candidate.** A table and a parameter that no database gives
 together make a model of the plan that is no database of the pair. The table's schema therefore
 says, in `left_out`, that the plan does not hold its rows to the arrays its parameters are given,
@@ -1523,19 +1557,20 @@ have), and a type with a modifier written through `pg_catalog`, where a name can
 (`pg_catalog.char` is the one-byte `"char"`); an alias that declares a column's type or names
 more columns than the call has, both errors in Postgres; a pair lowered against the catalog
 inferred from the queries alone (`--infer`), which declares no table, this one included; and a
-pair written in MySQL or SQLite. A set-returning call in a select list is not a `FROM` item and
+pair written in MySQL or SQLite. A set-returning call in a select list that is not read as above
 is refused as it was, but for [the shape above](#shapes-that-look-like-something-simpler) that
 asks only which values the call returns.
 
 An `INSERT` whose rows' order shows, through a column whose default is drawn for each row or an
-`ON CONFLICT`, is still refused from a query over a call, as from any source whose rows come in
-no stated order: the rule gives the call's rows and not the order Postgres returns them in. And a
+`ON CONFLICT`, is still refused from a query over a call, in its `FROM` or in its list, as from
+any source whose rows come in no stated order: the rule gives the call's rows and not the order
+Postgres returns them in. And a
 pair lowered under [the gather rule](#the-gather-rule-a-second-binding-for-a-caller-that-asks)
 has its `VALUES` rows where the call stood before this rule looks.
 
 The pairs are in `tests/pairs/unnest`: those the provers decide, near-misses none may prove
 (each difference replayed on Postgres 17 and 18), equivalent pairs the plan cannot decide for
-the ties above, and the refusals.
+the ties above, and the refusals. Those of a call in a select list are named `listed_*`.
 
 ## A query that raises an error
 
