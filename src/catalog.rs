@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use sqlparser::ast::{
     visit_expressions, AlterColumnOperation, AlterTable, AlterTableOperation, ArrayElemTypeDef,
     ColumnDef, ColumnOption, ConstraintCharacteristics, CreateIndex, CreateTable, DataType, DeferrableInitial, Expr,
-    FunctionArguments, GeneratedAs, IndexColumn, NullsDistinctOption, ObjectName, ObjectNamePart, Query,
-    Statement, TableConstraint, UserDefinedTypeRepresentation,
+    ForeignKeyConstraint, FunctionArguments, GeneratedAs, IndexColumn, NullsDistinctOption, ObjectName, ObjectNamePart,
+    Query, ReferentialAction, Statement, TableConstraint, UserDefinedTypeRepresentation,
 };
 
 use crate::collation::Collation;
@@ -109,7 +109,9 @@ pub struct Table {
     ///
     /// Direction matters for soundness: a false `false` licenses a proof, so a statement that may name
     /// the table (a trigger on a bare name two schemas declare) sets it on each, and nothing clears
-    /// it but the table's own `DROP`.
+    /// it but the table's own `DROP`. A trigger on a table that holds rows of this one, or whose
+    /// rows this one holds, sets it too ([`Elsewhere`], issue #540): a partition's, a partitioned
+    /// table's, one of a table that inherits or is inherited from.
     pub has_trigger: bool,
     /// Parallel to `cols`: `true` only where the DDL proves the stored value is a function of the
     /// row as written, rather than of the row's *position* in the statement.
@@ -209,6 +211,16 @@ pub struct Stated {
     /// table that inherits from it, which may add columns of its own, or of a partition, which may
     /// give a generated column of the partitioned table an expression of its own.
     pub generated_unseen: bool,
+    /// The columns whose change a foreign key follows into another table: the ones a
+    /// `FOREIGN KEY … ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` references ([`Elsewhere`]).
+    /// Postgres takes such a key to have changed when its bytes have, so an `UPDATE` that stores
+    /// `2.00` over `2.0` writes the other table's rows, and that table is not compared
+    /// ([`Table::followed_on_update`]).
+    pub followed: Vec<usize>,
+    /// Whether a row of the table is put in a partition by more than the values of its columns:
+    /// the table is partitioned, and a partition key of the DDL is an expression, which may print
+    /// a column as `(n::text)` does ([`Elsewhere`], [`Table::routed_reading`]).
+    pub routed: bool,
 }
 
 /// A `FOREIGN KEY`: a row of the table whose `cols` are all non-NULL has, in the table at index
@@ -255,6 +267,24 @@ impl Table {
         self.stated
             .generated_unseen
             .then(|| "a generated column of a table that inherits from this one, or of a partition of it,".to_string())
+    }
+
+    /// Whether a foreign key follows column `k` into another table when an `UPDATE` stores a new
+    /// value in it ([`Stated::followed`]). Read with [`Table::generated_reading`], and for the
+    /// same reason: what the other table then holds depends on the value as it is spelled, and
+    /// that table is not compared.
+    pub fn followed_on_update(&self, k: usize) -> bool {
+        self.stated.followed.contains(&k)
+    }
+
+    /// The partition key that reads a row once it is written, in words for a refusal, or `None`
+    /// where the rows go to their partitions by the values of plain columns, or to none
+    /// ([`Stated::routed`]). Read with [`Table::generated_reading`]: a key such as `(n::text)`
+    /// puts `2.0` and `2.00` in two partitions, and the rows are compared as the one table's.
+    pub fn routed_reading(&self) -> Option<String> {
+        self.stated
+            .routed
+            .then(|| "a partition key that is an expression, of the table or of a partition of it,".to_string())
     }
 
     /// The keys a prover may be told about: those whose every column is `NOT NULL`.
@@ -1110,7 +1140,8 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 ///   change with it, and the partition is then unread ([`Builder::attached`]).
 /// * A table a trigger or rule names is marked ([`Table::has_trigger`]), and no DML on it is reduced;
 ///   a rule `ON SELECT` makes it a view, unread. `DROP TRIGGER`, `DISABLE TRIGGER` and `DROP RULE`
-///   are not followed: the mark stays.
+///   are not followed: the mark stays. So is a table tied to the named one by `INHERITS`,
+///   `PARTITION OF` or `ATTACH PARTITION`, once every statement is read ([`Elsewhere`]).
 /// * A statement raw DDL's parser rejected is read off its head, and only ever as a loss of facts
 ///   about what it names (`rejected_ddl`).
 ///
@@ -1196,7 +1227,266 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     }
     // Refused for what a statement met (`Builder::if_not_exists`).
     let unsupported = b.unsupported.take();
-    Catalog { unsupported, ..b.finish() }
+    let mut catalog = Catalog { unsupported, ..b.finish() };
+    Elsewhere::of(ddl).mark(&mut catalog.tables);
+    catalog
+}
+
+/// What the DDL says happens outside the rows of the table a statement names, when it writes
+/// them: in another table, through a foreign key; in which partition a row lands; and in a table
+/// that holds the same rows, where a trigger may be. The first two read the value a statement
+/// stores as it is spelled, where the rows are compared by `=` (`dml`, "A stored value read
+/// again").
+///
+/// * **A foreign key's action on update.** Postgres takes a referenced key to have changed when
+///   its bytes have. So an `UPDATE` that stores `2.00` over `2.0` runs the action, and one that
+///   stores `2.0` does not: `ON UPDATE SET NULL` and `SET DEFAULT` then leave the referring rows
+///   with another key, and `ON UPDATE CASCADE` writes the new key into them as it is spelled,
+///   where a generated column or a trigger may read it. `NO ACTION` and `RESTRICT` write nothing.
+/// * **A partition key that is an expression.** `PARTITION BY LIST ((n::text))` puts `2.0` and
+///   `2.00` in two partitions. A key of plain columns goes by their values.
+/// * **A trigger or a rule on a relative** (issue #540). A statement on a partitioned table writes
+///   its partitions' rows and runs their triggers, one on a table runs those of the tables that
+///   inherit from it, and one on a partition runs the partitioned table's, which every partition
+///   gets. The reader marks the table a trigger names ([`Table::has_trigger`]), and the tables
+///   tied to that one are marked here.
+///
+/// Read off the whole DDL in no order and by last names alone, whatever became of a key or of a
+/// table later: a key or an expression counted here that Postgres does not have costs a proof,
+/// and one missed lets `2.0` and `2.00` be stored as one value. So what a statement says where
+/// this does not look, or in a statement the parser rejected, counts for every table.
+#[derive(Default)]
+struct Elsewhere {
+    /// Each key with such an action: the referenced table's last name, folded, and the columns
+    /// referenced, folded; none where the key names the table alone, which is its primary key.
+    keys: Vec<(String, Vec<String>)>,
+    /// A statement says such an action where [`Elsewhere::of`] did not find a key.
+    keys_unseen: bool,
+    /// Each pair of tables of which one holds rows of the other, by their last names: a table
+    /// and one that inherits from it, a partitioned table and a partition. A key that references
+    /// a table is followed from every table these pairs tie to it ([`Elsewhere::relatives`]),
+    /// since a statement on one of them may write the referenced one's rows.
+    family: Vec<(String, String)>,
+    /// A statement the parser rejected makes such a pair, or one names a table this cannot read:
+    /// any two tables may be one.
+    family_unseen: bool,
+    /// The last names of the partitioned tables.
+    partitioned: Vec<String>,
+    /// Some partition key in the DDL is more than plain columns, or is in a rejected statement.
+    /// Whose partition it is a key of is not followed: it counts for every partitioned table.
+    key_expression: bool,
+    /// The last names of the tables a trigger or a rule names.
+    triggered: Vec<String>,
+    /// A trigger or a rule names a table this cannot read: it may be any table's relative.
+    triggered_unseen: bool,
+}
+
+impl Elsewhere {
+    fn of(ddl: &[Ddl]) -> Elsewhere {
+        let mut found = Elsewhere::default();
+        for d in ddl {
+            let st = match d {
+                Ddl::Parsed(st) => *st,
+                Ddl::Rejected(sql) => {
+                    // In any case, with any space or comment between the words; `INHERIT` finds
+                    // `INHERITS` too. Text that does not tokenize may say any of it.
+                    let words = crate::rejected_ddl::words(sql);
+                    let says = |phrase: &str| words.as_ref().is_none_or(|w| w.contains(phrase));
+                    found.keys_unseen |= says("ON UPDATE CASCADE") || says("ON UPDATE SET");
+                    found.key_expression |= says("PARTITION BY");
+                    found.family_unseen |= says("PARTITION OF") || says("ATTACH PARTITION") || says("INHERIT");
+                    found.read(crate::rejected_ddl::read(sql));
+                    continue;
+                }
+            };
+            let before = found.keys.len();
+            let column = |c: &ColumnDef, found: &mut Elsewhere| {
+                for o in &c.options {
+                    if let ColumnOption::ForeignKey(f) = &o.option {
+                        found.key(f);
+                    }
+                }
+            };
+            // The statement as the parser prints it, where it may state a key: looked through
+            // below for one the walk did not reach.
+            let text = match st {
+                Statement::CreateTable(ct) => {
+                    ct.columns.iter().for_each(|c| column(c, &mut found));
+                    for con in &ct.constraints {
+                        if let TableConstraint::ForeignKey(f) = con {
+                            found.key(f);
+                        }
+                    }
+                    if let Some(key) = &ct.partition_by {
+                        found.partitioned.extend(last_name(&ct.name));
+                        found.key_expression |= !plain_columns(key);
+                    }
+                    for parent in ct.inherits.iter().flatten().chain(&ct.partition_of) {
+                        found.related(&ct.name, parent);
+                    }
+                    Some(st.to_string())
+                }
+                Statement::AlterTable(at) => {
+                    for op in &at.operations {
+                        match op {
+                            AlterTableOperation::AddConstraint { constraint: TableConstraint::ForeignKey(f), .. } => {
+                                found.key(f)
+                            }
+                            AlterTableOperation::AddColumn { column_def, .. } => column(column_def, &mut found),
+                            AlterTableOperation::Inherit { parent } => found.related(&at.name, parent),
+                            AlterTableOperation::AttachPartitionOf { partition, .. } => {
+                                found.related(&at.name, partition)
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(st.to_string())
+                }
+                Statement::CreateTrigger(tr) => {
+                    found.read(vec![Rejection::Trigger(tr.table_name.clone())]);
+                    None
+                }
+                // The reader's own arms, which state no key, name no trigger and tie no tables.
+                Statement::CreateView(_) | Statement::CreateIndex(_) => None,
+                // Any other statement the reader takes as one the parser rejected
+                // (`Builder::read_as_rejected`), a rule among them.
+                other => {
+                    let text = other.to_string();
+                    found.read(crate::rejected_ddl::read(&text));
+                    Some(text)
+                }
+            };
+            // A key the walk above did not reach, in a statement or a clause it does not know.
+            // The parser prints an action in upper case, so no other case is one.
+            if let Some(text) = text {
+                let said = text.matches("ON UPDATE CASCADE").count() + text.matches("ON UPDATE SET ").count();
+                found.keys_unseen |= said > found.keys.len() - before;
+            }
+        }
+        found
+    }
+
+    fn key(&mut self, f: &ForeignKeyConstraint) {
+        use ReferentialAction::{Cascade, SetDefault, SetNull};
+        if !matches!(f.on_update, Some(Cascade | SetNull | SetDefault)) {
+            return;
+        }
+        let cols = f.referred_columns.iter().map(crate::dml::fold_ident).collect();
+        match last_name(&f.foreign_table) {
+            Some(name) => self.keys.push((name, cols)),
+            None => self.keys_unseen = true,
+        }
+    }
+
+    /// What a statement is read as having done (`rejected_ddl::read`), where it is one the parser
+    /// rejected or one of a kind this has no arm for: the tables a trigger or a rule names, and
+    /// the tables it ties. An `INHERIT` read that way names the parent alone.
+    fn read(&mut self, read: Vec<Rejection>) {
+        for r in read {
+            match r {
+                Rejection::Trigger(name) => match last_name(&name) {
+                    Some(name) => self.triggered.push(name),
+                    None => self.triggered_unseen = true,
+                },
+                Rejection::AnyTrigger => self.triggered_unseen = true,
+                Rejection::Attached(parent, partition) => self.related(&parent, &partition),
+                Rejection::Inherited(_) => self.family_unseen = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// One of `a` and `b` holds rows of the other.
+    fn related(&mut self, a: &ObjectName, b: &ObjectName) {
+        match (last_name(a), last_name(b)) {
+            (Some(a), Some(b)) => self.family.push((a, b)),
+            _ => self.family_unseen = true,
+        }
+    }
+
+    /// The tables [`Elsewhere::family`] ties to `name`, itself included: those it inherits from
+    /// or is a partition of, those that inherit from it or are its partitions, and theirs.
+    fn relatives<'a>(&'a self, name: &'a String) -> Vec<&'a String> {
+        let mut seen = vec![name];
+        let mut todo = vec![name];
+        while let Some(at) = todo.pop() {
+            for (a, b) in &self.family {
+                for (from, to) in [(a, b), (b, a)] {
+                    if from == at && !seen.contains(&to) {
+                        seen.push(to);
+                        todo.push(to);
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    fn mark(&self, tables: &mut [Table]) {
+        // The columns a key references where it names a table alone: that table's primary key,
+        // where one table has that name and this reader has its primary key.
+        let primary = |to: &String| -> Option<Vec<String>> {
+            let mut named = tables.iter().filter(|t| t.path.last() == Some(to));
+            let (t, None) = (named.next()?, named.next()) else { return None };
+            (!t.primary_key.is_empty()).then(|| t.primary_key.iter().map(|&k| t.cols[k].0.clone()).collect())
+        };
+        let keys: Vec<(&String, Option<Vec<String>>)> = self
+            .keys
+            .iter()
+            .map(|(to, cols)| (to, if cols.is_empty() { primary(to) } else { Some(cols.clone()) }))
+            .collect();
+        for t in tables {
+            let name = t.path.last();
+            let relatives = name.map(|n| self.relatives(n)).unwrap_or_default();
+            let all = || (0..t.cols.len()).collect::<Vec<_>>();
+            let mut followed: Vec<usize> = if self.keys_unseen { all() } else { Vec::new() };
+            for (to, cols) in &keys {
+                let own = name == Some(*to);
+                if !own && !self.family_unseen && !relatives.contains(to) {
+                    continue;
+                }
+                let at = |c: &String| t.cols.iter().position(|(d, _)| d == c);
+                match cols {
+                    // The table's own key names its columns. One of a relative's names the
+                    // columns the two share, and a column this table lacks is none it stores.
+                    Some(cols) if !own => followed.extend(cols.iter().filter_map(at)),
+                    Some(cols) if cols.iter().all(|c| at(c).is_some()) => followed.extend(cols.iter().filter_map(at)),
+                    _ => followed = all(),
+                }
+            }
+            followed.sort_unstable();
+            followed.dedup();
+            t.stated.followed = followed;
+            t.stated.routed = self.key_expression && name.is_some_and(|n| self.partitioned.contains(n));
+            // `relatives` starts with the table itself, which the reader has marked.
+            let on_a_relative = relatives.iter().skip(1).any(|r| self.triggered.contains(r))
+                || (self.triggered_unseen && relatives.len() > 1)
+                || (self.family_unseen && (self.triggered_unseen || !self.triggered.is_empty()));
+            if on_a_relative && !t.has_trigger {
+                t.has_trigger = true;
+                let what = "a trigger or a rule on a table that holds rows of it, which may refuse a row or store another";
+                t.stated.other.push((what.to_string(), 1));
+            }
+        }
+    }
+}
+
+/// Whether a `PARTITION BY` key, which the parser reads as a call (`RANGE (a, b)`), is one of
+/// plain columns: rows then go to their partitions by those columns' values. An expression, a
+/// `COLLATE`, and whatever else it may be are taken to read more of a row than its values.
+fn plain_columns(key: &Expr) -> bool {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr};
+    let Expr::Function(f) = key else { return false };
+    let FunctionArguments::List(list) = &f.args else { return false };
+    let plain = |a: &FunctionArg| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(_))));
+    f.over.is_none()
+        && f.filter.is_none()
+        && f.within_group.is_empty()
+        && matches!(f.parameters, FunctionArguments::None)
+        && list.duplicate_treatment.is_none()
+        && list.clauses.is_empty()
+        && !list.args.is_empty()
+        && list.args.iter().all(plain)
 }
 
 /// Whether `schema`, a path's part, is the session's temporary schema: `pg_temp`, or the

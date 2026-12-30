@@ -872,6 +872,76 @@ fn dml_on_a_table_a_trigger_names_is_refused() {
     }
 }
 
+#[test]
+fn dml_on_a_table_tied_to_one_a_trigger_names_is_refused() {
+    // Issue #540. A statement on a table writes the rows of the tables tied to it, and runs their
+    // triggers: a partition's, those of a table that inherits, the partitioned table's.
+    let f = "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ begin return NEW; end $$";
+    let trigger =
+        |on: &str| format!("{f}; CREATE TRIGGER tr BEFORE INSERT OR UPDATE OR DELETE ON {on} FOR EACH ROW EXECUTE FUNCTION f();");
+    let dml = |t: &str| {
+        [
+            (format!("INSERT INTO {t} (id, a) VALUES (1, 1), (2, 2)"), format!("INSERT INTO {t} (id, a) VALUES (2, 2), (1, 1)")),
+            (format!("UPDATE {t} SET a = 1 WHERE id = 1"), format!("UPDATE {t} SET a = 1 WHERE 1 = id")),
+            (format!("DELETE FROM {t} WHERE a > 1"), format!("DELETE FROM {t} WHERE 1 < a")),
+        ]
+    };
+    let other = "CREATE TABLE u (id integer PRIMARY KEY, a integer)";
+    let partitioned = "CREATE TABLE t (id integer, a integer) PARTITION BY LIST (id); \
+                       CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1)";
+    let families = [
+        // A partition's trigger, and one two levels down.
+        (partitioned.to_string(), "t1"),
+        (
+            format!(
+                "{partitioned}; CREATE TABLE t2 PARTITION OF t FOR VALUES IN (2) PARTITION BY LIST (a); \
+                 CREATE TABLE t2a PARTITION OF t2 FOR VALUES IN (1)"
+            ),
+            "t2a",
+        ),
+        // A table that inherits, by either statement.
+        ("CREATE TABLE t (id integer, a integer); CREATE TABLE c () INHERITS (t)".to_string(), "c"),
+        (
+            "CREATE TABLE t (id integer, a integer); CREATE TABLE c (id integer, a integer); ALTER TABLE c INHERIT t"
+                .to_string(),
+            "c",
+        ),
+        // The partitioned table's, which a partition gets: `t` is the partition here.
+        (
+            "CREATE TABLE p (id integer, a integer) PARTITION BY LIST (id); CREATE TABLE t (id integer, a integer); \
+             ALTER TABLE p ATTACH PARTITION t FOR VALUES IN (1)"
+                .to_string(),
+            "p",
+        ),
+    ];
+    for (family, on) in &families {
+        let ddl = format!("{family}; {other}; {}", trigger(on));
+        for (q0, q1) in dml("t") {
+            refused(&ddl, &q0, &q1, TRIGGER);
+        }
+        // A table tied to neither is reduced, and so is `t` where the trigger is on that one.
+        for (q0, q1) in dml("u") {
+            lowered(&ddl, &q0, &q1);
+        }
+        let ddl = format!("{family}; {other}; {}", trigger("u"));
+        for (q0, q1) in dml("t") {
+            lowered(&ddl, &q0, &q1);
+        }
+    }
+    // A rule, which the parser does not read, is found by its words.
+    let [_, (q0, q1), _] = dml("t");
+    let ddl = format!("{partitioned}; CREATE RULE r AS ON UPDATE TO t1 DO ALSO NOTIFY x;");
+    expect_refusal(raw(&ddl, &q0, &q1), TRIGGER, &ddl);
+    // Where the statement that ties two tables is not read, a trigger on any table may be on a
+    // relative. Without a trigger, the same DDL changes nothing.
+    let unread = "CREATE TABLE t (id integer, a integer) PARTITION BY LIST (id); \
+                  CREATE TABLE t1 partition /* c */ of t FOR VALUES IN (1) WITH SOMETHING NEW";
+    let ddl = format!("{unread}; {other}; {}", trigger("u"));
+    expect_refusal(raw(&ddl, &q0, &q1), TRIGGER, &ddl);
+    let ddl = format!("{unread}; {other};");
+    raw(&ddl, &q0, &q1).unwrap_or_else(|e| panic!("{e}\n{ddl}"));
+}
+
 // Raw DDL alone: a statement its parser rejects.
 
 fn raw(ddl: &str, q0: &str, q1: &str) -> Result<Value> {
