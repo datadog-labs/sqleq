@@ -2718,21 +2718,92 @@ fn a_pair_naming_no_system_column_is_untouched() {
     assert_eq!(v["schemas"][0]["nullable"].as_array().unwrap().len(), 3);
 }
 
-/// `ctid` is unique and non-null in Postgres and we assert neither, because both directions
-/// *shrink* the instances the prover quantifies over — the argument `build_inferred` makes about
-/// inferred nullability, applied to a column we invented outright.
+/// A system column other than `ctid` is nullable and no key: both facts *shrink* the instances
+/// the prover quantifies over, the argument `build_inferred` makes about inferred nullability,
+/// applied to a column the catalog added. Of `xmin` neither is known to hold.
 #[test]
 fn an_appended_system_column_carries_no_key_and_no_not_null() {
-    let v = ok(&same(r#"SELECT "t"."ctid" FROM "t""#));
+    let v = ok(&same(r#"SELECT "t"."xmin" FROM "t""#));
     assert_eq!(v["schemas"][0]["nullable"], serde_json::json!([true, true, true, true]));
     // The declared UNIQUE(a) is not sent at all, because `a` may be NULL.
     assert_eq!(v["schemas"][0]["key"], serde_json::json!([]));
-    // With `a` NOT NULL it is, and still index 0 — appending at the end is what keeps the existing
+    // Nor is its `=` known to be identity: the one column listed is the declared `c`.
+    assert_eq!(v["schemas"][0]["opaque_identity"], serde_json::json!([false, false, true, false]));
+    // With `a` NOT NULL it is, and still index 0: appending at the end is what keeps the existing
     // key indices valid.
     let ddl = r#"create table "t" ("a" INTEGER NOT NULL, "b" VARCHAR, "c" VARBINARY, unique ("a"));"#;
-    let q = r#"SELECT "t"."ctid" FROM "t""#;
+    let q = r#"SELECT "t"."xmin" FROM "t""#;
     let v = ok(&format!("{ddl}\n{q};\n{q};"));
     assert_eq!(v["schemas"][0]["key"], serde_json::json!([[0]]));
+}
+
+/// `ctid` on a table the DDL creates is the place of a row: a `tid`, whose `=` is identity, and
+/// never NULL. Where a scan of the table reads one heap it is a key too, after the declared ones.
+#[test]
+fn ctid_is_a_key_of_a_table_whose_scans_read_one_heap() {
+    let v = ok(&same(r#"SELECT "t"."ctid" FROM "t""#));
+    assert_eq!(v["schemas"][0]["types"], serde_json::json!(["INTEGER", "VARCHAR", "VARBINARY", "VARBINARY"]));
+    assert_eq!(v["schemas"][0]["nullable"], serde_json::json!([true, true, true, false]));
+    assert_eq!(v["schemas"][0]["key"], serde_json::json!([[3]]));
+    assert_eq!(v["schemas"][0]["opaque_identity"], serde_json::json!([false, false, true, true]));
+    let ddl = r#"create table "t" ("a" INTEGER NOT NULL, "b" VARCHAR, "c" VARBINARY, unique ("a"));"#;
+    let q = r#"SELECT "t"."ctid", "t"."xmin" FROM "t""#;
+    let v = ok(&format!("{ddl}\n{q};\n{q};"));
+    // `xmin` comes first, in `SYSTEM_COLUMNS` order, so `ctid` is the fifth column.
+    assert_eq!(v["schemas"][0]["key"], serde_json::json!([[0], [4]]));
+    assert_eq!(v["schemas"][0]["nullable"], serde_json::json!([false, true, true, true, false]));
+}
+
+/// A scan of a partitioned table reads each partition's heap, and one of a table another inherits
+/// from reads that table's heap too. Two rows of such a scan may share a `ctid`, so it is no key
+/// there. It is a `tid` all the same, and never NULL.
+#[test]
+fn ctid_is_no_key_where_a_scan_reads_more_than_one_heap() {
+    let q = r#"SELECT "t"."ctid" FROM "t""#;
+    for ddl in [
+        r#"create table "t" ("a" INTEGER, "b" VARCHAR) PARTITION BY LIST ("a");"#,
+        r#"create table "t" ("a" INTEGER, "b" VARCHAR); create table "u" ("c" INTEGER) INHERITS ("t");"#,
+        r#"create table "t" ("a" INTEGER, "b" VARCHAR); create table "u" ("a" INTEGER, "b" VARCHAR);
+           alter table "u" INHERIT "t";"#,
+    ] {
+        let v = ok(&format!("{ddl}\n{q};\n{q};"));
+        let t = v["schemas"].as_array().unwrap().iter().find(|s| s["name"] == "t").expect("t");
+        assert_eq!(t["key"], serde_json::json!([]), "{ddl}");
+        assert_eq!(t["nullable"], serde_json::json!([true, true, false]), "{ddl}");
+        assert_eq!(t["opaque_identity"], serde_json::json!([false, false, true]), "{ddl}");
+    }
+}
+
+/// Without DDL a relation the queries name may be a view, whose column `ctid`, if it has one, is
+/// of any type: under the catalog inferred from the queries alone nothing is said of it.
+#[test]
+fn ctid_of_a_relation_no_ddl_declares_is_as_opaque_as_any_column() {
+    let q = r#"SELECT "t"."ctid" FROM "t" WHERE "t"."a" = 1"#;
+    let v = lower_with(&format!("{q};\n{q};"), CatalogSource::Inferred).expect("lowers");
+    let t = &v["schemas"][0];
+    assert!(t["nullable"].as_array().unwrap().iter().all(|n| n == true), "{t}");
+    assert_eq!(t["key"], serde_json::json!([]), "{t}");
+    assert!(t.get("opaque_identity").is_none(), "{t}");
+}
+
+/// What the type buys. `ctid::text` is a function of a value whose `=` is identity, where it was
+/// refused as a cast that may tell two equal values apart, which the same cast of `xmin` still is.
+#[test]
+fn a_cast_of_ctid_to_text_is_read() {
+    let two = |column: &str| {
+        pair(
+            &format!(r#"SELECT "{column}"::text, "a" FROM "t" WHERE "a" = 1 AND "b" = 'x'"#),
+            &format!(r#"SELECT "{column}"::text, "a" FROM "t" WHERE "b" = 'x' AND "a" = 1"#),
+        )
+    };
+    for source in [CatalogSource::Declared, CatalogSource::InferredSeeded] {
+        let v = lower_with(&two("ctid"), source).unwrap_or_else(|e| panic!("{source:?}: {e}"));
+        assert_eq!(v["schemas"][0]["opaque_identity"], serde_json::json!([false, false, true, true]));
+        match lower_with(&two("xmin"), source) {
+            Err(FrontendError::Unsupported(m)) => assert!(m.contains("not known to be identity"), "{m}"),
+            other => panic!("{source:?}: expected a refusal, got {other:?}"),
+        }
+    }
 }
 
 // --- GROUP BY naming a select-list alias --------------------------------------------------------

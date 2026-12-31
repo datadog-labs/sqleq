@@ -821,9 +821,13 @@ jobs:
       # such a test. And from 31 to 32 with one of tests/pairs/subqueries, 27 in all: an `IN`
       # against a join over one row slice that returns a value twice, which cvc5 refused at once
       # before it read the two slices as one table, and over that table refutes in no 400 seconds.
+      # And from 32 to 34 with one of tests/pairs/constraints and one of tests/pairs/dml, 29 in
+      # all: a join of a table to itself on its key and a DELETE of the rows whose key a subquery
+      # over the same table returns, the key being `ctid`. sqleq-solver decides both, and cvc5
+      # answers neither in a minute, nor the same two over a declared key.
       - name: pinned pairs (cvc5)
         env:
-          MAX_TIMEOUTS: "32"
+          MAX_TIMEOUTS: "34"
         run: |
           set -uo pipefail
           test -x target/debug/sqleq-cvc5

@@ -3434,6 +3434,7 @@ mod tests {
                 checks: Vec::new(),
                 references: Vec::new(),
                 stated: Default::default(),
+                ctid: Default::default(),
             }],
             unread: Vec::new(),
             row_types: Default::default(),
