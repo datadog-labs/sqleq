@@ -601,6 +601,15 @@ deterministic, on either engine. The rules:
   real one, so a pair that reads the clock is withheld when one does, and so is one whose stored
   default still reads the real clock. The DuckDB engine freezes the clock at 2020-06-01 12:00:00
   UTC.
+- **A function of the DDL that draws a random value.** A pair that calls `random()`, a sequence
+  or a moving clock is `NONDET-SKIP`: run twice, one statement returns two lists. So is a pair
+  that calls a function the DDL creates, in a DDL one of whose `CREATE FUNCTION` statements
+  calls such a function in its text, its body included. Which of the DDL's functions makes the
+  call is not followed (one calls another), so every function of such a DDL is taken to; that
+  can only skip a pair it need not. Before, `SELECT r() FROM t` and the same query under
+  `WHERE true` were a counterexample, `r` being a function over `random()`. A function of the
+  DDL that calls none of them is run like any other: a volatile function that reads the table
+  its statement writes returns the same rows on every run, and a pair it tells apart is refuted.
 - **`LIMIT`/`OFFSET` over an unordered set.** The clauses are read off the parse, so `LIMIT (1)`,
   `FETCH FIRST ROW ONLY` and `LIMIT ($1)` count. A count that is a bare `$N` and nothing else is
   bound so that it cuts nothing: a `LIMIT` large, an `OFFSET` to 0 — except in half the

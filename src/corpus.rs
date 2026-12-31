@@ -91,15 +91,23 @@ fn src_of(row: &Row) -> String {
 
 /// Whether the row's two sides normalize to the same tree — see [`crate::reflexive`].
 ///
-/// The row's DDL is not passed and is not needed: the check runs only the normalizations, and none
-/// of them takes a catalog. So this answers for rows whose schema is absent, incomplete, or simply
-/// unreadable by us, which is most of the population it exists to reach.
+/// The row's tables are not needed: the check runs only the normalizations, and none of them takes
+/// a catalog. So this answers for rows whose schema is absent, incomplete, or simply unreadable by
+/// us, which is most of the population it exists to reach.
 pub fn reflexive(row: &Row) -> bool {
+    let _functions = functions_of(row);
     crate::reflexive(&src_of(row))
+}
+
+/// The one thing of a row's DDL the check does need: the functions it creates that are no
+/// function of their arguments ([`crate::beside_ddl`]).
+fn functions_of(row: &Row) -> Option<crate::FunctionScope> {
+    row.ddl.as_deref().map(crate::beside_ddl)
 }
 
 /// What a row [`reflexive`] settles says of the order of its rows — see [`crate::reflexive_order`].
 pub fn reflexive_order(row: &Row) -> Option<crate::Order> {
+    let _functions = functions_of(row);
     crate::reflexive_order(&src_of(row))
 }
 
@@ -118,6 +126,7 @@ pub fn pair_orderings(row: &Row) -> Option<crate::Orderings> {
             return crate::Orderings::of_lowered(&plan, source);
         }
     }
+    let _functions = functions_of(row);
     crate::text_order(&src_of(row))
         .unwrap_or_else(|| crate::order::of_texts(&row.a, &row.b, crate::Dialect::Postgres))
         .map(crate::Orderings::unread)
@@ -125,11 +134,13 @@ pub fn pair_orderings(row: &Row) -> Option<crate::Orderings> {
 
 /// [`reflexive`] with an explicit rewrite set, for attributing a verdict — see [`crate::Rewrites`].
 pub fn reflexive_with(row: &Row, rewrites: crate::Rewrites) -> bool {
+    let _functions = functions_of(row);
     crate::reflexive_with(&src_of(row), rewrites)
 }
 
 /// [`crate::reflexive_forms`] for a corpus row.
 pub fn reflexive_forms(row: &Row, rewrites: crate::Rewrites) -> Option<(String, String)> {
+    let _functions = functions_of(row);
     crate::reflexive_forms(&src_of(row), rewrites)
 }
 

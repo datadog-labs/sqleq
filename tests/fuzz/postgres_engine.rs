@@ -441,6 +441,34 @@ fn a_default_calling_an_undeclared_function_is_dropped_and_said_so() {
     assert_eq!(o.timing.dropped_defaults, 1);
 }
 
+/// #591: a function the DDL creates over `random()` makes its pair untestable, as `random()`
+/// does; a volatile one that only reads tables returns the same rows on every run, and a pair
+/// it tells apart is refuted.
+#[test]
+fn a_function_of_the_ddl_is_skipped_only_where_it_draws_a_random_value() {
+    let t = "CREATE TABLE t (id bigint PRIMARY KEY, a integer, b integer);";
+    let r = "CREATE FUNCTION r() RETURNS double precision LANGUAGE sql AS 'SELECT random()';";
+    assert_kind!(
+        "SELECT r() FROM t",
+        "SELECT r() FROM t WHERE true",
+        &format!("{t}\n{r}"),
+        "NONDET-SKIP"
+    );
+    let f = "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT sum(a) FROM t';";
+    assert_kind!(
+        "UPDATE t SET a = (SELECT f())",
+        "UPDATE t SET a = f()",
+        &format!("{t}\n{f}"),
+        "NOT-EQUIVALENT"
+    );
+    assert_kind!(
+        "SELECT f() FROM t",
+        "SELECT f() FROM t WHERE true",
+        &format!("{t}\n{f}"),
+        "NO-COUNTEREXAMPLE"
+    );
+}
+
 // -- Mutations ----------------------------------------------------------------------------------
 
 #[test]

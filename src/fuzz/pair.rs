@@ -331,7 +331,7 @@ pub fn test_pair(a: &str, b: &str, ddl: &str, cfg: Config) -> Verdict {
     if pat::has_explain(a, b) {
         return Verdict::NotComparable("explain".to_string());
     }
-    if pat::has_hard_nondet(a, b) {
+    if pat::has_hard_nondet(a, b) || pat::calls_nondet_function_of(a, b, ddl) {
         return Verdict::NondetSkip;
     }
     let schema = parse_schema(ddl);

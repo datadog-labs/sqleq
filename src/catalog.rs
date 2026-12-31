@@ -375,6 +375,108 @@ pub struct Catalog {
     /// as a table's is. Empty for a catalog built without DDL to read, and for a DDL that sets a
     /// search path anywhere.
     pub also: Vec<Vec<String>>,
+    /// The functions the DDL creates or alters that no call of is read as a function of its
+    /// arguments ([`UnreadFunction`]). Empty for a catalog built without DDL to read.
+    pub unread_functions: Vec<UnreadFunction>,
+}
+
+/// A function the DDL creates or alters that a call of is not read as a function of its
+/// arguments, which is how a call of any function the frontend does not know is read.
+///
+/// PostgreSQL reads a function by its declaration, and the DDL holds it. A `CREATE FUNCTION` that
+/// says neither `IMMUTABLE` nor `STABLE` creates a volatile function: two calls of it with the
+/// same arguments need not agree, and in a statement that writes it sees the rows written so
+/// far. One that `RETURNS SETOF` or `RETURNS TABLE` returns a row for each value, in a select
+/// list too. An aggregate returns one value for many rows. A plan that reads any of them as a
+/// function of its arguments states another query (#591):
+///
+/// ```sql
+/// CREATE FUNCTION r() RETURNS double precision LANGUAGE sql AS 'SELECT random()';
+/// SELECT r() = r() FROM t;      -- false, of almost every row
+/// SELECT true FROM t;
+/// ```
+///
+/// So a call of one is refused, by its name. The name is the last part of the function's, kept
+/// as written and compared without the case and without the schema or the arguments
+/// (`lower::declared_unread`): one `f` among overloaded ones that is such a function makes every
+/// `f` one. That can only refuse more.
+///
+/// A function is on the list when a statement of the DDL, one a `ROLLBACK` undid included,
+///
+/// * creates it and does not say `IMMUTABLE` or `STABLE`, or says that it returns a set;
+/// * creates it as an aggregate;
+/// * alters it, which may change either;
+/// * creates it and is not read by the frontend's parser, so that nothing says which it is.
+///
+/// A function the DDL creates `IMMUTABLE` or `STABLE`, returning one value, is a function of its
+/// arguments within a statement, and is read as one: PostgreSQL itself takes the declaration at
+/// its word. A function no statement of the DDL creates stays a name like any other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadFunction {
+    /// The last part of the function's name, as the DDL writes it.
+    pub name: String,
+    /// What the DDL does to it, as the refusal of a call says it: `creates as an aggregate`.
+    pub why: &'static str,
+}
+
+/// The functions `ddl` creates or alters that no call of is read as a function of its arguments
+/// ([`UnreadFunction`]), and whether it has such a statement whose function's name is not
+/// readable: then no call can be told from a call of it.
+fn unread_functions(ddl: &[Ddl]) -> (Vec<UnreadFunction>, bool) {
+    use crate::rejected_ddl::FunctionDdl;
+    use sqlparser::ast::{DataType, FunctionBehavior, FunctionReturnType};
+    const VOLATILE: &str = "creates as a volatile function (it says neither IMMUTABLE nor STABLE)";
+    const SET: &str = "creates as a function that returns a set of rows";
+    // A statement read by its words: the function it names, or `Err` where the name is not readable.
+    let by_text = |sql: &str, parsed: bool| {
+        let (kind, name) = crate::rejected_ddl::function(sql)?;
+        let why = match kind {
+            FunctionDdl::Create if parsed => "creates in a statement that is not looked into",
+            FunctionDdl::Create => "creates in a statement the frontend's parser does not read",
+            FunctionDdl::CreateAggregate => "creates as an aggregate",
+            FunctionDdl::Alter => "alters",
+        };
+        Some(name.map(|name| UnreadFunction { name, why }).ok_or(()))
+    };
+    let (mut found, mut unnamed) = (Vec::new(), false);
+    for d in ddl {
+        let read = match d {
+            Ddl::Parsed(Statement::CreateFunction(f)) => {
+                let set = matches!(
+                    &f.return_type,
+                    Some(FunctionReturnType::SetOf(_) | FunctionReturnType::DataType(DataType::Table(_)))
+                );
+                let fixed = matches!(f.behavior, Some(FunctionBehavior::Immutable | FunctionBehavior::Stable));
+                let why = match (set, fixed) {
+                    (true, _) => SET,
+                    (false, false) => VOLATILE,
+                    (false, true) => continue,
+                };
+                let name = f.name.0.last().and_then(|p| p.as_ident());
+                Some(name.map(|id| UnreadFunction { name: id.value.clone(), why }).ok_or(()))
+            }
+            // What a DDL is mostly made of, and a pair file's own two statements: none of them
+            // is a statement about a function, and their text is not rendered to ask.
+            Ddl::Parsed(
+                Statement::CreateTable(_)
+                | Statement::CreateIndex(_)
+                | Statement::CreateView(_)
+                | Statement::AlterTable(_)
+                | Statement::Query(_)
+                | Statement::Insert(_)
+                | Statement::Update { .. }
+                | Statement::Delete(_),
+            ) => None,
+            Ddl::Parsed(other) => by_text(&other.to_string(), true),
+            Ddl::Rejected(sql) => by_text(sql, false),
+        };
+        match read {
+            Some(Ok(function)) => found.push(function),
+            Some(Err(())) => unnamed = true,
+            None => {}
+        }
+    }
+    (found, unnamed)
 }
 
 /// A function declared by the `declare ... function` DSL: its return type, and whether it is an
@@ -1347,13 +1449,24 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 pub fn build(ddl: &[Ddl]) -> Catalog {
     // Asked of every statement, one a `ROLLBACK` undid included: the reader does not say which
     // of them Postgres ran before it refuses the DDL for one.
-    if let Some(why) = ddl.iter().find_map(unsupported_ddl) {
+    // The functions the DDL creates, of every statement too: a function a `ROLLBACK` undid is
+    // one no query calls, and naming it costs nothing.
+    let (unread_functions, unnamed_function) = unread_functions(ddl);
+    let unsupported = ddl.iter().find_map(unsupported_ddl).or_else(|| {
+        unnamed_function.then(|| {
+            "a statement that creates or alters a function whose name is not readable: any function a query calls \
+             may be the one, and what it returns is not known"
+                .to_string()
+        })
+    });
+    if let Some(why) = unsupported {
         return Catalog {
             tables: Vec::new(),
             unread: Vec::new(),
             row_types: Default::default(),
             unsupported: Some(why),
             also: Vec::new(),
+            unread_functions,
         };
     }
     // A transaction statement, or one the parser rejected, is not one the reader follows whole.
@@ -1423,7 +1536,7 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     }
     // Refused for what a statement met (`Builder::if_not_exists`).
     let unsupported = b.unsupported.take();
-    let mut catalog = Catalog { unsupported, ..b.finish() };
+    let mut catalog = Catalog { unsupported, unread_functions, ..b.finish() };
     Elsewhere::of(ddl).mark(&mut catalog.tables);
     catalog
 }
@@ -2684,7 +2797,7 @@ impl Builder {
         // A search path set anywhere in the DDL, after the statement that named the table too,
         // leaves no reading of where a bare name lands.
         let also = if self.search_path { Vec::new() } else { self.also };
-        Catalog { tables, unread, row_types: self.rows, unsupported: None, also }
+        Catalog { tables, unread, row_types: self.rows, unsupported: None, also, unread_functions: Vec::new() }
     }
 }
 

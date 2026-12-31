@@ -457,3 +457,198 @@ mod select_into {
         refused(&same(r#"SELECT 1 INTO "x""#), "INTO");
     }
 }
+
+/// A function the pair's own DDL creates is read by its declaration (#591): a call of one that is
+/// volatile, returns a set or is an aggregate was read as a function of its arguments, as a call
+/// of any function nothing knows is, and both provers proved pairs PostgreSQL tells apart.
+mod declared_in_the_ddl {
+    use super::*;
+    use sqleq::{beside_ddl, lower_with_ddl, CatalogSource};
+
+    const TABLE: &str = "CREATE TABLE t (id bigint PRIMARY KEY, a integer, b integer);";
+    /// How every such refusal ends.
+    const RULE: &str = "only where it is created IMMUTABLE or STABLE and returns one value";
+
+    /// A pair file: [`TABLE`], `ddl` and the two statements.
+    fn pair(ddl: &str, a: &str, b: &str) -> String {
+        format!("{TABLE}\n{ddl}\n{a};\n{b};")
+    }
+
+    /// Assert the pair `a`, `b` beside `ddl` is refused for what the DDL makes of a function.
+    fn refused_as(ddl: &str, a: &str, b: &str, why: &str) {
+        let sql = pair(ddl, a, b);
+        refused(&sql, why);
+        refused(&sql, RULE);
+    }
+
+    const R: &str = "CREATE FUNCTION r() RETURNS double precision LANGUAGE sql AS 'SELECT random()';";
+    const VOLATILE: &str = "which the DDL creates as a volatile function";
+
+    #[test]
+    fn a_call_of_a_function_created_volatile_is_refused() {
+        // 0.7 = 0.2 is false of almost every row.
+        refused_as(R, "SELECT r() = r() FROM t", "SELECT true FROM t", VOLATILE);
+        // The word says what leaving it out says.
+        let said = R.replace("LANGUAGE sql", "LANGUAGE sql VOLATILE");
+        refused_as(&said, "SELECT r() = r() FROM t", "SELECT true FROM t", VOLATILE);
+        // One call is enough in a statement that writes: a volatile function sees the rows the
+        // statement has written so far, and the subquery is run once, before any is.
+        let sum = "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT sum(a) FROM t';";
+        refused_as(sum, "UPDATE t SET a = (SELECT f())", "UPDATE t SET a = f()", VOLATILE);
+    }
+
+    #[test]
+    fn wherever_the_call_stands() {
+        for q in [
+            "SELECT a FROM t WHERE a < r()",
+            "SELECT a FROM t AS x JOIN t AS y ON x.a < r()",
+            "SELECT count(*) FROM t GROUP BY r()",
+            "SELECT a FROM t GROUP BY a HAVING a < r()",
+            "SELECT (SELECT r()) FROM t",
+            "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.a < r())",
+            "WITH c AS (SELECT r() AS x) SELECT x FROM c",
+            "SELECT CASE WHEN a > 0 THEN r() END FROM t",
+            "SELECT coalesce(r(), 0) FROM t",
+            "SELECT sum(r()) FROM t",
+            "INSERT INTO t (id, a) VALUES (1, r()::integer)",
+            "INSERT INTO t (id, a) SELECT id + 100, r()::integer FROM t",
+            "UPDATE t SET a = r()::integer",
+            "UPDATE t SET a = 1 WHERE b < r()",
+            "UPDATE t SET a = 1 RETURNING r()",
+            "DELETE FROM t WHERE a < r()",
+            "DELETE FROM t RETURNING r()",
+        ] {
+            refused_as(R, q, q, VOLATILE);
+        }
+        // Where a call is not read at all the pair is refused for that, and refused all the same.
+        for q in ["SELECT x FROM r() AS x", "SELECT a FROM t ORDER BY r()", "SELECT a FROM t LIMIT r()::integer"] {
+            assert!(lower_sql(&pair(R, q, q)).is_err(), "{q}");
+        }
+    }
+
+    #[test]
+    fn by_any_spelling_of_the_name() {
+        // The name is compared without its case, its quotes and its schema: more is refused than
+        // PostgreSQL would call one function, and nothing less.
+        for call in ["R()", "public.r()", "\"r\"()", "PUBLIC.\"r\"()"] {
+            let q = format!("SELECT {call} FROM t");
+            refused_as(R, &q, &q, VOLATILE);
+        }
+        for create in ["CREATE OR REPLACE FUNCTION r()", "CREATE FUNCTION public.r()", "CREATE FUNCTION \"R\"()"] {
+            let ddl = R.replace("CREATE FUNCTION r()", create);
+            refused_as(&ddl, "SELECT r() FROM t", "SELECT r() FROM t", VOLATILE);
+        }
+    }
+
+    #[test]
+    fn a_function_that_returns_a_set_is_refused() {
+        // Two rows for each row of `t`, and one in the plan that read it as a value.
+        for returns in ["SETOF integer", "TABLE (x integer)"] {
+            let ddl = format!(
+                "CREATE FUNCTION g() RETURNS {returns} LANGUAGE sql IMMUTABLE AS 'SELECT 1 UNION ALL SELECT 2';"
+            );
+            let (a, b) = ("SELECT count(*) FROM (SELECT g() FROM t) AS s", "SELECT count(*) FROM t");
+            refused_as(&ddl, a, b, "which the DDL creates as a function that returns a set of rows");
+        }
+    }
+
+    #[test]
+    fn an_aggregate_the_ddl_creates_is_refused() {
+        // One row, and a row for each row of `t` in the plan that read it as a value.
+        let ddl = "CREATE AGGREGATE total (integer) (SFUNC = int4pl, STYPE = integer, INITCOND = '0');";
+        let (a, b) = ("SELECT count(*) FROM (SELECT total(a) FROM t) AS s", "SELECT count(*) FROM t");
+        refused_as(ddl, a, b, "which the DDL creates as an aggregate");
+    }
+
+    const INC: &str = "CREATE FUNCTION inc(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1';";
+
+    #[test]
+    fn a_function_created_immutable_or_stable_is_a_function_of_its_arguments() {
+        let q = "SELECT inc(a) FROM t";
+        ok(&pair(INC, q, q));
+        ok(&pair(&INC.replace("IMMUTABLE", "STABLE"), q, q));
+        // And so is a function no statement of the DDL creates, as it always was.
+        ok(&pair("", q, q));
+        // One the DDL creates beside a volatile one is still read, where the pair calls it alone.
+        ok(&pair(&format!("{INC}\n{R}"), q, q));
+        refused_as(&format!("{INC}\n{R}"), "SELECT inc(a), r() FROM t", "SELECT inc(a), r() FROM t", VOLATILE);
+    }
+
+    #[test]
+    fn one_volatile_function_of_a_name_makes_every_function_of_the_name_one() {
+        // Which `inc` a call is depends on its arguments' types, which are not followed here.
+        let other = "CREATE FUNCTION inc(text) RETURNS text LANGUAGE sql AS 'SELECT $1';";
+        refused_as(&format!("{INC}\n{other}"), "SELECT inc(a) FROM t", "SELECT inc(a) FROM t", VOLATILE);
+    }
+
+    #[test]
+    fn an_altered_function_is_refused_unless_only_its_owner_changed() {
+        let q = "SELECT inc(a) FROM t";
+        refused_as(&format!("{INC}\nALTER FUNCTION inc(integer) VOLATILE;"), q, q, "which the DDL alters");
+        refused_as(&format!("{INC}\nALTER FUNCTION inc(integer) STRICT;"), q, q, "which the DDL alters");
+        // What a dump writes after every function it creates.
+        ok(&pair(&format!("{INC}\nALTER FUNCTION inc(integer) OWNER TO postgres;"), q, q));
+        ok(&pair(&format!("{INC}\nALTER FUNCTION public.inc(integer) OWNER TO postgres;"), q, q));
+    }
+
+    /// A pair without DDL of its own, lowered against raw DDL.
+    fn beside(ddl: &str, q: &str) -> Result<serde_json::Value, FrontendError> {
+        lower_with_ddl(&format!("{q};\n{q};"), &format!("{TABLE}\n{ddl}"), CatalogSource::Declared)
+    }
+
+    #[test]
+    fn raw_ddl_is_read_the_same_way() {
+        let q = "SELECT inc(a) FROM t";
+        beside(INC, q).expect("an immutable function is read");
+        let refusal = |ddl: &str| match beside(ddl, q) {
+            Err(FrontendError::Unsupported(m)) => m,
+            other => panic!("expected an Unsupported refusal, got {other:?}: {ddl}"),
+        };
+        assert!(refusal(&INC.replace("IMMUTABLE", "")).contains(VOLATILE));
+        // A statement the frontend's parser rejects says nothing it reads, so the function it
+        // creates is not read either, whatever the statement says.
+        let rejected = INC.replace("IMMUTABLE", "IMMUTABLE COST 5");
+        assert!(refusal(&rejected).contains("which the DDL creates in a statement the frontend's parser does not read"));
+        // A dump's owner line changes nothing, and a `ROLLBACK` takes nothing back from the list.
+        beside(&format!("{INC}\nALTER FUNCTION public.inc(integer) OWNER TO postgres;"), q).expect("only the owner");
+        let undone = "BEGIN;\nCREATE FUNCTION inc(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1';\nROLLBACK;";
+        assert!(beside(undone, q).is_err());
+    }
+
+    #[test]
+    fn a_function_whose_name_is_not_readable_leaves_no_ddl_to_read() {
+        let e = beside("CREATE FUNCTION (integer) RETURNS integer LANGUAGE sql AS 'SELECT 1';", "SELECT a FROM t")
+            .expect_err("any call may be a call of it");
+        assert!(e.to_string().contains("a function whose name is not readable"), "{e}");
+    }
+
+    #[test]
+    fn the_functions_of_one_pair_are_not_the_next_pair_s() {
+        let q = "SELECT r() FROM t";
+        refused_as(R, q, q, VOLATILE);
+        // The same call beside a DDL that creates no `r`: a name like any other again.
+        ok(&pair("", q, q));
+        assert!(!sqleq::is_volatile("r"));
+    }
+
+    #[test]
+    fn a_binding_read_twice_is_not_its_inlined_form_beside_the_ddl_of_a_volatile_function() {
+        // The check that compares two trees takes no DDL, and only the DDL says `r` is volatile.
+        let p = "WITH c AS (SELECT r() AS x) SELECT p.x = q.x FROM c AS p, c AS q;\n\
+                 SELECT p.x = q.x FROM (SELECT r() AS x) AS p, (SELECT r() AS x) AS q;";
+        assert!(reflexive(p), "a function nothing declares is a name like any other");
+        {
+            let _functions = beside_ddl(&format!("{TABLE}\n{R}"));
+            assert!(!reflexive(p));
+            assert_eq!(reflexive_forms(p, Rewrites::ALL), None);
+        }
+        assert!(reflexive(p), "and is one again where the DDL is left");
+        // A pair file that holds the declaration is not compared at all, whatever it declares.
+        assert!(!reflexive(&format!("{TABLE}\n{R}\n{p}")));
+        assert!(!reflexive(&format!("{TABLE}\n{INC}\n{p}")));
+        // An immutable one is evaluated twice to one value.
+        let p = p.replace("r()", "inc(1)");
+        let _functions = beside_ddl(&format!("{TABLE}\n{INC}"));
+        assert!(reflexive(&p));
+    }
+}
