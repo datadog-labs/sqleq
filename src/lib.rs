@@ -1022,6 +1022,15 @@ fn emit(
     // a plan passes before it is one.
     let plan = |q0: Value, q1: Value, types: [Vec<String>; 2]| -> Result<Value> {
         let mut input = json!({ "schemas": schemas, "queries": [q0, q1], "help": ["", ""] });
+        // An inferred parameter narrower than the type Postgres gives it at its first use. With no
+        // exception for one plan: the order Postgres types a parameter in is the statement's, so two
+        // queries that lower to one plan can still type it two ways.
+        param_types::refuse_narrowed(&input, inferred_params)?;
+        // An inferred parameter under an operation that computes another value for another of the
+        // types Postgres may have given it: a division, a function. As above, for one plan too.
+        param_types::refuse_order_read(&input, inferred_params)?;
+        // The marks the second check read, off before anything compares or spells a term.
+        types::forget_written(&mut input);
         // Whether the two queries are one plan that Postgres runs alike, which lets the three checks below
         // pass a read they would otherwise refuse: one plan computes one thing however `=` or a collation
         // is read. Not where the lowering dropped a subquery's `ORDER BY`, on either side. Postgres hands
@@ -1033,10 +1042,6 @@ fn emit(
         // the claim `reflexive` makes, resting on the same normalizations.
         let one_plan = input["queries"][0] == input["queries"][1]
             && (queries[0] == queries[1] || !queries.iter().any(lower::drops_subquery_order));
-        // An inferred parameter narrower than the type Postgres gives it at its first use. With no
-        // exception for one plan: the order Postgres types a parameter in is the statement's, so two
-        // queries that lower to one plan can still type it two ways.
-        param_types::refuse_narrowed(&input, inferred_params)?;
         // A column under a collation that may make `=` not identity, and, where a column the pair reads
         // declares a collation, an operation that reads one its symbol does not name. Before the check
         // below, which also sees the first, for the message.
@@ -1946,6 +1951,10 @@ fn normalized(
             _ => None,
         })
         .collect();
+    // As in `parse_input`: where each query writes its parameters, before a rewrite below can drop
+    // a use of one. Two queries that are one tree already are one statement, whatever is dropped.
+    let written: Vec<params::Uses> = queries.iter().map(params::Uses::of).collect();
+    let one_statement = queries[0] == queries[1];
     if rewrites.has(Rewrites::INLINE_CTES) {
         // Declined rather than compared without the inlining: a `WITH` left in place would meet
         // `strip_schema` below, which can turn a qualified table into a reference to the binding.
@@ -1988,6 +1997,11 @@ fn normalized(
         if rewrites.has(Rewrites::CANONICAL_ALIASES) {
             normalize::canonical_aliases(queries);
         }
+    }
+    // SOUNDNESS GUARD (#582), as in `parse_input`: a parameter one of the two names in a part
+    // dropped above and in a part that is compared may have another type in it than in the other.
+    if !one_statement && params::check_dropped(&written, &queries).is_err() {
+        return None;
     }
     let kept = kept.and_then(|kept| <[sqlparser::ast::Query; 2]>::try_from(kept).ok());
     let mut it = queries.into_iter().map(|q| sqlparser::ast::Statement::Query(Box::new(q)));
@@ -2278,6 +2292,10 @@ fn parse_input(
     if arrays {
         unnest::rows(&mut catalog, &mut queries)?;
     }
+    // Where each query writes its parameters, read before the rewrites below can drop a use of
+    // one: an untyped parameter has the type its first use gives it, read or not
+    // (`params::check_dropped`).
+    let written: Vec<params::Uses> = queries.iter().map(params::Uses::of).collect();
     // Before `strip_schema`, which would otherwise turn `part_16.c` into something a CTE named `c`
     // captures.
     normalize::inline_ctes(&mut queries);
@@ -2329,5 +2347,8 @@ fn parse_input(
     if dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
         catalog::add_system_columns(&mut catalog, &queries);
     }
+    // A parameter named in a part the rewrites above dropped, or the lowering will, and in a part
+    // that is read. Raised with `unread`, after it: once the pair has otherwise lowered.
+    let unread = unread.or_else(|| params::check_dropped(&written, &queries).err());
     Ok((fns, catalog, queries, seen, stores, unread, order, goals))
 }

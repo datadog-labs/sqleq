@@ -2029,6 +2029,8 @@ fn locked_subqueries(
             // resolve, and a lock clause left inside it is refused, so neither has a plan.
             let (mut plan, types) = crate::lower::lower_query(cat, fns, &sub).ok()?;
             forget_exists_lists(&mut plan);
+            // The plans are compared as text, in which a cast the query wrote is the unwritten one.
+            crate::types::forget_written(&mut plan);
             Some((clauses.join(" "), serde_json::json!([plan, types]).to_string()))
         })
         .collect::<Option<Vec<_>>>()

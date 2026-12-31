@@ -1023,6 +1023,53 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A parameter the two statements type differently is not divided, nor read by a function**
+  (#583). Postgres types an untyped `$N` at its first use, statement by statement, and the plan
+  types it once for the pair. `SELECT a FROM t WHERE n < $1 AND $1 / 2 > a`, over a `numeric`
+  `n`, makes `$1` a `numeric`; with the two conjuncts the other way round the division comes
+  first, `$1` is an integer, and `3 / 2` is `1`. sqleq-solver and cvc5 proved the two
+  equivalent, and PostgreSQL 17 and 18 tell them apart on `t = {(1, 1, 0.5)}` with `$1 = 3`.
+  The same held of a select list against a derived table, of `sqrt($1)` (a `double precision`
+  in one statement and a `numeric` in the other, whose roots differ in the last digit), and of
+  a parameter that is a float in one statement and a `numeric` in the other, which a sum
+  (`0.2 + 0.1`) and a comparison with a long literal read two ways. The frontend now finds the
+  classes of number an inferred parameter may be typed as, from its own type and the operands
+  beside it, and for one of two classes refuses a division with no operand that is no integer
+  whatever the parameter is, a function over its value other than `abs`, `mod`, `round`,
+  `ceil`, `floor`, `trunc` and `sign`, and any parameter that is a float in one statement and
+  not in the other. An inferred integer or `numeric` parameter that is an argument of a
+  function as it stands is refused too, since an untyped argument is a `double precision`
+  there (`sqrt($1) > 0 AND a < $1` was proved against `a <= $1 - 1`), except where Postgres has
+  one candidate and it reads an integer (`left(s, $1)`). A cast the query wrote types the
+  parameter beside it whichever use comes first, so `a::numeric / $1` beside `n < $1` still
+  lowers, and `b / $1` beside `a::numeric < $1` does not: the lowering marks such a cast for
+  this check and takes the mark off before the plan is emitted. Sums, products and comparisons
+  of a parameter typed as an integer in one statement and a `numeric` in the other are the
+  same number in both, and lower as before. Not closed by this: two Postgres types the plan
+  types alike, a `real` and a `double precision`, a `date` and a `timestamp`, or a cast to a
+  float under an inferring catalog, beside one parameter (#584). See "The plan has one type for
+  a parameter, and Postgres one for each statement" in `docs/SOUNDNESS.md`.
+
+- **A parameter is typed where Postgres first meets it, whether or not anything reads that
+  use** (#582). Two kinds of text are analysed by Postgres and were not typed by the frontend.
+  A `WITH` binding nothing reads and the `ORDER BY` of a subquery that takes no row slice are
+  dropped before the pair is typed: in
+  `WITH c AS (SELECT id FROM t WHERE n < $1) SELECT a FROM t WHERE a < $1` the binding makes
+  `$1` a `numeric`, the plan typed it as an integer, and cvc5 proved the query against the
+  same with `a <= $1 - 1`, which `t = {(1, 2, 0)}` and `$1 = 2.5` tell apart; and
+  `WITH c AS (…n < $1…) SELECT $1 / 2 FROM t` against `SELECT $1 / 2 FROM t` was settled as
+  one query written twice, where the two return `1.5` and `1`. A `RETURNING` list or an
+  `ON CONFLICT` clause that is the same text on both sides is not lowered either: in
+  `RETURNING n < $1, $1 / 2` the list makes `$1` a `numeric`, unless an earlier part of one
+  statement made it an integer, and both provers proved an `UPDATE`, a `DELETE` and an
+  `INSERT` whose two sides return `1` and `1.5`. The frontend now refuses a parameter named in
+  a dropped part of a statement and in another part of it, and a parameter of a shared
+  `RETURNING` list or `ON CONFLICT` clause that either statement names anywhere else. A
+  parameter named only in such a part lowers as before, and so does one in the statement's own
+  `ORDER BY`, `LIMIT` or `OFFSET`, which Postgres reads last. The cost is a `DELETE` or an
+  `UPDATE` whose shared list names a parameter of its `WHERE`. See "A parameter is typed where
+  Postgres first meets it" in `docs/SOUNDNESS.md`.
+
 - **A `RETURNING` list that reads a system column its own statement sets is refused** (#576). A
   list the two sides share is not read: the returned rows are taken to be a function of the rows
   the statement adds, matches or removes, which are compared. `ctid`, `xmin`, `cmin`, `xmax` and

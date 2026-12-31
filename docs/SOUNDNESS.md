@@ -948,6 +948,97 @@ what it is or refused:
   `'…'::jsonb`, which parses it. The cast is a function named after its target, one for each
   literal, as it is over a column. A cast of `NULL` stays a `CAST`: it is a NULL whatever the
   target.
+- **The plan has one type for a parameter, and Postgres one for each statement.** The two
+  statements of a pair can meet `$N` first at two different uses, and so type it two ways:
+  `n < $1 AND $1 / 2 > a`, over a `numeric` `n`, makes `$1` a `numeric`, and the same two
+  conjuncts the other way round an integer, whose `/` truncates. On `t = {(1, 1, 0.5)}` with
+  `$1 = 3` the first returns a row and the second none. The plan typed `$1` once for the pair,
+  as a `numeric`, and divided numerics in both, so both provers proved the pair (#583). A
+  parameter whose type inference gave is therefore asked what numbers it meets, over both
+  queries: its own type, which some use gave it, and the type of each operand beside it in a
+  comparison, arithmetic, `IN`, `BETWEEN`, `CASE` or `coalesce` and its kin. Any of those uses
+  may come first in one statement. One that meets two classes of number is typed by the order
+  of its uses, and then (`param_types::refuse_order_read`):
+  - *A division is refused* unless one of its operands is of another type than an integer
+    whatever the parameter is: a `numeric` column or literal, or arithmetic over one. A value
+    is an integer wherever the parameter is one through arithmetic, `CASE`, `coalesce` and its
+    kin, `abs`, `sum`, `max` and `min`, so `($1 + 1) / 2` is refused too. `$1 * 2`, `$1 + 1`
+    and `$1 % 2` are the same number for an integer and the `numeric` equal to it, and lower.
+  - *A function over its value is refused*, unless it gives the same number for an integer and
+    the equal `numeric` (`abs`, `mod`, `round`, `ceil`, `floor`, `trunc`, `sign`). Postgres has
+    `sqrt` for a `double precision` and for a `numeric`, and `sqrt(2)` is `1.4142135623730951`
+    as one and `1.414213562373095` as the other, which `=` tells apart.
+  - *A float and another class is refused outright.* `0.2 + 0.1` is `0.30000000000000004` as a
+    float and `0.3` as a `numeric`, and a float compares a `numeric` literal as the float
+    nearest to it: `f < $1 AND $1 + 0.1 > g` and `f < $1 AND $1 > 0.1000000000000000001`, each
+    against its conjuncts the other way round, were proved and are not equivalent. Nothing
+    reads the two alike, so there is no operation to single out.
+
+  Whatever its other uses, an inferred integer or `numeric` parameter that is an argument of a
+  function as it stands is refused as well: an untyped argument of a function with several
+  candidates for numbers is a `double precision` (`sqrt($1)`, `abs($1)`, `round($1)`), so
+  where that use comes first the parameter is no integer, and `a < $1` is not `a <= $1 - 1`.
+  The exception is a position where Postgres has one candidate and it reads an integer
+  (`left(s, $1)`, `substr(s, $1, $2)`, `repeat`, `lpad`, `rpad`, `chr`, `split_part`,
+  `array_length` and its kin).
+
+  One thing the plan does not say is needed for this. It spells `a::numeric / $1` and
+  `a / $1` alike, a conversion of `a` under a `numeric` division, which is what makes
+  `a::numeric / 2.0` and `a / 2.0` one term. Beside a parameter they are two things: the cast
+  makes `$1` a `numeric` wherever it comes, and the bare column an integer. So the lowering
+  marks a cast the query wrote (`types::WRITTEN`), the check reads a marked cast at the type it
+  names and every other conversion as the operand under it, and the mark is taken off before
+  the plan is emitted: no plan carries it. It is off as well wherever the lowering reads a term
+  as text, the name of a coercion spelled from the value beside it and the two plans a lock
+  clause is compared by, and it is set in the Postgres dialect only, the one that reads a
+  parameter. A conversion that lost its mark is read as the plan's own, which finds more
+  classes and refuses more. Until the mark is off, a marked cast is not equal to the unmarked
+  one, so `SELECT a::numeric / 2.0 … GROUP BY a / 2.0`, which Postgres accepts as one
+  expression, is refused as ungrouped.
+
+  Not refused: a parameter that every use types alike (`a::numeric / $1` beside `n < $1`), and
+  one typed two ways that nothing but comparisons, sums and products read. The pairs are
+  `tests/pairs/params/parameter_divided_*`, `parameter_*_function*`, `float_parameter_*` and
+  `parameter_multiplied_in_two_orders`.
+
+  **Not closed** (#584): the classes are the plan's, an integer, a `numeric` and a float, and
+  two Postgres types that are one of them, or none, are not told apart. `r < $1 AND f < $1`
+  over a `real` and a `double precision` column makes `$1` a `real`, and the conjuncts the
+  other way round a `double precision`; `d < $1 AND ts < $1` a `date` and then a `timestamp`;
+  and under an inferring catalog a cast to a float is a function of no class, so
+  `a::double precision < $1 AND b / $1 > 1` is not read as a float beside an integer. Each is
+  still proved against its conjuncts the other way round, and Postgres tells each pair apart.
+- **A parameter is typed where Postgres first meets it, whether or not anything reads that
+  use.** Two kinds of text are analysed by Postgres and not lowered, and each can hold a
+  parameter's first use (#582):
+  - *A part that changes no row.* A `WITH` binding nothing reads and the `ORDER BY` of a
+    subquery that takes no row slice are dropped before the pair is typed. In
+    `WITH c AS (SELECT id FROM t WHERE n < $1) SELECT a FROM t WHERE a < $1` the binding comes
+    first and `$1` is a `numeric`; the plan typed it from `a < $1`, as an integer, to which
+    `a < $1` is `a <= $1 - 1`, and `t = {(1, 2, 0)}` with `$1 = 2.5` tells those apart. A
+    parameter named in such a part of a statement and in another part of the same statement
+    is refused (`params::check_dropped`), by the place of each `$N` in the text, so a part the
+    normalizations moved or copied is still the part it was. The statement's own `ORDER BY`,
+    `LIMIT` and `OFFSET` are not such a part: Postgres reads them after everything else. The
+    same test stands in front of the pair that is settled as one query written twice: with the
+    binding gone, `WITH c AS (…n < $1…) SELECT $1 / 2 FROM t` and `SELECT $1 / 2 FROM t` are
+    one tree, and return `1.5` and `1`. A statement against itself is typed one way and is
+    still settled.
+  - *A part the two statements share.* A `RETURNING` list or an `ON CONFLICT` clause that is
+    the same text on both sides is not compared as values, on the argument that it is one
+    function of the rows the statement writes. It is one function only if its parameters have
+    one type: in `RETURNING n < $1, $1 / 2` the comparison makes `$1` a `numeric`, unless
+    something before the list made it an integer, and then the list returns `1` where it
+    returned `1.5`. So a parameter such a part names is named nowhere else in either statement
+    (`dml::shared_text`). A use that both statements read before the list does not help:
+    `WHERE n < $1 AND $1 > 0` and `WHERE $1 > 0 AND n < $1` type `$1` two ways for the list
+    after them. Two lists that differ are lowered and compared as values, and typed with the
+    rest.
+
+  A parameter named only in a dropped part, or only in a shared one, has whatever type that
+  part gives it in both statements, and lowers. The pairs are
+  `tests/pairs/params/parameter_typed_by_*`, `binding_nothing_reads_against_no_binding`,
+  `*_shared_returning_*` and `*_shared_conflict_*`.
 - **A second cast to the type a cast just gave is no cast.** In Postgres, `CAST(CAST(e AS T) AS T)`
   is `CAST(e AS T)`: the outer cast is handed a value of its own type, and a typmod's coercion and a
   domain's checks are idempotent. So it is removed before anything reads the tree
@@ -969,7 +1060,9 @@ what it is or refused:
   the statement: in `n + 0 = $1 AND $1 > 0`, over a `numeric` `n`, `$1` is a `numeric`. Type
   inference ranks its evidence by confidence instead, and reads no type off an expression, an
   aggregate or a subquery, so the type it gives a parameter can differ. A wider one (`numeric`
-  where Postgres says integer) quantifies over more values. A narrower one is unfaithful: an
+  where Postgres says integer) quantifies over more values, which is harmless where every
+  operation reads the parameter as the number it is (the next entry is about those that do
+  not). A narrower one is unfaithful: an
   integer `$1` makes `$1 > 0 AND $1 < 1` empty. So a parameter inference typed as an integer and
   that meets a `numeric` or float value in a comparison, arithmetic, `CASE` or `coalesce` and its
   kin is refused, whatever its other uses say, unless the pair casts it wherever it appears.

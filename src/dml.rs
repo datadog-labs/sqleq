@@ -476,6 +476,7 @@ use serde_json::Value;
 use crate::catalog::{obj_name, Catalog, Omitted, Table, SYSTEM_COLUMNS};
 use crate::dialect::{self, ByDialect};
 use crate::error::{schema, unsupported, FrontendError, Result};
+use crate::params::{named, Named};
 use crate::types::coarse_class;
 
 /// Replace every top-level `DELETE`/`UPDATE`/`INSERT` in `statements` with the query that computes
@@ -520,6 +521,9 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
     for &i in deletes.iter().chain(&updates).chain(&inserts) {
         no_default_keyword(&statements[i])?;
     }
+    // The parameters each statement names, bindings of its `WITH` included, read before any of
+    // them is replaced ([`shared_text`]).
+    let params: Vec<Named> = statements.iter().map(named).collect();
     // A `DELETE` stores nothing. Two kinds reduced at once leave four queries, which
     // `collect_queries` refuses.
     let mut stores = [Stores::default(), Stores::default()];
@@ -550,6 +554,9 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
             check_using(cat, a, da, &qa)?;
             check_using(cat, b, db, &qb)?;
             let returning = compare_returning(a.returning.as_deref(), b.returning.as_deref(), &qa, &qb, "DELETE")?;
+            if returning == Returning::Shared {
+                shared_text("RETURNING list", [&params[i], &params[j]], [named(&a.returning), named(&b.returning)])?;
+            }
             same_target(da, db)?;
             no_trigger(cat, target_name(da)?)?;
             let (ra, rb) = match returning {
@@ -575,7 +582,8 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
             let (i, j) = (updates[0], updates[1]);
             target_not_shadowed(&statements[i], &update_at(statements, i).table)?;
             target_not_shadowed(&statements[j], &update_at(statements, j).table)?;
-            let (qa, qb, sa, named) = update_pair(cat, update_at(statements, i), update_at(statements, j), which)?;
+            let (qa, qb, sa, named) =
+                update_pair(cat, update_at(statements, i), update_at(statements, j), which, [&params[i], &params[j]])?;
             // An assumption is about one statement and its two queries are installed one a side,
             // so each query of the pair holds a block about the other statement, under bindings
             // that are not that statement's unless the two `WITH`s are one.
@@ -602,7 +610,8 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
         2 => {
             let (i, j) = (inserts[0], inserts[1]);
             let with = [i, j].map(|k| matches!(&statements[k], Statement::Query(q) if q.with.is_some()));
-            let (qa, qb, sa) = insert_pair(cat, insert_at(statements, i), insert_at(statements, j), with)?;
+            let (qa, qb, sa) =
+                insert_pair(cat, insert_at(statements, i), insert_at(statements, j), with, [&params[i], &params[j]])?;
             install(&mut statements[i], qa)?;
             install(&mut statements[j], qb)?;
             stores = sa;
@@ -1408,6 +1417,48 @@ enum Returning {
     Differs,
 }
 
+/// SOUNDNESS GUARD (#582): a part of the pair's two statements that is compared by its text and
+/// never lowered names no parameter that another part of either statement names. `what` is the
+/// part, `part` counts the parameters of each statement's, and `params` those of each whole
+/// statement.
+///
+/// A `RETURNING` list the two statements share is not lowered: the rows it is applied to are
+/// compared in its place, on the ground that one list over the same rows returns the same values.
+/// So is an `INSERT`'s `ON CONFLICT` clause. That ground needs each parameter in the part to have
+/// one type in both statements, and Postgres types an untyped `$N` per statement, at the first
+/// use it meets: an `UPDATE`'s `WITH`, `FROM` and `WHERE`, then its `RETURNING`, then its `SET`; a
+/// `DELETE`'s `USING` and `WHERE`, then its `RETURNING`; an `INSERT`'s source, then its
+/// `ON CONFLICT`, then its `RETURNING`. Over `t (id bigint, a integer, v numeric)`,
+///
+/// ```sql
+/// UPDATE t SET a = 1 WHERE id > COALESCE($1, 0) * 0 RETURNING v < $1, $1 / 2
+/// UPDATE t SET a = 1 WHERE id > 0                   RETURNING v < $1, $1 / 2
+/// ```
+///
+/// update the same rows and share a list, in which `$1` is an integer for the first, whose `WHERE`
+/// typed it, and a `numeric` for the second: at `3` they return `1` and `1.5`. And the list types
+/// what Postgres reads after it: in `SET a = CASE WHEN $1 < 3 THEN 0 ELSE 1 END RETURNING v < $1`
+/// the list makes `$1` a `numeric`, where the `SET` alone, which is all that is lowered, makes it
+/// an integer.
+///
+/// A use in a part Postgres reads first does not settle it, even one on both sides: the plan has
+/// one type for the pair, and two statements that name the same uses in two orders have two
+/// (#583), which nothing that reads the plan can see in a part the plan does not hold. So the
+/// parameter is one the rest of both statements leaves alone, and the part then types it alike
+/// in both, being one text over one target.
+fn shared_text(what: &str, params: [&Named; 2], part: [Named; 2]) -> Result<()> {
+    for n in part.iter().flat_map(|p| p.keys()) {
+        let count = |w: &Named| w.get(n).copied().unwrap_or(0);
+        if (0..2).any(|k| count(params[k]) > count(&part[k])) {
+            return Err(unsupported(format!(
+                "the {what} the two statements share names ${n}, which another part of one of them names too: \
+                 Postgres types an untyped parameter at its first use, so the two may not read it at one type"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// How the pair's two `RETURNING` lists compare ([`Returning`]), refusing a list that is on one
 /// side only.
 ///
@@ -1750,11 +1801,14 @@ fn may_read(e: &Expr, names: &[String], cols: Option<&[String]>) -> bool {
 /// A side whose `SET` reads its `FROM` list is read over its join ([`Joined`]) and adds a goal of
 /// its own after those, [`GOAL_DETERMINACY_A`] or [`GOAL_DETERMINACY_B`]: the assumption that it
 /// matches no row twice, whose two queries are both that side's ([`with_assumptions`]).
+///
+/// `params` counts the parameters of each whole statement, for [`shared_text`].
 fn update_pair(
     cat: &Catalog,
     a: &Update,
     b: &Update,
     which: Select,
+    params: [&Named; 2],
 ) -> Result<(Query, Query, [Stores; 2], Vec<&'static str>)> {
     let (ta, sets_a, pred_a, join_a) = set_map(cat, a)?;
     let (tb, sets_b, pred_b, join_b) = set_map(cat, b)?;
@@ -1762,6 +1816,9 @@ fn update_pair(
     same_target(ta, tb)?;
     let (qual_a, qual_b) = (target_qual(ta)?, target_qual(tb)?);
     let returning = compare_returning(a.returning.as_deref(), b.returning.as_deref(), &qual_a, &qual_b, "UPDATE")?;
+    if returning == Returning::Shared {
+        shared_text("RETURNING list", params, [named(&a.returning), named(&b.returning)])?;
+    }
 
     let target = target_name(ta)?;
     let idx = find_target(cat, target)
@@ -2758,7 +2815,13 @@ fn effective(mut source: Query, cells: &[Written], width: usize) -> Query {
 ///
 /// Each column of the reduced query is stored in the column it stands for ([`Stores`]). `with`
 /// says, for each statement, whether it has a `WITH` of its own around the `INSERT`.
-fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert, with: [bool; 2]) -> Result<(Query, Query, [Stores; 2])> {
+fn insert_pair(
+    cat: &Catalog,
+    a: &Insert,
+    b: &Insert,
+    with: [bool; 2],
+    params: [&Named; 2],
+) -> Result<(Query, Query, [Stores; 2])> {
     let (pa, pb) = (insert_shape(a)?, insert_shape(b)?);
     let (na, nb) = (pa.name, pb.name);
     let (name, other) = (crate::catalog::display_name(na), crate::catalog::display_name(nb));
@@ -2819,6 +2882,16 @@ fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert, with: [bool; 2]) -> Result
     {
         return Err(differing("INSERT", ""));
     }
+    // What follows the source is compared by its text, where it is compared at all: the clause is
+    // one in both statements or the pair is refused below, and the list is one in both.
+    let after_source = |i: &Insert| {
+        let mut part = named(&i.on);
+        for (n, count) in named(&i.returning) {
+            *part.entry(n).or_default() += count;
+        }
+        part
+    };
+    shared_text("ON CONFLICT clause or RETURNING list", params, [after_source(a), after_source(b)])?;
 
     let idx = find_target(cat, na)
         .ok_or_else(|| schema(format!("no declared schema for INSERT target {name}")))?;

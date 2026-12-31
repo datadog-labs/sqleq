@@ -790,3 +790,350 @@ fn a_cast_beside_uses_that_are_read_and_state_its_type_is_one_plan() {
         assert_eq!(v["queries"][0], v["queries"][1], "{q0}\n{q1}");
     }
 }
+
+const NUMBERS: &str = r#"create table "t" ("id" BIGINT PRIMARY KEY, "a" INTEGER, "b" INTEGER, "n" NUMERIC, "f" DOUBLE PRECISION, "g" DOUBLE PRECISION, "s" TEXT);
+create table "u" ("k" INTEGER PRIMARY KEY, "n" NUMERIC);"#;
+
+fn seeded(q0: &str, q1: &str) -> Result<Value, FrontendError> {
+    lower_with(&format!("{NUMBERS}\n{q0};\n{q1};"), CatalogSource::InferredSeeded)
+}
+
+/// Each pair is refused with a message that holds `needle`.
+fn each_refused(needle: &str, pairs: &[(&str, &str)]) {
+    for (q0, q1) in pairs {
+        match seeded(q0, q1) {
+            Err(FrontendError::Unsupported(m)) => assert!(m.contains(needle), "refused for {m:?}\n{q0}\n{q1}"),
+            other => panic!("expected a refusal, got {other:?}\n{q0}\n{q1}"),
+        }
+    }
+}
+
+fn each_lowers(pairs: &[(&str, &str)]) {
+    for (q0, q1) in pairs {
+        if let Err(e) = seeded(q0, q1) {
+            panic!("expected Ok, got {e}\n{q0}\n{q1}");
+        }
+    }
+}
+
+/// The plan has one type for a parameter and Postgres one for each statement (issue #583). In
+/// `n < $1 AND $1 / 2 > a` the comparison comes first and `$1` is a `numeric`; with the conjuncts
+/// the other way round the division does, `$1` is an integer, and `3 / 2` is `1`, not `1.5`. The
+/// plan typed `$1` as a `numeric` for both and divided numerics in both, so each of these pairs
+/// was proved, and `t = {(1, 1, 1.0)}` with `$1 = 3` tells the two apart.
+#[test]
+fn a_parameter_typed_by_the_order_of_its_uses_is_not_divided() {
+    each_refused(
+        "is divided",
+        &[
+            (
+                r#"SELECT "a" FROM "t" WHERE "n" < $1 AND $1 / 2 > "a""#,
+                r#"SELECT "a" FROM "t" WHERE $1 / 2 > "a" AND "n" < $1"#,
+            ),
+            // The select list is read before the `WHERE`, and a derived table before both.
+            (
+                r#"SELECT "a", $1 / 2 FROM "t" WHERE "n" < $1"#,
+                r#"SELECT "a", $1 / 2 FROM (SELECT "a", "n" FROM "t" WHERE "n" < $1) AS "q""#,
+            ),
+            // An integer through arithmetic, `coalesce` and `abs`, and beside an integer column.
+            (
+                r#"SELECT "a" FROM "t" WHERE "n" < $1 AND ($1 + 1) / 2 > "a""#,
+                r#"SELECT "a" FROM "t" WHERE ($1 + 1) / 2 > "a" AND "n" < $1"#,
+            ),
+            (
+                r#"SELECT "a" FROM "t" WHERE "n" < $1 AND coalesce($1, 0) / 2 > "a""#,
+                r#"SELECT "a" FROM "t" WHERE coalesce($1, 0) / 2 > "a" AND "n" < $1"#,
+            ),
+            (
+                r#"SELECT "a" FROM "t" WHERE "n" < $1 AND abs($1 - 1) / "a" > "a""#,
+                r#"SELECT "a" FROM "t" WHERE abs($1 - 1) / "a" > "a" AND "n" < $1"#,
+            ),
+            (
+                r#"SELECT "a" FROM "t" WHERE "n" < $1 AND "a" / $1 > 1"#,
+                r#"SELECT "a" FROM "t" WHERE "a" / $1 > 1 AND "n" < $1"#,
+            ),
+        ],
+    );
+    each_lowers(&[
+        // A division by a `numeric` is one whatever `$1` is, and so is no division at all.
+        (
+            r#"SELECT "a" FROM "t" WHERE "n" < $1 AND $1 / 2.5 > "a""#,
+            r#"SELECT "a" FROM "t" WHERE $1 / 2.5 > "a" AND "n" < $1"#,
+        ),
+        (
+            r#"SELECT "a" FROM "t" WHERE "n" < $1 AND $1 * 2 > "a""#,
+            r#"SELECT "a" FROM "t" WHERE $1 * 2 > "a" AND "n" < $1"#,
+        ),
+        (
+            r#"SELECT "a" FROM "t" WHERE "n" < $1 AND $1 % 2 > "a""#,
+            r#"SELECT "a" FROM "t" WHERE $1 % 2 > "a" AND "n" < $1"#,
+        ),
+        // Every use says integer: the order types nothing.
+        (
+            r#"SELECT "a" FROM "t" WHERE "a" < $1 AND $1 / 2 > "b""#,
+            r#"SELECT "a" FROM "t" WHERE $1 / 2 > "b" AND "a" < $1"#,
+        ),
+    ]);
+}
+
+/// A cast the query wrote types the parameter beside it: `a::numeric / $1` makes `$1` a `numeric`
+/// wherever it comes, and `a / $1` an integer. The plan spells the two alike, a conversion of `a`
+/// under the division, and is told which it is by a mark the lowering leaves on the cast until the
+/// plan is emitted (`types::WRITTEN`).
+#[test]
+fn a_cast_the_query_wrote_types_the_parameter_beside_it() {
+    each_lowers(&[
+        (r#"SELECT "a"::numeric / $1 FROM "t" WHERE "a" > 0"#, r#"SELECT "a"::numeric / $1 FROM "t" WHERE 0 < "a""#),
+        (
+            r#"SELECT "a"::numeric / $1 FROM "t" WHERE "n" < $1"#,
+            r#"SELECT "a"::numeric / $1 FROM "t" WHERE $1 > "n""#,
+        ),
+        (
+            r#"SELECT CAST("a" AS double precision) / $1 FROM "t" WHERE "f" < $1"#,
+            r#"SELECT CAST("a" AS double precision) / $1 FROM "t" WHERE $1 > "f""#,
+        ),
+    ]);
+    each_refused(
+        "is divided",
+        &[
+            // `b / $1` is the first use in one statement, and an integer division there.
+            (
+                r#"SELECT "a" FROM "t" WHERE "a"::numeric < $1 AND "b" / $1 > 1"#,
+                r#"SELECT "a" FROM "t" WHERE "b" / $1 > 1 AND "a"::numeric < $1"#,
+            ),
+        ],
+    );
+    // The mark is the frontend's: no plan carries it, as a key or in a name spelled from a value
+    // (the literal beside `n::double precision` is converted by a function named after that cast).
+    for q in [
+        r#"SELECT "a"::numeric / $1, "a"::double precision, "s"::numeric FROM "t" WHERE "n"::double precision < 1"#,
+        r#"INSERT INTO "u" ("k", "n") SELECT "a", "a"::numeric / 3.0 FROM "t" WHERE "n"::double precision > 1"#,
+        r#"UPDATE "t" SET "f" = "a"::double precision WHERE "n"::double precision > $1 RETURNING "a"::numeric"#,
+    ] {
+        let plan = seeded(q, q).unwrap_or_else(|e| panic!("expected Ok, got {e}\n{q}"));
+        assert!(!plan.to_string().contains("written"), "{plan}");
+    }
+    // Under the declared catalog a cast to a float is the plan's own conversion, where the inferred
+    // one makes it a function before the lowering: the mark is on other nodes there.
+    for q in [
+        r#"SELECT "a"::numeric / 2.0, "a"::double precision FROM "t" WHERE "n"::double precision < 1"#,
+        r#"INSERT INTO "u" ("k", "n") SELECT "a", "a"::numeric / 3.0 FROM "t" WHERE "n"::double precision > 1"#,
+        r#"UPDATE "t" SET "f" = "a"::double precision WHERE "n"::double precision > 1 RETURNING "a"::numeric"#,
+    ] {
+        let plan = lower_with(&format!("{NUMBERS}\n{q};\n{q};"), CatalogSource::Declared)
+            .unwrap_or_else(|e| panic!("expected Ok, got {e}\n{q}"));
+        assert!(!plan.to_string().contains("written"), "{plan}");
+    }
+    // And `a::numeric / 2.0` is still the term `a / 2.0` is.
+    let plan = seeded(r#"SELECT "a"::numeric / 2.0 FROM "t""#, r#"SELECT "a" / 2.0 FROM "t""#).unwrap();
+    assert_eq!(plan["queries"][0], plan["queries"][1]);
+}
+
+/// A function reads an untyped argument by its candidates, a `double precision` where it has
+/// several for numbers, and computes with the type it finds: `sqrt(2)` is `1.4142135623730951` as
+/// a `double precision` and `1.414213562373095` as a `numeric`, which `=` tells apart (#583).
+#[test]
+fn a_function_does_not_read_a_parameter_typed_by_the_order_of_its_uses() {
+    each_refused(
+        "is an argument of",
+        &[
+            // `sqrt($1)`, `abs($1)` and `round($1)` make `$1` a `double precision` where they come
+            // first, so `a < $1` is not `a <= $1 - 1` there: `2.5` is a value.
+            (
+                r#"SELECT "a" FROM "t" WHERE sqrt($1) > 0 AND "a" < $1"#,
+                r#"SELECT "a" FROM "t" WHERE sqrt($1) > 0 AND "a" <= $1 - 1"#,
+            ),
+            (
+                r#"SELECT "a" FROM "t" WHERE abs($1) > 0 AND "a" < $1"#,
+                r#"SELECT "a" FROM "t" WHERE abs($1) > 0 AND "a" <= $1 - 1"#,
+            ),
+            (
+                r#"SELECT "a" FROM "t" WHERE round($1) > 0 AND "a" < $1"#,
+                r#"SELECT "a" FROM "t" WHERE round($1) > 0 AND "a" <= $1 - 1"#,
+            ),
+            // A `numeric` in one statement, a `double precision` in the other.
+            (
+                r#"SELECT sqrt($1) FROM "t" WHERE "n" < $1"#,
+                r#"SELECT sqrt($1) FROM (SELECT "n" FROM "t" WHERE "n" < $1) AS "q""#,
+            ),
+        ],
+    );
+    each_refused(
+        "is under an argument of SQRT",
+        &[(
+            r#"SELECT "a" FROM "t" WHERE "n" < $1 AND sqrt($1 + 1) > "a""#,
+            r#"SELECT "a" FROM "t" WHERE sqrt($1 + 1) > "a" AND "n" < $1"#,
+        )],
+    );
+    each_lowers(&[
+        // `abs` of an integer is `abs` of the equal `numeric`.
+        (
+            r#"SELECT "a" FROM "t" WHERE "n" < $1 AND abs($1 + 1) > "a""#,
+            r#"SELECT "a" FROM "t" WHERE abs($1 + 1) > "a" AND "n" < $1"#,
+        ),
+        // Postgres has one `left`, and it reads an integer there.
+        (
+            r#"SELECT left("s", $1) FROM "t" WHERE "a" < $1"#,
+            r#"SELECT left("s", $1) FROM "t" WHERE $1 > "a""#,
+        ),
+    ]);
+}
+
+/// A parameter that is a float in one statement and an integer or a `numeric` in the other is
+/// read alike by nothing (#583): `0.2 + 0.1` is `0.30000000000000004` as a float and `0.3` as a
+/// `numeric`, and a float compares a `numeric` literal as the float nearest to it.
+#[test]
+fn a_parameter_that_is_a_float_by_the_order_of_its_uses_is_refused() {
+    each_refused(
+        "meets a float and",
+        &[
+            (
+                r#"SELECT "a" FROM "t" WHERE "f" < $1 AND $1 + 0.1 > "g""#,
+                r#"SELECT "a" FROM "t" WHERE $1 + 0.1 > "g" AND "f" < $1"#,
+            ),
+            (
+                r#"SELECT "a" FROM "t" WHERE "f" < $1 AND $1 > 0.1000000000000000001"#,
+                r#"SELECT "a" FROM "t" WHERE $1 > 0.1000000000000000001 AND "f" < $1"#,
+            ),
+            (
+                r#"SELECT "a" FROM "t" WHERE "f" < $1 AND $1 / 2 > "a""#,
+                r#"SELECT "a" FROM "t" WHERE $1 / 2 > "a" AND "f" < $1"#,
+            ),
+        ],
+    );
+    // A float wherever it is used.
+    each_lowers(&[(
+        r#"SELECT "a" FROM "t" WHERE "f" < $1 AND "g" > $1"#,
+        r#"SELECT "a" FROM "t" WHERE "g" > $1 AND "f" < $1"#,
+    )]);
+}
+
+/// Postgres types a parameter at its first use whether or not anything reads that use (issue
+/// #582). A `WITH` binding nothing reads and the `ORDER BY` of a subquery that takes no row slice
+/// are analysed first and change no row, so the frontend drops them, and typed the parameter by
+/// what was left: in each of these `$1` is a `numeric` to Postgres and was an integer to the plan,
+/// to which `a < $1` is `a <= $1 - 1`. `t = {(1, 2)}` and `$1 = 2.5` tell the two apart.
+#[test]
+fn a_parameter_named_in_a_part_that_is_not_read_is_refused() {
+    each_refused(
+        "is not read",
+        &[
+            (
+                r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1) SELECT "a" FROM "t" WHERE "a" < $1"#,
+                r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1) SELECT "a" FROM "t" WHERE "a" <= $1 - 1"#,
+            ),
+            // A binding read only by one nothing reads.
+            (
+                r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1), "d" AS (SELECT "id" FROM "c") SELECT "a" FROM "t" WHERE "a" < $1"#,
+                r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1), "d" AS (SELECT "id" FROM "c") SELECT "a" FROM "t" WHERE "a" <= $1 - 1"#,
+            ),
+            (
+                r#"SELECT "q"."a" FROM (SELECT "a" FROM "t" ORDER BY "n" < $1) AS "q" WHERE "q"."a" < $1"#,
+                r#"SELECT "q"."a" FROM (SELECT "a" FROM "t" ORDER BY "n" < $1) AS "q" WHERE "q"."a" <= $1 - 1"#,
+            ),
+            (
+                r#"SELECT "a" FROM "t" WHERE "a" IN (SELECT "a" FROM "t" ORDER BY "n" < $1) AND "a" < $1"#,
+                r#"SELECT "a" FROM "t" WHERE "a" IN (SELECT "a" FROM "t" ORDER BY "n" < $1) AND "a" <= $1 - 1"#,
+            ),
+            (
+                r#"SELECT "a" FROM "t" WHERE EXISTS (SELECT 1 FROM "u" ORDER BY "u"."n" < $1) AND "a" < $1"#,
+                r#"SELECT "a" FROM "t" WHERE EXISTS (SELECT 1 FROM "u" ORDER BY "u"."n" < $1) AND "a" <= $1 - 1"#,
+            ),
+            // One statement with the part and one without: the two were one tree to `reflexive`.
+            (
+                r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1) SELECT $1 / 2 FROM "t""#,
+                r#"SELECT $1 / 2 FROM "t""#,
+            ),
+            (
+                r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1) UPDATE "t" SET "a" = 1 WHERE "a" < $1"#,
+                r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1) UPDATE "t" SET "a" = 1 WHERE "a" <= $1 - 1"#,
+            ),
+        ],
+    );
+    each_lowers(&[
+        // Named nowhere else: whatever its type, nothing reads it.
+        (
+            r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1) SELECT "a" FROM "t" WHERE "a" > 0"#,
+            r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1) SELECT "a" FROM "t" WHERE 0 < "a""#,
+        ),
+        // A binding that is read, and an `ORDER BY` a row slice reads.
+        (
+            r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "a" < $1) SELECT "id" FROM "c" WHERE "id" < $1"#,
+            r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "a" < $1) SELECT "id" FROM "c" WHERE $1 > "id""#,
+        ),
+        (
+            r#"SELECT "a" FROM "t" WHERE "a" IN (SELECT "a" FROM "t" ORDER BY "a" < $1 LIMIT 1) AND "a" < $1"#,
+            r#"SELECT "a" FROM "t" WHERE "a" IN (SELECT "a" FROM "t" ORDER BY "a" < $1 LIMIT 1) AND $1 > "a""#,
+        ),
+        // The statement's own `ORDER BY` and `LIMIT` are read last, after every other use.
+        (
+            r#"SELECT "a" FROM "t" WHERE "a" < $1 ORDER BY "n" < $1"#,
+            r#"SELECT "a" FROM "t" WHERE $1 > "a" ORDER BY "n" < $1"#,
+        ),
+        (r#"SELECT "a" FROM "t" WHERE "a" < $1 LIMIT $1"#, r#"SELECT "a" FROM "t" WHERE $1 > "a" LIMIT $1"#),
+    ]);
+    // The same holds of the pair `reflexive` settles without a plan.
+    let pair = |q0: &str, q1: &str| format!("{NUMBERS}\n{q0};\n{q1};");
+    assert!(!sqleq::reflexive(&pair(
+        r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1) SELECT $1 / 2 FROM "t""#,
+        r#"SELECT $1 / 2 FROM "t""#,
+    )));
+    // One statement twice is typed one way.
+    let q = r#"WITH "c" AS (SELECT "id" FROM "t" WHERE "n" < $1) SELECT $1 / 2 FROM "t""#;
+    assert!(sqleq::reflexive(&pair(q, q)));
+}
+
+/// A `RETURNING` list or an `ON CONFLICT` clause the two statements share is compared as text and
+/// never lowered, so nothing typed a parameter by it (#582): in `RETURNING n < $1, $1 / 2` the
+/// comparison makes `$1` a `numeric`, unless a use before it made it an integer, and the list then
+/// returns `1` where it returned `1.5`. So a parameter of such a part is named nowhere else.
+#[test]
+fn a_parameter_of_a_shared_part_is_named_nowhere_else() {
+    each_refused(
+        "the two statements share names $1",
+        &[
+            (
+                r#"UPDATE "t" SET "a" = 1 WHERE "id" > coalesce($1, 0) * 0 RETURNING "n" < $1, $1 / 2"#,
+                r#"UPDATE "t" SET "a" = 1 WHERE "id" > 0 RETURNING "n" < $1, $1 / 2"#,
+            ),
+            (
+                r#"DELETE FROM "t" WHERE "id" > coalesce($1, 0) * 0 RETURNING "n" < $1, $1 / 2"#,
+                r#"DELETE FROM "t" WHERE "id" > 0 RETURNING "n" < $1, $1 / 2"#,
+            ),
+            (
+                r#"INSERT INTO "u" ("k", "n") SELECT "a" + coalesce($1, 0) * 0, 1 FROM "t" RETURNING "n" < $1, $1 / 2"#,
+                r#"INSERT INTO "u" ("k", "n") SELECT "a", 1 FROM "t" RETURNING "n" < $1, $1 / 2"#,
+            ),
+            (
+                r#"INSERT INTO "u" ("k", "n") VALUES (1, 1) ON CONFLICT ("k") DO UPDATE SET "n" = CASE WHEN "u"."n" < $1 THEN $1 / 2 ELSE 0 END"#,
+                r#"INSERT INTO "u" ("k", "n") VALUES (1 + coalesce($1, 0) * 0, 1) ON CONFLICT ("k") DO UPDATE SET "n" = CASE WHEN "u"."n" < $1 THEN $1 / 2 ELSE 0 END"#,
+            ),
+            // Both statements name it before the list, in two orders: one types it as a `numeric`
+            // and the other as an integer, and the list divides what it finds.
+            (
+                r#"UPDATE "t" SET "a" = 1 WHERE "n" < $1 AND $1 > 0 RETURNING $1 / 2"#,
+                r#"UPDATE "t" SET "a" = 1 WHERE $1 > 0 AND "n" < $1 RETURNING $1 / 2"#,
+            ),
+        ],
+    );
+    each_lowers(&[
+        // The list alone names it.
+        (
+            r#"UPDATE "t" SET "a" = 1 WHERE "id" > 0 RETURNING "n" < $1, $1 / 2"#,
+            r#"UPDATE "t" SET "a" = 1 WHERE 0 < "id" RETURNING "n" < $1, $1 / 2"#,
+        ),
+        (
+            r#"INSERT INTO "u" ("k", "n") VALUES (1, 1) ON CONFLICT ("k") DO UPDATE SET "n" = $1"#,
+            r#"INSERT INTO "u" ("k", "n") VALUES (1, 1.0) ON CONFLICT ("k") DO UPDATE SET "n" = $1"#,
+        ),
+        // No list, and two lists, which are lowered and compared as values.
+        (
+            r#"UPDATE "t" SET "a" = 1 WHERE "a" < $1"#,
+            r#"UPDATE "t" SET "a" = 1 WHERE $1 > "a""#,
+        ),
+        (
+            r#"UPDATE "t" SET "a" = 1 WHERE "a" < $1 RETURNING "a" + $1"#,
+            r#"UPDATE "t" SET "a" = 1 WHERE $1 > "a" RETURNING $1 + "a""#,
+        ),
+    ]);
+}
