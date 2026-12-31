@@ -1142,8 +1142,46 @@ what it is or refused:
 - **A join-delete or join-update is a semi-join only when nothing it assigns or returns reads the
   join.** `DELETE FROM t USING u WHERE p` deletes the rows `EXISTS (SELECT 1 FROM u WHERE p)` keeps,
   but when several `u` rows match, a `SET` or `RETURNING` reading `u` takes an unspecified one of
-  them. Those are refused, and so is a bare `RETURNING *`, which reaches `u`'s columns. Reading `u`
-  includes naming it: `RETURNING u` is its whole row, and so is `row_to_json(u)`.
+  them. A `RETURNING` that reads `u` is refused, and so is a bare `RETURNING *`, which reaches `u`'s
+  columns. Reading `u` includes naming it: `RETURNING u` is its whole row, and so is
+  `row_to_json(u)`. A `SET` that reads `u` is not a semi-join and is read as the entry below says.
+- **An `UPDATE … FROM` whose `SET` reads the `FROM` list is its join only where no row matches
+  twice, and the plan says so.** `UPDATE t SET c = u.x FROM u WHERE p` is read over `t` left-joined
+  to `u` on `p`: a row of `t` that matches no row of `u` keeps its values, and one that matches a
+  row takes them from it (`src/dml.rs`, "An `UPDATE … FROM` that reads its `FROM` list"). A row
+  that matches several rows of `u` is in that join once for each, where Postgres updates it once,
+  from one of them that it does not specify. On such a database the join is not the statement,
+  and the database is still inside the claim. Five things keep the reading honest.
+  - *The assumption is a goal of the pair.* Each side read this way adds a goal,
+    `determinacy-a` or `determinacy-b`, whose two queries are that side's own: the target's rows
+    once for each match (`FROM t, u WHERE p`) against once for having one (`FROM t WHERE EXISTS
+    (…)`). The two are equal on a database exactly where no row of the target matches twice
+    there, so a proof of the goal says the join is the statement on every database. The pair is
+    proved only where every such goal is, beside its claims.
+  - *Its role is written out.* The goal's `role` is `assumption`, where a claim's is `claim`
+    (`ir::Role`). A database that tells an assumption's two queries apart is one the other goals'
+    plans do not state the pair on, and no database on which the two statements differ. So
+    `sqleq-cvc5` never calls a model of such a goal exact, and neither a model of a claim found
+    while an assumption stands unproved: it answers the assumptions first. A reader that does
+    not know a role refuses the plan.
+  - *A matched row is known by a marker, not by the predicate.* The joined side carries a constant
+    column of the frontend's own (`q_m.q_match`), which is `NULL` exactly beside a row that
+    matched nothing. `p` cannot say that: over an empty `u`, `u.k = t.k OR t.a = 1` matches no
+    row and is true of the `NULL`s beside a row whose `a` is 1. A statement that uses one of the
+    marker's two names itself is refused, since the marker is one more relation in the scope its
+    own names are read in.
+  - *One `WITH` for both statements.* An assumption is about one statement, and its two queries
+    stand one on each side of the pair, where a statement's `WITH` goes with the query in its
+    place. A block about one statement would then read its names under the other's bindings, so
+    a pair read this way is refused unless its two `WITH` clauses are the same, or neither
+    statement has one.
+  - *Strict.* Two statements that would take their values from the same one of several rows, or
+    whose values do not depend on which it is, are not proved. Which row Postgres takes is not
+    specified, and nothing here says two statements are given the same one.
+
+  A side whose `FROM` only filters is the semi-join it was and adds no goal. Still refused: a
+  `RETURNING` item that may read the `FROM` list, on an `UPDATE` or a `DELETE`. The pairs are
+  `tests/pairs/dml/update_from_*`.
 - **A row assignment is the assignments of its fields.** `UPDATE t SET (a, b) = (x, y)` is
   `SET a = x, b = y`: each column takes the field at its place, and every field is read off the
   row as it was before the statement, as every value of a list of assignments is, so
@@ -1163,8 +1201,9 @@ what it is or refused:
   union does. Each goal is lowered from the pair again, through every refusal and rewrite the
   union passes, and a pair with a goal that does not lower has no list. A reader that knows the
   field reads the list in full or refuses the plan (`goals:…`): a goal it skipped would be a
-  question nobody asked. And a goal's role is written out (`claim`), so that a later goal that
-  states an assumption cannot be read as a part of the claim by a build that does not know it.
+  question nobody asked. And a goal's role is written out (`claim`, or `assumption` for what the
+  claims' plans take for granted, as in the entry above), and a role a build does not know is a
+  plan it refuses, so that no goal is read as something it is not.
 - **Two `RETURNING` lists that differ are two queries.** A list the two sides share is never
   read: the rows it is applied to are compared in its place (the entry above). Where the two lists
   are not one projection, each is read as the query it is over the rows its statement returns

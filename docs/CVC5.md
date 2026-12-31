@@ -193,7 +193,12 @@ as a problem of its own: cvc5 often runs out of time on one table split in two b
 less often on a half of it. The row is `EQ` where every goal is `unsat`. A model of one goal is a model of the plan,
 so the first one found is the row's, and the row's `goal` names the goal it is of; a goal that
 got no answer does not stop the ones after it from being asked. The goals share the row's time,
-each given an even part of what is left when it starts. On the bounded axis `BOUNDED` and its
+each given an even part of what is left when it starts. A goal whose `role` is `assumption`
+states what the other goals' plans take for granted (an `UPDATE … FROM` read over its join
+matches no row twice), and is asked before them. A model of such a goal is a database the plans
+do not state the pair on, and a model of a claim found while an assumption is unproved may be
+one too: neither is `model_exact`, and `model_inexact` names the assumption. Under `--bound`
+nothing is proved, so every model of a plan with an assumption is a candidate. On the bounded axis `BOUNDED` and its
 `bound` say what holds of every goal. A list the binary does not read in full is `NOTRANS`
 (`goals:…`), and `--smt2` writes one file a goal, `<name>.<goal>.smt2`.
 

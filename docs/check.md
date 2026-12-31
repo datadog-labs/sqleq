@@ -405,7 +405,11 @@ Mechanics worth knowing before reading a slow run:
   answers each goal as a problem of its own, in order, and the case is `proved` where every goal
   is; otherwise the bucket is the first goal's that was not, and the driver's row names it
   (`goal`). The plan's two queries state the same goals in one `UNION ALL`, for a reader that
-  knows no goals.
+  knows no goals. A goal may state an assumption instead of a part of the claim: an
+  `UPDATE … FROM` whose `SET` reads its `FROM` list is read over a join, which is the statement
+  only where no row matches twice (`determinacy-a`, `determinacy-b`). The case is `proved` only
+  with such a goal proved too, and anything a prover says against one is `no-proof` (`unknown`
+  on the bounded axis): it is said of the plan, not of the pair.
 - `sqleq-solver` needs only its binary, which `cargo build --release` builds (the default `solver`
   feature): it compiles Z3 from source and links it in, so nothing is needed at run time (the first build needs
   cmake 3.26 or newer and a C++20 compiler whose standard library has `<format>`, such as GCC 13 or

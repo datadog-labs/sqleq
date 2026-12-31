@@ -71,6 +71,13 @@
 //! cannot read in full is `NOTRANS` (`goals:…`). With `--smt2`, each goal's problem is
 //! `DIR/<name>.<goal>.smt2`.
 //!
+//! A goal that states an assumption ([`ir::Role::Assumption`]) is answered before the claims,
+//! whatever its place in the list. The claims' plans state the pair only on a database where every
+//! assumption's two queries are equal, so a model is one of the pair only once each assumption is
+//! proved. A model of an assumption itself, and a model of a claim found while an assumption
+//! stands unproved (always so under `--bound`, which proves nothing), is never `model_exact`, and
+//! `model_inexact` names the assumption.
+//!
 //! The sources of two row slices that are taken for one table ([`sqleq::cvc5::check`]) are asked
 //! about in a process of their own (#562). The driver starts itself again on the plan, with the
 //! sources' time as its `--timeout-ms` and with `--sources=I,J[/I,J]...`, which names the two
@@ -188,6 +195,8 @@ struct Config {
 /// read from, which a process asked about its sources is given.
 struct Plan {
     goal: Option<String>,
+    /// Whether the goal states an assumption and not a claim.
+    assumption: bool,
     input: Input,
     json: serde_json::Value,
 }
@@ -596,7 +605,9 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     // The plans to answer: each goal's where the plan lists its pair's goals, under the goal's
     // name, and otherwise the plan itself. A list this build does not read in full leaves the
     // pair unanswered: a pair is proved by every goal or by none.
-    let listed: Vec<(Option<String>, serde_json::Value)> = match ir::goals(&ir) {
+    // Each with whether it states an assumption; those come first, so that a claim is asked about
+    // once it is known whether they hold.
+    let listed: Vec<(Option<String>, bool, serde_json::Value)> = match ir::goals(&ir) {
         // Sources are those of one plan: the goal's own is what a process asked about them is given.
         Ok(Some(_)) if cfg.sources.is_some() => {
             row.verdict = "NOTRANS";
@@ -604,8 +615,13 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
             row.ms = t0.elapsed().as_millis();
             return (row, false);
         }
-        Ok(Some(goals)) => goals.into_iter().map(|g| (Some(g.name), g.plan)).collect(),
-        Ok(None) => vec![(None, ir)],
+        Ok(Some(goals)) => {
+            let mut listed: Vec<_> =
+                goals.into_iter().map(|g| (Some(g.name), g.role == ir::Role::Assumption, g.plan)).collect();
+            listed.sort_by_key(|(_, assumption, _)| !assumption);
+            listed
+        }
+        Ok(None) => vec![(None, false, ir)],
         Err(e) => {
             row.verdict = "NOTRANS";
             row.refused = Some(e.to_string());
@@ -615,7 +631,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     };
     // Tier 0 is about the plan's own two trees. Under `--sources` the row is not about them.
     let own = cfg.sources.is_none();
-    if own && listed.iter().all(|(_, plan)| identical_sides(plan)) {
+    if own && listed.iter().all(|(_, _, plan)| identical_sides(plan)) {
         row.verdict = "EQ";
         row.literal = Some(true);
         row.ms = t0.elapsed().as_millis();
@@ -623,9 +639,9 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     }
     // A goal whose two trees are identical is equal by tier 0, and cvc5 is not asked about it.
     let mut plans: Vec<Plan> = Vec::new();
-    for (goal, plan) in listed.into_iter().filter(|(_, plan)| !own || !identical_sides(plan)) {
+    for (goal, assumption, plan) in listed.into_iter().filter(|(_, _, plan)| !own || !identical_sides(plan)) {
         match Input::parse(&plan) {
-            Ok(input) => plans.push(Plan { goal, input, json: plan }),
+            Ok(input) => plans.push(Plan { goal, assumption, input, json: plan }),
             Err(e) => {
                 row.verdict = "NOTRANS";
                 row.refused = Some(e.to_string());
@@ -653,14 +669,15 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
             let mut print = None;
             if !path.is_empty() {
                 let Some(found) = plans.first().and_then(|p| sources_at(&p.input, &opts, &path)) else {
-                    return (Done::NoSources, None, None);
+                    return (Done::NoSources, None, None, None);
                 };
                 print = Some(print_of(&found));
                 plans[0].input = found;
             }
             let ruled_out = |k: u32| ruled_out.store(i64::from(k), Ordering::Relaxed);
-            let (done, goal) = answer(&plans, &opts, dry, smt2_dir.as_deref(), &stem, &path, grace_ms, &ruled_out);
-            (done, goal, print)
+            let (done, goal, candidate) =
+                answer(&plans, &opts, dry, smt2_dir.as_deref(), &stem, &path, grace_ms, &ruled_out);
+            (done, goal, candidate, print)
         }));
         let done = done.unwrap_or_else(|p| {
             let msg = p
@@ -668,7 +685,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
                 .cloned()
                 .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "panic".into());
-            (Done::Panic(msg), None, None)
+            (Done::Panic(msg), None, None, None)
         });
         let _ = tx.send(done);
     });
@@ -683,7 +700,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         Some(b) => rx.recv_timeout(b).ok(),
     };
     row.ms = t0.elapsed().as_millis();
-    let Some((done, goal, print)) = got else {
+    let Some((done, goal, candidate, print)) = got else {
         row.verdict = "HANG";
         row.killed = true;
         row.bound = u32::try_from(reached.load(Ordering::Relaxed)).ok();
@@ -711,9 +728,11 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
             row.unknown = Some(why);
         }
         Done::Outcome(Ok(Outcome::Different { model, exact })) => {
+            // A model under an assumption nothing proved is a candidate whatever else it is.
+            let exact = exact && candidate.is_none();
             row.verdict = "NEQ";
             row.counterexample = Some(model.summary());
-            row.model_inexact = (!exact).then(|| inexact(&model));
+            row.model_inexact = (!exact).then(|| candidate.clone().unwrap_or_else(|| inexact(&model)));
             row.model = Some(model);
             row.model_exact = Some(exact);
         }
@@ -727,9 +746,11 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         }
         Done::Bounded(Err(Failure::Cvc5(e))) => row.error = Some(e),
         Done::Bounded(Ok(Bounded::Different { model, exact, rows })) => {
+            // A model under an assumption nothing proved is a candidate whatever else it is.
+            let exact = exact && candidate.is_none();
             row.verdict = "NEQ";
             row.counterexample = Some(model.summary());
-            row.model_inexact = (!exact).then(|| inexact(&model));
+            row.model_inexact = (!exact).then(|| candidate.clone().unwrap_or_else(|| inexact(&model)));
             row.model = Some(model);
             row.model_exact = Some(exact);
             row.bound = Some(rows);
@@ -782,14 +803,16 @@ fn answer(
     path: &[(usize, usize)],
     grace_ms: u64,
     ruled_out: &dyn Fn(u32),
-) -> (Done, Option<String>) {
+) -> (Done, Option<String>, Option<String>) {
     let started = Instant::now();
     let single = plans.len() == 1;
     // The first goal that got no answer.
     let mut open: Option<(Done, Option<String>)> = None;
+    // The first assumption that was not proved, by name.
+    let mut unproved: Option<String> = None;
     // Under `--bound`, the size each goal ruled out every database up to, where it did.
     let mut sizes: Vec<Option<u32>> = Vec::new();
-    for (k, Plan { goal, input, json }) in plans.iter().enumerate() {
+    for (k, Plan { goal, assumption, input, json }) in plans.iter().enumerate() {
         let mut opts = opts.clone();
         if let (Some(cap), false) = (opts.timeout_ms, single) {
             let left = cap.saturating_sub(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -834,11 +857,26 @@ fn answer(
             };
             Done::Outcome(check_asking(input, &opts, path, Some(&ask)))
         };
+        let name = || goal.clone().unwrap_or_default();
+        if *assumption && !matches!(done, Done::Outcome(Ok(Outcome::Equivalent))) {
+            unproved.get_or_insert_with(name);
+        }
         match done {
             Done::Outcome(Ok(Outcome::Equivalent)) => {}
             Done::Bounded(Ok(Bounded::NoModel { rows })) => sizes.push(Some(rows)),
             Done::Outcome(Ok(Outcome::Different { .. } | Outcome::Incomparable(_)))
-            | Done::Bounded(Ok(Bounded::Different { .. } | Bounded::Incomparable(_))) => return (done, goal.clone()),
+            | Done::Bounded(Ok(Bounded::Different { .. } | Bounded::Incomparable(_))) => {
+                let candidate = match (&unproved, *assumption) {
+                    (_, true) => {
+                        Some(format!("of the assumption {}, where the pair's statements need not differ", name()))
+                    }
+                    (Some(a), false) => {
+                        Some(format!("under the assumption {a}, which is not proved and the model need not meet"))
+                    }
+                    (None, false) => None,
+                };
+                return (done, goal.clone(), candidate);
+            }
             other => {
                 sizes.push(match &other {
                     Done::Bounded(Ok(Bounded::Unknown { checked, .. } | Bounded::Timeout { checked })) => *checked,
@@ -850,7 +888,7 @@ fn answer(
     }
     // What every goal ruled out: the least of them, and nothing where one ruled out nothing.
     let every = sizes.iter().copied().collect::<Option<Vec<u32>>>().and_then(|all| all.into_iter().min());
-    match open {
+    let (done, goal) = match open {
         Some((Done::Bounded(Ok(Bounded::Unknown { why, .. })), goal)) => {
             (Done::Bounded(Ok(Bounded::Unknown { why, checked: every })), goal)
         }
@@ -863,7 +901,8 @@ fn answer(
             (Some(_), Some(rows)) => (Done::Bounded(Ok(Bounded::NoModel { rows })), None),
             _ => (Done::Outcome(Ok(Outcome::Equivalent)), None),
         },
-    }
+    };
+    (done, goal, None)
 }
 
 /// A case name as a file name.

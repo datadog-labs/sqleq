@@ -9,6 +9,24 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **An `UPDATE … FROM` whose `SET` reads its `FROM` list is compared, under an assumption the
+  plan states.** Such a pair was refused (`SET value that may read the FROM list`): when several
+  rows of the list match a row of the target, Postgres takes the new values from an unspecified
+  one of them. The statement is now read over its target left-joined to the list, where a row
+  that matched takes its values from the row beside it, and that reading is the statement
+  exactly where no row of the target matches twice. So each side read this way adds a goal to
+  the pair, `determinacy-a` or `determinacy-b`, with the new role `assumption`: its two queries
+  are the target's rows once for each match and once for having one, and they are equal exactly
+  where the statement is determinate. A pair is proved only where its claims and its
+  assumptions are; `UPDATE t SET a = u.x FROM u WHERE u.k = t.c` is, against the same statement
+  written another way, where `u.k` is a key. An unproved assumption decides nothing: `sqleq-cvc5`
+  answers the assumptions first and reports a model as a candidate while one of them stands
+  unproved. Plans carry `"role": "assumption"` on such a goal, and a reader refuses a role it
+  does not know. Still refused: a `RETURNING` item that may read the list, a statement of this
+  kind that uses `q_m` or `q_match` (the names of the frontend's match marker) itself, a pair of
+  this kind whose two `WITH` clauses are not the same, and a MySQL or SQLite pair of such
+  statements, as before. See "An `UPDATE … FROM` whose `SET` reads
+  the `FROM` list" in `docs/SOUNDNESS.md`.
 - **Two `RETURNING` lists that differ are compared as the queries they are.** A pair of
   `UPDATE`s or of `DELETE`s whose `RETURNING` lists were not one list was refused (`RETURNING
   that differs between the two queries`), whatever the lists were: `RETURNING *` against the

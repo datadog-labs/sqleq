@@ -307,7 +307,7 @@ fn lower_inner(
         .map(|(k, name)| {
             let (mut plan, declared, _) = lower_pair(src, ddl_catalog.clone(), source, dml::Select::Goal(k))?;
             attach_constraints(&mut plan, &declared, source);
-            Ok(json!({ "name": name, "role": "claim", "plan": plan }))
+            Ok(json!({ "name": name, "role": dml::role(name), "plan": plan }))
         })
         .collect();
     if let (false, Ok(plans)) = (goals.is_empty(), plans) {

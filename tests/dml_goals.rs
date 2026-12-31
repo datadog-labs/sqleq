@@ -52,6 +52,51 @@ fn the_rows_goal_is_the_plan_of_the_pair_without_returning() {
     assert_ne!(goals[1].plan["queries"][0], goals[1].plan["queries"][1]);
 }
 
+/// An `UPDATE … FROM` whose `SET` reads its `FROM` list is read over a join, which is the statement
+/// only where no row of the target matches twice. The plan says so in a goal for each side read
+/// that way, after its claims and under a role of its own.
+#[test]
+fn an_update_reading_its_from_list_lists_what_its_plans_assume() {
+    let joined = |pair: &str| plan(&format!("CREATE TABLE u (k INT PRIMARY KEY, x INT);\n{pair}"));
+    let plan = joined(
+        "UPDATE t SET a = u.x FROM u WHERE u.k = t.b;
+         UPDATE t SET a = u.x + 0 FROM u WHERE t.b = u.k;",
+    );
+    let goals = ir::goals(&plan).expect("the list is read").expect("the plan lists its goals");
+    assert_eq!(goals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["rows", "determinacy-a", "determinacy-b"]);
+    assert_eq!(
+        goals.iter().map(|g| g.role).collect::<Vec<_>>(),
+        [ir::Role::Claim, ir::Role::Assumption, ir::Role::Assumption]
+    );
+    assert_eq!(plan["goals"][1]["role"], "assumption");
+    for goal in &goals {
+        Input::parse(&goal.plan).unwrap_or_else(|e| panic!("goal {} is not a plan: {e}", goal.name));
+        assert_eq!(goal.plan["schemas"], plan["schemas"], "goal {}", goal.name);
+        assert!(goal.plan.get("goals").is_none(), "goal {} lists goals of its own", goal.name);
+        // No goal is a tautology of the frontend's making: the claim compares two spellings, and
+        // an assumption a join with a semi-join.
+        assert_ne!(goal.plan["queries"][0], goal.plan["queries"][1], "goal {}", goal.name);
+    }
+    // Each assumption is about one side: the two sides join on the same condition written two
+    // ways, so their assumptions are two plans.
+    assert_ne!(goals[1].plan["queries"], goals[2].plan["queries"]);
+    Input::parse(&plan).expect("the plan of the pair is a plan");
+
+    // A side whose `FROM` only filters assumes nothing, and the pair names the side that does.
+    let one = joined(
+        "UPDATE t SET a = 5 FROM u WHERE u.k = t.b AND u.x = 5;
+         UPDATE t SET a = u.x FROM u WHERE u.k = t.b AND u.x = 5;",
+    );
+    let goals = ir::goals(&one).unwrap().unwrap();
+    assert_eq!(goals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["rows", "determinacy-b"]);
+    // Two such sides are a pair of one goal, as they were.
+    let none = joined(
+        "UPDATE t SET a = 5 FROM u WHERE u.k = t.b;
+         UPDATE t SET a = 5 FROM u WHERE t.b = u.k;",
+    );
+    assert!(ir::goals(&none).unwrap().is_none());
+}
+
 /// Two `RETURNING` lists that differ are a goal of their own: each list as the query it is over
 /// the rows its statement returns from. The first goal is the one the pair has without them.
 #[test]
@@ -149,12 +194,23 @@ fn a_goal_list_is_read_in_full_or_refused() {
     assert!(refused(json!([{"name": "rows", "plan": goal("rows")}])).contains("no role"));
     assert!(refused(json!([{"name": "rows", "role": "claim"}])).contains("no plan"));
     assert!(refused(json!([{"name": "rows", "role": "claim", "plan": "rows"}])).contains("no plan"));
-    // A role this build does not know: an assumption's proof, say, is not the pair's.
-    let assumed = refused(json!([
+    // A role this build does not know: what its two queries are to the pair is not known either.
+    let hinted = refused(json!([
         {"name": "rows", "role": "claim", "plan": goal("rows")},
-        {"name": "determinacy", "role": "assumption", "plan": goal("returning")},
+        {"name": "ordering", "role": "hint", "plan": goal("returning")},
     ]));
-    assert!(assumed.contains("determinacy") && assumed.contains("assumption"), "{assumed}");
+    assert!(hinted.contains("ordering") && hinted.contains("hint"), "{hinted}");
+    // An assumption is read, and says it is one.
+    let assumed = ir::goals(&with(json!([
+        {"name": "rows", "role": "claim", "plan": goal("rows")},
+        {"name": "determinacy-a", "role": "assumption", "plan": goal("returning")},
+    ])))
+    .unwrap()
+    .unwrap();
+    assert_eq!(assumed.iter().map(|g| (g.name.as_str(), g.role)).collect::<Vec<_>>(), [
+        ("rows", ir::Role::Claim),
+        ("determinacy-a", ir::Role::Assumption)
+    ]);
     // A goal lowered under another dialect than the plan that lists it.
     let mut mysql = goal("rows");
     mysql["dialect"] = json!("mysql");
