@@ -136,6 +136,9 @@ pub struct QCast {
     pub name: String,
     /// The cast's target type: the symbol's declared return type.
     pub ret: Ty,
+    /// The target as the query spelled it and Postgres reads it ([`cast_target_spelling`]): what
+    /// type the result is of, which `ret` does not say of an opaque one.
+    pub target: String,
 }
 
 /// What the rewrite produced.
@@ -149,6 +152,9 @@ pub struct Rewrite {
     /// raises it once it knows the pair is aligned. The tree is rewritten as if the uses agreed,
     /// which is what the alignment check reads.
     pub mistyped: Option<FrontendError>,
+    /// The parameters some cast is over. Each has one type in both statements once `mistyped` is
+    /// raised: the cast's, which every use of it states.
+    pub cast_params: std::collections::BTreeSet<u32>,
 }
 
 /// What the cast rewrite reads beside the queries and what inference made of them.
@@ -1038,6 +1044,7 @@ fn decide(
             // on the type, and takes rule 5b like any other qualified cast.
             let key = type_key(&txt);
             if let Some(n) = placeholder_index(op) {
+                rw.cast_params.insert(n);
                 if !uses.get(&n).is_some_and(|u| u.all_state(&key)) && rw.mistyped.is_none() {
                     rw.mistyped = Some(unsupported(format!(
                         "${n} is cast to {txt}, but not every use of ${n} states that type: Postgres \
@@ -1159,6 +1166,7 @@ fn decide(
                     rw.qcasts.push(QCast {
                         name: format!("qcast{}", rw.qcasts.len()),
                         ret: tq,
+                        target: cast_target_spelling(&txt),
                     });
                     rw.qcasts.len() - 1
                 });
@@ -1546,7 +1554,7 @@ mod tests {
         .expect("rewrites");
         assert_eq!(q[0], "SELECT t.name FROM t");
         assert!(q[1].contains("qcast0"), "{}", q[1]);
-        assert_eq!(rw.qcasts, vec![QCast { name: "qcast0".into(), ret: Ty::Str }]);
+        assert_eq!(rw.qcasts, vec![QCast { name: "qcast0".into(), ret: Ty::Str, target: "varchar(8)".into() }]);
     }
 
     #[test]
@@ -1572,7 +1580,7 @@ mod tests {
         // A float is not a REAL: it rounds. Its cast is a `qcast` into the opaque type.
         let (q, rw) = run("SELECT t.user_id::float FROM t").expect("rewrites");
         assert!(q[0].contains("qcast0"), "{}", q[0]);
-        assert_eq!(rw.qcasts, vec![QCast { name: "qcast0".into(), ret: Ty::Opaque }]);
+        assert_eq!(rw.qcasts, vec![QCast { name: "qcast0".into(), ret: Ty::Opaque, target: "float".into() }]);
     }
 
     #[test]
@@ -1612,7 +1620,7 @@ mod tests {
         // on 5b, which names the conversion instead of dropping or retargeting it.
         let (q, rw) = run("SELECT (t.a + 1)::integer FROM t").expect("rewrites");
         assert_eq!(q[0], "SELECT qcast0(t.a + 1) FROM t");
-        assert_eq!(rw.qcasts, vec![QCast { name: "qcast0".into(), ret: Ty::Int }]);
+        assert_eq!(rw.qcasts, vec![QCast { name: "qcast0".into(), ret: Ty::Int, target: "integer".into() }]);
     }
 
     #[test]

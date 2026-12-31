@@ -67,10 +67,20 @@
 //! ([`crate::types::WRITTEN`]) and the check reads a marked cast at the type it names, and every
 //! other conversion as the operand under it ([`promoted`]).
 //!
-//! The classes are the plan's. Two Postgres types that are one class to it, a `real` and a
-//! `double precision`, or none, a `date` and a `timestamp`, a cast to a float that an inferring
-//! catalog made a function, type a parameter two ways as well, and this check does not see it
-//! (#584).
+//! # Two Postgres types can be one type to the plan, or none
+//!
+//! The classes are the plan's, and coarser than Postgres's types (#584). A `real` and a `double
+//! precision` are one opaque class; a parameter is a `date` or a `timestamp` for the whole pair,
+//! converted where it meets the other; a cast to a float that an inferring catalog made a function
+//! has no class. Postgres converts between the two types of each such pair by itself, so both
+//! statements run and each reads the parameter as the type it met first: `0.1` as a `real` is
+//! above `0.1` as a `double precision`, and `'2024-01-02 12:00'` as a `date` has no time of day.
+//! So the check also reads the type of each value beside a parameter as finely as the frontend
+//! can tell what Postgres has there ([`Kind`]), and refuses a parameter that meets two of them
+//! Postgres converts between and does not read alike ([`two_types`]). Two types it converts
+//! between none of, a `timestamp` and an `interval`, are not refused: the statement that typed
+//! the parameter as the one fails where it meets the other. And a parameter the query casts is
+//! not asked: the cast rewrite refused the pair unless every use of it states the cast's type.
 //!
 //! Only parameters whose type inference gave are checked. A `declare` line that types `QP<n>` stands
 //! for a client that declared the parameter's type, which Postgres takes as given.
@@ -80,7 +90,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::error::{unsupported, Result};
-use crate::types::{coarse_class, is_opaque, opaque_identity, ty_of, untag, IDENTITY_OPAQUE, WRITTEN};
+use crate::types::{coarse_class, declared_of, is_opaque, opaque_identity, ty_of, untag, IDENTITY_OPAQUE, WRITTEN};
 
 /// The operations whose operands Postgres resolves to one type, so that an untyped parameter among
 /// them takes the type of the others: the comparisons, `IS [NOT] DISTINCT FROM` among them, which
@@ -208,9 +218,11 @@ const INTEGER_ARGUMENT: &[(&str, &[usize])] = &[
 ];
 
 /// Refuse a lowered pair in which a parameter whose type inference gave is read by an operation
-/// that computes another value for another of the types Postgres may have given it (#583): see the
-/// module docs. `inferred` names the `QP<n>` functions whose type inference gave.
-pub fn refuse_order_read(input: &Value, inferred: &BTreeSet<String>) -> Result<()> {
+/// that computes another value for another of the types Postgres may have given it (#583), or
+/// meets two types Postgres converts between and the plan need not tell apart (#584): see the
+/// module docs. `inferred` names the `QP<n>` functions whose type inference gave, and `casts`
+/// says what the cast rewrite knows of the pair.
+pub fn refuse_order_read(input: &Value, inferred: &BTreeSet<String>, casts: &Casts) -> Result<()> {
     if inferred.is_empty() {
         return Ok(());
     }
@@ -229,9 +241,213 @@ pub fn refuse_order_read(input: &Value, inferred: &BTreeSet<String>) -> Result<(
             )));
         }
     }
+    // Two types Postgres tells apart and converts between by itself, which the plan may type alike:
+    // two floats, two of a date and the timestamps, a cast an inferring catalog made a function.
+    let mut kinds = BTreeMap::new();
+    queries().for_each(|q| kinds_met(q, inferred, casts, &mut kinds));
+    // A parameter the query casts is the cast's type in both statements: `casts::rewrite_casts`
+    // refused the pair unless every use of it states that type, a cast or not.
+    for (name, kinds) in kinds.iter().filter(|(name, _)| !casts.over.contains(*name)) {
+        if let Some((one, other)) = two_types(kinds) {
+            let p = name.replace("QP", "$");
+            return Err(unsupported(format!(
+                "{p} meets {one} and {other}: {first_use}, as {one} in a statement where that use comes \
+                 first and as {other} where the other does, and it converts between the two where they meet"
+            )));
+        }
+    }
     let typed_two_ways = met.iter().filter(|(_, classes)| classes.len() > 1);
     let two_ways: BTreeSet<&str> = typed_two_ways.map(|(p, _)| p.as_str()).collect();
     queries().try_for_each(|q| order_read(q, inferred, &two_ways))
+}
+
+/// What the cast rewrite ([`crate::casts`]) knows of the pair's types and the plan does not say.
+#[derive(Default)]
+pub struct Casts {
+    /// The target of each cast the rewrite made a function, by the function's name (`QCAST<k>`), as
+    /// Postgres reads the spelling: the type the result is of.
+    pub targets: BTreeMap<String, String>,
+    /// The parameters (`QP<n>`) some cast of the pair is over.
+    pub over: BTreeSet<String>,
+}
+
+/// The type of a value beside a parameter, as finely as the frontend can tell what Postgres types
+/// it as: what the parameter is if that use is its first. The plan's own types are coarser. Its
+/// floats are one opaque class, a cast an inferring catalog made a function is of no class at all,
+/// and a parameter is of one type in every comparison, converted where the other operand is of
+/// another (#584).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    /// One of the integer types. They read a number alike but for the range each holds, and a
+    /// value out of range is an error.
+    Integer,
+    Numeric,
+    Real,
+    Double,
+    /// A float whose width nothing says: the result of a function.
+    Float,
+    Date,
+    Timestamp,
+    TimestampTz,
+    /// A type the frontend has a name for and knows no conversion of.
+    Named(String),
+    /// A value whose type nothing names: what an operation the frontend does not know gives.
+    Unnamed(String),
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Kind::Integer => f.write_str(INTEGER),
+            Kind::Numeric => f.write_str(NUMERIC),
+            Kind::Real => f.write_str("a real"),
+            Kind::Double => f.write_str("a double precision"),
+            Kind::Float => f.write_str("a float of a width the plan does not say"),
+            Kind::Date => f.write_str("a date"),
+            Kind::Timestamp => f.write_str("a timestamp"),
+            Kind::TimestampTz => f.write_str("a timestamp with time zone"),
+            Kind::Named(t) => write!(f, "a value of type {t}"),
+            Kind::Unnamed(op) => write!(f, "a value of a type the plan does not name ({op})"),
+        }
+    }
+}
+
+impl Kind {
+    fn is_float(&self) -> bool {
+        matches!(self, Kind::Real | Kind::Double | Kind::Float)
+    }
+
+    fn is_number(&self) -> bool {
+        self.is_float() || matches!(self, Kind::Integer | Kind::Numeric)
+    }
+
+    fn is_time(&self) -> bool {
+        matches!(self, Kind::Date | Kind::Timestamp | Kind::TimestampTz)
+    }
+}
+
+/// Two of `kinds` that Postgres converts between by itself and does not read alike, so that a
+/// parameter is one of them by the order of its uses and the statement runs whichever it is: two
+/// floats, or a float and another number (a float rounds, and a `real` as a `double precision`
+/// does not); two of `date`, `timestamp` and `timestamptz` (the one drops the time of day, the
+/// other the zone). An integer and a `numeric` are such a pair too, and one whose every operation
+/// but a division and a function reads the two alike, which is what the rest of
+/// [`refuse_order_read`] refuses. A value of a type nothing names may be of any of these, so it is
+/// another type beside each, and beside another such value.
+///
+/// Two types of two families are no such pair. Postgres converts between none of them, so the
+/// statement that types the parameter as the one fails where it meets the other.
+fn two_types(kinds: &BTreeSet<Kind>) -> Option<(&Kind, &Kind)> {
+    let other_than = |one: &Kind, keep: fn(&Kind) -> bool| kinds.iter().find(|k| *k != one && keep(k));
+    if let Some(float) = kinds.iter().find(|k| k.is_float()) {
+        if let Some(other) = other_than(float, Kind::is_number) {
+            return Some((float, other));
+        }
+    }
+    if let Some(time) = kinds.iter().find(|k| k.is_time()) {
+        if let Some(other) = other_than(time, Kind::is_time) {
+            return Some((time, other));
+        }
+    }
+    let unnamed = kinds.iter().find(|k| matches!(k, Kind::Unnamed(_)))?;
+    let convertible = |k: &Kind| k.is_number() || k.is_time() || matches!(k, Kind::Unnamed(_));
+    other_than(unnamed, convertible).map(|other| (other, unnamed))
+}
+
+/// The [`Kind`]s each inferred parameter meets, over one query: its own type where the plan has a
+/// type of its own for it, and each value beside it in an operation that gives its operands one
+/// type, as [`company`] finds them.
+fn kinds_met(v: &Value, inferred: &BTreeSet<String>, casts: &Casts, met: &mut BTreeMap<String, BTreeSet<Kind>>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(name) = inferred_param(v, inferred) {
+                // An opaque parameter was typed by a use, which is one of those below or none this
+                // check reads; its type says no more than that.
+                let own = (!is_opaque(&ty_of(v))).then(|| kind_of(v, inferred, casts));
+                met.entry(name.to_string()).or_default().extend(own);
+            }
+            let op = m.get("operator").and_then(Value::as_str).unwrap_or("");
+            let operand = m.get("operand").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            // `x = ANY($1)` makes `$1` an array of what `x` is, so two of them are read as two
+            // comparisons are.
+            let quantified = op.ends_with(" ANY") || op.ends_with(" ALL");
+            if ONE_TYPE.contains(&op) || TESTS.contains(&op) || op.starts_with("q_arith_") || quantified {
+                for (i, p) in operand.iter().enumerate() {
+                    let Some(name) = inferred_param(promoted(p), inferred) else { continue };
+                    let others = operand.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| promoted(o));
+                    let typed = others.filter(|o| inferred_param(o, inferred).is_none());
+                    met.entry(name.to_string()).or_default().extend(typed.map(|o| kind_of(o, inferred, casts)));
+                }
+            }
+            m.values().for_each(|x| kinds_met(x, inferred, casts, met));
+        }
+        Value::Array(a) => a.iter().for_each(|x| kinds_met(x, inferred, casts, met)),
+        _ => {}
+    }
+}
+
+/// The [`Kind`] of `v`, a value that is no conversion the plan made ([`promoted`]).
+fn kind_of(v: &Value, inferred: &BTreeSet<String>, casts: &Casts) -> Kind {
+    let ty = ty_of(v);
+    let op = v.get("operator").and_then(Value::as_str).unwrap_or("");
+    let operand = v.get("operand").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    // `date(x)` is a cast to `date` written as a call, whatever the plan types its result as.
+    if op == "DATE" && operand.len() == 1 {
+        return Kind::Date;
+    }
+    match ty.as_str() {
+        "INTEGER" => return Kind::Integer,
+        "REAL" => return Kind::Numeric,
+        "DATE" => return Kind::Date,
+        "TIMESTAMP" => return Kind::Timestamp,
+        "TIMESTAMPTZ" => return Kind::TimestampTz,
+        _ if !is_opaque(&ty) => return Kind::Named(ty),
+        _ => {}
+    }
+    // An opaque value. What names its type: the column's declaration, or the cast it is.
+    let named = declared_of(v).or_else(|| casts.targets.get(op).map(String::as_str));
+    let named = named.or_else(|| op.strip_prefix("q_cast_").filter(|_| is_written(v) && !op.starts_with("q_cast__")));
+    if let Some(name) = named {
+        return float_width(name).unwrap_or_else(|| Kind::Named(name.to_string()));
+    }
+    if wide_class(v) != Some("float") {
+        return match coarse_class(&ty).filter(|c| crate::types::known_class(c)) {
+            Some(class) => Kind::Named(class.to_string()),
+            None => Kind::Unnamed(if v.get("column").is_some() { "a column".to_string() } else { op.to_string() }),
+        };
+    }
+    // A float nothing names. Arithmetic is a `real` over two of them and a `double precision`
+    // over anything else, and the smallest, the largest and the sum of a float are of its width.
+    let of = || operand.iter().map(promoted).filter(|o| inferred_param(o, inferred).is_none());
+    let kinds: BTreeSet<Kind> = of().map(|o| kind_of(o, inferred, casts)).collect();
+    let arithmetic = ["+", "-", "*", "/", "%"].contains(&op) || op.starts_with("q_arith_");
+    let numbers = !kinds.is_empty() && kinds.iter().all(|k| k.is_number() && *k != Kind::Float);
+    match op {
+        "AVG" => Kind::Double,
+        _ if !arithmetic && !matches!(op, "MIN" | "MAX" | "SUM") => Kind::Float,
+        _ if kinds.contains(&Kind::Double) => Kind::Double,
+        _ if numbers && kinds.iter().all(|k| *k == Kind::Real) => Kind::Real,
+        // A `real` and an integer or a `numeric`: Postgres computes with both as `double precision`.
+        _ if numbers && arithmetic => Kind::Double,
+        _ => Kind::Float,
+    }
+}
+
+/// `Real` or `Double` for the name of a float type, as Postgres folds it or a cast is named after
+/// it; `None` for any other name.
+fn float_width(name: &str) -> Option<Kind> {
+    let name = name.to_lowercase().replace('_', " ");
+    let (base, precision) = match name.split_once('(') {
+        Some((base, rest)) => (base.trim(), rest.trim_end_matches(')').trim().parse::<u32>().ok()),
+        None => (name.trim(), None),
+    };
+    match base {
+        "real" | "float4" => Some(Kind::Real),
+        "double precision" | "float8" | "double" => Some(Kind::Double),
+        // `float(p)` is a `real` up to 24 binary digits, and `float` a `double precision`.
+        "float" => Some(if precision.is_some_and(|p| p <= 24) { Kind::Real } else { Kind::Double }),
+        _ => None,
+    }
 }
 
 /// The classes of number a value is of, as [`refuse_order_read`] names them in a refusal.

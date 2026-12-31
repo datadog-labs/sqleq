@@ -1001,13 +1001,40 @@ what it is or refused:
   `tests/pairs/params/parameter_divided_*`, `parameter_*_function*`, `float_parameter_*` and
   `parameter_multiplied_in_two_orders`.
 
-  **Not closed** (#584): the classes are the plan's, an integer, a `numeric` and a float, and
-  two Postgres types that are one of them, or none, are not told apart. `r < $1 AND f < $1`
-  over a `real` and a `double precision` column makes `$1` a `real`, and the conjuncts the
-  other way round a `double precision`; `d < $1 AND ts < $1` a `date` and then a `timestamp`;
-  and under an inferring catalog a cast to a float is a function of no class, so
-  `a::double precision < $1 AND b / $1 > 1` is not read as a float beside an integer. Each is
-  still proved against its conjuncts the other way round, and Postgres tells each pair apart.
+  **Two Postgres types can be one type to the plan, or none** (#584). The classes above are the
+  plan's. A `real` and a `double precision` are one opaque class of float; a parameter is a
+  `date` or a `timestamp` for the whole pair and converted where it meets the other; and under
+  an inferring catalog a cast to a float is a function whose result has no class. Postgres
+  converts between the two types of each such pair by itself, so both statements run, and each
+  reads the parameter as the type it met first: `r < $1 AND f < $1` over a `real` and a
+  `double precision` column makes `$1` a `real`, to which `0.1` is above the `0.1` the other
+  order compares `f` with; `d < $1 AND ts < $1` makes it a `date`, which drops the time of day
+  of `'2024-01-02 12:00'`; `ts < $1 AND tz < $1` a `timestamp`, which drops the offset of
+  `'12:00+05'`. Each was proved against its conjuncts the other way round. So the same check
+  asks each inferred parameter what types it meets as finely as the frontend can tell what
+  Postgres has there: the declared type of a column, the target of a cast (the cast rewrite
+  hands over the targets of the casts it made functions, and `date(x)` is one), and for
+  arithmetic over floats what Postgres computes with, a `real` over two of them and a
+  `double precision` over anything else. A parameter that meets two floats of two widths or a
+  float and another number, two of `date`, `timestamp` and `timestamptz`, or a value whose type
+  nothing names beside any of these or beside another such value, is refused. `x = ANY($1)` is
+  read as a comparison with `x`: the array is of its type.
+
+  Not refused: two types of two families, a `timestamp` and an `interval` in
+  `ts >= $1 AND ts < $1 + interval '1 day'`, or a `date` and an integer. Postgres converts
+  between none of them, so the statement that typed `$1` as the one fails where it meets the
+  other, and in the statements that run the order of the uses is one. Nor a parameter the query
+  casts: `casts::rewrite_casts` refuses a cast over a parameter unless every use of it states
+  the cast's type, so in `ts >= $1::date AND ts < $1::date + 1` against `ts::date = $1` the
+  parameter is a `date` in both. A parameter stored in two columns of two types, in a `VALUES`
+  row or a `SET` list, is no such pair either, whatever the frontend makes of it: Postgres
+  refuses to prepare the statement ("inconsistent types deduced for parameter"). The cost is an
+  `UPDATE` that stores a parameter in a column of one of these types and compares it with a
+  column of another: Postgres reads the `WHERE` first in both statements, and the check does
+  not follow the order. The pairs are
+  `tests/pairs/params/parameter_beside_*`, `parameter_divided_beside_a_cast_to_a_float`,
+  `array_parameter_beside_*`, `date_of_a_timestamp_against_its_day`,
+  `cast_parameter_beside_a_timestamp_and_a_date` and `cast_to_a_date_beside_a_date`.
 - **A parameter is typed where Postgres first meets it, whether or not anything reads that
   use.** Two kinds of text are analysed by Postgres and not lowered, and each can hold a
   parameter's first use (#582):

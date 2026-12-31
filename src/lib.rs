@@ -884,6 +884,8 @@ fn pipeline(
     // The parameters whose type inference gave, which [`param_types`] checks against Postgres's: not
     // one the pair casts wherever it appears, which Postgres types by that cast.
     let mut inferred_params = BTreeSet::new();
+    // What the cast rewrite knows of the pair's types that the plan does not say.
+    let mut written_casts = param_types::Casts::default();
     // Held rather than raised: `params` explains why this one refusal is reported last.
     let mut misaligned = None;
     // Every stage below rewrites `queries` in place, and the counterfactual at the bottom has to start
@@ -923,6 +925,10 @@ fn pipeline(
         }
         casts::substitute_params(&mut queries, &mut inf)?;
         let mut synth = casts::declarations(&queries, &mut inf, &rw)?;
+        written_casts = param_types::Casts {
+            targets: rw.qcasts.iter().map(|q| (q.name.to_uppercase(), q.target.clone())).collect(),
+            over: rw.cast_params.iter().map(|n| format!("QP{n}")).collect(),
+        };
         inferred_params = inf
             .params
             .keys()
@@ -956,7 +962,7 @@ fn pipeline(
         let narrowed = collation::narrow(catalog, &queries);
         normalize::strip_locks_on_equal_subqueries(&mut queries, narrowed.as_ref().unwrap_or(catalog), &decls);
     }
-    match emit(catalog, &decls, &queries, stores, order, &inferred_params) {
+    match emit(catalog, &decls, &queries, stores, order, &inferred_params, &written_casts) {
         Ok(input) => Ok((input, misaligned)),
         // The pair does not lower. A refusal this misalignment could have manufactured yields to it; a
         // refusal it could not have is what the row reports. See `params::root_cause_lowered`.
@@ -977,6 +983,7 @@ fn emit(
     stores: &[dml::Stores; 2],
     order: &order::Aside,
     inferred_params: &BTreeSet<String>,
+    written_casts: &param_types::Casts,
 ) -> Result<Value> {
     // The collations of tables neither query names cannot reach the pair; see `collation::narrow`.
     let narrowed = collation::narrow(catalog, queries);
@@ -1028,7 +1035,7 @@ fn emit(
         param_types::refuse_narrowed(&input, inferred_params)?;
         // An inferred parameter under an operation that computes another value for another of the
         // types Postgres may have given it: a division, a function. As above, for one plan too.
-        param_types::refuse_order_read(&input, inferred_params)?;
+        param_types::refuse_order_read(&input, inferred_params, written_casts)?;
         // The marks the second check read, off before anything compares or spells a term.
         types::forget_written(&mut input);
         // Whether the two queries are one plan that Postgres runs alike, which lets the three checks below

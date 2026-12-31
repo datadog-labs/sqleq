@@ -1023,6 +1023,32 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A parameter beside two Postgres types the plan types alike is refused** (#584). Postgres
+  types an untyped `$N` at its first use, statement by statement, and converts between a `real`
+  and a `double precision`, and between a `date`, a `timestamp` and a `timestamptz`, by itself.
+  So `SELECT id FROM t WHERE r < $1 AND f < $1`, over a `real` `r` and a `double precision`
+  `f`, runs with `$1` a `real`, and with its conjuncts the other way round with `$1` a
+  `double precision`; `0.1` is not the same number as the two, and the first returns a row with
+  `f = 0.1` that the second does not. The plan has one opaque class for the two floats, types a
+  parameter as one of `date` and `timestamp` for the whole pair, and under an inferring catalog
+  gives the result of a cast to a float no class at all, so sqleq-solver and cvc5 proved that
+  pair and five more: `d < $1 AND ts < $1`, `ts < $1 AND tz < $1`, `r < $1 AND r * 2 < $1`
+  (`r * 2` is a `double precision`), `a::double precision < $1 AND b::real < $1` and
+  `a::double precision < $1 AND b / $1 > 1`, each against its conjuncts the other way round.
+  PostgreSQL 17 and 18 tell each apart. The frontend now reads, for each inferred parameter,
+  the type of every value beside it as Postgres has it, from the declared type of a column,
+  the target of a cast, and what Postgres computes float arithmetic with, and refuses one that
+  meets two floats of two widths or a float and another number, two of `date`, `timestamp` and
+  `timestamptz`, or a value whose type nothing names beside any of these. `x = ANY($1)` counts
+  as a comparison with `x`. A parameter the query casts is not asked, since every use of it
+  must state the cast's type already: `ts::date = $1` against
+  `ts >= $1::date AND ts < $1::date + 1` lowers as before. Neither are two types Postgres does
+  not convert between, a `timestamp` and an `interval` or a `date` and an integer, where a
+  statement that typed the parameter the other way would not run. A cast to or from a date or
+  a time that the query wrote is now marked as the other written casts are, until the plan is
+  emitted. See "Two Postgres types can be one type to the plan, or none" in
+  `docs/SOUNDNESS.md`.
+
 - **A parameter the two statements type differently is not divided, nor read by a function**
   (#583). Postgres types an untyped `$N` at its first use, statement by statement, and the plan
   types it once for the pair. `SELECT a FROM t WHERE n < $1 AND $1 / 2 > a`, over a `numeric`
@@ -1045,10 +1071,9 @@ the command line, the IR or the library's API.
   lowers, and `b / $1` beside `a::numeric < $1` does not: the lowering marks such a cast for
   this check and takes the mark off before the plan is emitted. Sums, products and comparisons
   of a parameter typed as an integer in one statement and a `numeric` in the other are the
-  same number in both, and lower as before. Not closed by this: two Postgres types the plan
-  types alike, a `real` and a `double precision`, a `date` and a `timestamp`, or a cast to a
-  float under an inferring catalog, beside one parameter (#584). See "The plan has one type for
-  a parameter, and Postgres one for each statement" in `docs/SOUNDNESS.md`.
+  same number in both, and lower as before. Two Postgres types the plan types alike beside one
+  parameter are the entry above (#584). See "The plan has one type for a parameter, and
+  Postgres one for each statement" in `docs/SOUNDNESS.md`.
 
 - **A parameter is typed where Postgres first meets it, whether or not anything reads that
   use** (#582). Two kinds of text are analysed by Postgres and were not typed by the frontend.
