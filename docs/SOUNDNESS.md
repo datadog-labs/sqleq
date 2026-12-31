@@ -1453,7 +1453,8 @@ what it is or refused:
   refused wherever it stands. And under `ON CONFLICT` the question asked is more than the pair's:
   two lists of rows that differ may still leave one table (a second row that always collides with
   the first is dropped), so such a pair is equivalent and not proved, and a database on which the
-  two lists differ is no database on which the statements do
+  two lists differ need not be one on which the statements do. The plan says so (`left_out`), and
+  a cvc5 model of it is a candidate ([CVC5.md](CVC5.md#constraints-the-plan-lacks))
   (`tests/pairs/dml/insert_on_conflict_do_nothing_row_that_always_collides.sql`). Under a clause
   the rows are also compared by their spelling, for the reason "A stored value is compared by
   `=`" gives above: the clause reads the rows it is given.

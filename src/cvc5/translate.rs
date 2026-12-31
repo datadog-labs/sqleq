@@ -48,10 +48,10 @@
 //! the question a model answers, and `numeric`'s, which has `NaN` and the infinities, in the
 //! one a proof does (see `solve`). A proof holds under these readings; a model is
 //! a database under them, and a query may compute over it a value Postgres has not got (a sum
-//! past its integer's range, say). The harness therefore calls a `sat` answer a `model`, not a
-//! `counterexample`. What a row of a table holds is not left to these readings. A model with a
-//! character the engine's text does not hold (U+0000 in PostgreSQL and in the SQLite dialect, a
-//! surrogate anywhere), or
+//! past its integer's range, say). The harness therefore calls a `sat` answer at most a `model`,
+//! never a `counterexample`. What a row of a table holds is not left to these readings. A model
+//! with a character the engine's text does not hold (U+0000 in PostgreSQL and in the SQLite dialect,
+//! a surrogate anywhere), or
 //! with a value its column's declared type does not (`19/4` in a `NUMERIC(2,0)`, a fourth
 //! character in a `VARCHAR(3)`, 32768 in a `SMALLINT`: the plan's `limits`), is asked for again
 //! with every row held to them (see `solve`): no answer there is a proof, since every database
@@ -186,11 +186,14 @@ pub struct TableModel {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Model {
     pub tables: Vec<TableModel>,
-    /// What the DDL says of the rows of a table here that the problem did not hold them to
-    /// (#462): each constraint the plan says it lacks ([`crate::ir::Schema::left_out`]), and each
-    /// one it carries that the encoding passed over, of a table with rows enough here to break it.
-    /// Empty when the model breaks no constraint the DDL is known to state. Otherwise the model is
-    /// a candidate: the engine may refuse to hold it.
+    /// What the plan says it lacks of the statements themselves ([`crate::ir::Input::left_out`]),
+    /// whatever the tables hold. Then what the DDL says of the rows of a table here that the problem
+    /// did not hold them to (#462): each constraint the plan says it lacks
+    /// ([`crate::ir::Schema::left_out`]), and each one it carries that the encoding passed over, of a
+    /// table with rows enough here to break it.
+    /// Empty when the plan names nothing it lacks of the statements and the model breaks no
+    /// constraint the DDL is known to state. Otherwise the model is a candidate: the statements may
+    /// do the same on it, or the engine may refuse to hold it.
     #[serde(skip)]
     pub left_out: Vec<String>,
 }
@@ -221,11 +224,13 @@ pub enum Outcome {
     Equivalent,
     /// `sat`: `model` is a database on which the two encodings differ. `exact` says whether the
     /// problem had no uninterpreted symbol in it -- no unknown function, cast or opaque sort -- so
-    /// that the model is a database and nothing more, and whether that database breaks no
-    /// constraint the plan says it lacks ([`Model::left_out`]). Under an uninterpreted symbol a
-    /// model also fixes that symbol's values, which the real function may not take (`cast(1)` need
-    /// not differ from `1`); with a constraint left out it may hold a row the engine refuses.
-    /// Either way it is only a candidate until something runs the two queries on it.
+    /// that the model is a database and nothing more, whether that database breaks no constraint
+    /// the plan says it lacks, and whether the plan names nothing it lacks of the statements
+    /// ([`Model::left_out`]). Under an uninterpreted symbol a model also fixes that symbol's
+    /// values, which the real function may not take (`cast(1)` need not differ from `1`); with a
+    /// constraint left out it may hold a row the engine refuses; with something of the statements
+    /// left out, the two may do the same on it. In each case it is only a candidate until something
+    /// runs the two queries on it.
     Different { model: Model, exact: bool },
     /// `unknown`, with cvc5's explanation (`TIMEOUT`, `INCOMPLETE`, ...).
     Unknown(String),
@@ -875,7 +880,7 @@ impl Encoder {
                     return Ok(Outcome::Unknown(format!("cvc5's model does not satisfy the problem: {broken}")));
                 }
             }
-            let model = self.model(&input.schemas)?;
+            let model = self.model(input)?;
             // No model is claimed of a database the engine cannot hold. The note stays, for
             // `solve` to ask again.
             if let Some((hold, what)) = &self.unheld {
@@ -3759,12 +3764,14 @@ impl Encoder {
     ///
     /// With them, what the plan lacks of each ([`Model::left_out`]): a constraint is counted
     /// against the model when the table holds rows enough to break it, a row with a multiplicity
-    /// of two being two rows.
-    fn model(&mut self, schemas: &[Schema]) -> R<Model> {
+    /// of two being two rows. What the plan says it lacks of the statements counts against every
+    /// model.
+    fn model(&mut self, input: &Input) -> R<Model> {
+        let schemas = &input.schemas;
         let reached = (0..self.tables.len()).filter(|i| !self.queried.contains(i));
         let order: Vec<usize> = self.queried.iter().copied().chain(reached).collect();
         let mut tables = Vec::with_capacity(order.len());
-        let mut left_out = Vec::new();
+        let mut left_out = input.left_out.clone();
         for i in order {
             let Some((name, t)) = self.tables[i].clone() else { continue };
             let value = self.solver.get_value(t)?;

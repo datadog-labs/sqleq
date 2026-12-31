@@ -895,8 +895,8 @@ impl Schema {
 }
 
 /// The top-level `Input`: `{"schemas": [...], "queries": [Relation, Relation], "help": [String,
-/// String]}`, with an optional `"identity_params"`. `help` is dropped entirely (see the module doc)
-/// rather than modeled and ignored.
+/// String]}`, with an optional `"identity_params"` and `"left_out"`. `help` is dropped entirely (see
+/// the module doc) rather than modeled and ignored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Input {
     pub schemas: Vec<Schema>,
@@ -907,6 +907,12 @@ pub struct Input {
     /// Postgres types such a parameter as that column's type, so it holds a value of it. Absent
     /// means none.
     pub identity_params: std::collections::BTreeSet<String>,
+    /// What the pair's statements do that the two queries do not carry (`"left_out"`), as
+    /// [`Schema::left_out`] is what the DDL says of a table: the `ON CONFLICT` clause of two
+    /// `INSERT`s, whose rows alone the plan compares. The queries then ask more than the pair does.
+    /// No proof reads it. `sqleq-cvc5` does: every model of the plan is a candidate. Absent means
+    /// the frontend names nothing.
+    pub left_out: Vec<String>,
     /// The dialect the plan was lowered under ([`dialect`]). It changes no operator; a reader takes
     /// from it what the engine's values are: `sqleq-cvc5` the characters a string may hold.
     pub dialect: crate::Dialect,
@@ -1030,7 +1036,15 @@ impl Input {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
-        Ok(Input { schemas, queries: [q0, q1], identity_params, dialect })
+        // An entry this reader cannot read is one all the same.
+        let left_out = match v.get("left_out") {
+            None => Vec::new(),
+            Some(Value::Array(a)) => {
+                a.iter().map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_string)).collect()
+            }
+            Some(other) => vec![other.to_string()],
+        };
+        Ok(Input { schemas, queries: [q0, q1], identity_params, left_out, dialect })
     }
 }
 
@@ -1068,9 +1082,10 @@ pub const GOAL_NESTING: usize = 3;
 ///
 /// The list is read in full or not at all. One that is not a list of at least one goal, a goal
 /// without a name or a plan, a role other than `claim` (the only one this build knows: a later
-/// one may state an assumption, whose proof is not the pair's), and a goal lowered under another
-/// dialect or another binding than the plan's own are each refused (`goals:<why>`): a reader that
-/// skipped what it did not understand would call a pair proved on the goals it happened to read.
+/// one may state an assumption, whose proof is not the pair's), a goal lowered under another
+/// dialect or another binding than the plan's own, and a goal whose `left_out` is not the plan's
+/// ([`Input::left_out`]) are each refused (`goals:<why>`): a reader that skipped what it did not
+/// understand would call a pair proved on the goals it happened to read.
 pub fn goals(v: &Value) -> Result<Option<Vec<Goal>>, TranslateError> {
     let Some(list) = v.get("goals") else { return Ok(None) };
     let refused = |why: String| TranslateError::Goals(why);
@@ -1094,6 +1109,9 @@ pub fn goals(v: &Value) -> Result<Option<Vec<Goal>>, TranslateError> {
             }
             if binding(plan)? != bound {
                 return Err(refused(format!("{name} is lowered under another binding than the plan")));
+            }
+            if plan.get("left_out") != v.get("left_out") {
+                return Err(refused(format!("{name} has another left_out than the plan")));
             }
             Ok(Goal { name: name.to_string(), plan: plan.clone() })
         })

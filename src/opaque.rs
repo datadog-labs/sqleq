@@ -122,7 +122,13 @@ pub fn abstract_opaque(input: &Input, depth: usize, reader: &Reader) -> Option<I
     };
     let l = replace(&input.queries[0], &|i| i);
     let r = replace(&input.queries[1], &|j| partner[j].expect("every right node was matched above"));
-    Some(Input { schemas, queries: [l, r], identity_params: input.identity_params.clone(), dialect: input.dialect })
+    Some(Input {
+        schemas,
+        queries: [l, r],
+        identity_params: input.identity_params.clone(),
+        left_out: input.left_out.clone(),
+        dialect: input.dialect,
+    })
 }
 
 /// The nodes of each query of `input` that `refuses` says the prover refuses, in the order they
@@ -171,6 +177,7 @@ fn pair_of(ls: &Relation, rs: &Relation, input: &Input) -> Input {
         schemas: input.schemas.clone(),
         queries: [ls.clone(), rs.clone()],
         identity_params: input.identity_params.clone(),
+        left_out: Vec::new(),
         dialect: input.dialect,
     }
 }

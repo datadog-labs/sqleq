@@ -182,6 +182,13 @@ fn a_goal_list_is_read_in_full_or_refused() {
         ir::goals(&with(json!([{"name": "rows", "role": "claim", "plan": solved}]))),
         Err(TranslateError::UnknownBinding("solved".into()))
     );
+    // A goal that does not say what the plan says it lacks of the statements: a model of the goal
+    // alone would be called exact.
+    let mut lacking = with(json!([{"name": "rows", "role": "claim", "plan": goal("rows")}]));
+    lacking["left_out"] = json!(["what ON CONFLICT does with the rows"]);
+    assert!(matches!(ir::goals(&lacking), Err(TranslateError::Goals(why)) if why.contains("another left_out")));
+    lacking["goals"][0]["plan"]["left_out"] = lacking["left_out"].clone();
+    assert_eq!(ir::goals(&lacking).unwrap().unwrap().len(), 1);
     // The frontend's own list is read.
     assert_eq!(ir::goals(&whole).unwrap().unwrap().len(), 2);
 }

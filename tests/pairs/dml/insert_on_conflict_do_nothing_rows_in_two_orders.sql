@@ -7,7 +7,7 @@
 -- expect frontend: emit
 -- expect fuzz: counterexample
 -- expect sqleq-solver: no-proof
--- expect cvc5: model
+-- expect cvc5: no-proof
 -- expect lean: unsupported
 -- origin: under ON CONFLICT DO NOTHING the first of two rows of one statement that collide is the
 --   one kept, so two INSERTs of one bag of rows in two orders leave two tables; the near miss of

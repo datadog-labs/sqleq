@@ -438,12 +438,15 @@ goal within the case's time, as `sqleq-solver` is ([CVC5.md](CVC5.md#running-it)
 two queries differ, checked by cvc5 against its own assertions: a refutation of the plan, under the
 encoding's readings of the types (integers unbounded, numerics exact, opaque values compared by
 identity) and under the plan's constraints alone, claimed only when the problem had no
-uninterpreted symbol in it. It is an [alarm](#alarms) against a proof over the same plan, from
-sqleq-solver or the frontend's reflexivity, but decides no verdict on its own -- the
-frontend drops the constraints it cannot carry, so the database may be one the DDL forbids -- and it
-is not an executed counterexample as sqleq-fuzz's is; the report never calls it one. `no-proof` is
-cvc5's `unknown`, a model found under uninterpreted symbols (kept in the note as a candidate), or
-two queries whose rows the encoding cannot compare.
+uninterpreted symbol in it and the plan lacks no constraint the model's rows may break and names
+nothing it lacks of the statements ([CVC5.md](CVC5.md#constraints-the-plan-lacks)). It is an
+[alarm](#alarms) against a proof over the same plan, from sqleq-solver or the frontend's
+reflexivity, but decides no verdict on its own -- the frontend drops the constraints it cannot
+carry, so the database may be one the DDL forbids -- and it is not an executed counterexample as
+sqleq-fuzz's is; the report never calls it one. `no-proof` is cvc5's `unknown`, a model found under
+uninterpreted symbols or of a plan that lacks a constraint its rows may break or says it lacks
+something of the statements (kept in the note as a candidate), or two queries whose rows the
+encoding cannot compare.
 
 **A `proved` under bags is a prover's proof.** Under `--portfolio` it decides the verdict like
 sqleq-solver's, and a case on which cvc5 alone was cut off is a `timeout`, re-run like any other;
@@ -461,10 +464,10 @@ the flag (exit 2), since the pins are bags answers.
 `--cvc5-bounded` adds the **cvc5-bounded** axis: the same plan, with every table the queries read a
 bag of exactly 0, 1, ... up to `--cvc5-bound` symbolic rows, the smaller databases first. Its `model` is the cvc5
 axis's, found on a database that small; `no-model` says there is none that small, and is **no
-proof**; `unknown` is cvc5 giving up on some size. The search is experimental and decides no
-verdict, and a portfolio asks it only when it is named. Its section of the report has the same layout,
-headed `cvc5-bounded axis`. [`docs/CVC5.md`](CVC5.md#the-cvc5-bounded-axis-small-databases) has
-the encoding.
+proof**; `unknown` is cvc5 giving up on some size, or a candidate as under `no-proof`. The search is
+experimental and decides no verdict, and a portfolio asks it only when it is named. Its section of
+the report has the same layout, headed `cvc5-bounded axis`.
+[`docs/CVC5.md`](CVC5.md#the-cvc5-bounded-axis-small-databases) has the encoding.
 
 ```sh
 sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 3 -t 10 pairs/

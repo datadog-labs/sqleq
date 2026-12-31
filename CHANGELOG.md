@@ -989,6 +989,15 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A cvc5 model of two `INSERT`s under `ON CONFLICT` is a candidate** (#560). Such a pair is compared
+  by its rows in order, which is more than the pair asks: a row the clause drops may differ and leave
+  the same table. `sqleq-cvc5` called a model of the two lists exact all the same, so `VALUES (1, 5),
+  (1, 7)` against `VALUES (1, 5), (1, 8)` under `ON CONFLICT (k) DO NOTHING`, which leave one table,
+  answered `model`. The plan of such a pair now lists what it does not carry of the statements in
+  a `left_out` of its own, as each of its tables does, and `cvc5` answers `no-proof` and
+  `cvc5-bounded` `unknown`, with the reason in the note. This holds of pairs that are not equivalent
+  too. No proof changes. In the library, `ir::Input` has the list as its `left_out`.
+
 - **A parameter under `IS [NOT] DISTINCT FROM` takes its partner's type** (#566). Postgres
   resolves `IS DISTINCT FROM` through `=`, so an untyped `$1` under it is typed where it meets
   its partner: in `n IS DISTINCT FROM $1`, over a `numeric` `n`, as a `numeric`. Type inference
