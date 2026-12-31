@@ -122,6 +122,19 @@ jobs:
           key: frontend-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: frontend-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
 
+      # The library's test harness is compiled first, in a step of its own. `cargo test` otherwise
+      # compiles it beside the library that the binaries and the integration tests link: the two
+      # largest compiles here, each of them the whole crate, and at once the two compilers need more
+      # memory than a runner has. Measured on the MySQL job's step with these build settings, each
+      # reaches 8 to 9 GiB and the two side by side 16 to 18, on a runner of 16; either by itself
+      # stays under 10, and what links afterwards under 12. Past the limit the runner ends the step
+      # with exit code 143 partway through `Compiling sqleq`, with no compiler error: the solver job
+      # first (#565), then the MySQL job (#586). Fewer parallel jobs would not do it, since at two
+      # the pair still runs side by side. The price is that the two no longer share the cores. Every
+      # job that tests does the same, with its own features.
+      - name: the library's test harness, compiled by itself
+        run: cargo test --no-default-features --lib --no-run
+
       # `--no-default-features` is the frontend and sqleq-check (and the IR reader), so these two cover
       # both and nothing else. sqleq-check's tests include the hygiene gate over every committed pair
       # (it lints, it carries the licence, it names no corpus row or machine), and the frontend's
@@ -266,6 +279,10 @@ jobs:
             | sha256sum -c -
           echo "DUCKDB_VERIFIED_DIR=$dir" >> "$GITHUB_ENV"
 
+      # The harness by itself first, for memory: see the frontend job.
+      - name: the library's test harness, compiled by itself
+        run: cargo test --no-default-features --features duckdb --lib --no-run
+
       # The library's unit tests (sqleq-fuzz's among them), the binaries' and sqleq-fuzz's
       # integration tests. The frontend's and sqleq-check's integration tests run in the frontend job.
       # Built with `duckdb`, which brings `fuzz`, so both engines' tests run. `fuzz` alone, the default
@@ -353,6 +370,10 @@ jobs:
           key: mysql-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: mysql-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
 
+      # The harness by itself first, for memory: see the frontend job.
+      - name: the library's test harness, compiled by itself
+        run: cargo test --no-default-features --features mysql --lib --no-run
+
       # The library's unit tests as this feature set compiles them (the engine's own among them,
       # some of which ask the server), the binaries', and the engine's integration tests, which
       # are named apart from the `fuzz_*` suites the fuzz job runs.
@@ -408,6 +429,10 @@ jobs:
             target
           key: sqlite-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: sqlite-onecrate-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
+
+      # The harness by itself first, for memory: see the frontend job.
+      - name: the library's test harness, compiled by itself
+        run: cargo test --no-default-features --features sqlite --lib --no-run
 
       # The library's unit tests as this feature set compiles them (the engine's own among them:
       # one fails if the SQLite that was built is another version, has another setting, or has a
@@ -570,11 +595,11 @@ jobs:
     name: sqleq-solver
     runs-on: ubuntu-latest
     # The frontend job's build settings, and here it is memory they are for (#565). This was the one
-    # job left at full debug info, and its test step compiles the library and the library's own test
+    # job left at full debug info, and its test step compiled the library and the library's own test
     # harness side by side: with the prover in the crate the compilers together passed the memory a
     # runner has, and the runner ended the step with exit code 143 partway through
     # `Compiling sqleq`, with no compiler error, more often with each change that added to the
-    # crate.
+    # crate. The settings bought a day; the harness now has a step of its own, as in every job.
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -607,6 +632,10 @@ jobs:
       # It needs cmake 3.26 or newer and a C++20 compiler whose standard library has `<format>` (GCC
       # 13 or newer), which the runner image provides.
       - run: cmake --version && c++ --version
+
+      # The harness by itself first, for memory: see the frontend job.
+      - name: the library's test harness, compiled by itself
+        run: cargo test --no-default-features --features solver --lib --no-run
 
       # The library's unit tests (sqleq-solver's among them), the binaries' and sqleq-solver's
       # integration tests.
@@ -708,6 +737,10 @@ jobs:
       - name: Lean library and controls
         run: cd lean && lake build Sqleq SqleqTest
 
+      # The harness by itself first, for memory: see the frontend job.
+      - name: the library's test harness, compiled by itself
+        run: cargo test --no-default-features --features lean --lib --no-run
+
       # The integration test runs every pinned pair under tests/pairs that pins the Lean axis through
       # real Lean and asserts the verdict its header declares; it fails, rather than skips, without
       # `lake` on PATH.
@@ -774,6 +807,10 @@ jobs:
           cmake --version && c++ --version && python3 --version
           sh tools/build_cvc5.sh --cvc5-only || sh tools/build_cvc5.sh --cvc5-only
           echo "cvc5 at $(cat target/cvc5/install/.sqleq-cvc5-commit)"
+
+      # The harness by itself first, for memory: see the frontend job.
+      - name: the library's test harness, compiled by itself
+        run: cargo test --no-default-features --features cvc5 --lib --no-run
 
       # The library's unit tests (sqleq-cvc5's among them), the binaries' and sqleq-cvc5's
       # integration tests. build.rs refuses a library the script recorded another commit for, so a
