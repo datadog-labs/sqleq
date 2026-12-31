@@ -2371,6 +2371,11 @@ fn run_pair(
             if ret_b { "returning" } else { "none" },
         ));
     }
+    // Nor is a list that reads a system column its own statement sets: the two runs differ in
+    // those whatever the pair is. See [`pat::returns_row_version`].
+    if let Some(why) = pat::returns_row_version(a).or_else(|| pat::returns_row_version(b)) {
+        return Verdict::NotComparable(why);
+    }
 
     // --- the schema, verbatim ---
     let started = Instant::now();
