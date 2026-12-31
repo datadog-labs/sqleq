@@ -2000,7 +2000,7 @@ fn takes_row_slice(q: &Query) -> bool {
 /// lowers (an `ORDER BY` key of a query that takes no slice), which can only count more. `q`'s own
 /// `ORDER BY` is not counted.
 pub(crate) fn drops_subquery_order(q: &Query) -> bool {
-    use sqlparser::ast::{OrderByKind, Visit, Visitor};
+    use sqlparser::ast::{Visit, Visitor};
 
     /// Skips the query the walk starts at, which is the first one it meets.
     struct Find {
@@ -2013,19 +2013,24 @@ pub(crate) fn drops_subquery_order(q: &Query) -> bool {
             if std::mem::replace(&mut self.root, false) {
                 return ControlFlow::Continue(());
             }
-            let ordered = q
-                .order_by
-                .as_ref()
-                .is_some_and(|o| !matches!(&o.kind, OrderByKind::Expressions(keys) if keys.is_empty()));
-            let distinct_on =
-                matches!(q.body.as_ref(), SetExpr::Select(s) if matches!(s.distinct, Some(Distinct::On(_))));
-            if ordered && !takes_row_slice(q) && !distinct_on {
+            if order_unread(q) {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         }
     }
     q.visit(&mut Find { root: true }).is_break()
+}
+
+/// Whether `q`, a query inside another, has an `ORDER BY` the lowering drops unread: its own level
+/// takes no row slice, and no `DISTINCT ON` of that level reads the order ([`apply_pagination`]).
+pub(crate) fn order_unread(q: &Query) -> bool {
+    use sqlparser::ast::OrderByKind;
+
+    let ordered =
+        q.order_by.as_ref().is_some_and(|o| !matches!(&o.kind, OrderByKind::Expressions(keys) if keys.is_empty()));
+    let distinct_on = matches!(q.body.as_ref(), SetExpr::Select(s) if matches!(s.distinct, Some(Distinct::On(_))));
+    ordered && !takes_row_slice(q) && !distinct_on
 }
 
 /// A `LIMIT`/`OFFSET` count, lowered as an ordinary expression against an empty scope.

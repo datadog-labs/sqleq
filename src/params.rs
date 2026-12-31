@@ -146,13 +146,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Array, ArrayElemTypeDef, BinaryOperator, DataType, Expr, InTarget, FunctionArg, FunctionArgExpr,
-    FunctionArguments, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor,
+    visit_expressions, Array, ArrayElemTypeDef, BinaryOperator, DataType, Expr, InTarget, FunctionArg,
+    FunctionArgExpr, FunctionArguments, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, Visit,
+    VisitMut, Visitor, VisitorMut,
 };
+use sqlparser::tokenizer::Span;
 
 use crate::casts::unwrap_nested;
 use crate::catalog::{obj_name, Catalog};
-use crate::error::{misaligned, FrontendError, Result};
+use crate::error::{misaligned, unsupported, FrontendError, Result};
 use crate::infer::{infers_with_split_params, nid, param_index, sweep, Atom, Inferred, Origin};
 use crate::normalize::array_elem_type;
 
@@ -377,6 +379,127 @@ fn dead_in_exists(q: &Query) -> BTreeSet<u32> {
         Ok(())
     });
     dead.into_iter().filter(|(n, c)| total.get(n) == Some(c)).map(|(n, _)| n).collect()
+}
+
+/// How many times a tree names each `$N`.
+pub type Named = BTreeMap<u32, usize>;
+
+/// [`Named`] of `tree`: a statement, a query, or a part of one.
+pub fn named<V: Visit>(tree: &V) -> Named {
+    let mut found = Named::new();
+    let _ = visit_expressions(tree, |e| {
+        if let (Expr::Value(_), Some(n)) = (e, param_index(e)) {
+            *found.entry(n).or_default() += 1;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+/// Each place a tree writes a `$N` at: the parameter's number and where in the text the parser
+/// read it, with how many times the tree holds it. A rewrite that moves or copies an expression
+/// keeps the place, so a place the trees no longer hold is a use a rewrite dropped. A parameter a
+/// rewrite wrote has no place ([`Span::empty`]), and is counted.
+type Places = BTreeMap<(u32, Span), usize>;
+
+fn places<V: Visit>(tree: &V) -> Places {
+    let mut found = Places::new();
+    let _ = visit_expressions(tree, |e| {
+        if let (Expr::Value(v), Some(n)) = (e, param_index(e)) {
+            *found.entry((n, v.span)).or_default() += 1;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+/// Where a query writes its parameters before the rewrites that can drop a use of one, for
+/// [`check_dropped`] to compare with the query that is lowered.
+#[derive(Clone, Debug, Default)]
+pub struct Uses {
+    /// Every place of the query.
+    all: Places,
+    /// The places in the `ORDER BY`, the `LIMIT`, the `OFFSET` and the `FETCH` the query ends in.
+    last: Places,
+}
+
+impl Uses {
+    pub fn of(q: &Query) -> Uses {
+        let mut last = places(&q.order_by);
+        last.extend(places(&q.limit_clause));
+        last.extend(places(&q.fetch));
+        Uses { all: places(q), last }
+    }
+}
+
+/// The places of `q` the lowering reads: all of them but those in the `ORDER BY` of a query inside
+/// `q` that the lowering drops unread ([`crate::lower::order_unread`]).
+fn read(q: &Query) -> Places {
+    struct Unread {
+        root: bool,
+    }
+    impl VisitorMut for Unread {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            if !std::mem::replace(&mut self.root, false) && crate::lower::order_unread(q) {
+                q.order_by = None;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut q = q.clone();
+    let _ = VisitMut::visit(&mut q, &mut Unread { root: true });
+    places(&q)
+}
+
+/// SOUNDNESS GUARD (#582): a parameter a query names both in a part the frontend drops and in a
+/// part it keeps is refused. `before` is each query's [`Uses`] before the rewrites that drop
+/// anything, and `queries` the trees that are lowered.
+///
+/// Postgres types an untyped `$N` at its first use, in the order it analyses the statement, and
+/// that use can be in a part that changes no row and that the frontend therefore drops: a `WITH`
+/// binding nothing reads, which Postgres analyses before everything else, or the `ORDER BY` of a
+/// subquery that takes no slice, which it analyses before the query around it. Over
+/// `t (a integer, v numeric)`,
+///
+/// ```sql
+/// WITH c AS (SELECT a FROM t WHERE v < $1) SELECT a FROM t WHERE a < $1
+/// ```
+///
+/// makes `$1` a `numeric`, and without the binding it is an integer: `a < $1` and `a <= $1 - 1`
+/// are one filter for the second and two for the first, at `2.5`. Inference and every check on the
+/// lowered queries read only the uses that are left, so they type the parameter as if the dropped
+/// use were not there.
+///
+/// One part that is dropped needs no refusal: the `ORDER BY`, `LIMIT`, `OFFSET` and `FETCH` a
+/// query ends in. Postgres analyses them after everything else in the statement, so a use there
+/// types no other use, and a count is a `bigint` whatever the parameter was.
+///
+/// A parameter named in dropped parts only is left alone: nothing that is compared reads it.
+pub fn check_dropped(before: &[Uses], queries: &[Query]) -> Result<()> {
+    for (i, (before, q)) in before.iter().zip(queries).enumerate() {
+        let read = read(q);
+        // A use with a place is dropped where no tree holds the place; one without is counted.
+        let dropped = |(at, count): (&(u32, Span), &usize)| {
+            let kept = read.get(at).copied().unwrap_or(0);
+            !before.last.contains_key(at) && if at.1 == Span::empty() { kept < *count } else { kept == 0 }
+        };
+        let gone: BTreeSet<&(u32, Span)> = before.all.iter().filter(|&u| dropped(u)).map(|(at, _)| at).collect();
+        for (n, _) in &gone {
+            let elsewhere = before.all.keys().any(|at| at.0 == *n && (!gone.contains(at) || at.1 == Span::empty()));
+            if elsewhere {
+                return Err(unsupported(format!(
+                    "${n} is named in a part of {} that changes none of its rows and is not read (a WITH \
+                     binding nothing reads, the ORDER BY of a subquery that takes no row slice), and in another \
+                     part of it: Postgres types an untyped parameter at its first use, which may be the one \
+                     that is not read",
+                    Origin::query(i).label()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The `arity` sub-reason: do the two queries mention *corresponding* sets of `$N`?

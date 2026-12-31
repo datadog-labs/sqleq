@@ -974,6 +974,8 @@ fn opaque_cast_name(like: &Value) -> String {
     }
     let mut shape = like.clone();
     columns_to_types(&mut shape);
+    // A cast the query wrote is the value the unwritten one is, and the name is read by a prover.
+    forget_written(&mut shape);
     escaped_cast_name(&shape)
 }
 
@@ -1354,6 +1356,45 @@ fn cast_qualifier(spelled: &str) -> Option<String> {
     })
 }
 
+/// The key a conversion the query wrote carries until the plan is emitted ([`written`]).
+pub const WRITTEN: &str = "written";
+
+/// Mark `cast`, a conversion to a `numeric` or to an opaque type, as one the query wrote.
+///
+/// The plan spells `a::numeric / 2.0` and `a / 2.0` as one term, a `CAST` of `a` under the
+/// division, and to a prover they are one. They are not one to the typing of a parameter beside
+/// them: `a::numeric / $1` makes an untyped `$1` a `numeric`, and `a / $1` an integer, whose
+/// division truncates. [`crate::param_types::refuse_order_read`] reads the mark for that, and
+/// [`forget_written`] takes it off before the plan is emitted, and wherever a term is read as
+/// text: the name of a coercion spelled from the value beside it ([`opaque_cast_name`]) and the
+/// plans a lock clause is compared by. A conversion with no mark is read as one the query did not
+/// write, which is the reading that refuses more.
+///
+/// Until then a marked cast is not equal to the unmarked one, so `SELECT a::numeric / 2.0 ...
+/// GROUP BY a / 2.0`, which Postgres accepts as one expression, is refused as ungrouped.
+fn written(mut cast: Value) -> Value {
+    let ty = ty_of(&cast);
+    // Only where the pair can have a parameter, which the mark is read beside: the other dialects
+    // read none, and they match the casts they read by shape.
+    let postgres = matches!(crate::dialect::current(), crate::Dialect::Postgres);
+    if postgres && (ty == "REAL" || is_opaque(&ty)) {
+        cast[WRITTEN] = json!(true);
+    }
+    cast
+}
+
+/// Take every [`WRITTEN`] mark off `v`.
+pub fn forget_written(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.remove(WRITTEN);
+            m.values_mut().for_each(forget_written);
+        }
+        Value::Array(a) => a.iter_mut().for_each(forget_written),
+        _ => {}
+    }
+}
+
 /// Lower an explicit `CAST(v AS dt)`.
 ///
 /// A cast that touches no temporal type lowers to a `CAST` node as it always has. One that does is a
@@ -1369,9 +1410,9 @@ pub fn lower_cast(v: Value, dt: &DataType) -> Value {
     let from = ty_of(&v);
     if !is_temporal(&target) && !is_temporal(&from) {
         if let Some(name) = named_cast(dt, &target) {
-            return json!({ "operator": name, "operand": [v], "type": target });
+            return written(json!({ "operator": name, "operand": [v], "type": target }));
         }
-        return cast_node(v, &target);
+        return written(cast_node(v, &target));
     }
     let qualifier = cast_qualifier(&cast_target_spelling(&format!("{dt}")).to_uppercase());
     if from == target && qualifier.is_none() {
