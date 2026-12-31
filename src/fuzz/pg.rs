@@ -2377,6 +2377,11 @@ fn run_pair(
     if let Some(why) = pat::returns_row_version(a).or_else(|| pat::returns_row_version(b)) {
         return Verdict::NotComparable(why);
     }
+    // A query one of whose bindings writes returns rows and leaves tables, as a mutation with a
+    // `RETURNING` does, and is observed as one: its rows, then every table the pair names. So is
+    // the other side, whose tables are as they were where it writes nothing. See
+    // [`pat::binding_writes`].
+    let writing = is_query_a && is_query_b && (pat::binding_writes(a) || pat::binding_writes(b));
 
     // --- the schema, verbatim ---
     let started = Instant::now();
@@ -2574,7 +2579,7 @@ fn run_pair(
         neutral,
         ..
     } = held;
-    let mutates = !is_query_a || !is_query_b;
+    let mutates = !is_query_a || !is_query_b || writing;
     let reset = if mutates {
         db.trips += 1;
         match db.c.query(
@@ -3683,11 +3688,14 @@ fn run_pair(
             }
             None => (substitute(a, &ph_a, &binds, &types_a), substitute(b, &ph_b, &binds, &types_b)),
         };
-        let side_a = run_side(db, &sub_a, is_query_a, ret_a, &reset, &targets[..scanned]);
+        // What each side is observed by: `(false, true)`, a statement's rows and its tables, for a
+        // query that writes.
+        let (seen_a, seen_b) = ((is_query_a && !writing, ret_a || writing), (is_query_b && !writing, ret_b || writing));
+        let side_a = run_side(db, &sub_a, seen_a.0, seen_a.1, &reset, &targets[..scanned]);
         // Under the gather rule a side that raises is an outcome to compare, so the other runs too.
         let side_b = match &side_a {
-            Ok(_) => run_side(db, &sub_b, is_query_b, ret_b, &reset, &targets[..scanned]),
-            Err(_) if gathered.is_some() => run_side(db, &sub_b, is_query_b, ret_b, &reset, &targets[..scanned]),
+            Ok(_) => run_side(db, &sub_b, seen_b.0, seen_b.1, &reset, &targets[..scanned]),
+            Err(_) if gathered.is_some() => run_side(db, &sub_b, seen_b.0, seen_b.1, &reset, &targets[..scanned]),
             Err(_) => Err(SideError { code: None, msg: String::new() }),
         };
         let (ra, rb) = match (side_a, side_b) {
@@ -3898,7 +3906,8 @@ fn run_pair(
         // tells the two lists apart; the trials go on, since one that tells the rows apart is the
         // stronger finding.
         if same_rows && out_of_order.is_none() && gathered.is_none() && is_query_a && is_query_b {
-            if let ([x], [y]) = (ra.as_slice(), rb.as_slice()) {
+            // A query's rows are the first thing it shows, and the only one unless it writes.
+            if let (Some(x), Some(y)) = (ra.first(), rb.first()) {
                 let sides = [("A", "B", &sort[0], x, y, &sub_a, &sub_b), ("B", "A", &sort[1], y, x, &sub_b, &sub_a)];
                 for (sorted, other, keys, own, theirs, own_sql, their_sql) in sides {
                     let Some(keys) = keys else { continue };

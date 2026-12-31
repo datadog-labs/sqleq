@@ -142,7 +142,8 @@ therefore **refuses** (returns an error) any construct it cannot lower faithfull
 functions (but for the one `RANK()` shape described below), `HAVING` it can't express, correlated columns it can't resolve,
 `LIKE ... ESCAPE`, set-returning functions (they expand one row into many, so modelling the call as
 a scalar understates cardinality; one shape is read, described below, and `unnest` of closed arrays as an item of a select list, [below](#the-rows-of-an-array-unnest-in-a-from)), `LATERAL` (but for the one form described below), `TABLESAMPLE`/`WITH ORDINALITY` (but for `unnest` of closed arrays in a `FROM`, [below](#the-rows-of-an-array-unnest-in-a-from)), `FETCH ... WITH
-TIES`, a `WITH` it cannot inline (`RECURSIVE`, or one with a data-modifying binding, at any level),
+TIES`, a `WITH` it cannot inline (`RECURSIVE`, or one with a data-modifying binding in a shape
+other than the one read below),
 etc. — rather than emitting best-effort IR. It never panics or exits on bad input: a statement whose
 expressions or set operations nest more than 1,024 levels deep, which the parser builds with a loop
 from a long chain such as `a + a + … + a`, is refused before any pass recurses on it.
@@ -378,9 +379,12 @@ list all see the row the statement is about at the place it had: an `UPDATE` joi
 to a binding over its own table updates the rows the binding selected, each once, on both
 servers. The one read that sees a row after it is written is `RETURNING`, and there an `INSERT`
 or an `UPDATE` that names `ctid` is refused (#576, under "Shapes that look like something
-simpler"). A `WITH` binding that is itself an `INSERT`, an `UPDATE` or a `DELETE` hands its
-`RETURNING` on to the rest of the statement; a pair with one is not read at all today, and the
-day it is, that refusal is the binding's too.
+simpler"). A `WITH` binding that is itself an `UPDATE` or a `DELETE` hands its `RETURNING` on
+to the rest of the statement, and that refusal is the binding's too: the list of such a binding
+is refused where it names a system column, whether or not the query around it reads the list
+(`tests/pairs/refusals/writing_binding_update_returning_ctid.sql`, where the place an `UPDATE`
+returns is the place of no row the query can still see). A pair with an `INSERT` in a binding
+is not read at all.
 
 The pairs are `tests/pairs/constraints/ctid_*` (the key, and the two kinds of table that have
 none), `tests/pairs/dml/delete_by_ctid_*` (the `DELETE`, and the same over a partitioned table
@@ -1435,6 +1439,93 @@ what it is or refused:
   the defaults and the generated values of the columns it leaves out. A list on one side only is
   refused as before. The pairs are `tests/pairs/dml/*_returning_*` whose lists differ, with the
   refusals in `tests/pairs/refusals/returning_*`.
+- **A `WITH` binding that writes is the rows it returns, and the pair is two goals.**
+  `WITH w AS (UPDATE t SET … WHERE p RETURNING L) SELECT … FROM w …` leaves a table and returns
+  the rows of its own query. A pair of such statements is compared on both: the goal `rows` is
+  what the two bindings leave, as two `UPDATE`s or two `DELETE`s with no list are compared, and
+  the goal `result` is the two queries, each with its binding read as the rows it returns
+  (`src/dml.rs`, "A binding that writes"). That reading rests on how Postgres runs such a
+  statement, the same on 17.11 and 18.7:
+  - *Every scan reads the rows as they were.* The binding's subqueries and the query around it
+    see no row the binding wrote: `SELECT … FROM t` beside a binding that updates `t` returns the
+    rows as they were, and only the binding's `RETURNING` shows them as they are left.
+  - *The binding runs once, to the end.* A query that never names it, names it twice, or stops
+    after one row leaves the same table, and two mentions of it are the same rows. So the rows
+    it leaves are a goal whatever the query reads, and a binding with no `RETURNING` still has
+    one.
+  - *The rows it returns are a query.* A `DELETE` returns from the rows it deletes, as they
+    were, and an `UPDATE` from the rows it matched, as it leaves them, which is the reading of
+    the entry above with everything that entry refuses: a subquery or a system column in the
+    list, the target's whole row, an `UPDATE` of a table with a generated column. What is stored
+    is what is read: after `SET i = 2.5` the query around the binding reads `3`.
+
+  Five things are refused, the first because the binding's statement is written as a query
+  where it was a statement, and the second because the rows are not all a statement can read.
+  - *A name that changes hands.* A binding is in scope after its own definition, so inside
+    `WITH t AS (DELETE FROM t RETURNING *)` the `t` is the table, and so is the name of a later
+    binding. And the target of a statement that writes is a table whatever is bound before it:
+    in `WITH t AS (SELECT …), w AS (UPDATE t SET … WHERE id IN (SELECT id FROM t))` the first
+    `t` is the table and the second the binding. As a query, each would be read as the binding.
+    So a binding is refused whose target is called as any binding of its `WITH`, or whose
+    statement names a relation called as it is or as a later binding.
+  - *What sees the write.* The rows are as they were; what the write leaves on them and on the
+    transaction is not, and when the binding runs is the executor's choice: once the query is
+    done, if the query never reads it, and earlier where something does. Over
+    `t = {(1, 10, 1), (2, 20, 2)}`, with `(SELECT count(*) FROM w) >= 0` in the `WHERE` to run
+    the binding first, on both servers:
+
+    ```sql
+    WITH w AS (UPDATE t SET a = a WHERE b = 1 RETURNING id)
+    SELECT t.id FROM t WHERE (SELECT count(*) FROM w) >= 0 AND t.xmax <> 0;            -- 1
+    WITH w AS (UPDATE t SET a = a WHERE b = 2 RETURNING id)
+    SELECT t.id FROM t WHERE (SELECT count(*) FROM w) >= 0 AND t.xmax <> 0;            -- 2
+    WITH w AS (UPDATE t SET a = a WHERE b = 1 RETURNING id)
+    SELECT txid_current_if_assigned() IS NULL FROM (SELECT count(*) FROM w) AS s;      -- false
+    WITH w AS (UPDATE t SET a = a WHERE false RETURNING id)
+    SELECT txid_current_if_assigned() IS NULL FROM (SELECT count(*) FROM w) AS s;      -- true
+    ```
+
+    Each pair leaves one table and returns, read as stored data, the same rows. So a statement
+    with a binding that writes is refused where anything in it, any query and any binding, names
+    `xmax`, `cmin` or `cmax` (the write stamps all three on the row version it replaces or
+    deletes, which the statement still reads), calls `pg_current_xact_id_if_assigned()` or
+    `txid_current_if_assigned()` (NULL until the transaction writes), or carries a row lock: see
+    [the section on locks](#a-row-lock-is-part-of-the-query-and-its-place-is-part-of-the-lock).
+    `xmin`, `ctid` and `tableoid` of that version are as they were. A function Postgres declares
+    volatile is refused in any statement, and a system relation such as `pg_locks` or
+    `pg_stat_activity`, which shows the transaction's id once it writes, is no table of a
+    pair's. What is left is the assumption made of every name the frontend does not know: a
+    function or a view a user defines is a function of its arguments and a table of its rows.
+    One that reads a table by itself can see the write, here as in an `UPDATE`, where
+    `SET a = (SELECT f())` and `SET a = f()` store two things under a volatile `f` that sums the
+    column. `sqleq-fuzz` answers `not-comparable` where such a statement reads one of the three
+    columns: they hold the id of the transaction that ran it.
+  - *A statement that writes twice.* A second binding that writes, or a statement under the
+    `WITH` that writes itself, may write one table twice, or two tables a foreign key ties.
+    Postgres does not say which write a row keeps, and nothing here compares more than one
+    table. An `INSERT` in a binding is refused too, and an `UPDATE … FROM` whose `SET` reads its
+    `FROM` list, whose assumption goals are not carried to this shape.
+  - *A binding on one side only*, and two bindings of two kinds: the two sides have no table
+    goal in common.
+
+  A parameter is typed by the whole statement, and the binding comes first in it: Postgres reads
+  the binding's `WHERE`, then its list, read or not, then its `SET`, and the query around the
+  binding after all three. So the list of a binding nothing reads changes no row and can still
+  hold a parameter's first use: beside `RETURNING v < $1` over a `numeric` column the `SET`
+  divides `$1 / 2` as a `numeric`, beside `RETURNING v` as an integer, and at `$1 = 3` the two
+  store two values. No rule is added for it. The tests of the entry on a parameter typed where
+  Postgres first meets it (#582) are made on the statement as it is written, binding and query
+  together, so a parameter named in a list nothing reads and in a part that is kept is refused
+  (`tests/pairs/dml/writing_binding_list_nothing_reads_that_types_a_parameter.sql`), and a
+  parameter a list that is read narrows is refused as it is anywhere else.
+
+  The order of the pair's rows is the order of the two queries, read off the `result` goal's
+  plan; a sort key no returned column holds is not compared for such a pair, which is then
+  `-unordered`. `sqleq-fuzz` observes each side as it does a mutation with a `RETURNING`: by the
+  rows it returns and by every table it leaves, so a difference in what the bindings store is a
+  counterexample whether or not the queries show it. The pairs are
+  `tests/pairs/dml/writing_binding_*`, with the refusals in
+  `tests/pairs/refusals/writing_binding_*`.
 - **A quoted name keeps its case.** A name is folded as Postgres folds it: an unquoted one to lower
   case (ASCII only, as under a multibyte server encoding), a quoted one not at all. So a column
   declared `"A"` is not read by `A`, a table alias `"X"` is not `x`, a `WITH "T"` binding is not a
@@ -2176,6 +2267,24 @@ PostgreSQL 17 tells them apart under its default `READ COMMITTED`:
 So the pair is refused, and `tests/pairs/locking/lock_moved_into_a_cte.sql` pins it. Accepting it
 would mean a proof no longer speaks of what a query does beside other transactions, which is what
 a lock clause is written for.
+
+**Beside a `WITH` binding that writes, a lock does something on a quiet database too.** A clause
+skips a row its own statement has written by the time the clause reaches the row, and when a
+binding that writes is run is the executor's choice: once the query around it is done, if the
+query never reads it, and earlier if something does. Over `t = {(1, 10, 1)}`, on PostgreSQL 17.11
+and 18.7:
+
+```sql
+WITH w AS (UPDATE t SET a = a + 1 WHERE b = 1 RETURNING id)
+SELECT t.id FROM t WHERE t.b = 1 FOR UPDATE;                                   -- 1
+WITH w AS (UPDATE t SET a = a + 1 WHERE b = 1 RETURNING id)
+SELECT t.id FROM t WHERE t.b = 1 AND (SELECT count(*) FROM w) >= 0 FOR UPDATE; -- no row
+```
+
+The two carry one clause in one place, and with it set aside they are one query to every prover,
+since the added condition is true of every row. So a statement with a binding that writes is
+refused with a lock clause anywhere in it, a subquery or another binding included
+(`tests/pairs/locking/lock_beside_a_binding_that_writes.sql`).
 
 ## The parameter assumption: `$N` on one side is `$N` on the other
 

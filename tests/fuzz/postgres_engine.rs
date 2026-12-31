@@ -484,6 +484,41 @@ fn a_mutation_that_touches_other_rows_is_refuted() {
     );
 }
 
+/// A query one of whose `WITH` bindings writes is observed by its rows and by the tables it leaves:
+/// two such statements whose queries show the same rows and whose bindings store two values are
+/// told apart, and so is one whose binding writes from one that reads.
+#[test]
+fn a_binding_that_writes_is_observed_by_the_table_it_leaves() {
+    // The same rows returned; `a` is left as 1 or as 2.
+    assert_kind!(
+        r#"WITH w AS (UPDATE "t" SET "a" = 1 WHERE "id" = $1 RETURNING "id") SELECT "id" FROM w"#,
+        r#"WITH w AS (UPDATE "t" SET "a" = 2 WHERE "id" = $1 RETURNING "id") SELECT "id" FROM w"#,
+        T,
+        "NOT-EQUIVALENT"
+    );
+    // A binding the query never reads still runs.
+    assert_kind!(
+        r#"WITH w AS (DELETE FROM "t" WHERE "a" = 1) SELECT count(*) FROM "t""#,
+        r#"WITH w AS (DELETE FROM "t" WHERE "a" = 2) SELECT count(*) FROM "t""#,
+        T,
+        "NOT-EQUIVALENT"
+    );
+    // Against a query that writes nothing: the same rows, and another table.
+    assert_kind!(
+        r#"WITH w AS (DELETE FROM "t" RETURNING "id") SELECT "id" FROM w"#,
+        r#"SELECT "id" FROM "t""#,
+        T,
+        "NOT-EQUIVALENT"
+    );
+    // The same statement written two ways.
+    assert_kind!(
+        r#"WITH w AS (UPDATE "t" SET "a" = 1 WHERE "id" = $1 RETURNING "id", "a") SELECT "id", "a" FROM w"#,
+        r#"WITH w AS (UPDATE "t" SET "a" = 1 WHERE $1 = "id" RETURNING "id") SELECT "id", 1 FROM w"#,
+        T,
+        "NO-COUNTEREXAMPLE"
+    );
+}
+
 // -- The clock ----------------------------------------------------------------------------------
 
 const EVENTS: &str = r#"create table "e" ("id" INTEGER PRIMARY KEY, "at" TIMESTAMPTZ NOT NULL)"#;

@@ -1138,6 +1138,61 @@ fn a_parameter_of_a_shared_part_is_named_nowhere_else() {
     ]);
 }
 
+/// A `WITH` binding that writes has a `RETURNING` list of its own, and Postgres reads an
+/// `UPDATE`'s list before its `SET` (#582). Where the query around the binding does not name it,
+/// the list is in no plan, and a parameter it names is typed by it all the same: in the first pair
+/// `$1` is a `numeric` to the first statement, which leaves `a = 1` at `$1 = 3`, and an integer to
+/// the second, which leaves `a = 0`. Where the query names the binding the list is lowered, and
+/// the checks of a plan read it beside every other use.
+#[test]
+fn a_parameter_of_the_list_of_a_binding_that_writes_is_typed_by_it() {
+    each_refused(
+        "is not read",
+        &[
+            // The list types what the `SET` reads after it.
+            (
+                r#"WITH "w" AS (UPDATE "t" SET "a" = CASE WHEN $1 / 2 = 1 THEN 0 ELSE 1 END WHERE "id" = 1 RETURNING "n" < $1) SELECT count(*) FROM "u""#,
+                r#"WITH "w" AS (UPDATE "t" SET "a" = CASE WHEN $1 / 2 = 1 THEN 0 ELSE 1 END WHERE "id" = 1 RETURNING "n") SELECT count(*) FROM "u""#,
+            ),
+            // And what the query around the binding reads.
+            (
+                r#"WITH "w" AS (UPDATE "t" SET "a" = 0 WHERE "id" = 1 RETURNING "n" < $1) SELECT "k" FROM "u" WHERE "k" < $1"#,
+                r#"WITH "w" AS (UPDATE "t" SET "a" = 0 WHERE "id" = 1 RETURNING "n") SELECT "k" FROM "u" WHERE "k" < $1"#,
+            ),
+            // A `DELETE` reads its `WHERE` first, in both of these: refused for the same reason,
+            // which costs a pair Postgres types alike.
+            (
+                r#"WITH "w" AS (DELETE FROM "t" WHERE "a" = $1 / 2 RETURNING "n" < $1) SELECT count(*) FROM "u""#,
+                r#"WITH "w" AS (DELETE FROM "t" WHERE "a" = $1 / 2 RETURNING "n") SELECT count(*) FROM "u""#,
+            ),
+        ],
+    );
+    // The same list, read by the query: the plan holds both uses, an integer's and a `numeric`'s.
+    each_refused(
+        "inferred as an integer",
+        &[(
+            r#"WITH "w" AS (UPDATE "t" SET "a" = CASE WHEN $1 / 2 = 1 THEN 0 ELSE 1 END WHERE "id" = 1 RETURNING "n" < $1 AS "x") SELECT "x" FROM "w""#,
+            r#"WITH "w" AS (UPDATE "t" SET "a" = CASE WHEN $1 / 2 = 1 THEN 0 ELSE 1 END WHERE "id" = 1 RETURNING "n" < $1 + 0 AS "x") SELECT "x" FROM "w""#,
+        )],
+    );
+    each_lowers(&[
+        // A list that names no parameter, read or not.
+        (
+            r#"WITH "w" AS (UPDATE "t" SET "a" = $1 WHERE "id" = $2 RETURNING "id") SELECT count(*) FROM "u""#,
+            r#"WITH "w" AS (UPDATE "t" SET "a" = $1 WHERE $2 = "id" RETURNING "id") SELECT count(*) FROM "u""#,
+        ),
+        (
+            r#"WITH "w" AS (UPDATE "t" SET "a" = $1 WHERE "id" = $2 RETURNING "id", "a") SELECT "w"."a", "u"."n" FROM "w" JOIN "u" ON "u"."k" = "w"."id""#,
+            r#"WITH "w" AS (UPDATE "t" SET "a" = $1 WHERE $2 = "id" RETURNING "id", "a") SELECT "w"."a", "u"."n" FROM "u" JOIN "w" ON "u"."k" = "w"."id""#,
+        ),
+        // A list nothing reads, whose parameter is named nowhere else.
+        (
+            r#"WITH "w" AS (UPDATE "t" SET "a" = 0 WHERE "id" = 1 RETURNING "n" < $1) SELECT count(*) FROM "u""#,
+            r#"WITH "w" AS (UPDATE "t" SET "a" = 0 WHERE 1 = "id" RETURNING "n" < $1) SELECT count(*) FROM "u""#,
+        ),
+    ]);
+}
+
 /// The types of the pairs below: two floats, a date and the two timestamps.
 const KINDS: &str = r#"create table "t" ("id" BIGINT PRIMARY KEY, "a" INTEGER, "b" INTEGER, "n" NUMERIC, "f" DOUBLE PRECISION, "g" DOUBLE PRECISION, "r" REAL, "d" DATE, "ts" TIMESTAMP, "tz" TIMESTAMPTZ, "s" TEXT);"#;
 

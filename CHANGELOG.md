@@ -9,6 +9,26 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **A query under a `WITH` binding that writes is compared.** A pair of statements such as
+  `WITH w AS (UPDATE t SET … WHERE … RETURNING …) SELECT … FROM w JOIN u …` was refused whole
+  (`WITH clause that is not inlined`). Postgres runs such a binding once and to the end, and
+  every scan in the statement reads the rows as they were before it, so the pair is now
+  two goals: `rows`, what the two bindings leave, compared as two `UPDATE`s or two `DELETE`s
+  are, and `result`, the two queries with each binding read as the rows it returns (the rows a
+  `DELETE` removes, as they were; the rows an `UPDATE` matched, as it leaves them). The pair's
+  final `ORDER BY` is the queries'. Read so far: one binding that writes on each side, an
+  `UPDATE` or a `DELETE` whose `FROM` or `USING` only filters, under a statement that is a
+  query. Refused, each by name: an `INSERT` in a binding, a second binding that writes, a
+  statement under the `WITH` that writes itself, a binding on one side only, a binding whose
+  target or whose relations are called as a binding of the same `WITH` in a way a query would
+  read otherwise, and whatever in such a statement tells that the binding has run other than
+  the rows it returns: a row-locking clause, which skips the rows the statement itself wrote, a
+  read of `xmax`, `cmin` or `cmax`, which the write stamps on a row the statement still reads,
+  and a call of `pg_current_xact_id_if_assigned()` or `txid_current_if_assigned()`.
+  `sqleq-fuzz` on PostgreSQL now observes such a statement by its rows and by the tables it
+  leaves, where it had compared the rows alone, and answers `not-comparable` where it reads one
+  of those three columns. PostgreSQL only. See "A `WITH` binding that writes" in
+  `docs/SOUNDNESS.md`.
 - **`ctid` is read as the place of a row: a `tid`, never NULL, and the key of a table whose
   scans read one heap.** A pair that named `ctid` got a nullable column of an opaque type whose
   `=` was not known to be identity, and no key. So nothing tied two scans of one table through

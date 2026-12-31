@@ -241,3 +241,113 @@ fn a_goal_list_is_read_in_full_or_refused() {
     // The frontend's own list is read.
     assert_eq!(ir::goals(&whole).unwrap().unwrap().len(), 2);
 }
+
+/// Two queries each under a `WITH` binding that writes: the table the bindings leave, and the
+/// rows the queries return, the binding being the rows it returns.
+const WRITING: &str = "WITH w AS (UPDATE t SET a = 1 WHERE b = 2 RETURNING id, a) SELECT id, a FROM w ORDER BY id;
+                       WITH w AS (UPDATE t SET a = 1 WHERE 2 = b RETURNING id) SELECT id, 1 FROM w ORDER BY id;";
+
+#[test]
+fn a_pair_under_bindings_that_write_lists_the_rows_and_the_result() {
+    let plan = plan(WRITING);
+    let goals = ir::goals(&plan).expect("the list is read").expect("the plan lists its goals");
+    assert_eq!(goals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["rows", "result"]);
+    assert_eq!(goals.iter().map(|g| g.role).collect::<Vec<_>>(), [ir::Role::Claim, ir::Role::Claim]);
+    for goal in &goals {
+        Input::parse(&goal.plan).unwrap_or_else(|e| panic!("goal {} is not a plan: {e}", goal.name));
+        assert!(goal.plan.get("goals").is_none(), "goal {} lists goals of its own", goal.name);
+    }
+    // The rows goal is the pair the two bindings' statements are with no list.
+    let bare = self::plan("UPDATE t SET a = 1 WHERE b = 2; UPDATE t SET a = 1 WHERE 2 = b;");
+    assert_eq!(goals[0].plan["queries"], bare["queries"]);
+    // The result goal is the two queries, each over the rows its binding returns: what the same
+    // queries are under a binding that reads those rows.
+    let read = self::plan(
+        "WITH w AS (SELECT id, a FROM (SELECT id, CAST(1 AS integer) AS a, b FROM t WHERE b = 2) AS t)
+         SELECT id, a FROM w ORDER BY id;
+         WITH w AS (SELECT id FROM (SELECT id, CAST(1 AS integer) AS a, b FROM t WHERE 2 = b) AS t)
+         SELECT id, 1 FROM w ORDER BY id;",
+    );
+    assert_eq!(goals[1].plan["queries"], read["queries"]);
+    // The plan's own two queries state both, for a reader that knows no list: a union of the two.
+    Input::parse(&plan).expect("the plan of the pair is a plan");
+    for query in plan["queries"].as_array().expect("two queries") {
+        assert_eq!(query["union"].as_array().map(Vec::len), Some(2), "{query}");
+    }
+}
+
+/// The order of such a pair's rows is the order of its two queries: the finding of the `result`
+/// goal's plan, which the plan of the pair repeats. Its own queries end in no `ORDER BY`.
+#[test]
+fn the_order_of_a_pair_under_bindings_that_write_is_its_queries() {
+    let plan = plan(WRITING);
+    let goals = ir::goals(&plan).unwrap().unwrap();
+    assert_eq!(plan["order"]["finding"], "same");
+    assert_eq!(plan["order"], goals[1].plan["order"]);
+    assert!(goals[0].plan.get("order").is_none());
+    // Two orders that are not one.
+    let other = self::plan(
+        "WITH w AS (DELETE FROM t WHERE b = 2 RETURNING id) SELECT id FROM w ORDER BY id;
+         WITH w AS (DELETE FROM t WHERE b = 2 RETURNING id) SELECT id FROM w ORDER BY id DESC;",
+    );
+    assert_eq!(other["order"]["finding"], "unordered");
+    assert_eq!(other["order"]["reason"], "differs");
+    // A key no returned column holds is not compared: no plan of such a pair holds it as a column.
+    let hidden = self::plan(
+        "WITH w AS (DELETE FROM t WHERE b = 2 RETURNING id, a) SELECT id FROM w ORDER BY a;
+         WITH w AS (DELETE FROM t WHERE 2 = b RETURNING id, a) SELECT id FROM w ORDER BY a;",
+    );
+    assert_eq!(hidden["order"]["finding"], "unordered");
+    assert!(hidden["order"].get("added").is_none(), "{}", hidden["order"]);
+    let goals = ir::goals(&hidden).unwrap().unwrap();
+    assert_eq!(goals[1].plan["queries"][0]["project"]["target"].as_array().map(Vec::len), Some(1));
+    // No final ordering, no field.
+    let none = self::plan(
+        "WITH w AS (DELETE FROM t WHERE b = 2 RETURNING id) SELECT id FROM w;
+         WITH w AS (DELETE FROM t WHERE 2 = b RETURNING id) SELECT id FROM w;",
+    );
+    assert!(none.get("order").is_none());
+}
+
+/// Every scan of such a statement reads the rows as they were, and that is all the reduction
+/// reads. What else tells that the binding has run is refused: a row lock, the marks a write
+/// leaves on a row the statement still reads, a function that says whether the transaction has
+/// written yet.
+#[test]
+fn what_sees_the_write_of_a_binding_is_refused() {
+    let refused = |pair: &str| match sqleq::lower_sql(&format!("{DDL}\n{pair}")) {
+        Ok(_) => panic!("{pair} lowers"),
+        Err(e) => e.to_string(),
+    };
+    let binding = "WITH w AS (UPDATE t SET a = a WHERE b = 2 RETURNING id)";
+    let both = |query: &str| format!("{binding} {query}; {binding} {query};");
+    for (query, want) in [
+        ("SELECT id FROM t FOR UPDATE", "beside a row-locking clause"),
+        ("SELECT s.id FROM t AS s WHERE s.xmax <> 0", "beside a read of xmax"),
+        ("SELECT id FROM t WHERE XMAX <> 0", "beside a read of xmax"),
+        ("SELECT id FROM t WHERE \"cmin\" = 0", "beside a read of cmin"),
+        ("SELECT id, (SELECT count(*) FROM t AS s WHERE s.cmax IS NOT NULL) FROM w", "beside a read of cmax"),
+        ("SELECT txid_current_if_assigned() IS NULL FROM w", "beside a call of txid_current_if_assigned"),
+        (
+            "SELECT pg_catalog.pg_current_xact_id_if_assigned() IS NULL FROM w",
+            "beside a call of pg_current_xact_id_if_assigned",
+        ),
+    ] {
+        let e = refused(&both(query));
+        assert!(e.contains("a data-modifying WITH binding") && e.contains(want), "{query}: {e}");
+    }
+    // In another binding, and in the binding itself, whose own filter reads each row before it
+    // writes it: more than is needed, by the name alone.
+    for pair in [
+        format!("{binding}, x AS (SELECT id FROM t WHERE xmax <> 0) SELECT id FROM x"),
+        "WITH w AS (DELETE FROM t WHERE xmax = 0 RETURNING id) SELECT id FROM w".to_string(),
+    ] {
+        let e = refused(&format!("{pair}; {pair};"));
+        assert!(e.contains("beside a read of xmax"), "{pair}: {e}");
+    }
+    // What a write leaves alone on the version the statement reads, and a name that is no read.
+    for query in ["SELECT s.xmin, s.ctid, s.tableoid FROM t AS s", "SELECT id AS xmax FROM w"] {
+        plan(&both(query));
+    }
+}
+

@@ -36,7 +36,9 @@ For a query pair `(A, B)` under a schema, it repeatedly:
    the two results are not shown to come in one order, finding none is said as
    `NO-COUNTEREXAMPLE-UNORDERED`
    ([The order of the rows](#the-order-of-the-rows)). `SELECT` compares the result set; `UPDATE`/`DELETE`/`INSERT` compares final table state,
-   and the returned rows as well when both sides carry `RETURNING`. A pair with no one observable
+   and the returned rows as well when both sides carry `RETURNING`. A query one of whose `WITH`
+   bindings writes (`WITH w AS (UPDATE … RETURNING …) SELECT …`) compares both, its rows and the
+   final table state, on the PostgreSQL engine. A pair with no one observable
    to compare — a query against a mutation, `RETURNING` on one side only, or an `EXPLAIN` — is
    reported `NOT-COMPARABLE` instead of run, and so is a pair the engine cannot evaluate faithfully
    (see [Engines](#engines) and the rules below).
