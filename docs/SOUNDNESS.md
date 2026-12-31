@@ -565,9 +565,16 @@ type's. Both provers read REAL as exact rational arithmetic and any type's `=` a
   other. `count(r)` counts a row whose fields are all NULL, `COALESCE(r, s)` returns it, and
   `r IS NOT DISTINCT FROM NULL` is false of it. A prover reads each of those as a scalar's. So a
   row is read where its meaning is its fields' and refused everywhere else:
-  - `ROW(a, b)` is the row `(a, b)` is, and both are read in `=`, `<>` and `IN` against another
-    row, field by field, which is what Postgres computes, a NULL field included. Any other use is
-    refused: a null test, `count`, `COALESCE`, an output column, an ordering comparison. So is
+  - `ROW(a, b)` is the row `(a, b)` is, and both are read in a comparison and in `IN` against
+    another row, field by field, which is what Postgres computes, a NULL field included. `=` is
+    every pair of fields equal, and `<>` its negation. `<`, `<=`, `>` and `>=` read the fields
+    from the left and are decided by the first pair that is not two equal values, NULL where one
+    of that pair is and that pair's own comparison otherwise, so `(a, b) <= (x, y)` is
+    `a < x OR (a = x AND b <= y)`, and `(1, NULL) < (2, 0)` is true: the NULL is never read.
+    `IS DISTINCT FROM` is some field distinct from its partner and `IS NOT DISTINCT FROM` none,
+    and neither is ever NULL. A parameter that is a field takes its partner's type, as it does
+    in the comparison written out. Any other use is refused: a null test, `count`, `COALESCE`, an
+    output column, a comparison with anything but a row the query writes out. So is
     `ROW(a)`, `ROW()` and `ROW(t.*)`, which the tree has no row for. One use is kept as it was: a
     `ROW(..)` that is the operand of a cast, `md5(ROW(a, b)::text)`. Nothing reads that row as a
     row, and what it gives the cast is a function of its fields, so it is lowered as one;
@@ -1119,6 +1126,13 @@ what it is or refused:
   but when several `u` rows match, a `SET` or `RETURNING` reading `u` takes an unspecified one of
   them. Those are refused, and so is a bare `RETURNING *`, which reaches `u`'s columns. Reading `u`
   includes naming it: `RETURNING u` is its whole row, and so is `row_to_json(u)`.
+- **A row assignment is the assignments of its fields.** `UPDATE t SET (a, b) = (x, y)` is
+  `SET a = x, b = y`: each column takes the field at its place, and every field is read off the
+  row as it was before the statement, as every value of a list of assignments is, so
+  `SET (a, b) = (b, a)` swaps the two. Only a row the statement writes out is read so.
+  `SET (a, b) = (SELECT …)` takes the columns of a subquery, which may return no row or, by
+  mistake, several, and stays refused; a row of another width than the columns and a column
+  assigned twice are errors, as they are in Postgres.
 - **A pair that asks two questions is one claim, stated twice.** Two `UPDATE … RETURNING` are
   compared on the table each leaves and on the rows each returns, the second as the rows its
   `WHERE` matched at full width, which is no weaker than any list the two sides share

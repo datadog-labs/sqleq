@@ -288,6 +288,46 @@ fn a_parameter_under_is_distinct_from_takes_its_partners_type() {
     lowers_in(seeded, q, q);
 }
 
+/// Two rows are compared field by field, so a parameter that is a field takes its partner's type,
+/// as it does in the comparisons written out. It took none: in a pair that names `$1` in row
+/// comparisons only, it was a value of no known type, and `NOT ((a, id) > ($1, $2))` against
+/// `(a, id) <= ($1, $2)` went unproved.
+#[test]
+fn a_parameter_that_is_a_field_of_a_row_takes_its_partners_type() {
+    for (row, written) in [
+        (r#"("a", "n") > ($1, $2)"#, r#""a" > $1 OR ("a" = $1 AND "n" > $2)"#),
+        (r#"("a", "n") <= ($1, $2)"#, r#""a" < $1 OR ("a" = $1 AND "n" <= $2)"#),
+        (r#"("a", "n") = ($1, $2)"#, r#""a" = $1 AND "n" = $2"#),
+        (r#"($1, $2) <> ("a", "n")"#, r#"NOT ($1 = "a" AND $2 = "n")"#),
+        (r#"("a", "n") IS DISTINCT FROM ($1, $2)"#, r#""a" IS DISTINCT FROM $1 OR "n" IS DISTINCT FROM $2"#),
+        (r#"ROW("a", "n") IS NOT DISTINCT FROM ROW($1, $2)"#, r#""a" IS NOT DISTINCT FROM $1 AND "n" IS NOT DISTINCT FROM $2"#),
+        (r#"("a", "n") >= ($1, 1.5)"#, r#""a" > $1 OR ("a" = $1 AND "n" >= 1.5)"#),
+    ] {
+        let (row, written) =
+            (format!(r#"SELECT "id" FROM "t" WHERE {row}"#), format!(r#"SELECT "id" FROM "t" WHERE {written}"#));
+        for k in [1, 2] {
+            if row.contains(&format!("${k}")) {
+                assert_eq!(param_type(&row, k), param_type(&written, k), "${k} in {row}");
+            }
+        }
+    }
+    assert_eq!(param_type(r#"SELECT "id" FROM "t" WHERE ("a", "n") > ($1, $2)"#, 1), "INTEGER");
+    assert_eq!(param_type(r#"SELECT "id" FROM "t" WHERE ("a", "n") > ($1, $2)"#, 2), "REAL");
+    // An integer field next to a `numeric` one is refused as the scalar is (#122, #566).
+    let seeded = CatalogSource::InferredSeeded;
+    for cmp in ["<", "=", "IS DISTINCT FROM"] {
+        refused_in(
+            seeded,
+            &format!(r#"SELECT "id" FROM "t" WHERE ("n" + 0, "id") {cmp} ($1, 1) AND $1 > 0 AND $1 < 1"#),
+            r#"SELECT "id" FROM "t" WHERE false"#,
+        );
+    }
+    // Two columns that are a pair of fields are typed by nothing new: a `numeric` against an
+    // integer column lowers, where the scalar `=` is a type conflict.
+    let q = r#"SELECT "id" FROM "t" WHERE ("a", "id") = ("n", "id")"#;
+    lowers_in(seeded, q, q);
+}
+
 /// The type the plan gives `$k`, by its `QPk` node.
 fn param_type(q: &str, k: u32) -> String {
     fn find(v: &Value, name: &str) -> Option<String> {

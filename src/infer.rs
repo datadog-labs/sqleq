@@ -1044,6 +1044,27 @@ fn first_arg(e: &Expr) -> Option<&Expr> {
     }
 }
 
+/// Rule 3 of [`gather_types`] over the two operands of one comparison: they share a type, and
+/// each one's own type informs the other. With `params_only`, only where one of the two is a
+/// parameter.
+fn compared(at: &Attributor, uf: &mut Uf, left: &Expr, right: &Expr, params_only: bool) -> Result<()> {
+    let (kl, kr) = (side_key(at, left), side_key(at, right));
+    if params_only && !matches!(kl, Some(Atom::Param(_))) && !matches!(kr, Some(Atom::Param(_))) {
+        return Ok(());
+    }
+    let (tl, tr) = (side_type(left)?, side_type(right)?);
+    if let (Some(a), Some(b)) = (&kl, &kr) {
+        uf.union(a, b)?;
+    }
+    if let (Some(a), Some((t, c))) = (&kl, tr) {
+        uf.set_type(a, t, c)?;
+    }
+    if let (Some(b), Some((t, c))) = (&kr, tl) {
+        uf.set_type(b, t, c)?;
+    }
+    Ok(())
+}
+
 /// Collect typed evidence from one query into `uf`. The port of `gather_types`.
 fn gather_types(at: &Attributor, q: &Query, uf: &mut Uf) -> Result<()> {
     // 1. Name-based seed (weakest).
@@ -1091,21 +1112,20 @@ fn gather_types(at: &Attributor, q: &Query, uf: &mut Uf) -> Result<()> {
             Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => (left, right, true),
             _ => return Ok(()),
         };
-        let (kl, kr) = (side_key(at, left), side_key(at, right));
-        if distinct && !matches!(kl, Some(Atom::Param(_))) && !matches!(kr, Some(Atom::Param(_))) {
+        // Two rows are compared field by field, each pair of fields as two scalars are, so a
+        // parameter that is a field takes its partner's type: `(a, id) > ($1, $2)` types `$1` by
+        // `a` and `$2` by `id`, as `a > $1 OR (a = $1 AND id > $2)` does. Only a parameter is
+        // typed by it, as under `IS DISTINCT FROM`: two columns that are a pair of fields are
+        // left as they were.
+        if let (Expr::Tuple(ls), Expr::Tuple(rs)) = (unnest_parens(left), unnest_parens(right)) {
+            if ls.len() == rs.len() {
+                for (l, r) in ls.iter().zip(rs) {
+                    compared(at, uf, l, r, true)?;
+                }
+            }
             return Ok(());
         }
-        let (tl, tr) = (side_type(left)?, side_type(right)?);
-        if let (Some(a), Some(b)) = (&kl, &kr) {
-            uf.union(a, b)?;
-        }
-        if let (Some(a), Some((t, c))) = (&kl, tr) {
-            uf.set_type(a, t, c)?;
-        }
-        if let (Some(b), Some((t, c))) = (&kr, tl) {
-            uf.set_type(b, t, c)?;
-        }
-        Ok(())
+        compared(at, uf, left, right, distinct)
     })?;
 
     // 4. Arithmetic operands are numeric. Only a name-strength guess: `a - b` over two timestamps is

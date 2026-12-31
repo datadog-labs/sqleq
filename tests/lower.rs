@@ -792,10 +792,30 @@ fn row_inequality_is_the_negated_conjunction() {
 }
 
 #[test]
-fn refuses_ordering_row_comparison() {
-    // `<` on rows is lexicographic, so the pairwise expansion would be wrong; it must be refused
-    // rather than expanded like `=`.
-    refused(&same(r#"SELECT "a" FROM "t" WHERE ("a", "b") < (1, 'x')"#), "row comparison");
+fn row_ordering_is_lexicographic() {
+    // `<` on rows reads the fields from the left and stops at the first pair that is not two equal
+    // values, so the first fields decide unless they are equal, and only the last pair is compared
+    // by the operator as written.
+    for (row, written) in [
+        (r#"("a", "b") < (1, 'x')"#, r#""a" < 1 OR ("a" = 1 AND "b" < 'x')"#),
+        (r#"("a", "b") <= (1, 'x')"#, r#""a" < 1 OR ("a" = 1 AND "b" <= 'x')"#),
+        (r#"("a", "b") > (1, 'x')"#, r#""a" > 1 OR ("a" = 1 AND "b" > 'x')"#),
+        (r#"("a", "b") >= (1, 'x')"#, r#""a" > 1 OR ("a" = 1 AND "b" >= 'x')"#),
+    ] {
+        let v = ok(&pair(
+            &format!(r#"SELECT "a" FROM "t" WHERE {row}"#),
+            &format!(r#"SELECT "a" FROM "t" WHERE {written}"#),
+        ));
+        assert_eq!(v["queries"][0], v["queries"][1], "{row}");
+    }
+    // It is not the pairwise comparison, which `(0, 'z') < (1, 'x')` tells apart.
+    let v = ok(&pair(
+        r#"SELECT "a" FROM "t" WHERE ("a", "b") < (1, 'x')"#,
+        r#"SELECT "a" FROM "t" WHERE "a" < 1 AND "b" < 'x'"#,
+    ));
+    assert_ne!(v["queries"][0], v["queries"][1]);
+    // Another operator between two rows is still refused.
+    refused(&same(r#"SELECT "a" FROM "t" WHERE ("a", "b") || (1, 'x')"#), "row comparison with");
 }
 
 #[test]

@@ -1158,27 +1158,46 @@ fn set_map<'a>(cat: &Catalog, u: &'a Update) -> Result<Parts<'a>> {
 
     let mut sets: Vec<(String, &Expr)> = Vec::new();
     for a in &u.assignments {
-        let sqlparser::ast::AssignmentTarget::ColumnName(c) = &a.target else {
-            // `SET (a, b) = (SELECT …)` assigns a row value: each target takes one column of a
-            // subquery whose cardinality SQL constrains but the tree does not, so splitting it into
-            // per-column expressions is not a rewrite of this shape.
-            return Err(unsupported("UPDATE SET (a, b) = ... (row assignment)"));
+        // `SET (a, b) = (x, y)` assigns each column the field written at its place: it is
+        // `SET a = x, b = y`, every value being read off the row as it was before the statement
+        // either way. Only a row the statement writes out is split so. `SET (a, b) = (SELECT …)`
+        // takes one column each of a subquery whose cardinality SQL constrains but the tree does
+        // not, so splitting it into per-column expressions is not a rewrite of that shape.
+        let assigned: Vec<(&ObjectName, &Expr)> = match (&a.target, &a.value) {
+            (AssignmentTarget::ColumnName(c), value) => vec![(c, value)],
+            (AssignmentTarget::Tuple(names), Expr::Tuple(fields)) if names.len() == fields.len() => {
+                names.iter().zip(fields).collect()
+            }
+            (AssignmentTarget::Tuple(names), Expr::Tuple(fields)) => {
+                return Err(schema(format!(
+                    "SET assigns {} column(s) a row of {} field(s)",
+                    names.len(),
+                    fields.len()
+                )));
+            }
+            (AssignmentTarget::Tuple(_), _) => {
+                return Err(unsupported(
+                    "UPDATE SET (a, b) = ... from anything but a row the statement writes out (row assignment)",
+                ));
+            }
         };
-        // Postgres does not allow the target to be qualified, and a multi-part name here would name a
-        // column of something other than the table being projected.
-        let [part] = c.0.as_slice() else {
-            return Err(unsupported("qualified SET target"));
-        };
-        let Some(id) = part.as_ident() else {
-            return Err(unsupported("SET target is not an identifier"));
-        };
-        let col = fold_ident(id);
-        // Two assignments to one column: Postgres rejects it, and the projection has one slot per
-        // column so it could only keep one of them.
-        if sets.iter().any(|(seen, _)| *seen == col) {
-            return Err(schema(format!("SET assigns {col} twice")));
+        for (c, value) in assigned {
+            // Postgres does not allow the target to be qualified, and a multi-part name here would
+            // name a column of something other than the table being projected.
+            let [part] = c.0.as_slice() else {
+                return Err(unsupported("qualified SET target"));
+            };
+            let Some(id) = part.as_ident() else {
+                return Err(unsupported("SET target is not an identifier"));
+            };
+            let col = fold_ident(id);
+            // Two assignments to one column: Postgres rejects it, and the projection has one slot
+            // per column so it could only keep one of them.
+            if sets.iter().any(|(seen, _)| *seen == col) {
+                return Err(schema(format!("SET assigns {col} twice")));
+            }
+            sets.push((col, value));
         }
-        sets.push((col, &a.value));
     }
     if sets.is_empty() {
         return Err(unsupported("UPDATE with no SET clause"));
@@ -3016,8 +3035,40 @@ mod tests {
     }
 
     #[test]
+    fn a_row_assignment_is_the_assignment_of_its_fields() {
+        let cat = catalog("t", &["a", "b", "c"]);
+        // Each column takes the field at its place, read off the row as it was before the
+        // statement, as it is in the list of assignments it is written as.
+        for (row, list) in [
+            ("UPDATE t SET (a, b) = (b, a + 1) WHERE c = 1", "UPDATE t SET a = b, b = a + 1 WHERE c = 1"),
+            ("UPDATE t SET c = 0, (b, a) = (1, 2)", "UPDATE t SET c = 0, b = 1, a = 2"),
+            ("UPDATE t SET (a, b) = (1, 2), c = c + 1 RETURNING a, c", "UPDATE t SET a = 1, b = 2, c = c + 1 RETURNING a, c"),
+        ] {
+            let r = reduced(&cat, &format!("{row}; {list};")).unwrap();
+            assert_eq!(r[0], r[1], "{row}");
+        }
+        // The fields are not assigned in another order.
+        let r = reduced(&cat, "UPDATE t SET (a, b) = (1, 2); UPDATE t SET a = 2, b = 1;").unwrap();
+        assert_ne!(r[0], r[1]);
+        // A column is assigned once, in a row and across the list.
+        for twice in ["UPDATE t SET (a, a) = (1, 2)", "UPDATE t SET a = 1, (b, a) = (1, 2)"] {
+            let e = err(&cat, &format!("{twice}; UPDATE t SET a = 1;"));
+            assert!(e.contains("SET assigns a twice"), "{e}");
+        }
+        // A row of another width assigns nothing.
+        let e = err(&cat, "UPDATE t SET (a, b) = (1, 2, 3); UPDATE t SET a = 1;");
+        assert!(e.contains("SET assigns 2 column(s) a row of 3 field(s)"), "{e}");
+        // A column the table does not declare, and the keyword DEFAULT, are refused as in a list.
+        let e = err(&cat, "UPDATE t SET (a, z) = (1, 2); UPDATE t SET a = 1;");
+        assert!(e.contains("UPDATE sets z, which t does not declare"), "{e}");
+        let e = err(&cat, "UPDATE t SET (a, b) = (1, DEFAULT); UPDATE t SET a = 1;");
+        assert!(e.contains("DEFAULT as a value"), "{e}");
+    }
+
+    #[test]
     fn row_assignment_and_a_join_update_reading_the_join_are_refused() {
         let cat = catalog("t", &["a", "b"]);
+        // The columns of a subquery, whose row count the tree does not say, are not split.
         assert!(err(&cat, "UPDATE t SET (a, b) = (SELECT 1, 2); UPDATE t SET a = 1;")
             .contains("row assignment"));
         // Which `u` row supplies the value is unspecified when several match.

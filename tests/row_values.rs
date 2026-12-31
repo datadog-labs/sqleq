@@ -12,8 +12,8 @@
 //! four roads:
 //!
 //! * `ROW(a, b)`, which the parser reads as a call of a function named `ROW`. It is now the tuple
-//!   `(a, b)` is, which the lowering reads in `=`, `<>` and `IN` against another row and refuses
-//!   everywhere else;
+//!   `(a, b)` is, which the lowering reads in a comparison and in `IN` against another row and
+//!   refuses everywhere else;
 //! * a column of a composite type the DDL creates, of a table's own row type, of a domain over one
 //!   or of an array of one, which was a value of a type the frontend does not know;
 //! * a cast to such a type;
@@ -148,8 +148,68 @@ fn a_row_comparison_is_the_comparison_of_its_fields() {
             assert_eq!(v["queries"][0], v["queries"][1], "{source:?}: one plan\n  {q0}\n  {q1}");
         }
     }
-    // The orderings are lexicographic, and refused as before.
-    refused_in(&EVERY, T, &sel(r#"ROW("a", "b") < ROW(1, 2)"#), &sel(r#""a" < 1"#), "row comparison");
+}
+
+/// The orderings read the fields from the left, the first pair that is not two equal values
+/// deciding; `IS DISTINCT FROM` holds where some field is distinct from its partner, and
+/// `IS NOT DISTINCT FROM` where none is.
+#[test]
+fn a_row_ordering_and_a_row_distinctness_are_read_field_by_field() {
+    for (q0, q1) in [
+        (sel(r#"ROW("a", "b") < ROW(1, 2)"#), sel(r#""a" < 1 OR ("a" = 1 AND "b" < 2)"#)),
+        (sel(r#"("a", "b") <= (1, 2)"#), sel(r#""a" < 1 OR ("a" = 1 AND "b" <= 2)"#)),
+        (
+            sel(r#"("id", "a", "b") >= (1, 2, 3)"#),
+            sel(r#""id" > 1 OR ("id" = 1 AND "a" > 2) OR ("id" = 1 AND "a" = 2 AND "b" >= 3)"#),
+        ),
+        (
+            sel(r#"("id", "a", "b") > (1, 2, 3)"#),
+            sel(r#""id" > 1 OR ("id" = 1 AND "a" > 2) OR ("id" = 1 AND "a" = 2 AND "b" > 3)"#),
+        ),
+        (
+            sel(r#"("a", "b") IS DISTINCT FROM (1, 2)"#),
+            sel(r#""a" IS DISTINCT FROM 1 OR "b" IS DISTINCT FROM 2"#),
+        ),
+        (
+            sel(r#"ROW("a", "b") IS NOT DISTINCT FROM ROW(1, 2)"#),
+            sel(r#""a" IS NOT DISTINCT FROM 1 AND "b" IS NOT DISTINCT FROM 2"#),
+        ),
+        (
+            sel(r#"("id", "a", "b") IS DISTINCT FROM (1, NULL, "a")"#),
+            sel(r#""id" IS DISTINCT FROM 1 OR "a" IS DISTINCT FROM NULL OR "b" IS DISTINCT FROM "a""#),
+        ),
+    ] {
+        for source in EVERY {
+            let v = lowered(T, &q0, &q1, source).unwrap_or_else(|e| panic!("{source:?}: {e}\n  {q0}\n  {q1}"));
+            assert_eq!(v["queries"][0], v["queries"][1], "{source:?}: one plan\n  {q0}\n  {q1}");
+        }
+    }
+    // A row's ordering is not its fields' taken apart, nor is its distinctness every field's.
+    for (q0, q1) in [
+        (sel(r#"("a", "b") < (1, 2)"#), sel(r#""a" < 1 AND "b" < 2"#)),
+        (sel(r#"("a", "b") <= (1, 2)"#), sel(r#""a" <= 1 AND "b" <= 2"#)),
+        (
+            sel(r#"("a", "b") IS DISTINCT FROM (1, 2)"#),
+            sel(r#""a" IS DISTINCT FROM 1 AND "b" IS DISTINCT FROM 2"#),
+        ),
+    ] {
+        for source in EVERY {
+            let v = lowered(T, &q0, &q1, source).unwrap_or_else(|e| panic!("{source:?}: {e}\n  {q0}\n  {q1}"));
+            assert_ne!(v["queries"][0], v["queries"][1], "{source:?}: two plans\n  {q0}\n  {q1}");
+        }
+    }
+    // Two rows of different widths have no comparison, and a row against a value is not one.
+    for op in ["<", ">=", "IS DISTINCT FROM"] {
+        let q = sel(&format!(r#"("a", "b") {op} (1, 2, 3)"#));
+        for source in EVERY {
+            match lowered(T, &q, &q, source) {
+                Err(FrontendError::Schema(m)) => assert!(m.contains("row comparison arity"), "{source:?}: {m}"),
+                other => panic!("{source:?}: expected a schema error for {q}, got {other:?}"),
+            }
+        }
+    }
+    refused_in(&EVERY, T, &sel(r#"("a", "b") < "a""#), &sel(r#""a" < 1"#), "row comparison against a non-row operand");
+    refused_in(&EVERY, T, &sel(r#"("a", "b") IS DISTINCT FROM "a""#), &sel(r#""a" < 1"#), ONE_VALUE);
 }
 
 #[test]

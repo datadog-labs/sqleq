@@ -6527,24 +6527,17 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
         // pair is true, false iff some pair is false, unknown otherwise — which is exactly what
         // `AND` over the pairwise `=` yields. Row `<>` is defined as the negation of row `=`, so it
         // is the same expansion under a `NOT`. The ordering comparisons are lexicographic rather
-        // than pairwise, so they get no expansion here and are refused.
+        // than pairwise ([`row_order`]).
         Expr::BinaryOp { left, op, right }
             if matches!(**left, Expr::Tuple(_)) || matches!(**right, Expr::Tuple(_)) =>
         {
-            let (le, re) = match (left.as_ref(), right.as_ref()) {
-                (Expr::Tuple(l), Expr::Tuple(r)) => (l, r),
-                _ => return Err(unsupported("row comparison against a non-row operand")),
-            };
-            if le.len() != re.len() {
-                return Err(schema(format!(
-                    "row comparison arity: {} column(s) on the left, {} on the right",
-                    le.len(),
-                    re.len()
-                )));
-            }
+            let (le, re) = two_rows(left, right)?;
             let negated = match op {
                 BinaryOperator::Eq => false,
                 BinaryOperator::NotEq => true,
+                BinaryOperator::Lt | BinaryOperator::LtEq | BinaryOperator::Gt | BinaryOperator::GtEq => {
+                    return row_order(cat, scope, fns, op, le, re);
+                }
                 other => return Err(unsupported(format!("row comparison with {other:?}"))),
             };
             let ls: Vec<Value> =
@@ -6602,6 +6595,25 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
         }
         Expr::IsNotUnknown(i) => {
             Ok(json!({ "operator": "IS NOT NULL", "operand": [lower_expr(cat, scope, fns, i)?], "type": "BOOLEAN" }))
+        }
+        // `(a, b) IS DISTINCT FROM (x, y)`: Postgres reads it as some field being distinct from
+        // its partner, `a IS DISTINCT FROM x OR b IS DISTINCT FROM y`, and `IS NOT DISTINCT FROM`
+        // as its negation, every field not distinct from its partner. Each is TRUE or FALSE, never
+        // NULL, as it is of two scalars: `(1, NULL)` is not distinct from `(1, NULL)`. A row
+        // against anything else, `(a, b) IS NOT DISTINCT FROM NULL` say, is a row read as one
+        // value, which the arm below refuses (#323).
+        Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b)
+            if matches!(**a, Expr::Tuple(_)) && matches!(**b, Expr::Tuple(_)) =>
+        {
+            let (le, re) = two_rows(a, b)?;
+            let (op, join) = match e {
+                Expr::IsDistinctFrom(..) => ("IS DISTINCT FROM", "OR"),
+                _ => ("IS NOT DISTINCT FROM", "AND"),
+            };
+            let fields = le.iter().zip(re).map(|(l, r)| {
+                Ok(make_cmp(op, lower_expr(cat, scope, fns, l)?, lower_expr(cat, scope, fns, r)?))
+            });
+            Ok(json!({ "operator": join, "operand": fields.collect::<Result<Vec<Value>>>()?, "type": "BOOLEAN" }))
         }
         Expr::IsDistinctFrom(a, b) => {
             Ok(make_cmp("IS DISTINCT FROM", lower_expr(cat, scope, fns, a)?, lower_expr(cat, scope, fns, b)?))
@@ -6841,8 +6853,9 @@ fn lower_expr(cat: &Catalog, scope: &Scope, fns: &Fns, e: &Expr) -> Result<Value
         // that read it field by field. Its null tests, a `count` of it and a `COALESCE` over it do
         // not read it as a scalar is read (#323).
         Expr::Tuple(fields) => Err(unsupported(format!(
-            "a row of {} fields where the frontend reads one value: it reads a row in `=`, `<>` and \
-             IN against another row, field by field, and nowhere else",
+            "a row of {} fields where the frontend reads one value: it reads a row in a comparison \
+             (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`) and in IN against another \
+             row, field by field, and nowhere else",
             fields.len()
         ))),
         other => Err(unsupported(format!("expr: {other:?}"))),
@@ -7147,6 +7160,68 @@ fn lower_quantified(
             }))
         }
     }
+}
+
+/// The fields of the two rows a comparison is of: both operands a row the query writes out, of
+/// as many fields.
+fn two_rows<'a>(left: &'a Expr, right: &'a Expr) -> Result<(&'a [Expr], &'a [Expr])> {
+    let (Expr::Tuple(l), Expr::Tuple(r)) = (left, right) else {
+        return Err(unsupported("row comparison against a non-row operand"));
+    };
+    if l.len() != r.len() {
+        return Err(schema(format!(
+            "row comparison arity: {} column(s) on the left, {} on the right",
+            l.len(),
+            r.len()
+        )));
+    }
+    // Postgres writes the row of no fields `ROW()`, which is no tuple here; a comparison of none
+    // has no field to read.
+    if l.is_empty() {
+        return Err(unsupported("row comparison of two rows of no fields"));
+    }
+    Ok((l, r))
+}
+
+/// `(l1, .., ln) op (r1, .., rn)` for an ordering `op`: `<`, `<=`, `>` or `>=`.
+///
+/// Postgres reads the two rows from the left and stops at the first pair of fields that is not two
+/// equal values: where one of the two is NULL the comparison is NULL, and otherwise it is that
+/// pair's. Two rows equal in every field are `<=` and `>=` one another and not `<` or `>`. That is
+/// what the comparison of the first fields says, or, where they are equal, of the second, and so
+/// on, the last pair alone being compared by `op` itself:
+///
+/// ```text
+/// (a, b, c) <= (x, y, z)   is   a < x OR (a = x AND b < y) OR (a = x AND b = y AND c <= z)
+/// ```
+///
+/// in three-valued logic too. Up to the first pair that is not two equal values every term is
+/// FALSE; that pair's term is the pair's comparison, NULL where one of the two is; and each term
+/// after it holds that pair's `=`, so it is FALSE or NULL and changes nothing. Each field's
+/// comparison is a scalar's ([`lower_comparison`]), with its coercion and its collation.
+fn row_order(
+    cat: &Catalog,
+    scope: &Scope,
+    fns: &Fns,
+    op: &BinaryOperator,
+    le: &[Expr],
+    re: &[Expr],
+) -> Result<Value> {
+    let strict = match op {
+        BinaryOperator::Lt | BinaryOperator::LtEq => BinaryOperator::Lt,
+        _ => BinaryOperator::Gt,
+    };
+    let mut terms: Vec<Value> = Vec::new();
+    for k in 0..le.len() {
+        let mut all: Vec<Value> = Vec::new();
+        for j in 0..k {
+            all.push(lower_comparison(cat, scope, fns, &BinaryOperator::Eq, &le[j], &re[j])?);
+        }
+        let last = if k + 1 == le.len() { op } else { &strict };
+        all.push(lower_comparison(cat, scope, fns, last, &le[k], &re[k])?);
+        terms.push(if all.len() == 1 { all.remove(0) } else { connective(&BinaryOperator::And, all) });
+    }
+    Ok(if terms.len() == 1 { terms.remove(0) } else { connective(&BinaryOperator::Or, terms) })
 }
 
 /// Positive row match: `AND(l_i = r_i)` for a row-constructor comparison.
