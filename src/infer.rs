@@ -1070,20 +1070,31 @@ fn gather_types(at: &Attributor, q: &Query, uf: &mut Uf) -> Result<()> {
     })?;
 
     // 3. Comparisons: the two sides share a type, and each side's own type informs the other.
+    //    `IS [NOT] DISTINCT FROM` is a comparison Postgres resolves through `=`, so a parameter
+    //    under it takes its partner's type as it does under `=`: in `n IS DISTINCT FROM $1`, over
+    //    a `numeric` `n`, `$1` is a `numeric` (#566). Only a parameter is typed by it. Two columns
+    //    under it are left as they were, since a union of two that the DDL types apart is a
+    //    refusal, which `=` has and this had not.
     sweep(q, |e| {
-        let Expr::BinaryOp { left, op, right } = e else { return Ok(()) };
-        if !matches!(
-            op,
-            BinaryOperator::Eq
-                | BinaryOperator::NotEq
-                | BinaryOperator::Gt
-                | BinaryOperator::Lt
-                | BinaryOperator::GtEq
-                | BinaryOperator::LtEq
-        ) {
+        let (left, right, distinct) = match e {
+            Expr::BinaryOp {
+                left,
+                op:
+                    BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::Lt
+                    | BinaryOperator::GtEq
+                    | BinaryOperator::LtEq,
+                right,
+            } => (left, right, false),
+            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => (left, right, true),
+            _ => return Ok(()),
+        };
+        let (kl, kr) = (side_key(at, left), side_key(at, right));
+        if distinct && !matches!(kl, Some(Atom::Param(_))) && !matches!(kr, Some(Atom::Param(_))) {
             return Ok(());
         }
-        let (kl, kr) = (side_key(at, left), side_key(at, right));
         let (tl, tr) = (side_type(left)?, side_type(right)?);
         if let (Some(a), Some(b)) = (&kl, &kr) {
             uf.union(a, b)?;

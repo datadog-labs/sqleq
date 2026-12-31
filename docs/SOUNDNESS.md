@@ -914,7 +914,11 @@ what it is or refused:
   where Postgres says integer) quantifies over more values. A narrower one is unfaithful: an
   integer `$1` makes `$1 > 0 AND $1 < 1` empty. So a parameter inference typed as an integer and
   that meets a `numeric` or float value in a comparison, arithmetic, `CASE` or `coalesce` and its
-  kin is refused, whatever its other uses say, unless the pair casts it wherever it appears; and a
+  kin is refused, whatever its other uses say, unless the pair casts it wherever it appears.
+  `IS DISTINCT FROM` and `IS NOT DISTINCT FROM` are comparisons here, as they are to Postgres,
+  which resolves them through `=`: a parameter under one takes its partner's type, a `numeric`
+  in `n IS DISTINCT FROM $1`, and an inferred integer one next to a `numeric` there is refused
+  (#566). And a
   cast over a parameter is dropped only when it is the parameter's own type, since otherwise it is
   a conversion Postgres runs (`$1::int` rounds a `numeric`). Inference's type is not enough to
   tell which: it reads no type off many uses, and it keeps the temporal classes apart in a
