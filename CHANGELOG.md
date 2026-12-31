@@ -9,6 +9,20 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **Two `RETURNING` lists that differ are compared as the queries they are.** A pair of
+  `UPDATE`s or of `DELETE`s whose `RETURNING` lists were not one list was refused (`RETURNING
+  that differs between the two queries`), whatever the lists were: `RETURNING *` against the
+  columns written out, `RETURNING id` against `RETURNING $1` under `WHERE id = $1`, a column
+  against the value assigned to it. Each list is now read over the rows its statement returns
+  from: the rows a `DELETE` deletes, as they were, and the rows an `UPDATE` matched, as it
+  leaves them. That pair of queries is the pair's second goal, beside the rows the statements
+  store. An assigned column is read as the value Postgres stores, the cast to the column's
+  declared type: after `SET i = 2.5` over an `integer` column, `RETURNING i` is `3` and not
+  `2.5`. Still refused: a list on one side only, two lists of different widths, a list that
+  differs and holds a subquery, a system column or the target's whole row, an `UPDATE` of a
+  table with a generated column, and an `INSERT` whose lists differ. A pair whose lists are one
+  list is compared as before, and a MySQL or SQLite pair of such statements is refused as
+  before. See "Two `RETURNING` lists that differ are two queries" in `docs/SOUNDNESS.md`.
 - **`ONLY t` is read where the pair names the table no other way, and `OPERATOR(pg_catalog.=)` as
   `=`.** Every table reference with `ONLY`, and every operator written by name, was refused, and
   with them the statements Postgres itself runs for a foreign key (`DELETE FROM ONLY u WHERE $1
