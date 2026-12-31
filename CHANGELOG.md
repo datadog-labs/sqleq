@@ -9,6 +9,24 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **A row is read in an ordering and in `IS [NOT] DISTINCT FROM`, and `SET (a, b) = (x, y)` as
+  its assignments.** `(a, b) < (x, y)`, `<=`, `>` and `>=` were refused (`row comparison with
+  Lt`), and with them the query that pages through a table by a keyset, `WHERE (created_at, id)
+  > ($1, $2) ORDER BY created_at, id LIMIT 100`. So were `(a, b) IS DISTINCT FROM (x, y)`, the
+  guard of an `UPDATE` that skips the rows already holding its values, and `UPDATE t SET (a, b)
+  = (x, y)` (`row assignment`). Each is now what Postgres computes, written out over the fields.
+  An ordering is decided by the first pair of fields that is not two equal values, NULL where
+  one of that pair is, so `(a, b) <= (x, y)` is `a < x OR (a = x AND b <= y)`. Two rows are
+  distinct where some field is distinct from its partner, and that is never NULL. A row
+  assignment gives each column the field at its place, every field read off the row as it was
+  before the statement. The provers see comparisons of scalars and nothing new. A parameter
+  that is a field of a row takes its partner's type, as it does in the comparison written out;
+  it took none, in a row `=` either. A row against anything but a row the query writes out is
+  still refused, and so is `SET (a, b) = (SELECT …)`. A MySQL or SQLite pair refuses a row as
+  before. See "A row is not a scalar" and "A row assignment is the assignments of its fields"
+  in `docs/SOUNDNESS.md`; the pairs are `tests/pairs/comparisons/row_order_*`,
+  `pagination/keyset_after_a_row_against_its_expansion`, `dml/update_row_*`,
+  `dml/delete_rows_*` and `nulls/row_not_distinct_is_not_row_equality`.
 - **`sqleq-cvc5` reads a row slice it has no term for as `sqleq-solver` does.** A slice whose `ORDER
   BY` leaves rows tied, or whose `LIMIT` or `OFFSET` is no constant, was refused
   (`unsupported-sort`) wherever it stood, and with it every statement that works through a table a
