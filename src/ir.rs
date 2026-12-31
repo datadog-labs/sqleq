@@ -1041,12 +1041,40 @@ pub fn identical_sides(ir: &serde_json::Value) -> bool {
     matches!(ir.get("queries").and_then(|q| q.as_array()).map(Vec::as_slice), Some([a, b]) if a == b)
 }
 
-/// One goal of a pair that states more than one ([`goals`]): its name, and its plan, an `Input`
-/// of its own.
+/// One goal of a pair that states more than one ([`goals`]): its name, what its two queries are
+/// to the pair ([`Role`]), and its plan, an `Input` of its own.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Goal {
     pub name: String,
+    pub role: Role,
     pub plan: Value,
+}
+
+/// What a goal's two queries are to the pair that lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// A part of what the pair claims: the two statements agree on it where the goal's two
+    /// queries are equivalent. A database that tells the two queries apart tells the pair's two
+    /// statements apart, if the two queries of every [`Role::Assumption`] of the list are equal
+    /// on it; on any other the goal's plan does not state the pair.
+    Claim,
+    /// Something the other goals' plans take for granted about one of the pair's statements, for
+    /// instance that an `UPDATE … FROM` matches no row of its target twice. Its two queries are
+    /// two readings of that one statement, equivalent where the assumption holds. The pair is
+    /// proved only where it is proved with the claims; a database that tells its two queries
+    /// apart is one on which the claims' plans do not state the pair, and is not thereby one on
+    /// which the pair's two statements differ.
+    Assumption,
+}
+
+impl Role {
+    /// The role as a plan writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Claim => "claim",
+            Role::Assumption => "assumption",
+        }
+    }
 }
 
 /// How many levels a goal's plan sits below the plan that lists it: the list, the goal, and the
@@ -1066,9 +1094,13 @@ pub const GOAL_NESTING: usize = 3;
 /// than their conjunction in one query: the plan is proved where every goal is, and a database
 /// that tells one goal's two queries apart tells the plan's apart.
 ///
+/// A goal is a `claim` or an `assumption` ([`Role`]). The plan is proved where every goal of
+/// either role is. They part on what a database that tells a goal's two queries apart says of the
+/// pair's two statements: for a claim, that they differ on it, provided every assumption of the
+/// list holds on it; for an assumption, nothing.
+///
 /// The list is read in full or not at all. One that is not a list of at least one goal, a goal
-/// without a name or a plan, a role other than `claim` (the only one this build knows: a later
-/// one may state an assumption, whose proof is not the pair's), and a goal lowered under another
+/// without a name or a plan, a role this build does not know, and a goal lowered under another
 /// dialect or another binding than the plan's own are each refused (`goals:<why>`): a reader that
 /// skipped what it did not understand would call a pair proved on the goals it happened to read.
 pub fn goals(v: &Value) -> Result<Option<Vec<Goal>>, TranslateError> {
@@ -1083,11 +1115,12 @@ pub fn goals(v: &Value) -> Result<Option<Vec<Goal>>, TranslateError> {
     list.iter()
         .map(|g| {
             let name = g.get("name").and_then(Value::as_str).ok_or_else(|| refused("a goal without a name".into()))?;
-            match g.get("role").and_then(Value::as_str) {
-                Some("claim") => {}
+            let role = match g.get("role").and_then(Value::as_str) {
+                Some("claim") => Role::Claim,
+                Some("assumption") => Role::Assumption,
                 Some(role) => return Err(refused(format!("{name} has the role {role}, which this build does not read"))),
                 None => return Err(refused(format!("{name} has no role"))),
-            }
+            };
             let plan = g.get("plan").filter(|p| p.is_object()).ok_or_else(|| refused(format!("{name} has no plan")))?;
             if dialect(plan)? != own {
                 return Err(refused(format!("{name} is lowered under another dialect than the plan")));
@@ -1095,7 +1128,7 @@ pub fn goals(v: &Value) -> Result<Option<Vec<Goal>>, TranslateError> {
             if binding(plan)? != bound {
                 return Err(refused(format!("{name} is lowered under another binding than the plan")));
             }
-            Ok(Goal { name: name.to_string(), plan: plan.clone() })
+            Ok(Goal { name: name.to_string(), role, plan: plan.clone() })
         })
         .collect::<Result<Vec<_>, _>>()
         .map(Some)

@@ -4,13 +4,15 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit
 -- expect fuzz: counterexample
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: no-proof
+-- expect cvc5: no-proof
 -- expect lean: unsupported
--- origin: an UPDATE ... FROM whose SET reads the FROM list is refused, not lowered
---   (docs/SOUNDNESS.md); a pin for each documented refusal (#68)
+-- origin: an UPDATE ... FROM whose SET reads its FROM list is read over its join, under the
+--   assumption that no row of the target matches twice (docs/SOUNDNESS.md, "An `UPDATE … FROM`
+--   whose `SET` reads the `FROM` list"). The pair that pinned the refusal this was before (#68):
+--   u has no key, so the assumption is not provable, and the two values differ besides
 -- witness: t = {(1, 1)}; u = {(5, 1)}: A leaves (1, 5), B leaves (1, 1)
 create table "t" ("id" INTEGER, "a" INTEGER);
 create table "u" ("id" INTEGER, "a" INTEGER);

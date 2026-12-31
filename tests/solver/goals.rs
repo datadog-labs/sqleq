@@ -94,11 +94,12 @@ fn a_list_that_is_not_read_in_full_leaves_the_pair_unanswered() {
         job
     };
     let first = whole["ir"]["goals"][0].clone();
-    let mut assumed = whole["ir"]["goals"][1].clone();
-    assumed["role"] = json!("assumption");
+    // A role this build does not know: what the goal is to the pair is not for it to guess.
+    let mut hinted = whole["ir"]["goals"][1].clone();
+    hinted["role"] = json!("hint");
     let jobs = [
         with("empty", json!([])),
-        with("assumption", json!([first, assumed])),
+        with("role", json!([first, hinted])),
         with("no-plan", json!([{"name": "rows", "role": "claim"}])),
         // And the run goes on: the next job is answered.
         whole.clone(),
@@ -110,9 +111,37 @@ fn a_list_that_is_not_read_in_full_leaves_the_pair_unanswered() {
         .collect();
     assert_eq!(
         read,
-        [("empty", "NOTRANS", true), ("assumption", "NOTRANS", true), ("no-plan", "NOTRANS", true), ("guarded", "EQ", false)],
+        [("empty", "NOTRANS", true), ("role", "NOTRANS", true), ("no-plan", "NOTRANS", true), ("guarded", "EQ", false)],
         "{rows:?}"
     );
+}
+
+/// A goal that states an assumption is proved or not as a claim is, and the pair is proved only
+/// with it.
+#[test]
+fn an_assumption_is_a_goal_the_pair_is_proved_with() {
+    let assume = |name: &str, pair: &str, k: usize| {
+        let mut job = job(name, pair);
+        job["ir"]["goals"][k]["role"] = json!("assumption");
+        job
+    };
+    let rows = run("assumed", &[assume("proved", SAME, 1), assume("unproved", GUARDED, 1)], &[]);
+    assert_eq!(said(&rows[0]), ("EQ", None), "{rows:?}");
+    assert_eq!(said(&rows[1]), ("NEQ", Some("returning")), "{rows:?}");
+}
+
+/// The plan of an `UPDATE … FROM` whose `SET` reads its `FROM` list, with the assumption that no
+/// row matches twice: proved where the joined table has a key, and not without one, where the two
+/// statements are one written two ways all the same.
+#[test]
+fn a_join_update_is_proved_only_where_its_assumption_is() {
+    let pair = "UPDATE t SET a = u.x FROM u WHERE u.k = t.b;
+                UPDATE t SET a = u.x FROM u WHERE t.b = u.k;";
+    let keyed = job("keyed", &format!("CREATE TABLE u (k INT PRIMARY KEY, x INT);\n{pair}"));
+    let keyless = job("keyless", &format!("CREATE TABLE u (k INT, x INT);\n{pair}"));
+    let rows = run("join-update", &[keyed, keyless], &[]);
+    assert_eq!(said(&rows[0]), ("EQ", None), "{rows:?}");
+    assert_eq!(said(&rows[1]), ("NEQ", Some("determinacy-a")), "{rows:?}");
 }
 
 #[test]

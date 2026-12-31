@@ -117,8 +117,8 @@ fn gathered(bucket: &'static str) -> &'static str {
 /// apart. Not a proof.
 pub const NO_MODEL: &str = "no-model";
 /// cvc5-bounded: `unknown` before the bound was reached, a candidate model -- one under
-/// uninterpreted symbols, or of a plan that lacks a constraint its rows may break -- or rows the
-/// encoding cannot compare.
+/// uninterpreted symbols, of a plan that lacks a constraint its rows may break, or of a plan with
+/// an assumption nothing proved -- or rows the encoding cannot compare.
 pub const UNKNOWN: &str = "unknown";
 /// The most rows a table holds under cvc5-bounded unless `--cvc5-bound` says otherwise. Under
 /// `--expect pinned` a pair's `cvc5-bound:` line says it instead: a `no-model` is only true of one
