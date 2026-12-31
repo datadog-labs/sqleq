@@ -937,6 +937,19 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A parameter under `IS [NOT] DISTINCT FROM` takes its partner's type** (#566). Postgres
+  resolves `IS DISTINCT FROM` through `=`, so an untyped `$1` under it is typed where it meets
+  its partner: in `n IS DISTINCT FROM $1`, over a `numeric` `n`, as a `numeric`. Type inference
+  read no type off the two operators, and the check that keeps an inferred integer parameter
+  from meeting a `numeric` (#122) did not name them. So in `WHERE n IS DISTINCT FROM $1 AND
+  $1 > 0 AND $1 < 1` the parameter was an integer, from the literals, and sqleq-solver and cvc5
+  proved the query equivalent to `WHERE false`, which PostgreSQL 17 and 18 tell apart on `n = 1`
+  with `$1 = 0.5`. A parameter under either operator is now unified with its partner, as under
+  `=`, and an inferred integer one next to a `numeric` or float operand there is refused. Two
+  columns under either are typed as before. See "A parameter has the type Postgres gives it at
+  its first use" in `docs/SOUNDNESS.md`; the pairs are
+  `tests/pairs/params/*distinct_parameter_next_to_*`.
+
 - **A row type written through its schema is a row, whatever its name** (#549). The frontend
   kept the row types of a DDL by their last name and dropped every name Postgres predefines a
   type under, since a bare `point` is the geometric type whatever the DDL declares. Written

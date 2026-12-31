@@ -234,6 +234,60 @@ fn a_parameter_in_arithmetic_takes_its_partners_type() {
     assert_eq!(qp1_type(r#"SELECT sum("n") / $1 FROM "t""#), "VARBINARY");
 }
 
+/// `IS [NOT] DISTINCT FROM` is a comparison, which Postgres resolves through `=` (issue #566). A
+/// parameter under it takes its partner's type, and an integer one that meets a `numeric` or a
+/// float there is refused, as under `=`. It was typed by its other uses alone: in
+/// `n IS DISTINCT FROM $1 AND $1 > 0 AND $1 < 1` an integer, and both provers proved the query
+/// equivalent to `false`, which `t = {(1, 1)}` and `$1 = 0.5` tell apart.
+#[test]
+fn a_parameter_under_is_distinct_from_takes_its_partners_type() {
+    for (q, ty) in [
+        (r#"SELECT "id" FROM "t" WHERE "n" IS DISTINCT FROM $1 AND $1 > 0 AND $1 < 1"#, "REAL"),
+        (r#"SELECT "id" FROM "t" WHERE $1 IS NOT DISTINCT FROM "n" AND $1 > 0 AND $1 < 1"#, "REAL"),
+        (r#"SELECT "id" FROM "t" WHERE "a" IS DISTINCT FROM $1"#, "INTEGER"),
+        (r#"SELECT "id" FROM "t" WHERE $1 IS DISTINCT FROM 1.5"#, "REAL"),
+        // In a subquery too.
+        (
+            r#"SELECT "id" FROM "t" WHERE EXISTS (SELECT 1 FROM "t" AS "u" WHERE "u"."n" IS DISTINCT FROM $1) AND $1 > 0"#,
+            "REAL",
+        ),
+    ] {
+        assert_eq!(qp1_type(q), ty, "{q}");
+    }
+    // Whatever the partner, the type is the one `=` gives the parameter beside it: a float
+    // column's, which the IR keeps opaque, included.
+    for partner in [r#""n""#, r#""a""#, r#""f""#, "1.5", "1", "'x'", r#""n"::int"#] {
+        for op in ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"] {
+            let distinct = format!(r#"SELECT "id" FROM "t" WHERE {partner} {op} $1"#);
+            let equal = format!(r#"SELECT "id" FROM "t" WHERE {partner} = $1"#);
+            assert_eq!(qp1_type(&distinct), qp1_type(&equal), "{distinct}");
+        }
+    }
+    // Next to an operand inference reads no type from, the parameter is typed by its other uses,
+    // an integer here, and the pair is refused as it is under `=`.
+    let seeded = CatalogSource::InferredSeeded;
+    for op in ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"] {
+        refused_in(
+            seeded,
+            &format!(r#"SELECT "id" FROM "t" WHERE "n" + 0 {op} $1 AND $1 > 0 AND $1 < 1"#),
+            r#"SELECT "id" FROM "t" WHERE false"#,
+        );
+        let (q0, q1) = rewritten(&format!(r#"SELECT "id" FROM "t" WHERE "f" * 2 {op} $1"#));
+        refused_in(seeded, &q0, &q1);
+        let (q0, q1) = rewritten(&format!(r#"SELECT "id" FROM "t" WHERE coalesce("n", 0) {op} $1"#));
+        refused_in(seeded, &q0, &q1);
+    }
+    // An integer partner leaves the integer right, in both catalogs.
+    for src in [seeded, CatalogSource::Inferred] {
+        let (q0, q1) = rewritten(r#"SELECT "id" FROM "t" WHERE "a" IS DISTINCT FROM $1"#);
+        lowers_in(src, &q0, &q1);
+    }
+    // Only a parameter is typed by it: two columns the DDL types apart lower as they did, where
+    // under `=` their union is a type conflict.
+    let q = r#"SELECT "id" FROM "t" WHERE "a" IS DISTINCT FROM "n""#;
+    lowers_in(seeded, q, q);
+}
+
 /// The type the plan gives `$k`, by its `QPk` node.
 fn param_type(q: &str, k: u32) -> String {
     fn find(v: &Value, name: &str) -> Option<String> {

@@ -18,10 +18,11 @@
 //! quantifies over more values, and the reads that tell a `numeric` from an integer, a division or a
 //! cast to text, are [`crate::equality`]'s. A narrower one is not. So a lowered query in which an
 //! inferred INTEGER parameter is an operand of an operation that gives all its operands one type
-//! (a comparison, arithmetic, `CASE`, `coalesce` and its kin) next to a `numeric` or float operand,
-//! or is cast to one, is refused: if that operand is the parameter's first use, Postgres typed it as
-//! a `numeric` or a float. Where an integer use comes first, the integer is right, but the order is
-//! not one the frontend follows, so it refuses then too: `$1 < 1 AND n * 2 = $1` is the price.
+//! (a comparison, `IS [NOT] DISTINCT FROM`, arithmetic, `CASE`, `coalesce` and its kin) next to a
+//! `numeric` or float operand, or is cast to one, is refused: if that operand is the parameter's
+//! first use, Postgres typed it as a `numeric` or a float. Where an integer use comes first, the
+//! integer is right, but the order is not one the frontend follows, so it refuses then too:
+//! `$1 < 1 AND n * 2 = $1` is the price.
 //!
 //! One function reads an untyped parameter as a text rather than at its company's type:
 //! `substring(s from $1)` is Postgres's regular-expression form, `substring(text, text)`, since an
@@ -40,11 +41,12 @@ use crate::error::{unsupported, Result};
 use crate::types::{coarse_class, opaque_identity, ty_of, untag, IDENTITY_OPAQUE};
 
 /// The operations whose operands Postgres resolves to one type, so that an untyped parameter among
-/// them takes the type of the others: the comparisons, the arithmetic operators (integer division
-/// and modulo are their own functions), `CASE`, and the calls that take their arguments' common type.
+/// them takes the type of the others: the comparisons, `IS [NOT] DISTINCT FROM` among them, which
+/// Postgres resolves through `=` (#566), the arithmetic operators (integer division and modulo are
+/// their own functions), `CASE`, and the calls that take their arguments' common type.
 const ONE_TYPE: &[&str] = &[
-    "=", "<>", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%", "CASE", "COALESCE", "NULLIF",
-    "GREATEST", "LEAST",
+    "=", "<>", "!=", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM", "+", "-", "*", "/", "%",
+    "CASE", "COALESCE", "NULLIF", "GREATEST", "LEAST",
 ];
 
 /// Refuse a lowered pair in which a parameter typed by inference as an integer meets a `numeric` or
