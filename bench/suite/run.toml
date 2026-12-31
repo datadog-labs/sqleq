@@ -32,6 +32,7 @@ t = 10
 grace = 5
 seed = 20261224
 sample = 0
+selection = ""     # every pair of the sets; the name of a selection of the suite for its pairs only
 
 [slots]
 cores = 2          # physical cores a slot

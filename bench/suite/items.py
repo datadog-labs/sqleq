@@ -16,6 +16,10 @@ changes a pair: an item is the exporter's output for one pair, cut out of the ex
 the tool's driver reads (below); `not_applicable` is `{"case", "reason"}` for every other pair
 of the set. A tool with no exporter reads the case files, and its table of dialects (`reads`
 in tools.toml) says which: an item is then `{"case", "path", "dialect", "as"}`.
+
+With `as_written` the exporter is asked to hand over a pair in a dialect its tool does not read
+too, with the text as it is (its `--as-written`), and says so in `changed`. That is for a run of a
+selection of the suite, whose pairs are one text for every engine.
 """
 import json
 import os
@@ -59,13 +63,15 @@ def dialect(path):
     return "postgres"
 
 
-def export(suite, set_name, exporter, out):
+def export(suite, set_name, exporter, out, as_written=False):
     """Run the suite's exporter over the set, once: a finished export is kept."""
     done = os.path.join(out, "export.done")
     if os.path.exists(done):
         return
     os.makedirs(out, exist_ok=True)
     cmd = [sys.executable, "-I", os.path.join(suite, "export", exporter), os.path.join(suite, "sets", set_name, "cases"), "--out", out]
+    if as_written:
+        cmd.append("--as-written")
     p = subprocess.run(cmd, cwd=suite, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if p.returncode != 0 or not os.path.exists(os.path.join(out, "export.jsonl")):
         raise Failed(f"{exporter} on {set_name}: exit {p.returncode}: {p.stderr.strip()[-600:]}")
@@ -204,7 +210,7 @@ def _lasso(out, exported):
 LAYOUTS = {"lines": _lines, "files": _files, "sqlsolver": _sqlsolver, "sqlution": _sqlution, "spes": _spes, "lasso": _lasso}
 
 
-def of(suite, set_name, tool, out):
+def of(suite, set_name, tool, out, as_written=False):
     """(the items of `set_name` for a tool of tools.toml, the pairs that are not applicable)."""
     set_dir = os.path.join(suite, "sets", set_name)
     cases = case_files(set_dir)
@@ -219,7 +225,7 @@ def of(suite, set_name, tool, out):
             else:
                 not_applicable.append({"case": case, "reason": f"written in {written}, a dialect the tool does not read"})
         return applicable, not_applicable
-    export(suite, set_name, tool["exporter"], out)
+    export(suite, set_name, tool["exporter"], out, as_written)
     log = lines(os.path.join(out, "export.jsonl"))
     exported = [r for r in log if r.get("exported")]
     try:

@@ -22,6 +22,11 @@ where the pass is written, and a pass that stopped goes on where it stopped:
     merge   PASS/runs/SET/TOOL.jsonl: one record (record.py) for every pair of the set the pass
             covers, in the manifest's order
 
+A run of a selection of the suite (`selection`, in RUN.toml) covers the pairs the selection names
+and no other, and every exporter is asked to hand a pair over as it is written, whatever dialect
+the tool reads (the exporters' `--as-written`): a selection is made of pairs that are one text
+for every engine, and every tool is then given the same text of the same pairs.
+
 Exit status: 0; 2 for a run file or a set-up that will not do; 3 when the machine paused during
 a step (its timings are spoiled: `--redo SET.TOOL`); 4 when a slot failed twice; 5 when a step
 answered nothing (the tool does not start).
@@ -31,6 +36,7 @@ import fcntl
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -60,6 +66,7 @@ KEYS = {
     "grace": (int, float),   # seconds past t at which a driver stops a pair that has not answered
     "seed": int,       # of the shuffle that deals a set's pairs
     "sample": (int, float),  # 0: every pair. 0 < x < 1: that share of every directory of a set. n: n pairs a set
+    "selection": str,  # "": every pair of the sets. A selection of the suite (selections/NAME.jsonl): its pairs only, as written
     "slots": dict,
     "settings": dict,  # what a tool needs said (`settings` in tools.toml), and any variable of config.sh
 }
@@ -135,6 +142,27 @@ def sets_of(run):
     return run["sets"]
 
 
+def selection_of(run):
+    """{set: the paths of its pairs that the run's selection names}; None for a run of whole sets."""
+    name = run["selection"]
+    if not name:
+        return None
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+        raise Bad(f"selection {name!r}: the name of a file under the suite's selections/, without .jsonl")
+    path = os.path.join(run["suite"], "selections", name + ".jsonl")
+    try:
+        rows = items_of.lines(path)
+    except OSError:
+        raise Bad(f"selection {name}: the suite has no selections/{name}.jsonl")
+    chosen = {}
+    try:
+        for row in rows:
+            chosen.setdefault(row["set"], set()).add(row["path"])
+    except (KeyError, TypeError):
+        raise Bad(f"{path}: a line names a pair by its `set` and its `path`")
+    return chosen
+
+
 def config_env(settings):
     """The environment ../verieql-comparison/config.sh makes of this one and the run's settings:
     where each tool is, and what config.local.sh says of this machine."""
@@ -205,9 +233,15 @@ def deal(cases, seed, set_name, sample, slots):
     return {case: slots[i % len(slots)] for i, case in enumerate(order)}
 
 
-def stage_items(run, tools, sets, slot_names, pass_dir):
+def stage_items(run, tools, sets, slot_names, pass_dir, chosen=None):
+    """`chosen` is the run's selection ({set: paths}), or None for a run of whole sets."""
     for set_name in sets:
         cases = items_of.case_files(os.path.join(run["suite"], "sets", set_name))
+        if chosen is not None:
+            unknown = sorted(chosen[set_name] - set(cases))
+            if unknown:
+                raise Bad(f"selection {run['selection']}: {set_name} has no pair {unknown[0]}: is the selection this checkout's?")
+            cases = [case for case in cases if case in chosen[set_name]]
         dealt = deal(cases, run["seed"], set_name, run["sample"], slot_names)
         os.makedirs(os.path.join(pass_dir, "items", set_name), exist_ok=True)
         table = os.path.join(pass_dir, "items", set_name + ".deal.tsv")
@@ -222,14 +256,15 @@ def stage_items(run, tools, sets, slot_names, pass_dir):
             key = tool.get("exporter") or json.dumps(tool["reads"], sort_keys=True)
             if key not in shared:
                 export = os.path.join(pass_dir, "export", set_name, tool.get("exporter", "").removesuffix(".py"))
-                shared[key] = items_of.of(run["suite"], set_name, tool, export)
+                shared[key] = items_of.of(run["suite"], set_name, tool, export, as_written=chosen is not None)
             applicable, not_applicable = shared[key]
             write_lines(out + ".jsonl", [{**i, "slot": dealt[i["case"]]} for i in applicable if i["case"] in dealt])
             write_lines(out + ".na.jsonl", [n for n in not_applicable if n["case"] in dealt])
             with open(out + ".done", "w") as f:
                 f.write(f"{len(applicable)} {len(not_applicable)}\n")
         counts = {name: sum(1 for _ in open(os.path.join(pass_dir, "items", set_name, name + ".jsonl"), encoding="utf-8")) for name in tools}
-        say(pass_dir, f"items {set_name}: {len(dealt)} of {len(cases)} pairs; " + ", ".join(f"{n} {c}" for n, c in counts.items()))
+        say(pass_dir, f"items {set_name}: {len(dealt)} of {len(cases)} pairs{' of the selection' if chosen is not None else ''}; "
+            + ", ".join(f"{n} {c}" for n, c in counts.items()))
 
 
 # ---- run
@@ -454,6 +489,11 @@ def main(argv):
         run = load_run(args.run)
         tools = load_tools(args.tools, run["tools"])
         sets = sets_of(run)
+        chosen = selection_of(run)
+        if chosen is not None:   # a set none of whose pairs the selection names is no part of the pass
+            sets = [s for s in sets if chosen.get(s)]
+            if not sets:
+                raise Bad(f"selection {run['selection']}: it names no pair of the run's sets")
         pass_dir = os.path.abspath(args.pass_dir)
         os.makedirs(pass_dir, exist_ok=True)
         kept = os.path.join(pass_dir, "run.toml")
@@ -475,7 +515,7 @@ def main(argv):
             except OSError:
                 raise Bad("another run holds the machine's slots (" + LOCK + ")")
             if "items" in stages:
-                stage_items(run, tools, sets, [name for name, _, _ in slots], pass_dir)
+                stage_items(run, tools, sets, [name for name, _, _ in slots], pass_dir, chosen)
             if "run" in stages:
                 drivers = os.path.join(os.path.dirname(os.path.abspath(args.tools)), "drivers")
                 rc = stage_run(run, tools, sets, config_env(run["settings"]), drivers, reserved, slots, pass_dir, args.redo)

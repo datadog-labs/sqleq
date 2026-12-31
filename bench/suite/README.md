@@ -47,6 +47,7 @@ t = 10                   # seconds a pair
 grace = 5                # seconds past t at which a pair is killed
 seed = 20261224          # of the shuffle that deals a set's pairs to the slots
 sample = 0               # 0: every pair. 0.02: that share of every directory of a set. 200: 200 pairs a set
+selection = ""           # "": every pair of the sets. "core": the pairs of the suite's selections/core.jsonl only
 
 [slots]
 cores = 2                # physical cores a slot
@@ -61,7 +62,19 @@ CVC5_BOUND = "40"
 ```
 
 Where each tool is installed is `../verieql-comparison/config.sh`'s to say (and `config.local.sh`'s
-for the machine). [`run.toml`](run.toml) is the run file of a full pass.
+for the machine). [`run.toml`](run.toml) is the run file of a full pass, and
+[`run-core.toml`](run-core.toml) the same pass over the suite's shared core.
+
+**A selection.** The suite's tools read different dialects, so over whole sets no two tools are
+run on the same pairs. A selection of the suite (`selections/NAME.jsonl` there) is a list of its
+pairs chosen by a rule about the pairs alone; its `core` is the pairs that PostgreSQL, MySQL and
+SQLite all run exactly as written and read alike. A run with `selection = "core"` covers those
+pairs of the run's sets and no other, and asks every exporter to hand a pair over as it is
+written, whatever dialect its tool reads (the exporters' `--as-written`; the record's `changed`
+says so). Every tool is then given the same text of the same pairs. A pair an exporter still
+refuses, as SPES's does every pair that is not over its own four tables, is `not-applicable` for
+that tool, as in any run. A tool that runs the queries on an engine is told the engine of the
+pair's dialect, as in any run. sqleq's own rows read the case files, as in any run.
 
 ## A pass
 
@@ -135,6 +148,10 @@ one line each with both sides, for a person to close: the tables count them and 
 **By directory.** For a set whose pairs lie in directories (LeetCode's 56 problems), the tables
 also count by directory, and a sample of such a set (`sample = 0.02`) takes its share of every
 directory: 24,000 pairs of 56 problems are not 24,000 independent pairs.
+
+**By dialect.** `dialects.tsv` counts every tool's outcomes by the dialect a pair is written in.
+In a pass of a selection, where every tool is handed every pair, it shows what a tool does with
+text that is not in its own dialect.
 
 **The recompute gate.** Every table is a function of the records, the replay and the suite, and
 `tables.py --check` computes them again and compares. A copy of a pass on another machine gives

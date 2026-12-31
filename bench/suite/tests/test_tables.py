@@ -84,7 +84,8 @@ def build(tmp, sets, replayed):
             os.makedirs(os.path.dirname(os.path.join(root, "cases", case)), exist_ok=True)
             with open(os.path.join(root, "cases", case), "w") as f:
                 second = "SELECT a\n  FROM t ;" if case == "p2/8.sql" else "SELECT a + 0 FROM t;"
-                f.write(f"-- dialect: postgres\nCREATE TABLE t (a INT);\nSELECT a FROM t;\n{second}\n")
+                dialect = "mysql" if case == "b2.sql" else "postgres"
+                f.write(f"-- dialect: {dialect}\nCREATE TABLE t (a INT);\nSELECT a FROM t;\n{second}\n")
         with open(os.path.join(root, "manifest.jsonl"), "w") as f:
             for case, (label, _, _) in pairs.items():
                 f.write(json.dumps({"path": case, **({"truth": label[0], "truth_from": label[1]} if label else {})}) + "\n")
@@ -191,6 +192,17 @@ class Tables(unittest.TestCase):
         got = {(r["set"], r["tool"]): r for r in table(os.path.join(self.out, "identical.tsv"))}
         self.assertEqual((got[("alpha", "prover_b")]["pairs"], got[("alpha", "prover_b")]["identical"], got[("alpha", "prover_b")]["proof"]), ("13", "1", "1"))
         self.assertEqual((got[("alpha", "refuter")]["unknown"], got[("beta", "refuter")]["identical"]), ("1", "0"))
+
+    def test_pairs_are_counted_by_the_dialect_they_are_written_in(self):
+        got = {(r["set"], r["dialect"], r["tool"]): r for r in table(os.path.join(self.out, "dialects.tsv"))}
+        self.assertEqual(sorted({(s, d) for s, d, _ in got}),
+                         [("*", "mysql"), ("*", "postgres"), ("alpha", "postgres"), ("beta", "mysql"), ("beta", "postgres")])
+        self.assertEqual((got[("beta", "mysql", "refuter")]["pairs"], got[("beta", "mysql", "refuter")]["unknown"]), ("1", "1"))
+        self.assertEqual((got[("*", "postgres", "prover_a")]["pairs"], got[("*", "mysql", "prover_a")]["pairs"]), ("14", "1"))
+        outcomes = {(r["set"], r["tool"]): r for r in table(os.path.join(self.out, "outcomes.tsv"))}
+        for tool in TOOLS:   # and the dialects of a set add up to the set
+            for o in tables.OUTCOMES:
+                self.assertEqual(sum(int(r[o]) for (s, _, t), r in got.items() if s == "*" and t == tool), int(outcomes[("*", tool)][o]), (tool, o))
 
     def test_time_and_memory_are_of_the_pairs_a_tool_was_run_on(self):
         got = {(r["set"], r["tool"]): r for r in table(os.path.join(self.out, "resources.tsv"))}
