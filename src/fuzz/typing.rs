@@ -250,6 +250,15 @@ fn is_comparison(op: &BinaryOperator) -> bool {
     )
 }
 
+/// The built-in operator `op` names, where it is one written `OPERATOR(..)`
+/// ([`crate::normalize::named_builtin`]).
+fn named(op: &BinaryOperator) -> Option<BinaryOperator> {
+    match op {
+        BinaryOperator::PGCustomBinaryOperator(name) => crate::normalize::named_builtin(name),
+        _ => None,
+    }
+}
+
 /// An `INTERVAL` operand, in any spelling: the literal, a cast to it, or one scaled by a count --
 /// `$1 * INTERVAL '1 day'` is an interval, which is what makes `ts + ($1 * $2::interval)` a timestamp
 /// without making `$1` anything but the count it is.
@@ -564,7 +573,9 @@ impl Visitor for Needs {
                     }
                 }
             }
-            Expr::BinaryOp { left, op, right } => match op {
+            // A built-in operator written by name, `OPERATOR(pg_catalog.=)`, types its operands as
+            // the bare operator does.
+            Expr::BinaryOp { left, op, right } => match named(op).as_ref().unwrap_or(op) {
                 BinaryOperator::Arrow | BinaryOperator::LongArrow => {
                     self.want(right, Need::JsonKey)
                 }

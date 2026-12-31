@@ -221,6 +221,9 @@ pub struct Stated {
     /// the table is partitioned, and a partition key of the DDL is an expression, which may print
     /// a column as `(n::text)` does ([`Elsewhere`], [`Table::routed_reading`]).
     pub routed: bool,
+    /// Whether the table is partitioned: each of its rows is one of a partition, and it holds none
+    /// of its own, so `ONLY` of it reads no row (`read_inheritance_markers` in the crate root).
+    pub partitioned: bool,
 }
 
 /// A `FOREIGN KEY`: a row of the table whose `cols` are all non-NULL has, in the table at index
@@ -2826,6 +2829,7 @@ impl Building {
         if partitioned {
             let what = "it is partitioned: each of its rows is one of a partition, within that partition's bounds";
             table.stated.other.push((what.to_string(), 1));
+            table.stated.partitioned = true;
         }
         if table.has_trigger {
             let what = "a trigger or a rule on it, which may refuse a row or store another";

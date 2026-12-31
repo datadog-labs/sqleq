@@ -133,8 +133,18 @@ pub mod internals {
     /// This is the tree *before* `params::check_shape` and `dml::reduce`, which both refuse the
     /// `INSERT ... VALUES` vs `INSERT ... SELECT * FROM unnest(..)` pairs that `sqleq-lean` exists
     /// to decide.
+    ///
+    /// One refusal of the lowering path's is kept: a table reference written `ONLY t` or `t *`.
+    /// The lowering decides those with the catalog; a reader of this tree has no relation for
+    /// `ONLY t` but `t`'s, and `DELETE FROM ONLY p` keeps the rows of `p`'s children that
+    /// `DELETE FROM p` removes.
     pub fn parse_pair(src: &str) -> crate::Result<Vec<sqlparser::ast::Statement>> {
         let (_, mut statements) = crate::parse_statements(src)?;
+        if crate::has_inheritance_marker(&statements) {
+            return Err(crate::error::unsupported(
+                "ONLY in a table reference (or `*`): this reader models no table inheritance",
+            ));
+        }
         crate::normalize::fix_precedence(&mut statements)?;
         Ok(statements)
     }
@@ -1372,15 +1382,43 @@ fn refuse_reserved_names(statements: &[sqlparser::ast::Statement]) -> Result<()>
 
 /// SOUNDNESS GUARD (#190): refuse a relation named by the unquoted word `ONLY`.
 ///
-/// `ONLY t` leaves `t`'s inheritance children out, and `t *` names them, in a `FROM` item and in a
-/// DML target alike. The frontend models no inheritance, so it lowers neither: `DELETE FROM ONLY p`
-/// keeps the rows of `p`'s children that `DELETE FROM p` removes. sqlparser from 0.64 on reads the
-/// marker (`TableFactor::Table::inheritance`). Before, it took `FROM ONLY t` as a table named `ONLY`
-/// with the alias `t`; Postgres reserves `ONLY`, so an unquoted `ONLY` as a relation name is still
-/// refused as that marker misread. Statements the frontend reads as DDL are skipped: a view body is
-/// not lowered, and the catalog does not resolve its relations.
+/// sqlparser from 0.64 on reads `ONLY t` and `t *` as markers on the table reference
+/// (`TableFactor::Table::inheritance`), which [`read_inheritance_markers`] decides once the catalog
+/// is built. Before, it took `FROM ONLY t` as a table named `ONLY` with the alias `t`, which
+/// resolved to a table or CTE named `only`. Postgres reserves `ONLY`, so an unquoted `ONLY` as a
+/// relation name is that marker misread, wherever the parser may still read it so, and is refused.
+/// Statements the frontend reads as DDL are skipped: a view body is not lowered, and the catalog
+/// does not resolve its relations.
 fn refuse_only_as_a_table_name(statements: &[sqlparser::ast::Statement]) -> Result<()> {
-    use sqlparser::ast::{visit_relations, ObjectNamePart, Statement, TableFactor, Visit, Visitor};
+    use sqlparser::ast::{visit_relations, ObjectNamePart};
+    use std::ops::ControlFlow;
+    for st in statements.iter().filter(|st| names_tables(st)) {
+        let misread = visit_relations(st, |name| match name.0.first() {
+            Some(ObjectNamePart::Identifier(id)) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("only") => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        if misread.is_break() {
+            return Err(error::unsupported(
+                "ONLY in a table reference, where the frontend's parser reads a table named `ONLY`: Postgres \
+                 reserves the word, and reads the marker that leaves a table's inheritance children out",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `st` is a statement of the pair's, whose table references are read: a query or a
+/// data-changing statement, and not the DDL.
+fn names_tables(st: &sqlparser::ast::Statement) -> bool {
+    use sqlparser::ast::Statement;
+    matches!(st, Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_))
+}
+
+/// Whether a table reference of the pair's statements is written `ONLY t` or `t *`.
+fn has_inheritance_marker(statements: &[sqlparser::ast::Statement]) -> bool {
+    use sqlparser::ast::{TableFactor, Visit, Visitor};
     use std::ops::ControlFlow;
     struct Marked;
     impl Visitor for Marked {
@@ -1392,21 +1430,134 @@ fn refuse_only_as_a_table_name(statements: &[sqlparser::ast::Statement]) -> Resu
             }
         }
     }
-    for st in statements {
-        if !matches!(st, Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)) {
-            continue;
-        }
-        let misread = visit_relations(st, |name| match name.0.first() {
-            Some(ObjectNamePart::Identifier(id)) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("only") => {
-                ControlFlow::Break(())
+    statements.iter().filter(|st| names_tables(st)).any(|st| st.visit(&mut Marked).is_break())
+}
+
+/// Read `t *` as `t`, and `ONLY t` as `t` where every reference to the table in the pair says
+/// `ONLY`; refuse any other `ONLY`.
+///
+/// **`t *`** names `t` with the tables that inherit from it, which is what the bare `t` names. The
+/// marker is dropped.
+///
+/// **`ONLY t`** reads the rows of `t` itself and none of a table that inherits from it, and an
+/// `UPDATE` or a `DELETE` of `ONLY t` writes those rows alone. The frontend has one relation for a
+/// table, so it cannot say how `ONLY t` and `t` differ; but a pair that names the table by `ONLY t`
+/// alone, in both statements, is a pair over one relation, the rows of `t` itself, and is lowered
+/// as if the marker were not there. What the catalog says of `t` holds of that relation: a table's
+/// own rows meet its keys, its `NOT NULL`s and its `CHECK`s, and a reference to `t` is to one of
+/// them. (For a table another inherits from the catalog keeps none of these, which loses proofs
+/// and nothing else.)
+///
+/// Refused:
+/// * `ONLY t` beside a reference to `t` without it, anywhere in the pair. The target of an `INSERT`
+///   is such a reference: it cannot be written with `ONLY`. So is a `TABLE t`. Which references are
+///   to one table is decided later than this, with the pair's qualifiers
+///   ([`normalize::resolve_tables`]), so here two references are taken for one table wherever their
+///   names end alike, as Postgres folds them: `ONLY t` beside `public.t`, beside `s.t`, and beside
+///   a CTE named `t`. No resolution changes the last part of a name, so two references to one
+///   table are never told apart.
+/// * `ONLY` of a partitioned table, which holds no row of its own: the statement reads nothing and
+///   writes nothing, and the frontend does not model that.
+/// * `ONLY` of a name the DDL declares no table by (a CTE's, a view's, a table whose columns the
+///   reader lost).
+///
+/// After this no reference carries a marker, so the passes below, which read a reference by its
+/// name, need not know of one. Before the DML reduction for that reason.
+fn read_inheritance_markers(catalog: &catalog::Catalog, statements: &mut [sqlparser::ast::Statement]) -> Result<()> {
+    use sqlparser::ast::{
+        ObjectName, Query, SetExpr, TableFactor, TableInheritance, Visit, VisitMut, Visitor, VisitorMut,
+    };
+    use std::collections::BTreeMap;
+    use std::ops::ControlFlow;
+    // The last part of a name, folded as Postgres folds it.
+    let last = |name: &ObjectName| name.0.last().and_then(|p| p.as_ident()).map(dml::fold_ident);
+    /// Per last name, how often the pair names a relation by it, and how often with `ONLY`.
+    struct Count<F> {
+        last: F,
+        named: BTreeMap<String, usize>,
+        only: BTreeMap<String, Vec<ObjectName>>,
+    }
+    impl<F: Fn(&ObjectName) -> Option<String>> Visitor for Count<F> {
+        type Break = FrontendError;
+        fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<FrontendError> {
+            if let Some(bare) = (self.last)(name) {
+                *self.named.entry(bare).or_default() += 1;
             }
-            _ => ControlFlow::Continue(()),
-        });
-        if misread.is_break() || st.visit(&mut Marked).is_break() {
-            return Err(error::unsupported(
-                "ONLY in a table reference (or `*`): the frontend models no table inheritance",
-            ));
+            ControlFlow::Continue(())
         }
+        /// `TABLE t` is `SELECT * FROM t` with no table reference: a reference to `t` without
+        /// `ONLY` all the same. (No lowering reads the form today.)
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<FrontendError> {
+            let mut bodies = vec![&*q.body];
+            while let Some(body) = bodies.pop() {
+                match body {
+                    SetExpr::Table(t) => {
+                        if let Some(name) = &t.table_name {
+                            *self.named.entry(dml::fold_ident(name)).or_default() += 1;
+                        }
+                    }
+                    SetExpr::SetOperation { left, right, .. } => bodies.extend([&**left, &**right]),
+                    _ => {}
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<FrontendError> {
+            let TableFactor::Table { name, inheritance: Some(TableInheritance::Only { .. }), .. } = tf else {
+                return ControlFlow::Continue(());
+            };
+            match (self.last)(name) {
+                Some(bare) => {
+                    self.only.entry(bare).or_default().push(name.clone());
+                    ControlFlow::Continue(())
+                }
+                None => {
+                    ControlFlow::Break(error::unsupported("ONLY in a table reference to a name that is no identifier"))
+                }
+            }
+        }
+    }
+    let mut count = Count { last, named: BTreeMap::new(), only: BTreeMap::new() };
+    for st in statements.iter().filter(|st| names_tables(st)) {
+        if let ControlFlow::Break(e) = st.visit(&mut count) {
+            return Err(e);
+        }
+    }
+    for (bare, marked) in &count.only {
+        if count.named.get(bare) != Some(&marked.len()) {
+            return Err(error::unsupported(format!(
+                "ONLY in a table reference to {bare} beside a reference to {bare} without it: `ONLY` leaves out \
+                 the rows of the tables that inherit from {bare}, and the frontend has one relation for a table"
+            )));
+        }
+        for name in marked {
+            let Some(t) = catalog.resolve(name) else {
+                return Err(error::unsupported(format!(
+                    "ONLY in a table reference to {}, which the DDL declares no table by",
+                    catalog::display_name(name)
+                )));
+            };
+            if catalog.tables[t].stated.partitioned {
+                return Err(error::unsupported(format!(
+                    "ONLY in a table reference to {}, which is partitioned: its rows are its partitions', and \
+                     `ONLY` reads none of them",
+                    catalog.tables[t].name
+                )));
+            }
+        }
+    }
+    struct Plain;
+    impl VisitorMut for Plain {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, tf: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { inheritance, .. } = tf {
+                *inheritance = None;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    for st in statements.iter_mut().filter(|st| names_tables(st)) {
+        let _ = st.visit(&mut Plain);
     }
     Ok(())
 }
@@ -1736,6 +1887,12 @@ fn normalized(
     let Ok((fns, mut statements)) = parse_statements(src) else {
         return None;
     };
+    // `ONLY t` and `t` are two relations, which only the lowering path tells apart, with the
+    // catalog ([`read_inheritance_markers`]). A rewrite below that rebuilds a table reference
+    // need not keep the marker, so a pair that holds one is not compared here.
+    if has_inheritance_marker(&statements) {
+        return None;
+    }
     // As in `parse_input`: an identifier spelled like one of the rewrites' own could be read as it,
     // so such a pair is not compared.
     if statements.iter().any(|st| !matches!(lower::reserved_identifier(&st.to_string()), Ok(None))) {
@@ -2036,6 +2193,8 @@ fn parse_input(
     // not read, so nothing else the catalog says of it is asked.
     catalog.check_supported()?;
     catalog.check_case_collisions()?;
+    // Before anything reads a table reference by its name alone, the DML reduction first.
+    read_inheritance_markers(&catalog, &mut statements)?;
     // The pair the gather rule binds this one to, in place of it ([`gather::bind`]): its `unnest`
     // side reads the other side's `VALUES` rows. `$N` then means one thing in both, which the
     // check the rule stood in for still asks of what the rule left.

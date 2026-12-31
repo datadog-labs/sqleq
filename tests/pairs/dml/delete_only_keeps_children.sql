@@ -9,8 +9,9 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
--- origin: `DELETE FROM ONLY p`, whose marker sqlparser reads from 0.64 on (#264); the DML reduction
---   reads only the target's name, so the marker is refused before it, wherever a table is named
+-- origin: `DELETE FROM ONLY p` against `DELETE FROM p` (#264). The frontend has one relation for a
+--   table, so `ONLY p` beside a reference to `p` without it is refused (docs/SOUNDNESS.md, "`ONLY`
+--   is read where the pair names the table no other way")
 -- witness: p = {(1, 10)}, its child c = {(1, 20)}: A leaves c's row, B deletes it
 CREATE TABLE p (k INTEGER, a INTEGER);
 CREATE TABLE c () INHERITS (p);

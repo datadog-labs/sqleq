@@ -4,12 +4,14 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit
 -- expect fuzz: counterexample
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: no-proof
+-- expect cvc5: model
 -- expect lean: unsupported
--- origin: issue #190: sqlparser read ONLY "t" as a table named ONLY, which resolved to the table "only"
+-- origin: issue #190: sqlparser read ONLY "t" as a table named ONLY, which resolved to the table
+--   "only". It reads the marker now, and the pair names "t" by ONLY alone, so A is lowered as the
+--   table "t"
 -- witness: t = {(1, 1)}, "only" = {}: A reads t (with no children) and yields 1; B yields nothing
 create table "t" ("a" INTEGER, "b" INTEGER);
 create table "only" ("a" INTEGER, "b" INTEGER);
