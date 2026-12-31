@@ -9,6 +9,26 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`ONLY t` is read where the pair names the table no other way, and `OPERATOR(pg_catalog.=)` as
+  `=`.** Every table reference with `ONLY`, and every operator written by name, was refused, and
+  with them the statements Postgres itself runs for a foreign key (`DELETE FROM ONLY u WHERE $1
+  OPERATOR(pg_catalog.=) t_id`). *`ONLY`.* `ONLY t` reads the rows of `t` itself and the bare `t`
+  those of the tables that inherit from it too. The frontend has one relation for a table, so a
+  pair that names `t` both ways stays refused. A pair whose every reference to the table says
+  `ONLY` is over one relation, the rows of `t` itself, and is lowered as if the marker were not
+  there, with what the catalog says of `t`: its own rows meet its keys. `ONLY` of a partitioned
+  table, which holds no row of its own, and of a name the DDL declares no table by are refused.
+  `t *` is the bare `t`. *An operator written by name.* A comparison, an arithmetic operator and
+  `||` written `OPERATOR(pg_catalog.op)`, or `OPERATOR(op)`, is the bare operator, in parentheses:
+  Postgres gives every `OPERATOR(..)` one precedence, so `a OPERATOR(pg_catalog.+) b
+  OPERATOR(pg_catalog.*) c` is `(a + b) * c`. The parser ranks the form one level lower, and the
+  shapes where the two readings part are refused (`a OPERATOR(pg_catalog.=) b || c`, `x LIKE a
+  OPERATOR(pg_catalog.||) b`). A name in another schema is an operator of the user's, refused as
+  before. `sqleq-lean` reads neither marker nor name, as before. See "`ONLY` is read where the
+  pair names the table no other way" and "An operator written by name" in `docs/SOUNDNESS.md`;
+  the pairs are `tests/pairs/dml/*only*`, `schemas/only_*`, `schemas/table_star_*`,
+  `comparisons/named_operator*`, `params/named_operator_types_its_parameter` and
+  `refusals/named_operator_*`, `refusals/only_of_a_partitioned_table`.
 - **A row is read in an ordering and in `IS [NOT] DISTINCT FROM`, and `SET (a, b) = (x, y)` as
   its assignments.** `(a, b) < (x, y)`, `<=`, `>` and `>=` were refused (`row comparison with
   Lt`), and with them the query that pages through a table by a keyset, `WHERE (created_at, id)

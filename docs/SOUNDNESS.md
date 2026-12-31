@@ -254,10 +254,11 @@ The item is left as written, and refused as every other `LATERAL` is, unless not
 subquery makes its rows depend on each other and every name in `p` means in the `ON` what it meant
 in the subquery:
 
-- the subquery is one `SELECT` over one plain table (no `ONLY`, `TABLESAMPLE`, system relation or
-  remaining `WITH` binding), with no `DISTINCT`, `GROUP BY`, `HAVING`, window, `ORDER BY`, `LIMIT`,
-  `OFFSET`, `FETCH`, lock, `WITH` or set operation. A `LIMIT 1` item, the top row for each row of
-  the left side, is no join and stays refused;
+- the subquery is one `SELECT` over one plain table (no `TABLESAMPLE`, system relation or
+  remaining `WITH` binding; an `ONLY` the frontend reads is the table by then, see "`ONLY` is read
+  where the pair names the table no other way"), with no `DISTINCT`, `GROUP BY`, `HAVING`, window,
+  `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`, lock, `WITH` or set operation. A `LIMIT 1` item, the top
+  row for each row of the left side, is no join and stays refused;
 - `L` is a lone `*` or `a.*`, or columns of the table, each under its own name or an alias, no two
   under one name;
 - `p` holds no subquery, and each name in it is a column of the table or is qualified by an item
@@ -1098,6 +1099,23 @@ what it is or refused:
   operator of that level or a `LIKE`, `BETWEEN` or `IN`, or whose left operand is a comparison, a
   `LIKE` or a `BETWEEN`. Written with parentheses, either grouping is lowered. `==` is refused
   too: Postgres has no such operator of its own, and the parser reads `=`.
+- **An operator written by name.** `a OPERATOR(pg_catalog.=) b` names the operator a bare `a = b`
+  is read as: in `pg_catalog` the name finds the built-in operator of the operands' types and
+  nothing else. It is how Postgres itself writes the statements a foreign key runs (`DELETE FROM
+  ONLY u WHERE $1 OPERATOR(pg_catalog.=) t_id`). The frontend reads a comparison, an arithmetic
+  operator and `||` written so, in `pg_catalog` or in no schema, as the bare operator
+  (`normalize::named_builtin`); a name in another schema is an operator of the user's and is
+  refused. What differs is the grouping. Postgres gives every `OPERATOR(..)` one precedence, that
+  of any other operator, whichever operator it names: `a OPERATOR(pg_catalog.+) b
+  OPERATOR(pg_catalog.*) c` is `(a + b) * c`. So the bare operator is written in parentheses,
+  with each operand that is not one unit in parentheses of its own, and the tree stays the one
+  that was read. The parser gives the form the precedence of `LIKE` and `BETWEEN`, one level
+  below Postgres's, and the shapes where the two part are refused (`normalize::fix_precedence`):
+  the form with, on its right and without parentheses, an operator other than the arithmetic
+  ones (`a OPERATOR(pg_catalog.=) b || c` is `(a = b) || c` to Postgres), or on its left a
+  `LIKE` or a `BETWEEN`, whose last operand Postgres gives it. A parameter under it takes its
+  partner's type, as under the bare operator. Before `ANY` and `ALL` the parser does not read
+  the form, and the pair is refused as text it does not read.
 - **Integer division truncates.** Postgres rounds `-7 / 2` toward zero and gives `-7 % 2` the sign
   of the dividend; a prover's integer division is Euclidean. So `/` and `%` on integers are
   functions named after their operand types (`q_arith_div_integer_integer`), never the native
@@ -1276,9 +1294,38 @@ what it is or refused:
   input's to say (#350). Beside a table declared under its schema (`public.p`) the two have two
   names, and each is read.
 - **`ONLY` is a keyword.** In `FROM ONLY t`, `UPDATE ONLY t` or `DELETE FROM ONLY t` it leaves `t`'s
-  inheritance children out. The parser reads it only in `TRUNCATE`, `ALTER TABLE` and `LOCK`, and
-  elsewhere takes it as a table named `ONLY` with the alias `t`, which would resolve to a table or CTE
-  named `only`. Postgres reserves the word, so an unquoted `ONLY` as a relation name is refused.
+  inheritance children out. The parser once read it only in `TRUNCATE`, `ALTER TABLE` and `LOCK`,
+  and elsewhere took it as a table named `ONLY` with the alias `t`, which would resolve to a table
+  or CTE named `only`. It reads the marker now. Postgres reserves the word, so an unquoted `ONLY`
+  as a relation name is still refused, wherever the parser may read one.
+- **`ONLY` is read where the pair names the table no other way.** `ONLY t` reads the rows of `t`
+  itself, and the bare `t` those of the tables that inherit from it too; an `UPDATE` or a `DELETE`
+  of `ONLY t` writes the rows of `t` itself alone. The frontend has one relation for a table, so
+  it cannot say how the two differ, and `DELETE FROM ONLY p` against `DELETE FROM p` is refused,
+  as it always was. A pair whose every reference to the table says `ONLY`, in both statements, is
+  a pair over one relation, the rows of `t` itself, whatever inherits from `t`; it is lowered as
+  if the marker were not there. What the catalog says of `t` holds of that relation: a table's
+  own rows meet its keys, its `NOT NULL`s and its `CHECK`s, and a `FOREIGN KEY` to `t` is to one
+  of them. For a table the DDL shows another inheriting from, the catalog keeps none of these
+  (see "A table another inherits from" above), and a proof that needs one is lost, nothing
+  else. Refused (`read_inheritance_markers` in `src/lib.rs`):
+  - `ONLY t` beside a reference to `t` without it, anywhere in the pair. The target of an `INSERT`
+    is such a reference, since it cannot be written with `ONLY`, and so is a `TABLE t`, which no
+    lowering reads today. Which references name one table is decided later, with the pair's
+    qualifiers, so here two references are taken for one table wherever their names end alike:
+    `ONLY t` beside `public.t`, beside `s.t`, beside a CTE named `t`. No resolution changes the
+    last part of a name, so two references to one table are never told apart. With no child in
+    the DDL the two are the same rows, and the pair is refused all the same: that no table
+    inherits from `t` is the DDL's word about the tables it shows.
+  - `ONLY` of a partitioned table. It holds no row of its own, so the statement reads nothing and
+    writes nothing, which the frontend does not model.
+  - `ONLY` of a name the DDL declares no table by: a CTE's, a view's, a table whose columns the
+    reader lost.
+
+  `t *` names `t` with the tables that inherit from it, which is what the bare `t` names, and the
+  marker is dropped. `sqleq-lean` reads neither marker and refuses both, as before; the comparison
+  of the two texts (`reflexive`) says nothing of a pair that holds one. A MySQL or SQLite pair has
+  no such marker.
 - **`DEFAULT` is a keyword.** In `UPDATE … SET a = DEFAULT`, or a `VALUES` row of an `INSERT`, it
   stands for the column's default, and is never read as a column named `default`. A cell of an
   `INSERT`'s own `VALUES` rows is read as the value the DDL gives its column (see the `INSERT`

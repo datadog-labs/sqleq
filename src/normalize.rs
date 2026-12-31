@@ -78,6 +78,26 @@
 //! refuses each of these shapes: one of the eight whose right operand is, without parentheses, an
 //! operator of the levels between, or whose left operand is a comparison or a pattern match. The
 //! operands both parsers group alike stay: `a || b ~ c`, `a ~ b = c`, `a ~ b + c`, `NOT a ~ b`.
+//!
+//! ### An operator written by name
+//!
+//! `a OPERATOR(pg_catalog.=) b` names the operator a bare `a = b` finds, and PostgreSQL gives every
+//! `OPERATOR(..)` the precedence of any other operator, whichever operator it names: `=` written so
+//! binds as `||` does. sqlparser gives the form the level of `LIKE` and `BETWEEN`, one below. The
+//! two readings part where the form stands beside an operator of the level PostgreSQL gives it, or
+//! after a test of the level sqlparser gives it:
+//!
+//! ```text
+//! a OPERATOR(pg_catalog.=) b || c       sqlparser  a = (b || c)       Postgres  (a = b) || c
+//! x LIKE a OPERATOR(pg_catalog.||) b    sqlparser  (x LIKE a) || b    Postgres  x LIKE (a || b)
+//! ```
+//!
+//! [`fix_precedence`] refuses those: an operator [`named_builtin`] reads whose right operand is,
+//! without parentheses, an operator other than the arithmetic ones, or whose left operand is a
+//! pattern match or a `BETWEEN`. Everywhere else the two group alike, and [`desugar_special_forms`]
+//! then writes the operator as the bare one, in parentheses, which is where the grouping of a name
+//! differs from the bare operator's own: `a OPERATOR(pg_catalog.+) b OPERATOR(pg_catalog.*) c` is
+//! `(a + b) * c`.
 
 use core::ops::ControlFlow;
 
@@ -141,6 +161,11 @@ impl Visitor for PrecedenceGuard {
             Expr::BinaryOp { left, op, right } if is_tilde_operator(op) => {
                 (binds_between_on_the_right(right) || binds_between_on_the_left(left)).then_some(TILDE)
             }
+            Expr::BinaryOp { left, op: BinaryOperator::PGCustomBinaryOperator(name), right }
+                if named_builtin(name).is_some() =>
+            {
+                (is_pattern_or_range_test(left) || binds_between_on_the_right(right)).then_some(NAMED)
+            }
             // `a = b ~ ANY(xs)` is `(a = b) ~ ANY(xs)` to sqlparser, in the same way.
             Expr::AnyOp { left, compare_op, .. } | Expr::AllOp { left, compare_op, .. }
                 if is_tilde_operator(compare_op) =>
@@ -160,6 +185,62 @@ const TILDE: &str = "a regular-expression operator (`~`, `~*`, `!~`, `!~*`) besi
                      with differently in Postgres, where it binds as tightly as `||` and tighter than LIKE and \
                      the comparisons; the frontend's parser gives it the comparisons' precedence (parenthesise \
                      the operand)";
+
+const NAMED: &str = "an operator written OPERATOR(..) beside an operator it groups with differently in \
+                     Postgres, where it binds as tightly as `||` whichever operator it names; the frontend's \
+                     parser gives it the precedence of LIKE and BETWEEN (parenthesise the operand)";
+
+/// The built-in operator `OPERATOR(..)` names, where the frontend reads it as that operator written
+/// bare: `OPERATOR(pg_catalog.=)` is `=`.
+///
+/// `name` is the form's name as sqlparser keeps it, one string a part, each as the text spells it.
+/// Read are a comparison, an arithmetic operator and `||`, named in `pg_catalog` or in no schema.
+/// In `pg_catalog` the name finds the built-in operator of the operands' types and nothing else,
+/// and a bare operator is read as that one throughout the frontend. With no schema the name is
+/// looked up as the bare operator is. A name in another schema is an operator of the user's, and
+/// stays the operator the lowering does not know.
+///
+/// The schema is compared as Postgres folds it: unquoted in any case, quoted as written.
+pub(crate) fn named_builtin(name: &[String]) -> Option<BinaryOperator> {
+    let symbol = match name {
+        [symbol] => symbol,
+        [schema, symbol] if schema.eq_ignore_ascii_case("pg_catalog") || schema == "\"pg_catalog\"" => symbol,
+        _ => return None,
+    };
+    Some(match symbol.as_str() {
+        "=" => BinaryOperator::Eq,
+        "<>" | "!=" => BinaryOperator::NotEq,
+        "<" => BinaryOperator::Lt,
+        "<=" => BinaryOperator::LtEq,
+        ">" => BinaryOperator::Gt,
+        ">=" => BinaryOperator::GtEq,
+        "+" => BinaryOperator::Plus,
+        "-" => BinaryOperator::Minus,
+        "*" => BinaryOperator::Multiply,
+        "/" => BinaryOperator::Divide,
+        "%" => BinaryOperator::Modulo,
+        "||" => BinaryOperator::StringConcat,
+        _ => return None,
+    })
+}
+
+/// `e` as an operand that keeps its grouping however the operator over it is spelled: in
+/// parentheses, unless it is written as one unit already.
+fn grouped(e: Expr) -> Expr {
+    match e {
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Value(_)
+        | Expr::Nested(_)
+        | Expr::Function(_)
+        | Expr::Cast { .. }
+        | Expr::Subquery(_)
+        | Expr::Tuple(_)
+        | Expr::Array(_)
+        | Expr::Case { .. } => e,
+        other => Expr::Nested(Box::new(other)),
+    }
+}
 
 /// The operators PostgreSQL parses at the level of any other operator and sqlparser's Postgres
 /// dialect at the comparisons': the regular-expression matches and the symbol forms of `LIKE`.
@@ -269,7 +350,13 @@ fn is_is_operator(e: &Expr) -> bool {
 ///   its qualified name gives it;
 /// * `t.a[1]`, which sqlparser parses as a field `a` selected out of `t` and then subscripted, as
 ///   the column `t.a` subscripted. Postgres reads an unparenthesised `t.a` as a qualified column,
-///   always; a field of a composite value is spelled `(t).a`.
+///   always; a field of a composite value is spelled `(t).a`;
+/// * a built-in operator written by name, `a OPERATOR(pg_catalog.=) b`, as the bare operator in
+///   parentheses, `(a = b)`, each operand that is not one unit in parentheses of its own
+///   ([`named_builtin`]). The tree is the one Postgres builds ([`fix_precedence`] has refused the
+///   rest), and the parentheses keep it that tree for a reader of the bare operator's precedence:
+///   `a OPERATOR(pg_catalog.*) b + c` is `(a * (b + c))`. (Before `ANY` and `ALL` the parser
+///   reads no operator written so, and the pair is refused as text it does not read.)
 ///
 /// Left alone, and so refused downstream:
 /// * an `INTERVAL` with a field qualifier (`INTERVAL '1' DAY`). The qualifier changes how the string
@@ -341,6 +428,13 @@ impl VisitorMut for Desugar {
                     }
                 }
                 None
+            }
+            Expr::BinaryOp { left, op: BinaryOperator::PGCustomBinaryOperator(name), right } => {
+                named_builtin(name).map(|op| {
+                    let left = Box::new(grouped(std::mem::replace(&mut **left, placeholder())));
+                    let right = Box::new(grouped(std::mem::replace(&mut **right, placeholder())));
+                    Expr::Nested(Box::new(Expr::BinaryOp { left, op, right }))
+                })
             }
             Expr::Function(f) => {
                 let two_arguments = matches!(&f.args, FunctionArguments::List(l) if l.args.len() == 2);
@@ -3200,6 +3294,107 @@ mod tests {
         assert!(err("a = 1 AND s ~ r || 'a'").contains("regular-expression operator"));
         let mut st = crate::parse::sql(&crate::DIALECT, "SELECT s ~ r || 'a' FROM t").expect("parses");
         assert!(fix_precedence(&mut st).is_err());
+    }
+
+    /// [`fixed`], and then the special forms desugared.
+    fn desugared(sql: &str) -> String {
+        let mut st = crate::parse::sql(&crate::DIALECT, &format!("SELECT 1 WHERE {sql}")).expect("parses");
+        fix_precedence(&mut st).expect("no refusal");
+        desugar_special_forms(&mut st);
+        shape(selection(&st))
+    }
+
+    /// An operator written `OPERATOR(..)` binds as `||` does to Postgres, whichever operator it
+    /// names, and as `LIKE` does to sqlparser. Every shape where the two readings part is refused.
+    #[test]
+    fn a_named_operator_beside_an_operator_postgres_groups_otherwise_is_refused() {
+        for sql in [
+            // An operator of Postgres's any-other-operator level on the right, which Postgres
+            // applies to the named operator's result.
+            "a OPERATOR(pg_catalog.=) b || c",
+            "a OPERATOR(pg_catalog.=) j ->> 'k'",
+            "a OPERATOR(pg_catalog.<>) x & y",
+            "a OPERATOR(pg_catalog.||) b || c",
+            "a OPERATOR(=) b || c",
+            // A pattern match or a range test on the left, whose last operand Postgres gives the
+            // named operator.
+            "x LIKE a OPERATOR(pg_catalog.||) b",
+            "x NOT ILIKE a OPERATOR(pg_catalog.||) b",
+            "x SIMILAR TO a OPERATOR(pg_catalog.||) b",
+            "x BETWEEN l AND h OPERATOR(pg_catalog.=) c",
+        ] {
+            assert!(err(sql).contains("OPERATOR(..)"), "{sql}");
+        }
+        // As the operand of a regular-expression operator it is refused by that one's rule.
+        assert!(err("s ~ a OPERATOR(pg_catalog.=) b").contains("regular-expression operator"));
+        // Inside a larger tree, and in a select list.
+        assert!(err("p = 1 AND a OPERATOR(pg_catalog.=) b || c").contains("OPERATOR(..)"));
+        let in_a_list = "SELECT a OPERATOR(pg_catalog.=) b || c FROM t";
+        let mut st = crate::parse::sql(&crate::DIALECT, in_a_list).expect("parses");
+        assert!(fix_precedence(&mut st).is_err());
+        // An operator the frontend does not read by its name is not looked at: it is refused where
+        // it is lowered.
+        assert_eq!(fixed("a OPERATOR(public.=) b || c"), "(a OPERATOR(public.=) (b || c))");
+    }
+
+    /// Where both parsers group it alike, a built-in operator written by name is the bare operator
+    /// in parentheses, and each operand that is not one unit is in parentheses of its own: the
+    /// tree is kept for a reader of the bare operator's precedence.
+    #[test]
+    fn a_named_operator_is_the_bare_operator_in_parentheses() {
+        assert_eq!(desugared("a OPERATOR(pg_catalog.=) b"), "[(a = b)]");
+        assert_eq!(desugared("$1 OPERATOR(pg_catalog.=) a"), "[($1 = a)]");
+        // Every `OPERATOR(..)` has one precedence and groups from the left.
+        assert_eq!(desugared("a OPERATOR(pg_catalog.+) b OPERATOR(pg_catalog.*) c"), "[([(a + b)] * c)]");
+        assert_eq!(desugared("a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.-) c"), "[([(a - b)] - c)]");
+        // The arithmetic operators bind tighter, on either side.
+        assert_eq!(desugared("a OPERATOR(pg_catalog.*) b + c"), "[(a * [(b + c)])]");
+        assert_eq!(desugared("a + b OPERATOR(pg_catalog.*) c"), "[([(a + b)] * c)]");
+        // An operator of its own level on the left groups first.
+        assert_eq!(desugared("x || a OPERATOR(pg_catalog.=) b"), "[([(x || a)] = b)]");
+        // The comparisons, `IS`, `NOT`, `AND` bind looser.
+        assert_eq!(desugared("x < a OPERATOR(pg_catalog.=) b"), "(x < [(a = b)])");
+        assert_eq!(desugared("a OPERATOR(pg_catalog.=) b < c"), "([(a = b)] < c)");
+        assert_eq!(desugared("NOT a OPERATOR(pg_catalog.=) b"), "NOT (a = b)");
+        assert_eq!(desugared("a OPERATOR(pg_catalog.=) b IS NULL"), "(a = b) IS NULL");
+        assert_eq!(desugared("a OPERATOR(pg_catalog.=) b IN (true)"), "(a = b) IN (true)");
+        assert_eq!(
+            desugared("a OPERATOR(pg_catalog.=) b AND c OPERATOR(pg_catalog.<>) d"),
+            "([(a = b)] AND [(c <> d)])"
+        );
+        // An operand in parentheses, a cast and a call are each one unit.
+        assert_eq!(desugared("a OPERATOR(pg_catalog.=) (b || c)"), "[(a = [(b || c)])]");
+        assert_eq!(desugared("a::int OPERATOR(pg_catalog.=) f(b)"), "[(a::INT = f(b))]");
+        // The names: `pg_catalog` as Postgres folds it, or no schema; `!=` is `<>`.
+        assert_eq!(desugared("a OPERATOR(PG_CATALOG.<=) b"), "[(a <= b)]");
+        assert_eq!(desugared("a OPERATOR(\"pg_catalog\".>=) b"), "[(a >= b)]");
+        assert_eq!(desugared("a OPERATOR(pg_catalog.!=) b"), "[(a <> b)]");
+        assert_eq!(desugared("a OPERATOR(pg_catalog.<) b"), "[(a < b)]");
+        assert_eq!(desugared("a OPERATOR(pg_catalog.>) b"), "[(a > b)]");
+        assert_eq!(desugared("a OPERATOR(pg_catalog./) b"), "[(a / b)]");
+        assert_eq!(desugared("a OPERATOR(pg_catalog.%) b"), "[(a % b)]");
+        assert_eq!(desugared("a OPERATOR(pg_catalog.||) b"), "[(a || b)]");
+        assert_eq!(desugared("a OPERATOR(=) b"), "[(a = b)]");
+    }
+
+    /// An operator named in a schema of the user's, or one the frontend reads no bare form of by
+    /// name, stays the operator the lowering refuses.
+    #[test]
+    fn an_operator_named_elsewhere_is_left_as_written() {
+        for sql in [
+            "a OPERATOR(public.=) b",
+            "a OPERATOR(\"PG_CATALOG\".=) b",
+            "a OPERATOR(s.pg_catalog.=) b",
+            "a OPERATOR(pg_catalog.~) b",
+            "a OPERATOR(pg_catalog.@>) b",
+            "a OPERATOR(pg_catalog.^) b",
+        ] {
+            let mut st = crate::parse::sql(&crate::DIALECT, &format!("SELECT 1 WHERE {sql}")).expect("parses");
+            fix_precedence(&mut st).expect("no refusal");
+            desugar_special_forms(&mut st);
+            let named = matches!(selection(&st), Expr::BinaryOp { op: BinaryOperator::PGCustomBinaryOperator(_), .. });
+            assert!(named, "{sql}");
+        }
     }
 
     /// The shapes both parsers group alike are not refused, and neither is one in parentheses.

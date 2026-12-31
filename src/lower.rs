@@ -3657,8 +3657,9 @@ fn factor_instance(cat: &Catalog, fns: &Fns, tf: &TableFactor, offset: usize, ou
             //   partitions     restricts to some partitions, so rows are missing
             //   json_path      navigates into the value rather than scanning it
             //   sample         TABLESAMPLE, which is not even deterministic
-            //   inheritance    `ONLY t` reads no child table and `t *` names them explicitly; this
-            //                  frontend models no inheritance, so neither is lowered as `t`
+            //   inheritance    `ONLY t` reads no child table. The crate root's `read_inheritance_markers`
+            //                  has dropped each marker it reads as the bare name and refused the
+            //                  rest, so one that is still here was read by nothing
             let modifier = if args.is_some() {
                 Some("table-valued function arguments")
             } else if version.is_some() {

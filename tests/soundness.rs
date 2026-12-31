@@ -179,23 +179,55 @@ fn an_array_column_is_opaque_in_inline_ddl() {
 
 #[test]
 fn only_in_a_table_reference_is_never_a_table_named_only() {
-    // sqlparser reads `FROM ONLY "t"` as a table named ONLY aliased `t`, which then resolved to a
-    // table or CTE named `only`: two different queries, one IR (#190).
+    // sqlparser read `FROM ONLY "t"` as a table named ONLY aliased `t`, which then resolved to a
+    // table or CTE named `only`: two different queries, one IR (#190). It reads the marker now, and
+    // `ONLY "t"` is the table `t`, where it is read at all.
     let ddl = r#"create table "t" ("a" INTEGER, "b" INTEGER); create table "only" ("a" INTEGER, "b" INTEGER);"#;
-    let pairs = [
-        (r#"SELECT "a" FROM ONLY "t""#, r#"SELECT "a" FROM "only""#),
+    let modes = [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred];
+    // Named by `ONLY` alone, `t` is read, and is no table named `only`.
+    let src = format!("{ddl}
+SELECT \"a\" FROM ONLY \"t\";
+SELECT \"a\" FROM \"only\";");
+    for mode in modes {
+        let v = lower_with(&src, mode).unwrap_or_else(|e| panic!("{mode:?}: expected Ok, got {e}"));
+        assert_ne!(v["queries"][0], v["queries"][1], "{mode:?}: {v}");
+        let schemas = v["schemas"].as_array().expect("schemas");
+        let mut names: Vec<&str> = schemas.iter().filter_map(|s| s["name"].as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["only", "t"], "{mode:?}: {v}");
+    }
+    assert!(!sqleq::reflexive(&src));
+    // Beside a reference to `t` without it, `ONLY` is refused.
+    let mixed = [
         (r#"SELECT "a" FROM "t" JOIN ONLY "t" ON true"#, r#"SELECT "a" FROM "t" JOIN "only" ON true"#),
         (r#"SELECT "a" FROM "t" WHERE EXISTS (SELECT 1 FROM ONLY "t")"#, r#"SELECT "a" FROM "t" WHERE EXISTS (SELECT 1 FROM "only")"#),
-        (r#"UPDATE ONLY "t" SET "a" = 1"#, r#"UPDATE "only" SET "a" = 1"#),
-        (r#"DELETE FROM ONLY "t" WHERE "a" = 1"#, r#"DELETE FROM "only" WHERE "a" = 1"#),
         (r#"INSERT INTO "t" SELECT * FROM ONLY "t""#, r#"INSERT INTO "t" SELECT * FROM "only""#),
     ];
-    for (a, b) in pairs {
-        let src = format!("{ddl}\n{a};\n{b};");
-        for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred] {
+    for (a, b) in mixed {
+        let src = format!("{ddl}
+{a};
+{b};");
+        for mode in modes {
             match lower_with(&src, mode) {
                 Err(FrontendError::Unsupported(m)) => assert!(m.contains("ONLY in a table reference"), "{a}: {m}"),
                 other => panic!("{a} ({mode:?}): expected the ONLY refusal, got {other:?}"),
+            }
+        }
+        assert!(!sqleq::reflexive(&src), "{a}: reflexive");
+    }
+    // A statement that writes `ONLY "t"` writes `t`, and one that writes `"only"` another table.
+    let written = [
+        (r#"UPDATE ONLY "t" SET "a" = 1"#, r#"UPDATE "only" SET "a" = 1"#),
+        (r#"DELETE FROM ONLY "t" WHERE "a" = 1"#, r#"DELETE FROM "only" WHERE "a" = 1"#),
+    ];
+    for (a, b) in written {
+        let src = format!("{ddl}
+{a};
+{b};");
+        for mode in modes {
+            match lower_with(&src, mode) {
+                Err(FrontendError::Unsupported(m)) => assert!(m.contains("target t and only"), "{a}: {m}"),
+                other => panic!("{a} ({mode:?}): expected a refusal of the two targets, got {other:?}"),
             }
         }
         assert!(!sqleq::reflexive(&src), "{a}: reflexive");
@@ -207,7 +239,8 @@ fn only_in_a_table_reference_is_never_a_table_named_only() {
     let cte = r#"create table "t" ("a" INTEGER);
 WITH "only" AS (SELECT 1 AS "a") SELECT "a" FROM ONLY "t";
 WITH "only" AS (SELECT 1 AS "a") SELECT "a" FROM "only";"#;
-    assert!(matches!(lower_with(cte, CatalogSource::Declared), Err(FrontendError::Unsupported(_))));
+    let v = lower_with(cte, CatalogSource::Declared).unwrap_or_else(|e| panic!("expected Ok, got {e}"));
+    assert_ne!(v["queries"][0], v["queries"][1], "{v}");
     assert!(!sqleq::reflexive(cte));
     // Controls: a quoted name is a table, and the DDL's own `ALTER TABLE ONLY` is still read.
     let quoted = format!("{ddl}\nSELECT \"a\" FROM \"only\";\nSELECT \"a\" FROM \"only\" WHERE true;");
@@ -217,6 +250,116 @@ SELECT DISTINCT "a" FROM "t";
 SELECT "a" FROM "t";"#;
     let v = lower_with(alter, CatalogSource::Declared).unwrap_or_else(|e| panic!("expected Ok, got {e}"));
     assert_eq!(v["schemas"][0]["key"], serde_json::json!([[0]]), "{v}");
+}
+
+#[test]
+fn only_is_read_where_every_reference_to_the_table_says_it() {
+    // `ONLY t` reads the rows of `t` itself, and `t` those of the tables that inherit from it
+    // too. The frontend has one relation for a table, so `ONLY t` is read only in a pair that
+    // names the table no other way: such a pair is over one relation, the rows of `t` itself.
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER); \
+               CREATE TABLE u (id INTEGER PRIMARY KEY, t_id INTEGER);";
+    let lowered = |a: &str, b: &str, mode: CatalogSource| {
+        lower_with(&format!("{ddl}\n{a};\n{b};"), mode)
+            .unwrap_or_else(|e| panic!("{a} ({mode:?}): expected Ok, got {e}"))
+    };
+    let refused = |ddl: &str, a: &str, b: &str, needle: &str| {
+        for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred] {
+            match lower_with(&format!("{ddl}\n{a};\n{b};"), mode) {
+                Err(FrontendError::Unsupported(m)) => assert!(m.contains(needle), "{a} ({mode:?}): {m}"),
+                other => panic!("{a} ({mode:?}): expected a refusal mentioning {needle:?}, got {other:?}"),
+            }
+        }
+    };
+    for mode in [CatalogSource::Declared, CatalogSource::InferredSeeded, CatalogSource::Inferred] {
+        // The plan is the bare table's, key and all, under every spelling of the marker.
+        let bare = lowered("SELECT a FROM t WHERE id = 1", "SELECT x.a FROM t x WHERE x.id = 1", mode);
+        for (a, b) in [
+            ("SELECT a FROM ONLY t WHERE id = 1", "SELECT x.a FROM ONLY t x WHERE x.id = 1"),
+            ("SELECT a FROM ONLY (t) WHERE id = 1", "SELECT x.a FROM ONLY t AS x WHERE x.id = 1"),
+        ] {
+            assert_eq!(lowered(a, b, mode), bare, "{a} ({mode:?})");
+        }
+        // Another table of the pair is named as it is.
+        let joined = lowered(
+            "SELECT t.a FROM ONLY t JOIN u ON u.t_id = t.id",
+            "SELECT t.a FROM u JOIN ONLY t ON u.t_id = t.id",
+            mode,
+        );
+        let bare =
+            lowered("SELECT t.a FROM t JOIN u ON u.t_id = t.id", "SELECT t.a FROM u JOIN t ON u.t_id = t.id", mode);
+        assert_eq!(joined, bare, "{mode:?}");
+        // `t *` is `t`, beside `t` or alone.
+        let star = lowered("SELECT a FROM t * WHERE id = 1", "SELECT x.a FROM t x WHERE x.id = 1", mode);
+        assert_eq!(star["queries"][0], star["queries"][1], "{mode:?}: {star}");
+    }
+    // A statement that writes `ONLY t` writes the rows of `t` itself.
+    let dml = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);";
+    for (a, b, bare_a, bare_b) in [
+        (
+            "DELETE FROM ONLY t WHERE id = $1",
+            "DELETE FROM ONLY t x WHERE x.id = $1",
+            "DELETE FROM t WHERE id = $1",
+            "DELETE FROM t x WHERE x.id = $1",
+        ),
+        (
+            "UPDATE ONLY t SET a = $2 WHERE id = $1",
+            "UPDATE ONLY t AS x SET a = $2 WHERE x.id = $1",
+            "UPDATE t SET a = $2 WHERE id = $1",
+            "UPDATE t AS x SET a = $2 WHERE x.id = $1",
+        ),
+    ] {
+        let only = lower_with(&format!("{dml}\n{a};\n{b};"), CatalogSource::InferredSeeded)
+            .unwrap_or_else(|e| panic!("{a}: {e}"));
+        let bare = lower_with(&format!("{dml}\n{bare_a};\n{bare_b};"), CatalogSource::InferredSeeded).expect("lowers");
+        assert_eq!(only, bare, "{a}");
+    }
+
+    // Beside a reference without it, in the same statement or the other one, in any spelling of
+    // the table's name, as the target of an `INSERT`, which cannot say `ONLY`, and as a `TABLE t`,
+    // which is no table reference to the parser.
+    for (a, b) in [
+        ("SELECT a FROM ONLY t", "SELECT a FROM t"),
+        ("SELECT a FROM t", "SELECT a FROM ONLY t"),
+        ("SELECT x.a FROM ONLY t x JOIN t y ON x.id = y.id", "SELECT a FROM ONLY t"),
+        ("SELECT a FROM ONLY t WHERE id IN (SELECT id FROM t)", "SELECT a FROM ONLY t"),
+        ("SELECT a FROM ONLY t", "SELECT a FROM public.t"),
+        ("SELECT a FROM ONLY t", "SELECT a FROM t *"),
+        ("DELETE FROM ONLY t WHERE id = 1", "DELETE FROM t WHERE id = 1"),
+        ("UPDATE ONLY t SET a = 1", "UPDATE t SET a = 1"),
+        ("INSERT INTO t SELECT id + 1, a FROM ONLY t", "INSERT INTO t SELECT id + 1, a FROM ONLY t WHERE true"),
+        ("WITH t AS (SELECT 1 AS a) SELECT a FROM t", "SELECT a FROM ONLY t"),
+        ("SELECT id FROM ONLY t WHERE id IN (TABLE t)", "SELECT id FROM ONLY t"),
+        ("SELECT id FROM ONLY t", "SELECT id FROM ONLY t WHERE id IN (SELECT 1 UNION ALL TABLE t)"),
+    ] {
+        refused(ddl, a, b, "ONLY in a table reference to t beside a reference to t without it");
+    }
+    // A partitioned table holds no row of its own.
+    let partitioned = "CREATE TABLE p (id INTEGER, a INTEGER) PARTITION BY RANGE (id); \
+                       CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);";
+    refused(partitioned, "SELECT a FROM ONLY p", "SELECT a FROM ONLY p WHERE true", "which is partitioned");
+    refused(partitioned, "DELETE FROM ONLY p", "DELETE FROM ONLY p WHERE true", "which is partitioned");
+    // A name the DDL declares no table by: none at all, a view's, a CTE's.
+    refused(ddl, "SELECT a FROM ONLY w", "SELECT a FROM ONLY w WHERE true", "declares no table by");
+    let view = "CREATE TABLE t (id INTEGER, a INTEGER); CREATE VIEW v AS SELECT * FROM t;";
+    refused(view, "SELECT a FROM ONLY v", "SELECT a FROM ONLY v WHERE true", "declares no table by");
+    let with = "WITH x AS (SELECT 1 AS a) SELECT a FROM";
+    refused(ddl, &format!("{with} ONLY x"), &format!("{with} x"), "ONLY in a table reference");
+
+    // A table another inherits from is read by `ONLY` as any table is, with what the catalog
+    // keeps of it: no key, since a scan of it without `ONLY` reads its children's rows too.
+    let family = "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER); CREATE TABLE c (x INTEGER) INHERITS (p);";
+    let keyed = format!("{family}\nSELECT DISTINCT id FROM ONLY p;\nSELECT id FROM ONLY p;");
+    let v = lower_with(&keyed, CatalogSource::Declared)
+        .unwrap_or_else(|e| panic!("expected Ok, got {e}"));
+    assert_eq!(v["schemas"][0]["key"], serde_json::json!([]), "{v}");
+    assert_ne!(v["queries"][0], v["queries"][1], "{v}");
+
+    // Neither marker makes a pair one query to the comparison of the two texts, which has no
+    // catalog to read one with.
+    for (a, b) in [("SELECT a FROM ONLY t", "SELECT a FROM t"), ("SELECT a FROM ONLY t", "SELECT a FROM ONLY t")] {
+        assert!(!sqleq::reflexive(&format!("{ddl}\n{a};\n{b};")), "{a} / {b}");
+    }
 }
 
 #[test]
