@@ -569,6 +569,15 @@ jobs:
   solver:
     name: sqleq-solver
     runs-on: ubuntu-latest
+    # The frontend job's build settings, and here it is memory they are for (#565). This was the one
+    # job left at full debug info, and its test step compiles the library and the library's own test
+    # harness side by side: with the prover in the crate the compilers together passed the memory a
+    # runner has, and the runner ended the step with exit code 143 partway through
+    # `Compiling sqleq`, with no compiler error, more often with each change that added to the
+    # crate.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -585,12 +594,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # The prefix names how Z3 is built: `[profile.dev.package.z3-sys]` in Cargo.toml. A key
-          # that matches exactly is never saved again, so a `target/` holding a Z3 built another way
-          # would be restored and recompiled on every run. Change the prefix whenever that changes.
-          # The compiler is in the key for the same reason; see the header.
-          key: solver-onecrate-z3release-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: solver-onecrate-z3release-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
+          # The prefix names how Z3 is built, `[profile.dev.package.z3-sys]` in Cargo.toml, and the
+          # debug info of everything else, `CARGO_PROFILE_DEV_DEBUG` above. A key that matches
+          # exactly is never saved again, so a `target/` built another way would be restored and
+          # recompiled on every run. Change the prefix whenever either changes. The compiler is in
+          # the key for the same reason; see the header.
+          key: solver-onecrate-z3release-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: solver-onecrate-z3release-lines-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
 
       # Z3 is compiled from the `z3-src` crate, whose checksum Cargo.lock pins, and linked
       # statically; the cache above keeps that compile to the first build after a lockfile change.
