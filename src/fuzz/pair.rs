@@ -486,6 +486,11 @@ pub fn test_pair(a: &str, b: &str, ddl: &str, cfg: Config) -> Verdict {
             if ret_b { "returning" } else { "none" },
         ));
     }
+    // Nor is a list that reads a system column its own statement sets: the two runs differ in
+    // those whatever the pair is. See [`pat::returns_row_version`].
+    if let Some(why) = pat::returns_row_version(&a).or_else(|| pat::returns_row_version(&b)) {
+        return Verdict::NotComparable(why);
+    }
     if let Some(why) = unfaithful(&finals, &forms, &schema, is_query_a && is_query_b) {
         return Verdict::NotComparable(why);
     }
@@ -921,6 +926,22 @@ mod tests {
         match &v {
             Verdict::NotComparable(d) => assert_eq!(d, "one-sided RETURNING: none vs returning"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Nor is a pair whose `RETURNING` reads a system column its own statement sets, whatever the
+    /// two sides are: here, one statement against itself.
+    #[test]
+    fn a_returning_list_that_reads_a_stamped_column_is_not_comparable() {
+        for (sql, want) in [
+            ("INSERT INTO t VALUES (1) RETURNING a, ctid", "INSERT ... RETURNING that reads ctid"),
+            ("UPDATE t SET a = 1 RETURNING a, xmin", "UPDATE ... RETURNING that reads xmin"),
+            ("DELETE FROM t RETURNING a, xmax", "DELETE ... RETURNING that reads xmax"),
+        ] {
+            match test_pair(sql, sql, "CREATE TABLE t (a int)", CFG) {
+                Verdict::NotComparable(d) => assert!(d.starts_with(want), "{sql}: {d}"),
+                other => panic!("{sql}: {other:?}"),
+            }
         }
     }
 

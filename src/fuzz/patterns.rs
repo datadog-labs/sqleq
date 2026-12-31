@@ -788,6 +788,29 @@ fn stmt_returns(stmt: &Statement) -> bool {
     }
 }
 
+/// Why the rows this statement returns cannot be compared between the two sides, if they cannot:
+/// its `RETURNING`, or that of a statement under its `WITH`, reads a system column the statement
+/// itself sets on the row (`ctid`, `xmin`, `cmin`, `xmax` or `cmax` of a row version an `INSERT` or
+/// an `UPDATE` writes; the last three of a row a `DELETE` removes).
+///
+/// Such a column holds where the version landed and which transaction and command wrote it. The
+/// two sides run one after the other in one transaction, each rolled back behind a savepoint: they
+/// are two commands, the second under a subtransaction of its own, and what the first wrote still
+/// takes up its place in the table. So the columns differ between the two runs of any pair, of one
+/// statement against itself too, and a difference in them says nothing about the pair. The
+/// frontend refuses the same lists (`dml`, "A row version's own columns").
+///
+/// Read from the AST, as [`has_returning`] is, and `None` where the statement does not parse.
+pub fn returns_row_version(stmt: &str) -> Option<String> {
+    if !RETURNING_WORD.is_match(stmt) {
+        return None;
+    }
+    match crate::parse::sql(&PostgreSqlDialect {}, stmt) {
+        Ok(stmts) => stmts.iter().find_map(crate::dml::version_returned),
+        Err(_) => None,
+    }
+}
+
 /// Substitute every `$N` with the SQL literal of its bound value. A statement whose placeholders
 /// cannot be read is returned as it is.
 pub fn substitute(sql: &str, binds: &HashMap<u32, Val>) -> String {
