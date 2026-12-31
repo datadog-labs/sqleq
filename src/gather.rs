@@ -367,7 +367,7 @@ impl VisitorMut for Replace {
 }
 
 /// A column's declared type, as the catalog keeps its spelling, read back as a type.
-fn declared(text: &str) -> Option<DataType> {
+pub(crate) fn declared(text: &str) -> Option<DataType> {
     let mut parsed = crate::parse::sql(&crate::DIALECT, &format!("SELECT CAST(NULL AS {text})")).ok()?;
     let Some(Statement::Query(q)) = parsed.pop() else { return None };
     let SetExpr::Select(s) = *q.body else { return None };

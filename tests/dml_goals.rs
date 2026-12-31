@@ -52,6 +52,69 @@ fn the_rows_goal_is_the_plan_of_the_pair_without_returning() {
     assert_ne!(goals[1].plan["queries"][0], goals[1].plan["queries"][1]);
 }
 
+/// Two `RETURNING` lists that differ are a goal of their own: each list as the query it is over
+/// the rows its statement returns from. The first goal is the one the pair has without them.
+#[test]
+fn two_returning_lists_that_differ_are_the_second_goal() {
+    let with = plan(
+        "UPDATE t SET a = b WHERE id = 1 RETURNING a;
+         UPDATE t SET a = b WHERE id = 1 RETURNING b;",
+    );
+    let without = plan("UPDATE t SET a = b WHERE id = 1; UPDATE t SET a = b WHERE id = 1;");
+    let goals = ir::goals(&with).expect("the list is read").expect("the plan lists its goals");
+    assert_eq!(goals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["rows", "returning"]);
+    assert_eq!(goals[0].plan["queries"], without["queries"]);
+    for goal in &goals {
+        Input::parse(&goal.plan).unwrap_or_else(|e| panic!("goal {} is not a plan: {e}", goal.name));
+        assert_eq!(goal.plan["schemas"], with["schemas"], "goal {}", goal.name);
+    }
+    // Each list is one column wide, whatever the table's width.
+    for query in goals[1].plan["queries"].as_array().expect("two queries") {
+        assert_eq!(query["project"]["target"].as_array().map(Vec::len), Some(1), "{query}");
+    }
+    // The row an `UPDATE` leaves holds what is stored: an integer column does not hold `2.5`.
+    let stored = plan(
+        "UPDATE t SET a = 2.5 WHERE id = 1 RETURNING a;
+         UPDATE t SET a = 2.5 WHERE id = 1 RETURNING 2.5;",
+    );
+    let returning = &ir::goals(&stored).unwrap().unwrap()[1].plan["queries"];
+    assert_ne!(returning[0], returning[1]);
+    // A `DELETE` has the second goal only where its lists differ: one list is dropped.
+    let differing = plan("DELETE FROM t WHERE b = 2 RETURNING a; DELETE FROM t WHERE b = 2 RETURNING a + 0;");
+    let goals = ir::goals(&differing).unwrap().unwrap();
+    assert_eq!(goals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["rows", "returning"]);
+    assert_eq!(goals[0].plan["queries"], plan("DELETE FROM t WHERE b = 2; DELETE FROM t WHERE b = 2;")["queries"]);
+    let shared = plan("DELETE FROM t WHERE b = 2 RETURNING a; DELETE FROM t WHERE 2 = b RETURNING t.a;");
+    assert!(shared.get("goals").is_none());
+}
+
+/// In the plan's own queries the two goals sit in one union, each block under its tag and holding
+/// the other block's columns as `NULL`. The padding is the same constants on both sides, so the
+/// union states the two goals and nothing more.
+#[test]
+fn the_union_of_two_lists_that_differ_pads_each_block_with_nulls() {
+    let plan = plan("DELETE FROM t WHERE b = 2 RETURNING a; DELETE FROM t WHERE b = 2 RETURNING a + 0;");
+    let constant = |e: &Value| match e["operand"].as_array() {
+        Some(none) if none.is_empty() => e["operator"].as_str().map(str::to_string),
+        _ => None,
+    };
+    for query in plan["queries"].as_array().expect("two queries") {
+        let blocks = query["union"].as_array().expect("a union of the two goals");
+        assert_eq!(blocks.len(), 2, "{query}");
+        let targets = |k: usize| blocks[k]["project"]["target"].as_array().expect("a block is a projection");
+        let (rows, returned) = (targets(0), targets(1));
+        // The tag, the table's three columns, the list's one.
+        assert_eq!((rows.len(), returned.len()), (5, 5), "{query}");
+        assert_eq!(constant(&rows[0]).as_deref(), Some("0"));
+        assert_eq!(constant(&returned[0]).as_deref(), Some("1"));
+        assert_eq!(constant(&rows[4]).as_deref(), Some("NULL"));
+        for padding in &returned[1..4] {
+            assert_eq!(constant(padding).as_deref(), Some("NULL"));
+        }
+        assert!(rows[1..4].iter().all(|column| column.get("column").is_some()), "{query}");
+    }
+}
+
 #[test]
 fn a_pair_of_one_goal_lists_none() {
     for pair in [

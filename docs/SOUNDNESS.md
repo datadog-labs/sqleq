@@ -1165,6 +1165,41 @@ what it is or refused:
   field reads the list in full or refuses the plan (`goals:…`): a goal it skipped would be a
   question nobody asked. And a goal's role is written out (`claim`), so that a later goal that
   states an assumption cannot be read as a part of the claim by a build that does not know it.
+- **Two `RETURNING` lists that differ are two queries.** A list the two sides share is never
+  read: the rows it is applied to are compared in its place (the entry above). Where the two lists
+  are not one projection, each is read as the query it is over the rows its statement returns
+  from, and that pair of queries is the second goal. A `DELETE` returns from the rows it deletes,
+  as they were: `SELECT L FROM t WHERE p`. An `UPDATE` returns from the rows it matched, as it
+  leaves them: its list is read over a relation under the target's name whose columns hold the
+  value assigned or the value the row had, each assigned value read off the row as it was. Three
+  things keep that reading to what Postgres returns (`src/dml.rs`, "Two `RETURNING` lists that
+  differ").
+  - *What is stored, not what is assigned.* `SET i = 2.5` over an `integer` column stores `3`,
+    and `RETURNING i` returns `3` where `RETURNING 2.5` returns `2.5`. `SET v = $1` over a
+    `varchar(3)` drops the spaces past the third character, which `RETURNING $1::text` still
+    has. So an assigned column is the cast of its value to the column's declared type, typmod
+    included: what Postgres stores wherever the assignment does not fail. The cast is dropped
+    only where it is known to compute nothing. It is an uninterpreted function wherever its
+    operand's type is not read off the query (an arithmetic expression, a `CASE`), so
+    `RETURNING i` against the expression assigned may go unproved, and is not proved wrongly.
+  - *A parameter's type.* Postgres reads an `UPDATE`'s `WHERE`, then its `RETURNING`, then its
+    `SET`, and types `$N` at the first use it meets: in `SET a = $1 … RETURNING $1` the
+    parameter is a `text`. The cast around the assigned value states the column's type, and a
+    parameter under a cast is the parameter only where every use of it states that type
+    ("When rule 1 holds", `src/casts.rs`), so such a pair is refused.
+  - *Only a function of that row.* Refused in a list that differs: a subquery, which reads the
+    tables as they were before the statement beside a row that is the one after it; a system
+    column; the target's whole row; an `UPDATE` of a table with a generated column, which
+    Postgres computes anew from the row written; and two lists of different widths. `old` and
+    `new`, which Postgres 18 reads in a list, name no relation to the frontend and are refused
+    in any list; a target under one of those names hides them in Postgres too.
+
+  The goal the rows are is unchanged. In the plan's one `UNION ALL` each block gives the other's
+  columns as bare `NULL`s, which take their type from the other block, so the union still states
+  exactly the two goals. An `INSERT` whose lists differ stays refused: the rows it returns hold
+  the defaults and the generated values of the columns it leaves out. A list on one side only is
+  refused as before. The pairs are `tests/pairs/dml/*_returning_*` whose lists differ, with the
+  refusals in `tests/pairs/refusals/returning_*`.
 - **A quoted name keeps its case.** A name is folded as Postgres folds it: an unquoted one to lower
   case (ASCII only, as under a multibyte server encoding), a quoted one not at all. So a column
   declared `"A"` is not read by `A`, a table alias `"X"` is not `x`, a `WITH "T"` binding is not a
