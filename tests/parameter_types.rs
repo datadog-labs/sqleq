@@ -1137,3 +1137,110 @@ fn a_parameter_of_a_shared_part_is_named_nowhere_else() {
         ),
     ]);
 }
+
+/// The types of the pairs below: two floats, a date and the two timestamps.
+const KINDS: &str = r#"create table "t" ("id" BIGINT PRIMARY KEY, "a" INTEGER, "b" INTEGER, "n" NUMERIC, "f" DOUBLE PRECISION, "g" DOUBLE PRECISION, "r" REAL, "d" DATE, "ts" TIMESTAMP, "tz" TIMESTAMPTZ, "s" TEXT);"#;
+
+fn kinds(q0: &str, q1: &str) -> Result<Value, FrontendError> {
+    lower_with(&format!("{KINDS}\n{q0};\n{q1};"), CatalogSource::InferredSeeded)
+}
+
+/// `SELECT "id" FROM "t" WHERE` each of the two predicates.
+fn where_pair(p0: &str, p1: &str) -> (String, String) {
+    let q = |p: &str| format!(r#"SELECT "id" FROM "t" WHERE {p}"#);
+    (q(p0), q(p1))
+}
+
+/// Two Postgres types can be one type to the plan, or none (issue #584). A `real` and a `double
+/// precision` are one opaque class, a parameter is a `date` or a `timestamp` for the whole pair
+/// and converted where it meets the other, and a cast to a float is a function of no class under
+/// an inferring catalog. Postgres types the parameter as the one it meets first, statement by
+/// statement, and converts between the two by itself, so both statements run and read the
+/// parameter two ways: each pair here is one predicate with its conjuncts in two orders, was
+/// proved, and is told apart by Postgres 17 and 18.
+#[test]
+fn a_parameter_beside_two_types_postgres_converts_between_is_refused() {
+    let two_orders = |x: &str, y: &str| where_pair(&format!("{x} AND {y}"), &format!("{y} AND {x}"));
+    for (x, y, one, other) in [
+        // `2024-01-02 12:00` is the day as a `date`, and after the day's start as a `timestamp`.
+        (r#""d" < $1"#, r#""ts" < $1"#, "a date", "a timestamp"),
+        // A `timestamp` drops the offset of `12:00+05`, and a `timestamptz` reads it.
+        (r#""ts" < $1"#, r#""tz" < $1"#, "a timestamp", "a timestamp with time zone"),
+        (r#""d" < $1"#, r#""tz" < $1"#, "a date", "a timestamp with time zone"),
+        // `0.1` as a `real` is above `0.1` as a `double precision`.
+        (r#""r" < $1"#, r#""f" < $1"#, "a real", "a double precision"),
+        // `r * 2` is a `double precision`: Postgres has no `real * integer`.
+        (r#""r" < $1"#, r#""r" * 2 < $1"#, "a real", "a double precision"),
+        // Two casts, each a function to an inferring catalog.
+        (r#""a"::double precision < $1"#, r#""b"::real < $1"#, "a real", "a double precision"),
+        (r#""a"::real < $1"#, r#""f" < $1"#, "a real", "a double precision"),
+        // `3 / 2` is `1` where the division comes first and `1.5` where the cast does.
+        (r#""a"::double precision < $1"#, r#""b" / $1 > 1"#, "a double precision", "an integer"),
+        // A cast to a `date` beside the column it is of.
+        (r#""ts"::date = $1"#, r#""ts" < $1"#, "a date", "a timestamp"),
+        // An array is of its elements' type.
+        (r#""r" = ANY($1)"#, r#""f" = ANY($1)"#, "a real", "a double precision"),
+        (r#""d" = ANY($1)"#, r#""ts" = ANY($1)"#, "a date", "a timestamp"),
+        // The other operations that give their operands one type.
+        (r#""r" IN ($1, $2)"#, r#""f" IN ($1, $2)"#, "a real", "a double precision"),
+        (r#""r" BETWEEN $1 AND $2"#, r#""f" < $1"#, "a real", "a double precision"),
+        (r#"coalesce("r", $1) < 1"#, r#""f" < $1"#, "a real", "a double precision"),
+        (r#"("r", "a") < ($1, $2)"#, r#""f" < $1"#, "a real", "a double precision"),
+        (r#""r" < $1"#, r#"EXISTS (SELECT 1 FROM "t" "t2" WHERE "t2"."f" < $1)"#, "a real", "a double precision"),
+    ] {
+        let (q0, q1) = two_orders(x, y);
+        match kinds(&q0, &q1) {
+            Err(FrontendError::Unsupported(m)) => {
+                assert!(m.contains("$1 meets") && m.contains(one) && m.contains(other), "refused for {m:?}\n{q0}")
+            }
+            got => panic!("expected a refusal, got {got:?}\n{q0}\n{q1}"),
+        }
+    }
+    // One type wherever it is used.
+    for (x, y) in [
+        (r#""f" < $1"#, r#""g" < $1"#),
+        (r#""a" < $1"#, r#""id" < $1"#),
+        // Arithmetic over a `double precision` is one, and so is a cast to one.
+        (r#""f" < $1"#, r#""g" * 2 < $1"#),
+        (r#""f" = $1"#, r#""a"::float8 = $1"#),
+        (r#""r" = $1"#, r#""a"::real = $1"#),
+        (r#""r" = $1"#, r#""a"::float(24) = $1"#),
+        (r#""a"::numeric(10,2) < $1"#, r#""n" < $1"#),
+        // The cast is the `date`, whatever it is of.
+        (r#""ts"::date = $1"#, r#""d" = $1"#),
+        (r#"date("ts") = $1"#, r#""d" = $1"#),
+        // Two types Postgres does not convert between: a statement that types `$1` as the one
+        // fails where it meets the other, so the order of the uses is the same in both that run.
+        (r#""ts" >= $1"#, r#""ts" < $1 + interval '1 day'"#),
+        (r#""d" >= $1"#, r#""d" < $1 + 1"#),
+    ] {
+        let (q0, q1) = two_orders(x, y);
+        if let Err(e) = kinds(&q0, &q1) {
+            panic!("expected Ok, got {e}\n{q0}\n{q1}");
+        }
+    }
+    // A parameter the query casts is of the cast's type in both statements, whatever is beside
+    // it: `ts >= $1::date` compares the timestamp with a date. Every use states that type, or
+    // the cast is refused where it is rewritten.
+    let (q0, q1) = where_pair(r#""ts"::date = $1"#, r#""ts" >= $1::date AND "ts" < $1::date + 1"#);
+    if let Err(e) = kinds(&q0, &q1) {
+        panic!("expected Ok, got {e}\n{q0}\n{q1}");
+    }
+    let (q0, q1) = where_pair(r#""ts" < $1 AND "d" < $1::date"#, r#""d" < $1::date AND "ts" < $1"#);
+    match kinds(&q0, &q1) {
+        Err(FrontendError::Unsupported(m)) => assert!(m.contains("not every use of $1 states that type"), "{m}"),
+        got => panic!("expected a refusal, got {got:?}"),
+    }
+    // The mark on a cast to or from a date or a time is the frontend's, as the others are.
+    for q in [
+        r#"SELECT "ts"::date, "d"::timestamp, "ts"::text FROM "t" WHERE "ts"::date = $1 AND "s"::date < $1"#,
+        r#"SELECT "ts"::date FROM "t" GROUP BY "ts"::date"#,
+    ] {
+        let plan = kinds(q, q).unwrap_or_else(|e| panic!("expected Ok, got {e}\n{q}"));
+        assert!(!plan.to_string().contains("written"), "{plan}");
+    }
+    let q = r#"SELECT "ts"::date, "d"::timestamp, "ts"::text FROM "t" WHERE "ts"::date < "d""#;
+    let plan = lower_with(&format!("{KINDS}\n{q};\n{q};"), CatalogSource::Declared)
+        .unwrap_or_else(|e| panic!("expected Ok, got {e}\n{q}"));
+    assert!(!plan.to_string().contains("written"), "{plan}");
+}

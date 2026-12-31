@@ -789,6 +789,12 @@ fn raw_ty_of(v: &Value) -> &str {
 /// `uuid` apart from the same literal read as a `name`.
 const DECLARED: char = '@';
 
+/// The declared type an opaque value's type carries ([`DECLARED`]), as Postgres folds it: that of
+/// the column it is, or that a coercion gave it.
+pub fn declared_of(v: &Value) -> Option<&str> {
+    raw_ty_of(v).split_once(DECLARED).map(|(_, declared)| declared)
+}
+
 /// `t` without the declared type an opaque column's type carries ([`DECLARED`]).
 pub fn untag(t: &str) -> &str {
     t.split_once(DECLARED).map_or(t, |(base, _)| base)
@@ -1359,7 +1365,9 @@ fn cast_qualifier(spelled: &str) -> Option<String> {
 /// The key a conversion the query wrote carries until the plan is emitted ([`written`]).
 pub const WRITTEN: &str = "written";
 
-/// Mark `cast`, a conversion to a `numeric` or to an opaque type, as one the query wrote.
+/// Mark `cast`, a conversion to a `numeric` or to an opaque type, or one to or from a date or a
+/// time, as one the query wrote: the plan has a conversion of its own of each kind, and a
+/// parameter beside it takes its type from which of the two it is.
 ///
 /// The plan spells `a::numeric / 2.0` and `a / 2.0` as one term, a `CAST` of `a` under the
 /// division, and to a prover they are one. They are not one to the typing of a parameter beside
@@ -1377,7 +1385,8 @@ fn written(mut cast: Value) -> Value {
     // Only where the pair can have a parameter, which the mark is read beside: the other dialects
     // read none, and they match the casts they read by shape.
     let postgres = matches!(crate::dialect::current(), crate::Dialect::Postgres);
-    if postgres && (ty == "REAL" || is_opaque(&ty)) {
+    let conversion = cast.get("operator").and_then(Value::as_str).is_some_and(|op| op.starts_with("q_conv_"));
+    if postgres && (ty == "REAL" || is_opaque(&ty) || conversion) {
         cast[WRITTEN] = json!(true);
     }
     cast
@@ -1418,7 +1427,7 @@ pub fn lower_cast(v: Value, dt: &DataType) -> Value {
     if from == target && qualifier.is_none() {
         return v;
     }
-    convert_qualified(v, &target, qualifier.as_deref())
+    written(convert_qualified(v, &target, qualifier.as_deref()))
 }
 
 /// The function a non-temporal cast lowers to where a bare `CAST` would say too little, named after
