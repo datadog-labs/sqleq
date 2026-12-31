@@ -733,7 +733,9 @@ pub fn normalize_type_name(t: &str) -> String {
 /// * `bytea`; `uuid`, whose input is case-insensitive and whose braces and hyphens are optional,
 ///   and whose output is canonical; `money`, a count of cents (`'1.5'` and `'1.50'` both print
 ///   `$1.50`); `name`; `oid`, an unsigned number whose output is its decimal digits (`'01'::oid`
-///   and `' 1'::oid` both print `1`);
+///   and `' 1'::oid` both print `1`); `tid`, a block number and a place in the block, which `=`
+///   compares as the two numbers they are (`'(00,01)'` and `'(0, 1)'` both print `(0,1)`; on
+///   Postgres 18 too), the type of every table's `ctid` ([`crate::catalog::Ctid`]);
 /// * the discrete ranges `int4range`, `int8range` and `daterange`, which are canonicalized
 ///   (`int4range(1, 2, '[]')` is `[1,3)`);
 /// * an array of any type with an identity `=`, the integers, strings, `boolean`, `date`, `time`,
@@ -758,7 +760,7 @@ pub fn opaque_identity(name: &str) -> bool {
     let elem = elem.strip_suffix(" ARRAY").unwrap_or(elem).trim();
     let array = elem.len() < canon.trim().len();
     let base = elem.split('(').next().unwrap_or(elem).trim();
-    let named = matches!(base, "BYTEA" | "UUID" | "MONEY" | "NAME" | "INT4RANGE" | "INT8RANGE" | "DATERANGE");
+    let named = matches!(base, "BYTEA" | "UUID" | "MONEY" | "NAME" | "TID" | "INT4RANGE" | "INT8RANGE" | "DATERANGE");
     if named || matches!(scalar_class(elem), Some(Scalar::Binary | Scalar::Oid)) {
         return true;
     }

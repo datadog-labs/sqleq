@@ -18,7 +18,7 @@ use crate::collation::Collation;
 use crate::error::{schema, unsupported, Result};
 use crate::infer::Ty;
 use crate::rejected_ddl::Rejection;
-use crate::types::{opaque_identity, IDENTITY_OPAQUE};
+use crate::types::{opaque_identity, with_declared, IDENTITY_OPAQUE};
 
 /// Columns Postgres puts on every table and no DDL ever declares.
 ///
@@ -171,6 +171,51 @@ pub struct Table {
     pub references: Vec<Reference>,
     /// What the DDL says of the table's rows, kept here or not ([`Stated`]).
     pub stated: Stated,
+    /// What the DDL shows of the `ctid` of the table's rows ([`Ctid`]).
+    pub ctid: Ctid,
+}
+
+/// What the DDL shows of `ctid`, the place Postgres keeps a row of a table at: a block of the
+/// table's heap and a place in the block. Read where a pair names the column
+/// ([`add_system_columns`]), and by nothing else.
+///
+/// Direction matters for soundness, as for [`Table::nullable`]: each variant says more than the
+/// one before it, and saying more than Postgres holds licenses a proof. So it is
+/// [`Ctid::Unknown`] wherever no `CREATE TABLE` with the table's columns was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ctid {
+    /// Nothing. The relation may be a view, which has no such system column and may have a
+    /// column of that name and of any type; or it holds the rows of an array, which have none.
+    #[default]
+    Unknown,
+    /// The DDL creates the table with the columns it lists, so its `ctid` is the system column:
+    /// a `tid`, whose `=` is identity ([`opaque_identity`]), and never NULL. No user column can
+    /// take the name (`column name "ctid" conflicts with a system column name`).
+    ///
+    /// Two rows of one scan may still share a `ctid`: a scan of a partitioned table reads each
+    /// partition's heap, and one of a table another inherits from reads that table's heap too,
+    /// and a place in one heap is a place in the other. Checked on Postgres 17 and 18:
+    ///
+    /// ```sql
+    /// CREATE TABLE p (id int, a int) PARTITION BY LIST (a);
+    /// CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+    /// CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+    /// INSERT INTO p VALUES (10, 1), (20, 2);            -- both rows at (0,1)
+    /// DELETE FROM p WHERE a = 1;                                          -- deletes one row
+    /// DELETE FROM p WHERE ctid IN (SELECT ctid FROM p WHERE a = 1);       -- deletes both
+    /// ```
+    Tid,
+    /// And a scan of the table reads one heap: the DDL shows it neither partitioned nor a table
+    /// another inherits from, by the reading that keeps a table its declared keys
+    /// (`Building::finish`). A visible row has one place in its heap and no two share one, so
+    /// `ctid` is a key of the table, as a `PRIMARY KEY` is.
+    ///
+    /// What makes it one a prover may read is that every scan of a statement reads the rows as
+    /// they were before it: the subqueries of a `DELETE` or an `UPDATE`, a `WITH` binding and
+    /// the `FROM` list all see the row the statement is about at the place it had. The one read
+    /// that sees the row after it is written is `RETURNING`, and `dml::stamped` refuses a
+    /// `ctid` there.
+    Key,
 }
 
 /// What a `UNIQUE NULLS NOT DISTINCT` holds a table to beyond the plain `UNIQUE` it is read as.
@@ -386,6 +431,8 @@ impl Catalog {
             return Err(format!("not the table of {text}"));
         }
         table.stated.other.push((untied.to_string(), 0));
+        // No heap holds an array's rows: Postgres finds no `ctid` on a function's.
+        table.ctid = Ctid::Unknown;
         self.tables.push(table);
         Ok(columns)
     }
@@ -2172,6 +2219,7 @@ impl Builder {
                 checks: Vec::new(),
                 references: Vec::new(),
                 stated: Stated::default(),
+                ctid: Ctid::Unknown,
             },
             not_null: Vec::new(),
             defaults: Vec::new(),
@@ -2883,6 +2931,8 @@ impl Building {
             .find(|k| k.primary && k.enforced && !inherited)
             .map(|k| k.cols.clone())
             .unwrap_or_default();
+        // One heap, where the table keeps its declared keys and is not its partitions' rows.
+        table.ctid = if inherited || partitioned { Ctid::Tid } else { Ctid::Key };
         table
     }
 }
@@ -3326,9 +3376,17 @@ fn input_reads_the_string_alone(ty: &str) -> bool {
 ///
 /// Every choice below takes the conservative direction, for the reason [`crate::infer`]'s
 /// `build_inferred` states: nullability and keys both *shrink* the space of instances the prover
-/// quantifies over, so inventing either could turn a non-equivalence into a proof. `ctid` really is
-/// unique within a table and really is non-null; we assert neither, and give it the opaque sort
-/// that supports equality and nothing else. That costs completeness and cannot cost soundness.
+/// quantifies over, so inventing either could turn a non-equivalence into a proof. A system column
+/// is nullable, no key, and of the opaque sort that supports equality and nothing else, which costs
+/// completeness and cannot cost soundness.
+///
+/// `ctid` is more than that where the DDL shows it ([`Ctid`]). On a table the DDL creates it is a
+/// `tid` and never NULL, so `ctid::text` is a function of it and `ctid IN (...)` is never unknown
+/// for want of a value. On one whose scans read one heap it is a key as well: `DELETE FROM t
+/// WHERE ctid IN (SELECT ctid FROM t WHERE p)` deletes the rows `DELETE FROM t WHERE p` does,
+/// and a join of the table to itself on `ctid` is the table. The other five are left as they
+/// were: `xmin` and its kin are a transaction's and a command's numbers, of which the plan says
+/// nothing, and `tableoid` names an object.
 pub fn add_system_columns(cat: &mut Catalog, queries: &[Query]) {
     let mut named = [false; SYSTEM_COLUMNS.len()];
     for q in queries {
@@ -3355,11 +3413,17 @@ pub fn add_system_columns(cat: &mut Catalog, queries: &[Query]) {
             if !named[i] || t.cols.iter().any(|(c, _)| c == s) {
                 continue;
             }
-            t.cols.push((s.to_string(), Ty::Opaque.sql().to_string()));
+            // The place of a row of a table the DDL creates, and the key of one heap's rows.
+            let tid = *s == "ctid" && t.ctid != Ctid::Unknown;
+            if tid && t.ctid == Ctid::Key {
+                t.keys.push(vec![t.cols.len()]);
+            }
+            let ty = if tid { with_declared(IDENTITY_OPAQUE.to_string(), "tid") } else { Ty::Opaque.sql().to_string() };
+            t.cols.push((s.to_string(), ty));
             t.declared_types.push(String::new());
             t.limits.push(None);
-            t.nullable.push(true);
-            t.opaque_identity.push(false);
+            t.nullable.push(!tid);
+            t.opaque_identity.push(tid);
             // A system column is never written, so no `INSERT` can omit it; the value is the
             // conservative one either way.
             t.row_determined.push(false);

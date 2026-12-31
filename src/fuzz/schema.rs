@@ -93,6 +93,8 @@ pub enum VType {
     Hstore,
     /// `xid` and `xid8`, transaction ids, which take no integer but a string of digits.
     Xid,
+    /// `tid`, the type of `ctid`: a block of a table and a place in it, written `(0,1)`.
+    Tid,
 }
 
 /// The DuckDB type a bare `numeric` (no typmod) is materialized as: DuckDB's own reading of a bare
@@ -121,7 +123,8 @@ impl VType {
             | VType::MacAddr
             | VType::MacAddr8
             | VType::Hstore
-            | VType::Xid => "VARCHAR".to_string(),
+            | VType::Xid
+            | VType::Tid => "VARCHAR".to_string(),
         }
     }
 

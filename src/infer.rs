@@ -1777,6 +1777,8 @@ pub fn build_inferred(
             checks: Vec::new(),
             references: Vec::new(),
             stated: Default::default(),
+            // No DDL was read, so the relation is not known to be a table at all.
+            ctid: Default::default(),
         });
     }
     Ok(Catalog { tables, unread: Vec::new(), row_types: Default::default(), unsupported: None, also: Vec::new() })

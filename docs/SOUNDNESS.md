@@ -345,6 +345,56 @@ a rolled-back transaction that holds a query or a data-modifying statement, whic
 be the pair itself, run against what the `ROLLBACK` then undid. `sqleq-fuzz` does not run a DDL
 that holds a transaction statement: it answers `error`.
 
+### `ctid` is the place of a row, and the key of one heap
+
+Postgres puts six system columns on every table, and no DDL declares them. A pair that names one
+gets it as a column past the declared ones, which `*` does not return
+(`catalog::add_system_columns`). Five of them are nullable, no key, and of the opaque type whose
+`=` is not known to be identity. That says less than Postgres holds, which costs proofs and
+nothing else. `ctid` is read as what it is, as far as the DDL shows it (`catalog::Ctid`):
+
+- **On a table the DDL creates, a `tid` that is never NULL.** A `tid` is a block of the table's
+  heap and a place in the block, and its `=` compares the two numbers: two that are equal print
+  alike (`'(00,01)'` and `'(0, 1)'` are both `(0,1)`), so `ctid::text` is a function of the
+  value, and it is read where it was refused. No user column can take the name. A relation no
+  `CREATE TABLE` declares may be a view, which has no such column of the system's and may have
+  one of that name of any type, so under a catalog inferred from the queries alone `ctid` is as
+  opaque as it was.
+- **On a table whose scans read one heap, a key.** A row a statement can see has one place in
+  its heap, and no two rows share one. So `ctid` tells the rows of such a table apart as a
+  `PRIMARY KEY` does: `DELETE FROM t WHERE ctid IN (SELECT ctid FROM t WHERE p)` deletes the
+  rows `DELETE FROM t WHERE p` does, and `t JOIN t AS s ON t.ctid = s.ctid` is `t`. A scan of a
+  partitioned table reads each partition's heap, and a scan of a table another inherits from
+  reads that table's heap too, and a place in one heap is a place in the other. With one row in
+  each of two partitions, both at `(0,1)`, the `DELETE … WHERE ctid IN (…)` above deletes both
+  where `p` holds of one, on PostgreSQL 17 and 18. So `ctid` is a key only where the reading of
+  the DDL keeps a table its declared keys and the table is not partitioned. The flag that takes
+  a `PRIMARY KEY` from a table another inherits from takes this key with it, whichever
+  statement showed the inheritance, a rejected one included.
+
+A data-modifying statement may rest on the key because every scan in it reads the rows as they
+were before it. The subqueries of a `DELETE` or an `UPDATE`, a `WITH` binding and the `FROM`
+list all see the row the statement is about at the place it had: an `UPDATE` joined on `ctid`
+to a binding over its own table updates the rows the binding selected, each once, on both
+servers. The one read that sees a row after it is written is `RETURNING`, and there an `INSERT`
+or an `UPDATE` that names `ctid` is refused (#576, under "Shapes that look like something
+simpler"). A `WITH` binding that is itself an `INSERT`, an `UPDATE` or a `DELETE` hands its
+`RETURNING` on to the rest of the statement; a pair with one is not read at all today, and the
+day it is, that refusal is the binding's too.
+
+The pairs are `tests/pairs/constraints/ctid_*` (the key, and the two kinds of table that have
+none), `tests/pairs/dml/delete_by_ctid_*` (the `DELETE`, and the same over a partitioned table
+and through another table's `ctid`, each with rows that tell the two sides apart),
+`tests/pairs/casts/ctid_cast_to_text_under_a_moved_filter.sql` and
+`tests/pairs/params/ctid_compared_with_a_parameter.sql`. cvc5 reads the same key and answers
+neither the join of a table to itself nor the `DELETE` in a minute, over `ctid` or over a
+declared key, so those two carry no cvc5 pin.
+
+The other five are left as they were. `xmin`, `xmax`, `cmin` and `cmax` are numbers of a
+transaction and of a command, of which a plan says nothing: two rows written by one statement
+share all four, so none is a key (`tests/pairs/constraints/xmin_is_no_key.sql`). `tableoid`
+names an object. MySQL and SQLite have no such columns, and none is added in their dialects.
+
 ### `CHECK` and `FOREIGN KEY` constraints
 
 The plan carries both, for `sqleq-cvc5` alone (`lib::attach_constraints`): `sqleq-solver` reads

@@ -9,6 +9,22 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`ctid` is read as the place of a row: a `tid`, never NULL, and the key of a table whose
+  scans read one heap.** A pair that named `ctid` got a nullable column of an opaque type whose
+  `=` was not known to be identity, and no key. So nothing tied two scans of one table through
+  it, and the usual way to delete or update a bounded set of rows was never proved against the
+  statement it stands for: `DELETE FROM t WHERE ctid IN (SELECT ctid FROM t WHERE p)` against
+  `DELETE FROM t WHERE p`, the same with `USING` or `EXISTS`, a join of a table to itself on
+  `ctid`. And `ctid::text` was refused, as a cast that might tell two equal values apart. On a
+  table the DDL creates, `ctid` is now a `tid`, a type whose `=` is identity, and `NOT NULL`;
+  where the DDL shows the table neither partitioned nor inherited from, it is a key as well. A
+  partitioned table's scan reads one heap for each partition, and two rows of two partitions
+  may share a `ctid`, so there it is no key, nor on a table another inherits from (a pair of
+  each kind, not equivalent on PostgreSQL 17 and 18, is pinned). Under a catalog inferred from
+  the queries alone it is as opaque as before. An `UPDATE` that reaches its rows the same way
+  is read and not yet proved. `sqleq-fuzz` gives a `tid` parameter a `tid` (`(0,1)`), where it
+  gave it a digit and reported an error. See "`ctid` is the place of a row, and the key of one
+  heap" in `docs/SOUNDNESS.md`.
 - **An `UPDATE … FROM` whose `SET` reads its `FROM` list is compared, under an assumption the
   plan states.** Such a pair was refused (`SET value that may read the FROM list`): when several
   rows of the list match a row of the target, Postgres takes the new values from an unspecified

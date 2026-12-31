@@ -174,6 +174,8 @@ fn ddl_from_ir(input: &Value) -> (String, bool) {
             checks: Vec::new(),
             references: Vec::new(),
             stated: Default::default(),
+            // Like `row_determined`: nothing reads it here.
+            ctid: Default::default(),
         });
     }
     emit_mysql(&Catalog { tables, unread: Vec::new(), row_types: Default::default(), unsupported: None, also: Vec::new() })

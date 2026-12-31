@@ -1422,6 +1422,7 @@ fn vtype_of(name: &str) -> Option<(VType, bool)> {
             "macaddr8" => VType::MacAddr8,
             "hstore" => VType::Hstore,
             "xid" | "xid8" => VType::Xid,
+            "tid" => VType::Tid,
             _ => return None,
         },
         false,
