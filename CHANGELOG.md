@@ -9,29 +9,33 @@ the command line, the IR or the library's API.
 
 ### Added
 
-- **`sqleq-cvc5` reads a row slice it has no term for as `sqleq-solver` does.** A slice whose
-  `ORDER BY` leaves rows tied, or whose `LIMIT` or `OFFSET` is no constant, was refused
+- **`sqleq-cvc5` reads a row slice it has no term for as `sqleq-solver` does.** A slice whose `ORDER
+  BY` leaves rows tied, or whose `LIMIT` or `OFFSET` is no constant, was refused
   (`unsupported-sort`) wherever it stood, and with it every statement that works through a table a
   page at a time: `DELETE FROM t WHERE id IN (SELECT id FROM t WHERE … ORDER BY created_at LIMIT
   $1)`. Two things change. *The same slice on both sides is one table.* A slice is read as a
-  function of its source's rows, its keys and its counts ("A row slice is taken as deterministic"
-  in `docs/SOUNDNESS.md`), and `sqleq-solver` proves over that reading: each such slice is matched
-  with one on the other side that has the same keys and counts, the two sources are asked about as
-  a pair of their own, and where they are proved to return the same bag both slices are replaced by
-  one table that may hold anything the source's keys and `NOT NULL` columns allow. `sqleq-cvc5` now
-  does the same, by the same code (`src/opaque.rs`), asking about two sources within half of what
-  is left of the pair's time and five seconds at most. A proof over that table is a proof. A model
-  over it is a candidate and says why: the table is held to none of the rows a slice returns. *A
-  count no row changes has a term.* In a PostgreSQL pair, under keys that contain a key of the
-  rows, `LIMIT $1 OFFSET $2` keeps the rows placed from `$2` up to `$2 + $1`, a NULL `LIMIT` being
-  no limit and a NULL `OFFSET` none; it is asked for where a slice has no partner, so `… ORDER BY
-  id LIMIT $1` against `… ORDER BY id NULLS FIRST LIMIT $1` is proved, which `sqleq-solver`
-  refuses. A pair in which some slice has neither is refused as it was. *What it costs.* cvc5
-  answers where it refused, and where it does not answer, the pair runs out of its time where it
-  was refused at once. That includes a pair whose two sources cvc5 is still preprocessing at their
-  limit, which it does not act on there (#514, "Known limits" in `docs/CVC5.md`). See "A row slice
-  with no term" in `docs/CVC5.md`; the pairs are `tests/pairs/pagination/slice*`, `two_slices_*`,
-  `rows_computed_over_one_slice_two_ways` and `filter_over_a_slice_*`.
+  function of its source's rows, its keys and its counts ("A row slice is taken as deterministic" in
+  `docs/SOUNDNESS.md`), and `sqleq-solver` proves over that reading: each such slice is matched with
+  one on the other side that has the same keys and counts, the two sources are asked about as a pair
+  of their own, and where they are proved to return the same bag both slices are replaced by one
+  table that may hold anything the source's keys and `NOT NULL` columns allow. `sqleq-cvc5` now does
+  the same, by the same code (`src/opaque.rs`), asking about two sources within half of what is left
+  of the pair's time and five seconds at most. A proof over that table is a proof. A model over it
+  is a candidate and says why: the table is held to none of the rows a slice returns. *A count no
+  row changes has a term.* In a PostgreSQL pair, under keys that contain a key of the rows, `LIMIT
+  $1 OFFSET $2` keeps the rows placed from `$2` up to `$2 + $1`, a NULL `LIMIT` being no limit and a
+  NULL `OFFSET` none; it is asked for where a slice has no partner, so `… ORDER BY id LIMIT $1`
+  against `… ORDER BY id NULLS FIRST LIMIT $1` is proved, which `sqleq-solver` refuses. A pair in
+  which some slice has neither is refused as it was. *What it costs.* cvc5 answers where it refused,
+  and where it does not answer, the pair runs out of its time where it was refused at once. Two
+  sources that cvc5 is still preprocessing at their limit, which it does not act on there (#514,
+  "Known limits" in `docs/CVC5.md`), cost the pair that limit and no more: the driver asks about two
+  sources in a process of its own, itself started again on the plan with `--sources`, and ends it
+  shortly after the limit (#562). The library's `cvc5::check` asks in its caller's thread, and
+  `cvc5::check_asking` hands the question to the caller. See "A row slice with no term" in
+  `docs/CVC5.md`; the pairs are `tests/pairs/pagination/slice*`, `two_slices_*`,
+  `rows_computed_over_one_slice_two_ways` and `filter_over_a_slice_*`, and the driver's tests are
+  `tests/cvc5/sources.rs`.
 - **`unnest` of closed arrays in a select list is read as the call in the `FROM`.** `SELECT a,
   unnest($1::int[]) FROM t` and `INSERT INTO t (a, b) SELECT unnest($1::int[]),
   unnest($2::text[])`, the other spelling of a batch statement over arrays, were refused
@@ -571,13 +575,22 @@ the command line, the IR or the library's API.
 
 ### Changed
 
-- **`sqleq::solver::card` and `sqleq::solver::opaque` are `sqleq::card` and `sqleq::opaque`.**
-  The cardinality analysis and the congruence for nodes a prover cannot read are built with
-  either prover (the `solver` or the `cvc5` feature) and no longer with `sqleq-solver` alone; the
-  old paths still name them. `opaque::abstract_opaque` takes an `opaque::Reader`: the prover's
-  own word on which nodes it refuses, and its own proof that two sources return the same bag. The
-  table that stands for two matched nodes carries a `left_out` entry, so a database found over
-  it is reported as a candidate by any reader of the plan.
+- **`sqleq::solver::card` and `sqleq::solver::opaque` are `sqleq::card` and `sqleq::opaque`.** The
+  cardinality analysis and the congruence for nodes a prover cannot read are built with either
+  prover (the `solver` or the `cvc5` feature) and no longer with `sqleq-solver` alone; the old paths
+  still name them. `opaque::abstract_opaque` takes an `opaque::Reader`: the prover's own word on
+  which nodes it refuses, and its own proof that two sources return the same bag. The table that
+  stands for two matched nodes carries a `left_out` entry, so a database found over it is reported
+  as a candidate by any reader of the plan. `Reader::proves` is also told which two nodes the
+  sources are of, by their places among the refused nodes of their queries, and `opaque::sources`
+  returns the pair at two places: for a prover that asks about it somewhere else than where it met
+  it.
+- **`sqleq-cvc5 --plan` reads a plan as a job's is read.** `--plan -` reads the plan from the
+  standard input, and a plan nested deeper than a JSON reader goes by default is read as far as a
+  job's plan is (`NOTRANS`, `nesting-too-deep`, past that) where the driver ended with an error.
+  `--sources=I,J[/I,J]...` is the driver's own flag: with it the row is about the sources of two row
+  slices of the plan, named by their places, carries a print of that pair as `sources` and no model,
+  and tier 0 is not applied to the plan's own two queries.
 - **A cvc5 proof decides a `--portfolio` verdict.** Two things change together.
   *A cvc5 `proved` under bags is a prover's proof.* A pair only cvc5 proves is `equivalent`
   (`equivalent-unordered` for `proved-unordered`), the verdict's `by` names `cvc5`, and

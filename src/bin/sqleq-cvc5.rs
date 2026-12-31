@@ -58,7 +58,8 @@
 //! the bound is `killed`, wherever the clock stopped, and so is a `HANG`, whose `bound` is the
 //! largest size done when the driver stopped waiting. Bags only.
 //!
-//! `--plan` takes one `Input` JSON instead of a jobs file and prints the row to stdout.
+//! `--plan` takes one `Input` JSON instead of a jobs file and prints the row to stdout. `--plan -`
+//! reads the plan from the standard input.
 //!
 //! A plan that lists its pair's goals ([`ir::goals`]) is answered goal by goal, each plan of the
 //! list as a problem of its own, and the plan's own two queries, which state the same pair, are
@@ -69,17 +70,31 @@
 //! starts. Under `--bound`, `BOUNDED` and `bound` say what holds of every goal. A list this build
 //! cannot read in full is `NOTRANS` (`goals:…`). With `--smt2`, each goal's problem is
 //! `DIR/<name>.<goal>.smt2`.
+//!
+//! The sources of two row slices that are taken for one table ([`sqleq::cvc5::check`]) are asked
+//! about in a process of their own (#562). The driver starts itself again on the plan, with the
+//! sources' time as its `--timeout-ms` and with `--sources=I,J[/I,J]...`, which names the two
+//! slices by their places, and under those the slices of their sources that are asked about in
+//! turn. That process answers for the sources and not for the plan, holds itself to its time as
+//! any does, and is ended if it has not answered shortly after. So two sources that cvc5 is still
+//! preprocessing at their limit cost the row that limit and not all its time. They are proved
+//! where that process says `EQ` of the pair this one asked about (its row's `sources` is a print
+//! of the pair it found, and carries no model), and not proved where it says anything else or
+//! says nothing. Where no process can be started, the sources are asked about in the row's own
+//! thread, as the library asks, and a note on stderr says so. `--sources` is the driver's own: it
+//! takes `--plan` and none of `--bound`, `--smt2` and `--dry-run`.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sqleq::cvc5::{check, check_bounded_with, smt2, Bounded, Failure, Model, Options, Outcome, Semantics};
+use sqleq::cvc5::{check_asking, check_bounded_with, smt2, sources_at, Bounded, Failure, Model, Options, Outcome};
+use sqleq::cvc5::Semantics;
 use sqleq::ir::{self, Input};
 use sqleq::ir::identical_sides;
 
@@ -134,6 +149,10 @@ struct Row {
     /// The goal the verdict is about, where the plan lists its goals and the row is not `EQ`.
     #[serde(skip_serializing_if = "Option::is_none")]
     goal: Option<String>,
+    /// Under `--sources`: a print of the pair of sources the row is about ([`print_of`]), for the
+    /// process that asked to compare with the print of the pair it asked about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sources: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -151,12 +170,114 @@ const WORKER_STACK: usize = 512 << 20;
 /// for it, and each second of one is a second every such row costs.
 const GRACE_MS: u64 = 250;
 
+/// How long past its time and its grace a process asked about two sources is waited for before
+/// it is ended, in milliseconds: what a process takes to start, to read its plan and to end.
+const ASKED_SLACK_MS: u64 = 2_000;
+
 struct Config {
     cap_ms: Option<u64>,
     grace_ms: u64,
     dry: bool,
     opts: Options,
     smt2_dir: Option<PathBuf>,
+    /// `--sources`: the path, from the plan, of the pair of sources to answer for in its place.
+    sources: Option<Vec<(usize, usize)>>,
+}
+
+/// A plan to answer: the goal it is, where the job's plan lists its goals, and the JSON it was
+/// read from, which a process asked about its sources is given.
+struct Plan {
+    goal: Option<String>,
+    input: Input,
+    json: serde_json::Value,
+}
+
+/// A path as `--sources` spells it: `0,0/1,2`.
+fn path_text(path: &[(usize, usize)]) -> String {
+    path.iter().map(|(i, j)| format!("{i},{j}")).collect::<Vec<_>>().join("/")
+}
+
+/// The path `--sources` spells: a step or more, and no more of them than sources are gone into.
+fn path_of(text: &str) -> Option<Vec<(usize, usize)>> {
+    let step = |s: &str| {
+        let (i, j) = s.split_once(',')?;
+        Some((i.parse().ok()?, j.parse().ok()?))
+    };
+    let path = text.split('/').map(step).collect::<Option<Vec<(usize, usize)>>>()?;
+    (path.len() <= sqleq::opaque::MAX_DEPTH).then_some(path)
+}
+
+/// A print of a pair: the same for one pair in two processes of one build, which is all it is
+/// compared across. A process of another build that found another pair at a path says another.
+fn print_of(pair: &Input) -> String {
+    use std::hash::{Hash, Hasher};
+    let text = format!("{pair:?}");
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    format!("{:016x}-{}", h.finish(), text.len())
+}
+
+/// This driver's program, to start again: the running one itself where the system names it,
+/// whatever has become of its file since, and the file it was started from elsewhere.
+fn this_program() -> std::io::Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        return Ok(PathBuf::from("/proc/self/exe"));
+    }
+    std::env::current_exe()
+}
+
+/// Whether the two sources at `path` from `plan` are proved to return the same bag within `ms`,
+/// asked of this driver in a process of its own: [`sqleq::cvc5::Ask`]. `sources` is the pair
+/// meant, and the process must say `EQ` of that very pair. `None` where no process could be
+/// started, which is no answer: the caller then asks here.
+///
+/// The process is waited for until its time, its grace and [`ASKED_SLACK_MS`] are up and is ended
+/// then, whatever it is doing. It is given the plan on its standard input, written from a thread
+/// of its own so that a process that reads nothing holds nothing up here. It stays in this
+/// process's group, so that whoever ends the group ends it too.
+fn ask_elsewhere(
+    plan: &serde_json::Value,
+    path: &[(usize, usize)],
+    sources: &Input,
+    ms: u64,
+    opts: &Options,
+    grace_ms: u64,
+) -> Option<bool> {
+    let (exe, text) = (this_program().ok()?, serde_json::to_vec(plan).ok()?);
+    let mut cmd = Command::new(exe);
+    cmd.arg("--plan=-")
+        .arg(format!("--sources={}", path_text(path)))
+        .arg(format!("--timeout-ms={ms}"))
+        .arg(format!("--grace-ms={grace_ms}"))
+        .args(opts.cvc5_options.iter().map(|(k, v)| format!("--opt={k}={v}")))
+        .args((!opts.check_models).then_some("--no-check-models"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut asked = cmd.spawn().ok()?;
+    let writer = asked.stdin.take().map(|mut to| std::thread::spawn(move || to.write_all(&text).is_ok()));
+    let until = Instant::now() + Duration::from_millis(ms.saturating_add(grace_ms).saturating_add(ASKED_SLACK_MS));
+    let ended_well = loop {
+        match asked.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = asked.kill();
+                let _ = asked.wait();
+                break false;
+            }
+        }
+    };
+    // The process is gone, so the write has ended, in full or on a closed pipe.
+    let wrote = writer.is_some_and(|w| w.join().unwrap_or(false));
+    // A row of this driver with no model is short, and anything longer is not one.
+    let mut said = String::new();
+    let read = asked.stdout.take().is_some_and(|out| out.take(1 << 16).read_to_string(&mut said).is_ok());
+    if !(ended_well && wrote && read) {
+        return Some(false);
+    }
+    let Ok(row) = serde_json::from_str::<serde_json::Value>(&said) else { return Some(false) };
+    Some(row["verdict"] == "EQ" && row["literal"].is_null() && row["sources"] == print_of(sources).as_str())
 }
 
 /// The JSON nesting depth of `text`, counted without parsing it.
@@ -189,6 +310,8 @@ enum Done {
     Outcome(Result<Outcome, Failure>),
     Bounded(Result<Bounded, Failure>),
     Translated,
+    /// Under `--sources`: the plan has no two row slices at the path.
+    NoSources,
     Panic(String),
 }
 
@@ -209,7 +332,8 @@ fn inexact(model: &Model) -> String {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut positional: Vec<String> = Vec::new();
-    let mut cfg = Config { cap_ms: None, grace_ms: GRACE_MS, dry: false, opts: Options::default(), smt2_dir: None };
+    let opts = Options::default();
+    let mut cfg = Config { cap_ms: None, grace_ms: GRACE_MS, dry: false, opts, smt2_dir: None, sources: None };
     let mut plan: Option<String> = None;
     let mut name: Option<String> = None;
     for a in &args {
@@ -226,6 +350,8 @@ fn main() -> ExitCode {
             cfg.opts.bound = Some(v.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| usage_error(a)));
         } else if let Some(v) = a.strip_prefix("--smt2=") {
             cfg.smt2_dir = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--sources=") {
+            cfg.sources = Some(path_of(v).unwrap_or_else(|| usage_error(a)));
         } else if let Some(v) = a.strip_prefix("--plan=") {
             plan = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("--name=") {
@@ -258,6 +384,13 @@ fn main() -> ExitCode {
         eprintln!("--bound finds databases under bags, SQL's own semantics, not under sets\n{USAGE}");
         return ExitCode::from(2);
     }
+    if cfg.sources.is_some() {
+        let alone = plan.is_some() && cfg.opts.bound.is_none() && cfg.smt2_dir.is_none() && !cfg.dry;
+        if !alone || cfg.opts.semantics != Semantics::Bags {
+            eprintln!("--sources takes --plan, bags, and none of --bound, --smt2 and --dry-run\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    }
     if let Some(d) = &cfg.smt2_dir {
         if let Err(e) = std::fs::create_dir_all(d) {
             eprintln!("cannot create {}: {e}", d.display());
@@ -269,25 +402,45 @@ fn main() -> ExitCode {
         if !rest.is_empty() {
             usage_error(&rest[0]);
         }
-        let text = match std::fs::read_to_string(&path) {
+        let text = match path.as_str() {
+            "-" => std::io::read_to_string(std::io::stdin()),
+            file => std::fs::read_to_string(file),
+        };
+        let text = match text {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("cannot read {path}: {e}");
                 return ExitCode::from(2);
             }
         };
-        let ir: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{path} is not an Input JSON: {e}");
-                return ExitCode::from(2);
+        let name = name.unwrap_or_else(|| {
+            let stem = Path::new(&path).file_stem().filter(|_| path != "-");
+            stem.map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "plan".into())
+        });
+        // Read as a job's plan is, at any depth a plan may have: a process asked about the sources
+        // of a job's plan is given that plan here.
+        let ir = if text_depth(&text) > ir::MAX_DEPTH + ir::GOAL_NESTING {
+            None
+        } else {
+            let mut de = serde_json::Deserializer::from_str(&text);
+            de.disable_recursion_limit();
+            let read: Result<serde_json::Value, _> = serde::de::Deserialize::deserialize(&mut de);
+            match read.and_then(|v| de.end().map(|()| v)) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("{path} is not an Input JSON: {e}");
+                    return ExitCode::from(2);
+                }
             }
         };
-        let name = name.unwrap_or_else(|| {
-            Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "plan".into())
-        });
-        let job = serde_json::json!({ "name": name, "ir": ir });
-        let (row, hung) = run(name, job, &cfg);
+        let (mut row, hung) = match ir {
+            Some(ir) => run(name.clone(), serde_json::json!({ "name": name, "ir": ir }), &cfg),
+            None => (too_deep(name, cfg.opts.semantics), false),
+        };
+        if cfg.sources.is_some() {
+            // Whoever asked has no use for a model of two sources, and reads a short row.
+            (row.model, row.counterexample) = (None, None);
+        }
         println!("{}", serde_json::to_string_pretty(&row).expect("a result row always serializes"));
         return if hung { ExitCode::from(3) } else { ExitCode::SUCCESS };
     }
@@ -394,6 +547,7 @@ fn blank(name: String, verdict: &'static str, sem: Semantics) -> Row {
         binding: None,
         bound: None,
         goal: None,
+        sources: None,
     }
 }
 
@@ -443,6 +597,13 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     // name, and otherwise the plan itself. A list this build does not read in full leaves the
     // pair unanswered: a pair is proved by every goal or by none.
     let listed: Vec<(Option<String>, serde_json::Value)> = match ir::goals(&ir) {
+        // Sources are those of one plan: the goal's own is what a process asked about them is given.
+        Ok(Some(_)) if cfg.sources.is_some() => {
+            row.verdict = "NOTRANS";
+            row.refused = Some("sources:the plan lists goals".into());
+            row.ms = t0.elapsed().as_millis();
+            return (row, false);
+        }
         Ok(Some(goals)) => goals.into_iter().map(|g| (Some(g.name), g.plan)).collect(),
         Ok(None) => vec![(None, ir)],
         Err(e) => {
@@ -452,17 +613,19 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
             return (row, false);
         }
     };
-    if listed.iter().all(|(_, plan)| identical_sides(plan)) {
+    // Tier 0 is about the plan's own two trees. Under `--sources` the row is not about them.
+    let own = cfg.sources.is_none();
+    if own && listed.iter().all(|(_, plan)| identical_sides(plan)) {
         row.verdict = "EQ";
         row.literal = Some(true);
         row.ms = t0.elapsed().as_millis();
         return (row, false);
     }
     // A goal whose two trees are identical is equal by tier 0, and cvc5 is not asked about it.
-    let mut plans: Vec<(Option<String>, Input)> = Vec::new();
-    for (goal, plan) in listed.into_iter().filter(|(_, plan)| !identical_sides(plan)) {
+    let mut plans: Vec<Plan> = Vec::new();
+    for (goal, plan) in listed.into_iter().filter(|(_, plan)| !own || !identical_sides(plan)) {
         match Input::parse(&plan) {
-            Ok(input) => plans.push((goal, input)),
+            Ok(input) => plans.push(Plan { goal, input, json: plan }),
             Err(e) => {
                 row.verdict = "NOTRANS";
                 row.refused = Some(e.to_string());
@@ -480,9 +643,24 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
     let dry = cfg.dry;
     let smt2_dir = cfg.smt2_dir.clone();
     let stem = slug(&name);
+    let path = cfg.sources.clone().unwrap_or_default();
+    let grace_ms = cfg.grace_ms;
     let worker = std::thread::Builder::new().stack_size(WORKER_STACK).spawn(move || {
         let done = panic::catch_unwind(AssertUnwindSafe(|| {
-            answer(&plans, &opts, dry, smt2_dir.as_deref(), &stem, &|k| ruled_out.store(i64::from(k), Ordering::Relaxed))
+            let mut plans = plans;
+            // Under `--sources` the pair to answer for is the one at the path from the plan, and
+            // its print is the row's. Found here, on the stack a plan's depth needs.
+            let mut print = None;
+            if !path.is_empty() {
+                let Some(found) = plans.first().and_then(|p| sources_at(&p.input, &opts, &path)) else {
+                    return (Done::NoSources, None, None);
+                };
+                print = Some(print_of(&found));
+                plans[0].input = found;
+            }
+            let ruled_out = |k: u32| ruled_out.store(i64::from(k), Ordering::Relaxed);
+            let (done, goal) = answer(&plans, &opts, dry, smt2_dir.as_deref(), &stem, &path, grace_ms, &ruled_out);
+            (done, goal, print)
         }));
         let done = done.unwrap_or_else(|p| {
             let msg = p
@@ -490,7 +668,7 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
                 .cloned()
                 .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "panic".into());
-            (Done::Panic(msg), None)
+            (Done::Panic(msg), None, None)
         });
         let _ = tx.send(done);
     });
@@ -505,16 +683,22 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
         Some(b) => rx.recv_timeout(b).ok(),
     };
     row.ms = t0.elapsed().as_millis();
-    let Some((done, goal)) = got else {
+    let Some((done, goal, print)) = got else {
         row.verdict = "HANG";
         row.killed = true;
         row.bound = u32::try_from(reached.load(Ordering::Relaxed)).ok();
         return (row, true);
     };
     row.goal = goal;
+    row.sources = print;
     row.killed = cfg.cap_ms.is_some_and(|c| row.ms > u128::from(c));
     match done {
         Done::Translated => row.verdict = "TRANSLATED",
+        Done::NoSources => {
+            row.verdict = "NOTRANS";
+            let path = path_text(cfg.sources.as_deref().unwrap_or(&[]));
+            row.refused = Some(format!("sources:no two row slices at {path}"));
+        }
         Done::Panic(msg) => row.error = Some(msg),
         Done::Outcome(Err(Failure::Refused(r))) => {
             row.verdict = "NOTRANS";
@@ -584,12 +768,19 @@ fn run(name: String, job: serde_json::Value, cfg: &Config) -> (Row, bool) {
 /// where none has one, and the sizes ruled out where one stopped short. `ruled_out` hears of a
 /// size as it is ruled out, for a job of one plan only: with several, a size is ruled out for the
 /// pair only once it is for every goal.
+///
+/// The sources of two row slices of a plan are asked about in a process of their own
+/// ([`ask_elsewhere`]). `path` is where the one plan answered is from the plan the job gave,
+/// under `--sources`, and is empty otherwise; `grace_ms` is the grace such a process is given.
+#[allow(clippy::too_many_arguments)]
 fn answer(
-    plans: &[(Option<String>, Input)],
+    plans: &[Plan],
     opts: &Options,
     dry: bool,
     smt2_dir: Option<&Path>,
     stem: &str,
+    path: &[(usize, usize)],
+    grace_ms: u64,
     ruled_out: &dyn Fn(u32),
 ) -> (Done, Option<String>) {
     let started = Instant::now();
@@ -598,7 +789,7 @@ fn answer(
     let mut open: Option<(Done, Option<String>)> = None;
     // Under `--bound`, the size each goal ruled out every database up to, where it did.
     let mut sizes: Vec<Option<u32>> = Vec::new();
-    for (k, (goal, input)) in plans.iter().enumerate() {
+    for (k, Plan { goal, input, json }) in plans.iter().enumerate() {
         let mut opts = opts.clone();
         if let (Some(cap), false) = (opts.timeout_ms, single) {
             let left = cap.saturating_sub(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -632,7 +823,16 @@ fn answer(
                 }
             }))
         } else {
-            Done::Outcome(check(input, &opts))
+            let ask = |below: &[(usize, usize)], sources: &Input, ms: u64| {
+                ask_elsewhere(json, below, sources, ms, &opts, grace_ms).unwrap_or_else(|| {
+                    // No process to ask: the two are asked about here, as the library asks, under
+                    // a limit that is cvc5's to keep.
+                    eprintln!("driver: no process could be started to ask about sources; asking in this one");
+                    let within = Options { timeout_ms: Some(ms), ..opts.clone() };
+                    matches!(check_asking(sources, &within, below, None), Ok(Outcome::Equivalent))
+                })
+            };
+            Done::Outcome(check_asking(input, &opts, path, Some(&ask)))
         };
         match done {
             Done::Outcome(Ok(Outcome::Equivalent)) => {}

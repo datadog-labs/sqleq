@@ -44,15 +44,20 @@
 use crate::card::{self, Slice};
 use crate::ir::{Expr, Input, LeftOut, Relation, Schema};
 
+/// Two refused nodes, one of each query of a pair: each by its place among the refused nodes of
+/// its query, in the order they are met.
+pub type Places = (usize, usize);
+
 /// What this module asks of the prover it abstracts for.
 pub struct Reader<'a> {
     /// Whether the prover refuses `r`, at level `base`, for being a node it cannot read. Only a
     /// row slice or a `GROUP BY` is ever given a table: a pair with any other node refused is
     /// left as it is.
     pub refuses: &'a dyn Fn(&Relation, usize, &[Schema]) -> bool,
-    /// Whether the prover proves the two queries of a pair to return the same bag, the pair being
-    /// met that many sub-proofs deep: the sources of two refused nodes.
-    pub proves: &'a dyn Fn(&Input, usize) -> bool,
+    /// Whether the prover proves the two queries of a pair to return the same bag: the sources of
+    /// two refused nodes, the pair being met that many sub-proofs deep. The last argument names
+    /// the two nodes ([`sources`] gives the same pair for the same places).
+    pub proves: &'a dyn Fn(&Input, usize, Places) -> bool,
 }
 
 /// How many sub-proofs deep a source comparison may nest (a slice inside a slice's source).
@@ -67,28 +72,16 @@ const MAX_NODES: usize = 8;
 /// pair already is.
 pub fn abstract_opaque(input: &Input, depth: usize, reader: &Reader) -> Option<Input> {
     let schemas = &input.schemas;
-    let nodes = |q: &Relation| {
-        let mut found = Vec::new();
-        each_node(&mut q.clone(), 0, schemas, &mut |r, base| {
-            if !(reader.refuses)(r, base, schemas) {
-                return false;
-            }
-            found.push(rebased(r, base));
-            true
-        });
-        found
-    };
-    let (left, right) = (nodes(&input.queries[0]), nodes(&input.queries[1]));
+    let (left, right) = refused_nodes(input, reader.refuses)?;
     if left.is_empty() || left.len() != right.len() || left.len() > MAX_NODES {
         return None;
     }
-    let left: Vec<Relation> = left.into_iter().collect::<Option<_>>()?;
-    let right: Vec<Relation> = right.into_iter().collect::<Option<_>>()?;
 
     // `partner[j]`: the left node right node `j` is matched with.
     let mut partner: Vec<Option<usize>> = vec![None; right.len()];
     for (i, l) in left.iter().enumerate() {
-        let j = (0..right.len()).find(|&j| partner[j].is_none() && congruent(l, &right[j], input, depth, reader))?;
+        let free = |j: &usize| partner[*j].is_none() && congruent(l, &right[*j], input, depth, reader, (i, *j));
+        let j = (0..right.len()).find(free)?;
         partner[j] = Some(i);
     }
 
@@ -130,6 +123,56 @@ pub fn abstract_opaque(input: &Input, depth: usize, reader: &Reader) -> Option<I
     let l = replace(&input.queries[0], &|i| i);
     let r = replace(&input.queries[1], &|j| partner[j].expect("every right node was matched above"));
     Some(Input { schemas, queries: [l, r], identity_params: input.identity_params.clone(), dialect: input.dialect })
+}
+
+/// The nodes of each query of `input` that `refuses` says the prover refuses, in the order they
+/// are met and each renumbered to stand alone; `None` when one reads a column of an enclosing
+/// query. Nothing below a refused node is looked at: it belongs to that node's source.
+fn refused_nodes(
+    input: &Input,
+    refuses: &dyn Fn(&Relation, usize, &[Schema]) -> bool,
+) -> Option<(Vec<Relation>, Vec<Relation>)> {
+    let schemas = &input.schemas;
+    let nodes = |q: &Relation| {
+        let mut found = Vec::new();
+        each_node(&mut q.clone(), 0, schemas, &mut |r, base| {
+            if !refuses(r, base, schemas) {
+                return false;
+            }
+            found.push(rebased(r, base));
+            true
+        });
+        found.into_iter().collect::<Option<Vec<Relation>>>()
+    };
+    Some((nodes(&input.queries[0])?, nodes(&input.queries[1])?))
+}
+
+/// The sources of the `i`-th refused node of the first query and the `j`-th of the second, as a
+/// pair of their own: the pair [`Reader::proves`] is asked about for those two places. `None`
+/// where there are no such two nodes of one kind. For a caller that asks about the pair somewhere
+/// else than where it met it, in another process say, and so names it by its places.
+pub fn sources(
+    input: &Input,
+    refuses: &dyn Fn(&Relation, usize, &[Schema]) -> bool,
+    i: usize,
+    j: usize,
+) -> Option<Input> {
+    let (left, right) = refused_nodes(input, refuses)?;
+    match (left.get(i)?, right.get(j)?) {
+        (Relation::Sort { source: ls, .. }, Relation::Sort { source: rs, .. })
+        | (Relation::Group { source: ls, .. }, Relation::Group { source: rs, .. }) => Some(pair_of(ls, rs, input)),
+        _ => None,
+    }
+}
+
+/// Two sources as a pair of `input`'s tables, parameters and dialect.
+fn pair_of(ls: &Relation, rs: &Relation, input: &Input) -> Input {
+    Input {
+        schemas: input.schemas.clone(),
+        queries: [ls.clone(), rs.clone()],
+        identity_params: input.identity_params.clone(),
+        dialect: input.dialect,
+    }
 }
 
 /// What the table that stands for two matched nodes may be declared with: per column whether it
@@ -181,8 +224,8 @@ fn rebased(r: &Relation, base: usize) -> Option<Relation> {
 
 /// Whether two refused nodes of `input`, each standing alone at level 0, return the same rows: the
 /// same kind and specification, output types known and equal, and sources proved to return the
-/// same bag.
-fn congruent(l: &Relation, r: &Relation, input: &Input, depth: usize, reader: &Reader) -> bool {
+/// same bag. `at` is the two nodes' places among the refused nodes of their sides.
+fn congruent(l: &Relation, r: &Relation, input: &Input, depth: usize, reader: &Reader, at: Places) -> bool {
     let schemas = &input.schemas[..];
     let (ls, rs) = match (l, r) {
         (
@@ -212,17 +255,7 @@ fn congruent(l: &Relation, r: &Relation, input: &Input, depth: usize, reader: &R
     if lt != rt || lt.iter().any(Option::is_none) {
         return false;
     }
-    ls == rs
-        || (depth < MAX_DEPTH
-            && (reader.proves)(
-                &Input {
-                    schemas: schemas.to_vec(),
-                    queries: [(**ls).clone(), (**rs).clone()],
-                    identity_params: input.identity_params.clone(),
-                    dialect: input.dialect,
-                },
-                depth + 1,
-            ))
+    ls == rs || (depth < MAX_DEPTH && (reader.proves)(&pair_of(ls, rs, input), depth + 1, at))
 }
 
 /// Whether `source` holds an `ORDER BY` a prover erases (one with keys that keeps every row).

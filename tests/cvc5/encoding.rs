@@ -7,8 +7,11 @@
 //! what it refutes with an exact model, what it answers under uninterpreted symbols, what it
 //! refuses, and where the two semantics part.
 
+use std::cell::RefCell;
+
 use serde_json::{json, Value};
-use sqleq::cvc5::{check, check_bounded, check_bounded_with, smt2, Bounded, Failure, Model, Options, Outcome, Refusal, Semantics};
+use sqleq::cvc5::{check, check_asking, check_bounded, check_bounded_with, smt2, sources_at};
+use sqleq::cvc5::{Bounded, Failure, Model, Options, Outcome, Refusal, Semantics};
 use sqleq::ir::{Input, TranslateError};
 
 fn table(name: &str, types: &[&str], nullable: &[bool], key: &[&[usize]]) -> Value {
@@ -498,6 +501,56 @@ fn a_row_slice_with_no_partner_is_refused_as_it_was() {
     assert_eq!(run(Semantics::Bags, t(), page(scan(0), param(1), None), page(all, param(1), Some(param(2)))), refused);
     // Sources cvc5 does not prove equal, which they are not.
     assert_eq!(run(Semantics::Bags, t(), page(scan(0), param(1), None), page(some, param(1), None)), refused);
+}
+
+/// An asker that answers here, with cvc5, and notes the paths it is handed. Each must lead from
+/// `root` to the very pair that comes with it, and the pair is checked at that path, so that the
+/// slices of its own sources come back here under a longer one.
+fn asker<'a>(
+    root: &'a Input,
+    o: &'a Options,
+    asked: &'a RefCell<Vec<Vec<(usize, usize)>>>,
+) -> impl Fn(&[(usize, usize)], &Input, u64) -> bool + 'a {
+    move |path: &[(usize, usize)], sources: &Input, ms: u64| {
+        asked.borrow_mut().push(path.to_vec());
+        assert_eq!(sources_at(root, o, path).as_ref(), Some(sources), "{path:?}");
+        assert!((1..=5_000).contains(&ms), "{ms}");
+        let within = Options { timeout_ms: Some(ms), ..o.clone() };
+        matches!(check_asking(sources, &within, path, Some(&asker(root, o, asked))), Ok(Outcome::Equivalent))
+    }
+}
+
+#[test]
+fn the_sources_of_a_row_slice_are_asked_about_where_the_caller_says() {
+    let above = filter(scan(0), pred(">", vec![col(0, "INTEGER"), lit("1", "INTEGER")]));
+    let below = filter(scan(0), pred("<", vec![lit("1", "INTEGER"), col(0, "INTEGER")]));
+    let pair = |l: Value, r: Value| Input::parse(&json!({ "schemas": t(), "queries": [l, r] })).expect("well-formed");
+    let o = opts(Semantics::Bags);
+    let refused = Err(Failure::Refused(Refusal::Ir(TranslateError::UnsupportedSort)));
+
+    // One slice a side, of one source written two ways: the two sources are at `0,0`.
+    let one = pair(page(above.clone(), param(1), None), page(below.clone(), param(1), None));
+    let asked = RefCell::new(Vec::new());
+    assert_eq!(solo(|| check_asking(&one, &o, &[], Some(&asker(&one, &o, &asked)))), Ok(Outcome::Equivalent));
+    assert_eq!(asked.take(), [vec![(0, 0)]]);
+    // What the asker says is taken as it is: sources it does not vouch for leave two slices with
+    // no term, as sources cvc5 does not prove equal do.
+    assert_eq!(solo(|| check_asking(&one, &o, &[], Some(&|_, _, _| false))), refused);
+    // A path names two slices or nothing.
+    assert_eq!(sources_at(&one, &o, &[]), Some(one.clone()));
+    assert_eq!(sources_at(&one, &o, &[(1, 0)]), None);
+    assert_eq!(sources_at(&one, &o, &[(0, 0), (0, 0)]), None);
+
+    // A slice of a slice: the sources of the outer two are the inner two, whose own sources are
+    // asked about under the longer path.
+    let inner = |source: &Value| page(source.clone(), param(1), None);
+    let two = pair(page(inner(&above), param(2), None), page(inner(&below), param(2), None));
+    assert_eq!(solo(|| check_asking(&two, &o, &[], Some(&asker(&two, &o, &asked)))), Ok(Outcome::Equivalent));
+    assert_eq!(asked.take(), [vec![(0, 0)], vec![(0, 0), (0, 0)]]);
+    // Asked in this thread, the answer is the same, and nobody is asked.
+    assert_eq!(solo(|| check(&two, &o)), Ok(Outcome::Equivalent));
+    assert_eq!(solo(|| check_asking(&two, &o, &[], None)), Ok(Outcome::Equivalent));
+    assert_eq!(asked.take(), Vec::<Vec<(usize, usize)>>::new());
 }
 
 #[test]

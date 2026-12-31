@@ -333,6 +333,11 @@ name = "cvc5_goals"
 path = "tests/cvc5/goals.rs"
 required-features = ["cvc5"]
 
+[[test]]
+name = "cvc5_sources"
+path = "tests/cvc5/sources.rs"
+required-features = ["cvc5"]
+
 # sqleq-solver's diagnostic and gate programs.
 [[example]]
 name = "normalize_check"

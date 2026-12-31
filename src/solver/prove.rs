@@ -114,7 +114,7 @@ pub fn prove(input: &Input) -> Verdict {
 /// [`opaque`], which first replaces the nodes translation cannot read by tables shared between the
 /// two sides, where it can.
 pub fn prove_at(input: &Input, depth: usize) -> Verdict {
-    let proves = |pair: &Input, depth: usize| matches!(prove_at(pair, depth), Verdict::Eq { .. });
+    let proves = |pair: &Input, depth: usize, _| matches!(prove_at(pair, depth), Verdict::Eq { .. });
     let reader = opaque::Reader { refuses: &refused, proves: &proves };
     let abstracted = opaque::abstract_opaque(input, depth, &reader);
     let input = abstracted.as_ref().unwrap_or(input);
