@@ -78,8 +78,11 @@ sh tools/build_cvc5.sh    # cvc5 c445480c, built once; sqleq-cvc5 at this checko
                           # binary an older checkout built would answer for this one
 cargo build --release --bin sqleq-frontend --bin sqleq-check            # default features: solver, fuzz
 cargo build --release --no-default-features --features solver --bin sqleq-solver
-# sqleq-fuzz with its MySQL engine too: MySQL judges LeetCode, on a server SQLEQ_MYSQL_URL names (config.sh)
-cargo build --release --no-default-features --features duckdb,mysql --bin sqleq-fuzz
+# sqleq-fuzz with its MySQL and SQLite engines too. MySQL judges LeetCode, on a server SQLEQ_MYSQL_URL
+# names (config.sh). SQLite is compiled into the binary (the feature needs Rust 1.89 or later):
+# ../suite's sqleq rows read a pair written in SQLite, and a sqleq-fuzz without that engine answers
+# `error` for every such pair
+cargo build --release --no-default-features --features duckdb,mysql,sqlite --bin sqleq-fuzz
 cd - >/dev/null
 
 # ---- VeriEQL: Python 3.11 (its z3py files need z3-solver 4.12.1), the authors' patched z3 bindings
