@@ -79,13 +79,13 @@ class Pass(unittest.TestCase):
         with open(os.path.join(root, "manifest.jsonl"), "w") as f:
             f.writelines(json.dumps({"id": f"{name}/{case}", "path": case}) + "\n" for case, _, _ in cases)
 
-    def a_run(self, sets, tools, slots=3, t=1, sample=0, **more):
+    def a_run(self, sets, tools, slots=3, t=1, sample=0, selection="", **more):
         for name in sets:
             self.a_set(name, SETS[name] if isinstance(SETS.get(name), list) else more.pop(name))
         path = os.path.join(self.tmp, "run.toml")
         with open(path, "w") as f:
             f.write(f'suite = "{self.suite}"\nsets = {json.dumps(sets)}\ntools = {json.dumps(tools)}\nt = {t}\ngrace = 0.5\n'
-                    f'seed = 7\nsample = {sample}\n[slots]\ncores = 1\nreserve = 0\ncount = {slots}\nmemory = "1G"\npin = "none"\n'
+                    f'seed = 7\nsample = {sample}\nselection = "{selection}"\n[slots]\ncores = 1\nreserve = 0\ncount = {slots}\nmemory = "1G"\npin = "none"\n'
                     f'tmp = "{self.tmp}/slot-tmp"\n[settings]\nMADE_UP_LOG = "{self.log}"\n')
         return path
 
@@ -255,10 +255,45 @@ class Pass(unittest.TestCase):
         self.assertEqual(len(run_suite.deal(cases, 7, "alpha", 5, slots)), 5)
         self.assertNotEqual(list(run_suite.deal(cases, 7, "alpha", 0, slots)), list(run_suite.deal(cases, 8, "alpha", 0, slots)))
 
+    def a_selection(self, name, pairs):
+        os.makedirs(os.path.join(self.suite, "selections"), exist_ok=True)
+        with open(os.path.join(self.suite, "selections", name + ".jsonl"), "w") as f:
+            f.writelines(json.dumps({"id": f"{s}/{case[:-4]}", "set": s, "path": case}) + "\n" for s, case in pairs)
+
+    def test_a_selection_is_the_pairs_it_names_handed_to_every_tool_as_written(self):
+        self.a_selection("core", [("alpha", "p1/a.sql"), ("alpha", "p1/c.sql"), ("alpha", "p2/g.sql"), ("gamma", "x.sql")])
+        rc, said = self.go(self.a_run(["alpha", "beta"], ["made_up", "made_up_reader"], selection="core"))
+        self.assertEqual(rc, 0, said)
+        self.assertIn("items alpha: 3 of 3 pairs of the selection", said)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "pass", "runs", "beta")))   # none of its pairs is named
+        got = {r["case"]: r for r in self.records("alpha", "made_up")}
+        self.assertEqual(list(got), ["p1/a.sql", "p1/c.sql", "p2/g.sql"])   # the manifest's order
+        # the exporter refuses SQLite, and was asked to hand the pair over as it is written
+        self.assertEqual((got["p1/c.sql"]["status"], got["p1/c.sql"]["verdict"]), ("ok", "EQ"))
+        self.assertEqual(got["p1/c.sql"]["changed"], ["written in sqlite, which the made-up tool does not read: handed over as written"])
+        # a tool that reads the case files reads the dialects its entry names, as in any run
+        reader = {r["case"]: r["status"] for r in self.records("alpha", "made_up_reader")}
+        self.assertEqual(reader, {"p1/a.sql": "ok", "p1/c.sql": "not-applicable", "p2/g.sql": "not-applicable"})
+        # and a sample is a sample of the selection
+        rc, said = self.go(self.a_run(["alpha"], ["made_up"], selection="core", sample=2), pass_dir="two")
+        self.assertEqual((rc, len(self.records("alpha", "made_up", "two"))), (0, 2), said)
+
+    def test_a_selection_the_suite_does_not_have_or_that_names_other_pairs_is_refused(self):
+        for name, pairs, word in (("core", None, "the suite has no selections/core.jsonl"),
+                                  ("../x", None, "the name of a file under the suite's selections/"),
+                                  ("core", [("alpha", "p9/z.sql")], "alpha has no pair p9/z.sql"),
+                                  ("core", [("gamma", "x.sql")], "it names no pair of the run's sets")):
+            if pairs is not None:
+                self.a_selection(name, pairs)
+            rc, said = self.go(self.a_run(["alpha"], ["made_up"], selection=name), pass_dir="never")
+            self.assertEqual(rc, 2, said)
+            self.assertIn(word, said)
+
     def test_a_run_file_says_everything_and_nothing_else(self):
         run = self.a_run(["beta"], ["made_up"])
         text = read(run)
         for change, word in ((text.replace("seed = 7\n", ""), "no seed"), (text.replace("cores = 1\n", ""), "no slots.cores"),
+                             (text.replace('selection = ""\n', ""), "no selection"),
                              ("threads = 4\n" + text, "unknown: threads"), (text.replace('pin = "none"', 'pin = "loosely"'), "slots.pin"),
                              (text.replace('MADE_UP_LOG = "', 'MADE_UP_LOG = 3 # "'), "settings.MADE_UP_LOG"),
                              (text.replace('["beta"]', '["delta"]'), "no such set"), (text.replace('["made_up"]', '["z4"]'), "no tool z4")):
@@ -281,7 +316,7 @@ class Pass(unittest.TestCase):
         self.assertEqual(sorted(run["tools"]), sorted(registry))
         wanted = {v for tool in registry.values() for v in tool.get("settings", [])}
         self.assertEqual(wanted - set(run["settings"]), set())
-        self.assertEqual((run["sample"], run["slots"]["pin"]), (0, "cgroup"))
+        self.assertEqual((run["sample"], run["selection"], run["slots"]["pin"]), (0, "", "cgroup"))
         self.assertEqual(run["sets"], sorted(set(run["sets"])))   # each set once, by name
         self.assertNotIn("examples", run["sets"])                 # which shows the format, and is no benchmark
         for name, tool in registry.items():   # and an entry has what run_suite.py and the tables read
@@ -289,6 +324,11 @@ class Pass(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(suite, "drivers", tool["driver"])), name)
             self.assertTrue(("exporter" in tool) != ("reads" in tool), name)
             self.assertEqual("BOUNDED" in tool["answers"], "k" in tool, name)
+
+    def test_the_run_file_of_the_shared_core_is_the_full_pass_with_a_selection(self):
+        suite = os.path.dirname(HERE)
+        full, core = (run_suite.load_run(os.path.join(suite, name)) for name in ("run.toml", "run-core.toml"))
+        self.assertEqual(core, {**full, "selection": "core"})
 
     def test_a_pass_has_one_run_file(self):
         run = self.a_run(["beta"], ["made_up"])
