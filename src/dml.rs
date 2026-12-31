@@ -244,6 +244,33 @@
 //!   statements offer are then the same values spelled the same way, and the clause, which the
 //!   two share, does one thing with them.
 //!
+//! ## A row version's own columns
+//!
+//! Every reduction reads a returned row as a function of rows that are compared: the rows an
+//! `INSERT` adds, the rows an `UPDATE` matched with their new values, the rows a `DELETE`
+//! removes. Five of the six system columns of a Postgres table are no such function where the
+//! statement itself sets them (issue #576):
+//!
+//! * **On a row an `INSERT` or an `UPDATE` writes**, all five. `ctid` is where the new version
+//!   landed, which follows the order the statement wrote its rows in, and a bag of rows has no
+//!   order: `INSERT ... VALUES (1), (2) RETURNING id, ctid` and the same over `(2), (1)` store
+//!   one table and return two bags. `xmin`, `cmin` and `cmax` are the transaction and the
+//!   command that wrote it, and `xmax` is zero or, on a row `ON CONFLICT DO UPDATE` rewrote,
+//!   that transaction again. None of them is a value the row held or a value the statement
+//!   computes from one.
+//! * **On a row a `DELETE` removes**, `xmax`, `cmin` and `cmax`, which the `DELETE` stamps with
+//!   its own transaction and command before `RETURNING` reads the row. `ctid` and `xmin` are
+//!   still what the table held, the same on both sides, and stay readable.
+//!
+//! So a `RETURNING` list that names one of them is refused ([`stamped`]), shared between the two
+//! sides or not, and wherever in the list the name stands: inside a subquery it may be the
+//! subquery's own scan, which is a row as stored, and telling the two apart is scoping this does
+//! not do. `tableoid` stays readable: it is the table the row is in, which is the one it was in
+//! or the partition its key sends it to, and so follows from the row. `sqleq-fuzz` refuses the
+//! same lists (`version_returned`): it runs the two statements one after the other in one
+//! transaction, so it would see two command ids, and two places for the rows, in any pair at
+//! all.
+//!
 //! ## Two goals in one query: the tagged `UNION ALL`
 //!
 //! [`collect_queries`][crate::catalog::collect_queries] wants exactly two queries and [`reduce`]
@@ -447,6 +474,7 @@ use sqlparser::ast::{
 use serde_json::Value;
 
 use crate::catalog::{obj_name, Catalog, Omitted, Table, SYSTEM_COLUMNS};
+use crate::dialect::{self, ByDialect};
 use crate::error::{schema, unsupported, FrontendError, Result};
 use crate::types::coarse_class;
 
@@ -517,6 +545,8 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
             let (qa, qb) = (target_qual(da)?, target_qual(db)?);
             resolve_returning(a.returning.as_deref(), &delete_scope(cat, a, da)?)?;
             resolve_returning(b.returning.as_deref(), &delete_scope(cat, b, db)?)?;
+            stamped(a.returning.as_deref(), "DELETE")?;
+            stamped(b.returning.as_deref(), "DELETE")?;
             check_using(cat, a, da, &qa)?;
             check_using(cat, b, db, &qb)?;
             let returning = compare_returning(a.returning.as_deref(), b.returning.as_deref(), &qa, &qb, "DELETE")?;
@@ -1190,6 +1220,110 @@ fn resolve_returning(items: Option<&[SelectItem]>, scope: &[Scoped]) -> Result<(
     Ok(())
 }
 
+/// The system columns a statement of `kind` sets on the row version its `RETURNING` reads: all but
+/// `tableoid` on a version it writes, and the three a `DELETE` stamps on the row it removes. See the
+/// module docs, "A row version's own columns".
+fn stamps(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "DELETE" => &["xmax", "cmin", "cmax"],
+        _ => &["ctid", "xmin", "cmin", "xmax", "cmax"],
+    }
+}
+
+/// The first of [`stamps`] that `items` names, at any depth: a name inside a subquery may be the
+/// subquery's own, and is taken for the statement's all the same.
+fn stamp_named(items: &[SelectItem], kind: &str) -> Option<&'static str> {
+    let stamps = stamps(kind);
+    // The names of named function arguments, as in [`Names`]: identifiers that name no column.
+    let mut arg_names: Vec<*const Expr> = Vec::new();
+    for item in items {
+        let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else { continue };
+        let found = visit_expressions(e, |x| {
+            let name = match x {
+                Expr::Function(f) => {
+                    if let FunctionArguments::List(list) = &f.args {
+                        for a in &list.args {
+                            if let FunctionArg::ExprNamed { name, .. } = a {
+                                arg_names.push(name as *const Expr);
+                            }
+                        }
+                    }
+                    None
+                }
+                Expr::Identifier(_) if arg_names.contains(&(x as *const Expr)) => None,
+                Expr::Identifier(c) => Some(fold_ident(c)),
+                Expr::CompoundIdentifier(parts) => parts.last().map(fold_ident),
+                _ => None,
+            };
+            match name.and_then(|n| stamps.iter().find(|s| **s == n)) {
+                Some(s) => ControlFlow::Break(*s),
+                None => ControlFlow::Continue(()),
+            }
+        });
+        if let ControlFlow::Break(s) = found {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// SOUNDNESS: refuse a `RETURNING` list that reads a system column its own statement sets (issue
+/// #576). See the module docs, "A row version's own columns".
+///
+/// They are Postgres's: to MySQL and to SQLite a column of one of these names is a column the
+/// table declares.
+fn stamped(items: Option<&[SelectItem]>, kind: &str) -> Result<()> {
+    if !dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
+        return Ok(());
+    }
+    match items.and_then(|items| stamp_named(items, kind)) {
+        Some(column) => Err(unsupported(version_refusal(kind, column))),
+        None => Ok(()),
+    }
+}
+
+/// What [`stamped`] and `sqleq-fuzz` say of a list they refuse.
+fn version_refusal(kind: &str, column: &str) -> String {
+    let row = if kind == "DELETE" { "the row it deletes" } else { "the row version it writes" };
+    format!("{kind} ... RETURNING that reads {column}, which the statement sets on {row}")
+}
+
+/// What [`stamped`] refuses, asked of a statement as Postgres reads it and of every statement under
+/// its `WITH`s: the refusal, or `None`. For `sqleq-fuzz`, whose two runs differ in these columns
+/// whatever the pair is.
+#[cfg(any(feature = "fuzz", test))]
+pub(crate) fn version_returned(st: &Statement) -> Option<String> {
+    struct Walk(Option<String>);
+    impl Visitor for Walk {
+        type Break = ();
+
+        fn pre_visit_statement(&mut self, st: &Statement) -> ControlFlow<()> {
+            let (kind, items) = match st {
+                Statement::Delete(d) => ("DELETE", d.returning.as_deref()),
+                Statement::Update(u) => ("UPDATE", u.returning.as_deref()),
+                Statement::Insert(i) => ("INSERT", i.returning.as_deref()),
+                Statement::Merge(m) => match &m.output {
+                    Some(sqlparser::ast::OutputClause::Returning { select_items, .. }) => {
+                        ("MERGE", Some(select_items.as_slice()))
+                    }
+                    _ => return ControlFlow::Continue(()),
+                },
+                _ => return ControlFlow::Continue(()),
+            };
+            match items.and_then(|items| stamp_named(items, kind)) {
+                Some(column) => {
+                    self.0 = Some(version_refusal(kind, column));
+                    ControlFlow::Break(())
+                }
+                None => ControlFlow::Continue(()),
+            }
+        }
+    }
+    let mut walk = Walk(None);
+    let _ = Visit::visit(st, &mut walk);
+    walk.0
+}
+
 /// [`resolve_returning`]'s walk over one item's expression.
 struct Names<'a> {
     scope: &'a [Scoped],
@@ -1437,6 +1571,7 @@ fn set_map<'a>(cat: &Catalog, u: &'a Update) -> Result<Parts<'a>> {
     }
     target_name(&u.table)?;
     resolve_returning(u.returning.as_deref(), &update_scope(cat, u))?;
+    stamped(u.returning.as_deref(), "UPDATE")?;
 
     let mut sets: Vec<(String, &Expr)> = Vec::new();
     for a in &u.assignments {
@@ -2675,6 +2810,7 @@ fn insert_pair(cat: &Catalog, a: &Insert, b: &Insert, with: [bool; 2]) -> Result
         };
         let (_, cols) = scoped(cat, &target);
         resolve_returning(items, &[(q.clone(), cols)])?;
+        stamped(items, "INSERT")?;
     }
     // Two lists that differ are not read as queries here: the rows an `INSERT` returns hold the
     // defaults of the columns it leaves out, which the reduction does not write.
@@ -3465,7 +3601,7 @@ mod tests {
             "DELETE FROM t AS u RETURNING u.*, u.a + 1 AS x; DELETE FROM t AS u RETURNING u.*, u.a + 1 AS x;",
             "DELETE FROM t RETURNING (SELECT max(zz) FROM t), now(), 1, $1; DELETE FROM t RETURNING (SELECT max(zz) FROM t), now(), 1, $1;",
             "UPDATE t SET a = 1 RETURNING a, b; UPDATE t SET a = 1 RETURNING a, b;",
-            "INSERT INTO t (a) SELECT 1 RETURNING a, ctid; INSERT INTO t (a) SELECT 1 RETURNING a, ctid;",
+            "INSERT INTO t (a) SELECT 1 RETURNING a, tableoid; INSERT INTO t (a) SELECT 1 RETURNING a, tableoid;",
             "INSERT INTO t AS u (a) SELECT 1 RETURNING u.a; INSERT INTO t AS u (a) SELECT 1 RETURNING u.a;",
             // A named argument's name is a parameter of the function, not a column.
             "UPDATE t SET a = 1 RETURNING make_interval(secs => b); UPDATE t SET a = 1 RETURNING make_interval(secs => b);",
@@ -3478,6 +3614,95 @@ mod tests {
         // A `USING` relation whose columns the catalog does not give is no reason to refuse.
         let sql = "DELETE FROM t USING (SELECT 1 AS q) AS d RETURNING t.a; DELETE FROM t USING (SELECT 1 AS q) AS d RETURNING t.a;";
         assert!(reduced(&cat, sql).is_ok(), "{:?}", reduced(&cat, sql));
+    }
+
+    /// Issue #576. A system column the statement itself sets is no function of the rows that are
+    /// compared, so a list that names one is refused, shared or not: all five on a row an `INSERT`
+    /// or an `UPDATE` writes, and the three a `DELETE` stamps on the row it removes.
+    #[test]
+    fn a_returning_list_that_reads_what_its_statement_stamps_is_refused() {
+        let cat = catalog("t", &["a", "b"]);
+        let both = |one: &str| format!("{one}; {one};");
+        for column in ["ctid", "xmin", "cmin", "xmax", "cmax"] {
+            for (kind, head) in [
+                ("INSERT", "INSERT INTO t (a) SELECT 1"),
+                ("INSERT", "INSERT INTO t (a) VALUES (1), (2)"),
+                ("UPDATE", "UPDATE t SET a = 1"),
+                ("UPDATE", "UPDATE t AS u SET a = 1 WHERE b > 0"),
+            ] {
+                for item in [
+                    column.to_string(),
+                    format!("\"{column}\""),
+                    column.to_uppercase(),
+                    format!("a, {column} AS x"),
+                    format!("a, {column} IS NULL"),
+                    format!("(SELECT count(*) FROM t AS s WHERE s.{column} IS NOT NULL)"),
+                ] {
+                    let e = err(&cat, &both(&format!("{head} RETURNING {item}")));
+                    let want = format!("{kind} ... RETURNING that reads {column}");
+                    assert!(e.contains(&want) && e.contains("the row version it writes"), "{head} / {item}: {e}");
+                }
+            }
+            let e = err(&cat, &both(&format!("UPDATE t AS u SET a = 1 RETURNING u.{column}")));
+            assert!(e.contains(&format!("RETURNING that reads {column}")), "{e}");
+            // On one side only, which a list that differs would also be refused for.
+            let e = err(&cat, &format!("UPDATE t SET a = 1 RETURNING a; UPDATE t SET a = 1 RETURNING a, {column};"));
+            assert!(e.contains(&format!("RETURNING that reads {column}")), "{e}");
+        }
+        // A `DELETE` returns the row as it was stored, but for the three it stamps as it removes it.
+        for column in ["xmax", "cmin", "cmax"] {
+            let e = err(&cat, &both(&format!("DELETE FROM t WHERE a = 1 RETURNING a, {column}")));
+            let want = format!("DELETE ... RETURNING that reads {column}, which the statement sets on the row");
+            assert!(e.contains(&want), "{e}");
+        }
+        for sql in [
+            "DELETE FROM t WHERE a = 1 RETURNING a, ctid, xmin, tableoid",
+            // The name of the column and no more: a quoted name in another case is a column the
+            // table would have to declare, and an alias is no read.
+            "UPDATE t SET a = 1 RETURNING a AS ctid",
+            "UPDATE t SET a = 1 RETURNING tableoid",
+            "INSERT INTO t (a) SELECT 1 RETURNING tableoid, a",
+            // A named argument is a parameter of the function.
+            "UPDATE t SET a = 1 RETURNING make_interval(xmin => b)",
+        ] {
+            assert!(reduced(&cat, &both(sql)).is_ok(), "{sql}: {:?}", reduced(&cat, &both(sql)));
+        }
+        // A name the statement cannot see is the input's error first.
+        let e = err(&cat, &both("UPDATE t SET a = 1 RETURNING ctid, zz"));
+        assert!(e.contains("column zz does not exist"), "{e}");
+    }
+
+    /// What `sqleq-fuzz` asks: the same lists, in the statement and under its `WITH`.
+    #[test]
+    fn a_stamped_column_is_found_in_a_statement_under_a_with() {
+        let said = |sql: &str| {
+            let st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
+            st.iter().find_map(version_returned)
+        };
+        for (sql, want) in [
+            ("INSERT INTO t (a) VALUES (1) RETURNING ctid", Some("INSERT ... RETURNING that reads ctid")),
+            ("UPDATE t SET a = 1 RETURNING a, xmin", Some("UPDATE ... RETURNING that reads xmin")),
+            ("DELETE FROM t RETURNING cmax", Some("DELETE ... RETURNING that reads cmax")),
+            ("WITH w AS (SELECT 1) UPDATE t SET a = 1 RETURNING ctid", Some("UPDATE ... RETURNING that reads ctid")),
+            (
+                "WITH w AS (INSERT INTO t (a) VALUES (1) RETURNING a, xmax) SELECT * FROM w",
+                Some("INSERT ... RETURNING that reads xmax"),
+            ),
+            (
+                "WITH w AS (DELETE FROM t RETURNING a, ctid) INSERT INTO t (a) SELECT a FROM w RETURNING a, cmin",
+                Some("INSERT ... RETURNING that reads cmin"),
+            ),
+            ("DELETE FROM t RETURNING ctid, xmin", None),
+            ("WITH w AS (DELETE FROM t RETURNING a, ctid) SELECT * FROM w", None),
+            ("UPDATE t SET a = 1 WHERE ctid = $1 RETURNING a", None),
+            ("SELECT ctid, xmin FROM t", None),
+        ] {
+            let got = said(sql);
+            match want {
+                Some(want) => assert!(got.as_deref().is_some_and(|g| g.starts_with(want)), "{sql}: {got:?}"),
+                None => assert_eq!(got, None, "{sql}"),
+            }
+        }
     }
 
     /// An `INSERT`'s target is replaced by its source, so it is asked, with the relations the sources
@@ -3624,7 +3849,8 @@ mod tests {
                 "one of them holding a subquery",
             ),
             ("DELETE FROM t RETURNING ctid; DELETE FROM t RETURNING a;", "one of them reading a system column"),
-            ("UPDATE t SET a = 1 RETURNING xmax; UPDATE t SET a = 1 RETURNING a;", "reading a system column"),
+            // `tableoid`, the one an `UPDATE` may still return where the two lists are one ([`stamped`]).
+            ("UPDATE t SET a = 1 RETURNING tableoid; UPDATE t SET a = 1 RETURNING a;", "reading a system column"),
             ("UPDATE t SET a = 1 RETURNING t; UPDATE t SET a = 1 RETURNING a;", "reading the target's whole row"),
             ("DELETE FROM t AS x RETURNING x; DELETE FROM t AS x RETURNING a;", "reading the target's whole row"),
             (

@@ -1139,6 +1139,32 @@ what it is or refused:
   SQL/JSON `ON NULL` and `RETURNING` clauses, an `ORDER BY` or `WHERE` inside the parentheses and
   `IGNORE NULLS` are refused, and so are `DISTINCT`, `FILTER` and `*` on a call that is not a known
   aggregate. `SELECT … INTO`, which creates a table, is refused too.
+- **A system column the statement itself sets is no value of a row (#576).** A returned row is
+  read as a function of rows that are compared: the rows an `INSERT` adds, the rows an `UPDATE`
+  matched with their new values, the rows a `DELETE` removes. On that argument a list the two
+  sides share is not read at all. Five of the six system columns of a Postgres table are no such
+  function where the statement sets them. On a row an `INSERT` or an `UPDATE` writes, `ctid` is
+  where the new version landed, which follows the order the statement wrote its rows in, and
+  `xmin`, `cmin`, `xmax` and `cmax` are the transaction and the command that wrote it.
+  `INSERT INTO t VALUES (1, 10), (2, 20) RETURNING id, ctid` and the same over
+  `(2, 20), (1, 10)` store one table and return two bags, on PostgreSQL 17 and 18, and
+  sqleq-solver and cvc5 proved the pair; they proved an `UPDATE` against the same `UPDATE`
+  joined to an ordered subquery of its table, which writes the new versions in another order.
+  A `DELETE` returns the row it removes: `ctid` and `xmin` as the table held them, and `xmax`,
+  `cmin` and `cmax` as the `DELETE` stamped them on its way. So a `RETURNING` list that names
+  one of the five in an `INSERT` or an `UPDATE`, or one of the last three in a `DELETE`, is
+  refused, on one side or on both. It is refused at any depth: inside a subquery the name may
+  be the subquery's own scan, a row as the table holds it, and telling the two apart is scoping
+  the check does not do. `tableoid` stays readable, and so do all six in a `WHERE` and in a
+  query, where the row is one the table holds. For the transaction and command ids the refusal
+  is the cautious answer: two statements at one place in one transaction would return the same
+  ones, and the claim is about a database of rows, which hold neither. `sqleq-fuzz` answers
+  `not-comparable` for the same lists. It runs the two sides one after the other in one
+  transaction, each as a command of its own behind a savepoint, so these columns differ between
+  its two runs of any pair, of one statement against itself too, and it had reported a
+  counterexample for each. The pairs are `tests/pairs/refusals/*_returning_ctid_in_two_orders`,
+  `refusals/update_returning_xmin`, `refusals/delete_returning_xmax` and
+  `dml/delete_returning_ctid_and_xmin`.
 - **A join-delete or join-update is a semi-join only when nothing it assigns or returns reads the
   join.** `DELETE FROM t USING u WHERE p` deletes the rows `EXISTS (SELECT 1 FROM u WHERE p)` keeps,
   but when several `u` rows match, a `SET` or `RETURNING` reading `u` takes an unspecified one of

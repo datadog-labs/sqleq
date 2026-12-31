@@ -1007,6 +1007,27 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A `RETURNING` list that reads a system column its own statement sets is refused** (#576). A
+  list the two sides share is not read: the returned rows are taken to be a function of the rows
+  the statement adds, matches or removes, which are compared. `ctid`, `xmin`, `cmin`, `xmax` and
+  `cmax` of a row an `INSERT` or an `UPDATE` writes are no such function. `ctid` is where the
+  new version landed, which follows the order the rows were written in, and the rest are the
+  transaction and the command that wrote it. So sqleq-solver and cvc5 proved
+  `INSERT INTO t VALUES (1, 10), (2, 20) RETURNING id, ctid` against the same over
+  `(2, 20), (1, 10)`, and `UPDATE t SET a = 0 RETURNING id, ctid` against the same `UPDATE`
+  joined to an ordered subquery of `t`, which PostgreSQL 17 and 18 tell apart on a table of two
+  and of three rows. A `DELETE` stamps `xmax`, `cmin` and `cmax` on the row it removes before
+  its `RETURNING` reads it. The frontend now refuses a `RETURNING` that names one of the five
+  in an `INSERT` or an `UPDATE`, or one of those three in a `DELETE`, anywhere in the list.
+  `ctid` and `xmin` of a deleted row, `tableoid`, and every system column in a `WHERE` or a
+  query are read as before. `sqleq-fuzz` answers `not-comparable` for the same lists, where it
+  reported a counterexample for any pair, a statement against itself included: its two sides
+  run as two commands of one transaction, the second after the first was rolled back. See "A
+  system column the statement itself sets is no value of a row" in `docs/SOUNDNESS.md`; the
+  pairs are `tests/pairs/refusals/*_returning_ctid_in_two_orders`,
+  `refusals/update_returning_xmin`, `refusals/delete_returning_xmax` and
+  `dml/delete_returning_ctid_and_xmin`.
+
 - **A parameter under `IS [NOT] DISTINCT FROM` takes its partner's type** (#566). Postgres
   resolves `IS DISTINCT FROM` through `=`, so an untyped `$1` under it is typed where it meets
   its partner: in `n IS DISTINCT FROM $1`, over a `numeric` `n`, as a `numeric`. Type inference
