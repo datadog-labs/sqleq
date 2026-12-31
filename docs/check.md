@@ -400,7 +400,8 @@ Mechanics worth knowing before reading a slow run:
 - Setup is checked **before any case runs**: a missing binary exits 2 with the
   fix rather than reporting `missing` for every row.
 - A plan may state its pair as a list of goals beside its two queries: an `UPDATE … RETURNING`
-  pair has two, the table left and the rows returned
+  pair has two, the table left and the rows returned, and so has a pair of queries under `WITH`
+  bindings that write, the table the bindings leave and the rows the queries return
   ([SOUNDNESS.md](SOUNDNESS.md#shapes-that-look-like-something-simpler)). `sqleq-solver`
   answers each goal as a problem of its own, in order, and the case is `proved` where every goal
   is; otherwise the bucket is the first goal's that was not, and the driver's row names it

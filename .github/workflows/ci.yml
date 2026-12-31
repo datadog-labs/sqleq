@@ -861,10 +861,13 @@ jobs:
       # And from 32 to 34 with one of tests/pairs/constraints and one of tests/pairs/dml, 29 in
       # all: a join of a table to itself on its key and a DELETE of the rows whose key a subquery
       # over the same table returns, the key being `ctid`. sqleq-solver decides both, and cvc5
-      # answers neither in a minute, nor the same two over a declared key.
+      # answers neither in a minute, nor the same two over a declared key. And from 34 to 38 with
+      # four more of tests/pairs/dml, 33 in all: a query over the rows a `WITH` binding that writes
+      # returns, joined to a table or under an `EXISTS` beside an aggregate. Three are not
+      # equivalent; sqleq-solver proves the fourth, and cvc5 answers none of them in a minute.
       - name: pinned pairs (cvc5)
         env:
-          MAX_TIMEOUTS: "34"
+          MAX_TIMEOUTS: "38"
         run: |
           set -uo pipefail
           test -x target/debug/sqleq-cvc5

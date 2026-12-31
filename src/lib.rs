@@ -305,11 +305,34 @@ fn lower_inner(
         .iter()
         .enumerate()
         .map(|(k, name)| {
+            // The rows a statement returns beside what it writes are a goal whose two queries are
+            // the statements' own, final `ORDER BY` and all. Its plan states the rows alone, as
+            // the block of the pair's plan does that it is the same question as: a sort key no
+            // returned column holds is a column of neither.
+            let _alone = (*name == dml::GOAL_RESULT).then(order::rows_alone);
             let (mut plan, declared, _) = lower_pair(src, ddl_catalog.clone(), source, dml::Select::Goal(k))?;
             attach_constraints(&mut plan, &declared, source);
             Ok(json!({ "name": name, "role": dml::role(name), "plan": plan }))
         })
         .collect();
+    // A pair whose statements return rows beside what they write (`dml::GOAL_RESULT`): the order
+    // those rows come in is the finding of that goal's plan. The plan of the whole pair ends in
+    // no `ORDER BY`, and says nothing of it. So here the goals must lower, and what that one
+    // found is the pair's finding. No plan of the pair holds a key as a column (above), so an
+    // order that would take one to compare is one that was not compared.
+    if goals.contains(&dml::GOAL_RESULT) {
+        let plans = plans?;
+        let found = plans.iter().find(|g| g["name"] == dml::GOAL_RESULT).and_then(|g| order::Orderings::of_plan(&g["plan"]));
+        if let Some(mut found) = found {
+            if found.order == order::Order::Keys {
+                found.order = order::Order::Unordered(order::Unordered::NotCompared);
+                found.added = 0;
+            }
+            input["order"] = found.to_json();
+        }
+        input["goals"] = json!(plans);
+        return Ok(input);
+    }
     if let (false, Ok(plans)) = (goals.is_empty(), plans) {
         input["goals"] = json!(plans);
     }

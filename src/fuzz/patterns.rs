@@ -25,7 +25,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use sqlparser::ast::{SetExpr, Statement};
+use sqlparser::ast::{Query, SetExpr, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::fuzz::gen::{lit, Val};
@@ -788,6 +788,39 @@ fn stmt_returns(stmt: &Statement) -> bool {
     }
 }
 
+/// Whether this statement is a query one of whose `WITH` bindings writes:
+/// `WITH w AS (UPDATE t SET .. RETURNING ..) SELECT .. FROM w`.
+///
+/// Such a statement has the two results a mutation with a `RETURNING` has, the rows it returns and
+/// the tables it leaves, and they are as independent: Postgres runs the binding once and to the
+/// end whether the query reads all of it, some of it or none. Observed by its rows alone, two
+/// statements whose bindings store different values and whose queries do not show them would be
+/// handed a `no-counterexample` that never looked at the tables.
+///
+/// Read from the AST, as [`has_returning`] is, behind the same kind of cheap gate. A statement
+/// that does not parse answers `false`, and is observed as the query its leading keyword says.
+pub fn binding_writes(stmt: &str) -> bool {
+    fn writes(q: &Query) -> bool {
+        let bound = |w: &sqlparser::ast::With| {
+            w.cte_tables.iter().any(|c| {
+                matches!(
+                    &*c.query.body,
+                    SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+                )
+            })
+        };
+        // A statement in parentheses is a query whose body is the statement.
+        q.with.as_ref().is_some_and(bound) || matches!(&*q.body, SetExpr::Query(inner) if writes(inner))
+    }
+    if !MUTATES.is_match(stmt) {
+        return false;
+    }
+    match crate::parse::sql(&PostgreSqlDialect {}, stmt).as_deref() {
+        Ok([Statement::Query(q)]) => writes(q),
+        _ => false,
+    }
+}
+
 /// Why the rows this statement returns cannot be compared between the two sides, if they cannot:
 /// its `RETURNING`, or that of a statement under its `WITH`, reads a system column the statement
 /// itself sets on the row (`ctid`, `xmin`, `cmin`, `xmax` or `cmax` of a row version an `INSERT` or
@@ -800,9 +833,14 @@ fn stmt_returns(stmt: &Statement) -> bool {
 /// statement against itself too, and a difference in them says nothing about the pair. The
 /// frontend refuses the same lists (`dml`, "A row version's own columns").
 ///
+/// So does a query under a `WITH` binding that writes, wherever it names `xmax`, `cmin` or `cmax`:
+/// the binding stamps them on the rows it writes, which the query still reads (`dml`, "A binding
+/// that writes").
+///
 /// Read from the AST, as [`has_returning`] is, and `None` where the statement does not parse.
 pub fn returns_row_version(stmt: &str) -> Option<String> {
-    if !RETURNING_WORD.is_match(stmt) {
+    // A binding that writes need return nothing for the query around it to read what it wrote.
+    if !RETURNING_WORD.is_match(stmt) && !MUTATES.is_match(stmt) {
         return None;
     }
     match crate::parse::sql(&PostgreSqlDialect {}, stmt) {
