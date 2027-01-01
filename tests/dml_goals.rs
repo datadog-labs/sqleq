@@ -97,6 +97,51 @@ fn an_update_reading_its_from_list_lists_what_its_plans_assume() {
     assert!(ir::goals(&none).unwrap().is_none());
 }
 
+/// A `RETURNING` list that reads the `FROM` list is the pair's second goal, the query over the
+/// matches of the join, and its statement is read over the join whatever its `SET` reads.
+#[test]
+fn an_update_returning_its_from_list_lists_the_rows_over_the_join() {
+    let joined = |pair: &str| plan(&format!("CREATE TABLE u (k INT PRIMARY KEY, x INT);\n{pair}"));
+    let names = |plan: &Value| -> Vec<String> {
+        ir::goals(plan).unwrap().unwrap().iter().map(|g| g.name.clone()).collect()
+    };
+    // One list on both sides: still read, each over its own join.
+    let same = joined(
+        "UPDATE t SET a = 1 FROM u WHERE u.k = t.b RETURNING t.id, u.x;
+         UPDATE t SET a = 1 FROM u WHERE t.b = u.k RETURNING t.id, u.x;",
+    );
+    assert_eq!(names(&same), ["rows", "returning", "determinacy-a", "determinacy-b"]);
+    let goals = ir::goals(&same).unwrap().unwrap();
+    for goal in &goals {
+        Input::parse(&goal.plan).unwrap_or_else(|e| panic!("goal {} is not a plan: {e}", goal.name));
+    }
+    // The list is the query it would be written as: the join's matches, the stored value in
+    // place of the column assigned.
+    let read = joined(
+        "SELECT t.id, u.x, CAST(1 AS INT) FROM t CROSS JOIN u WHERE u.k = t.b;
+         SELECT t.id, u.x, CAST(1 AS INT) FROM t CROSS JOIN u WHERE t.b = u.k;",
+    );
+    let listed = joined(
+        "UPDATE t SET a = 1 FROM u WHERE u.k = t.b RETURNING t.id, u.x, a;
+         UPDATE t SET a = 1 FROM u WHERE t.b = u.k RETURNING t.id, u.x, t.a;",
+    );
+    assert_eq!(ir::goals(&listed).unwrap().unwrap()[1].plan["queries"], read["queries"]);
+    // A list that reads the target alone beside one that reads the join: one assumption.
+    let one = joined(
+        "UPDATE t SET a = 1 FROM u WHERE u.k = t.b RETURNING t.id;
+         UPDATE t SET a = 1 FROM u WHERE u.k = t.b RETURNING u.k;",
+    );
+    assert_eq!(names(&one), ["rows", "returning", "determinacy-b"]);
+    // What holds the list's columns without naming them is refused.
+    for list in ["*", "u.*", "u", "t.id, (SELECT max(x) FROM u)"] {
+        let update = format!("UPDATE t SET a = 1 FROM u WHERE u.k = t.b RETURNING {list}");
+        let e = sqleq::lower_sql(&format!("{DDL} CREATE TABLE u (k INT PRIMARY KEY, x INT);\n{update}; {update};"))
+            .expect_err("refused")
+            .to_string();
+        assert!(e.contains("RETURNING item that may read the FROM list"), "{list}: {e}");
+    }
+}
+
 /// Two `RETURNING` lists that differ are a goal of their own: each list as the query it is over
 /// the rows its statement returns from. The first goal is the one the pair has without them.
 #[test]

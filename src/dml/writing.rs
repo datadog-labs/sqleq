@@ -413,7 +413,7 @@ fn update_returns(cat: &Catalog, u: &Update) -> Result<Option<Query>> {
     // The checks of a statement's own list, which `update_pair` runs on a copy that has none.
     let (target, sets, pred, joined) = set_map(cat, u)?;
     if joined.is_some() {
-        return Err(refused("that is an UPDATE ... FROM whose SET may read the FROM list"));
+        return Err(refused("that is an UPDATE ... FROM whose SET or RETURNING may read the FROM list"));
     }
     let Some(items) = u.returning.as_deref() else { return Ok(None) };
     let name = target_name(target)?;
@@ -594,7 +594,7 @@ fn part(cat: &Catalog, a: Writes, b: Writes, params: [&crate::params::Named; 2])
             let bare = |u: &Update| Update { returning: None, ..u.clone() };
             let (qa, qb, mut stores, assumed) = update_pair(cat, &bare(ua), &bare(ub), Select::Joined, params)?;
             if !assumed.is_empty() {
-                return Err(refused("that is an UPDATE ... FROM whose SET may read the FROM list"));
+                return Err(refused("that is an UPDATE ... FROM whose SET or RETURNING may read the FROM list"));
             }
             for (stored, u) in stores.iter_mut().zip([ua, ub]) {
                 // What each list reads again of the row its statement stores.
