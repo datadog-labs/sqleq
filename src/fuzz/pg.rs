@@ -2356,7 +2356,12 @@ fn run_pair(
 
     let is_query_a = is_query(a);
     let is_query_b = is_query(b);
-    if is_query_a != is_query_b {
+    // A query one of whose bindings writes returns rows and leaves tables, as a mutation with a
+    // `RETURNING` does, and is observed as one: its rows, then every table the pair names. So is
+    // the other side: a query, whose tables are as they were where it writes nothing, or a
+    // mutation, which is then compared with it. See [`pat::binding_writes`].
+    let writing = (is_query_a && pat::binding_writes(a)) || (is_query_b && pat::binding_writes(b));
+    if is_query_a != is_query_b && !writing {
         return Verdict::NotComparable(format!(
             "mixed-kind: {} vs {}",
             if is_query_a { "query" } else { "mutation" },
@@ -2365,11 +2370,12 @@ fn run_pair(
     }
     let ret_a = pat::has_returning(a);
     let ret_b = pat::has_returning(b);
-    if ret_a != ret_b {
+    // Whether each side returns rows: a query does, where the pair is observed by what it leaves.
+    if (ret_a || (writing && is_query_a)) != (ret_b || (writing && is_query_b)) {
         return Verdict::NotComparable(format!(
             "one-sided RETURNING: {} vs {}",
-            if ret_a { "returning" } else { "none" },
-            if ret_b { "returning" } else { "none" },
+            if ret_a || is_query_a { "returning" } else { "none" },
+            if ret_b || is_query_b { "returning" } else { "none" },
         ));
     }
     // Nor is a list that reads a system column its own statement sets: the two runs differ in
@@ -2377,11 +2383,6 @@ fn run_pair(
     if let Some(why) = pat::returns_row_version(a).or_else(|| pat::returns_row_version(b)) {
         return Verdict::NotComparable(why);
     }
-    // A query one of whose bindings writes returns rows and leaves tables, as a mutation with a
-    // `RETURNING` does, and is observed as one: its rows, then every table the pair names. So is
-    // the other side, whose tables are as they were where it writes nothing. See
-    // [`pat::binding_writes`].
-    let writing = is_query_a && is_query_b && (pat::binding_writes(a) || pat::binding_writes(b));
 
     // --- the schema, verbatim ---
     let started = Instant::now();

@@ -9,6 +9,22 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **A statement that writes several tables is compared, table by table.** A pair such as
+  `WITH gone AS (DELETE FROM p … RETURNING id) DELETE FROM c WHERE pid IN (SELECT id FROM gone)`
+  against another spelling of it was refused (a second statement that writes). Each statement
+  of such a statement, a binding or the statement itself, reads the tables as they were and the
+  rows the bindings before it return, so the pair is now a goal `rows:<table>` for each table
+  the two write and `result` where both return rows. The goals are matched by the table,
+  whichever statement of a side writes it and in whatever order. A bare
+  `UPDATE … RETURNING` or `DELETE … RETURNING` is compared with the query over a binding that
+  is that statement. Refused, each by name: one table written twice, two written tables of
+  which one is not shown by the DDL to keep its rows in a heap of its own (a partitioned
+  table, one another inherits from, a view), two written tables each at an end of a foreign
+  key with an action (`CASCADE`, `SET NULL`, `SET DEFAULT`, on delete or on update), an
+  `INSERT` in a binding or as the statement, two statements that do not write the same
+  tables, and one that returns rows beside one that returns none. `sqleq-fuzz` on PostgreSQL
+  now compares a query one of whose bindings writes with a statement that writes and returns
+  rows. PostgreSQL only. See "Several statements that write" in `docs/SOUNDNESS.md`.
 - **A query under a `WITH` binding that writes is compared.** A pair of statements such as
   `WITH w AS (UPDATE t SET … WHERE … RETURNING …) SELECT … FROM w JOIN u …` was refused whole
   (`WITH clause that is not inlined`). Postgres runs such a binding once and to the end, and

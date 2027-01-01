@@ -547,6 +547,73 @@ fn a_binding_that_writes_is_observed_by_the_table_it_leaves() {
     );
 }
 
+/// A query one of whose bindings writes is compared with a statement that writes and returns
+/// rows: each is its rows and the tables it leaves. Against one that returns none there is
+/// nothing to compare its rows with.
+#[test]
+fn a_query_that_writes_is_compared_with_a_statement_that_returns_rows() {
+    // The statement is the query over a binding that is that statement.
+    assert_kind!(
+        r#"WITH w AS (UPDATE "t" SET "a" = "a" + 1 WHERE "id" = $1 RETURNING "id", "a") SELECT "id", "a" FROM w"#,
+        r#"UPDATE "t" SET "a" = "a" + 1 WHERE "id" = $1 RETURNING "id", "a""#,
+        T,
+        "NO-COUNTEREXAMPLE"
+    );
+    // The rows as they were are not the rows it returns.
+    assert_kind!(
+        r#"WITH w AS (UPDATE "t" SET "a" = "a" + 1 RETURNING "id") SELECT "t"."id", "t"."a" FROM "t", w WHERE w."id" = "t"."id""#,
+        r#"UPDATE "t" SET "a" = "a" + 1 RETURNING "id", "a""#,
+        T,
+        "NOT-EQUIVALENT"
+    );
+    // The same rows returned, and another table left.
+    assert_kind!(
+        r#"UPDATE "t" SET "a" = 1 RETURNING "id""#,
+        r#"WITH w AS (UPDATE "t" SET "a" = 2 RETURNING "id") SELECT "id" FROM w"#,
+        T,
+        "NOT-EQUIVALENT"
+    );
+    let Some(o) = outcome(
+        r#"WITH w AS (UPDATE "t" SET "a" = 1 RETURNING "id") SELECT "id" FROM w"#,
+        r#"UPDATE "t" SET "a" = 1"#,
+        T,
+    ) else {
+        return;
+    };
+    match o.verdict {
+        Verdict::NotComparable(why) => assert_eq!(why, "one-sided RETURNING: returning vs none"),
+        v => panic!("{}", v.label()),
+    }
+    // A query that writes nothing and a statement that writes are still two kinds.
+    let Some(o) = outcome(r#"SELECT "id" FROM "t""#, r#"DELETE FROM "t" RETURNING "id""#, T) else {
+        return;
+    };
+    match o.verdict {
+        Verdict::NotComparable(why) => assert_eq!(why, "mixed-kind: query vs mutation"),
+        v => panic!("{}", v.label()),
+    }
+}
+
+/// A statement that writes under a binding that writes is observed by every table the pair
+/// names: two that agree on one table are told apart by the other.
+#[test]
+fn a_statement_that_writes_two_tables_is_observed_by_both() {
+    let two = r#"create table "t" ("id" INTEGER PRIMARY KEY, "a" INTEGER);
+create table "u" ("k" INTEGER PRIMARY KEY, "x" INTEGER)"#;
+    assert_kind!(
+        r#"WITH w AS (DELETE FROM "t" WHERE "a" = 1 RETURNING "id") DELETE FROM "u" WHERE "k" IN (SELECT "id" FROM w)"#,
+        r#"WITH w AS (DELETE FROM "t" WHERE "a" = 1 RETURNING "id") DELETE FROM "u" WHERE "k" IN (SELECT "id" FROM "t")"#,
+        two,
+        "NOT-EQUIVALENT"
+    );
+    assert_kind!(
+        r#"WITH w AS (DELETE FROM "t" WHERE "a" = 1) DELETE FROM "u" WHERE "x" = 1"#,
+        r#"WITH w AS (DELETE FROM "u" WHERE "x" = 1) DELETE FROM "t" WHERE "a" = 1"#,
+        two,
+        "NO-COUNTEREXAMPLE"
+    );
+}
+
 // -- The clock ----------------------------------------------------------------------------------
 
 const EVENTS: &str = r#"create table "e" ("id" INTEGER PRIMARY KEY, "at" TIMESTAMPTZ NOT NULL)"#;

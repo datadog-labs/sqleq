@@ -269,6 +269,12 @@ pub struct Stated {
     /// Whether the table is partitioned: each of its rows is one of a partition, and it holds none
     /// of its own, so `ONLY` of it reads no row (`read_inheritance_markers` in the crate root).
     pub partitioned: bool,
+    /// Whether a foreign key with an action may tie the table's rows to another table's: the
+    /// table, or one that holds rows of it, is at either end of a `FOREIGN KEY` that says
+    /// `CASCADE`, `SET NULL` or `SET DEFAULT`, `ON DELETE` or `ON UPDATE` ([`Elsewhere`]). A write
+    /// to the referenced table then writes the referring one's rows. Read where one statement
+    /// writes two tables (`dml`, "Several statements that write").
+    pub acted: bool,
 }
 
 /// A `FOREIGN KEY`: a row of the table whose `cols` are all non-NULL has, in the table at index
@@ -1571,6 +1577,14 @@ struct Elsewhere {
     keys: Vec<(String, Vec<String>)>,
     /// A statement says such an action where [`Elsewhere::of`] did not find a key.
     keys_unseen: bool,
+    /// The last names, folded, of the tables at either end of a key with an action of either
+    /// kind, `ON DELETE` or `ON UPDATE` ([`Stated::acted`]).
+    acting: Vec<String>,
+    /// How many such actions the keys read so far state, for the count below.
+    actions: usize,
+    /// A statement says an action of either kind where [`Elsewhere::of`] did not find a key, or
+    /// a key names a table this cannot read: any two tables may be tied.
+    acting_unseen: bool,
     /// Each pair of tables of which one holds rows of the other, by their last names: a table
     /// and one that inherits from it, a partitioned table and a partition. A key that references
     /// a table is followed from every table these pairs tie to it ([`Elsewhere::relatives`]),
@@ -1602,17 +1616,21 @@ impl Elsewhere {
                     let words = crate::rejected_ddl::words(sql);
                     let says = |phrase: &str| words.as_ref().is_none_or(|w| w.contains(phrase));
                     found.keys_unseen |= says("ON UPDATE CASCADE") || says("ON UPDATE SET");
+                    found.acting_unseen |= says("ON UPDATE CASCADE")
+                        || says("ON UPDATE SET")
+                        || says("ON DELETE CASCADE")
+                        || says("ON DELETE SET");
                     found.key_expression |= says("PARTITION BY");
                     found.family_unseen |= says("PARTITION OF") || says("ATTACH PARTITION") || says("INHERIT");
                     found.read(crate::rejected_ddl::read(sql));
                     continue;
                 }
             };
-            let before = found.keys.len();
-            let column = |c: &ColumnDef, found: &mut Elsewhere| {
+            let (before, acted) = (found.keys.len(), found.actions);
+            let column = |from: &ObjectName, c: &ColumnDef, found: &mut Elsewhere| {
                 for o in &c.options {
                     if let ColumnOption::ForeignKey(f) = &o.option {
-                        found.key(f);
+                        found.key(from, f);
                     }
                 }
             };
@@ -1620,10 +1638,10 @@ impl Elsewhere {
             // below for one the walk did not reach.
             let text = match st {
                 Statement::CreateTable(ct) => {
-                    ct.columns.iter().for_each(|c| column(c, &mut found));
+                    ct.columns.iter().for_each(|c| column(&ct.name, c, &mut found));
                     for con in &ct.constraints {
                         if let TableConstraint::ForeignKey(f) = con {
-                            found.key(f);
+                            found.key(&ct.name, f);
                         }
                     }
                     if let Some(key) = &ct.partition_by {
@@ -1639,9 +1657,11 @@ impl Elsewhere {
                     for op in &at.operations {
                         match op {
                             AlterTableOperation::AddConstraint { constraint: TableConstraint::ForeignKey(f), .. } => {
-                                found.key(f)
+                                found.key(&at.name, f)
                             }
-                            AlterTableOperation::AddColumn { column_def, .. } => column(column_def, &mut found),
+                            AlterTableOperation::AddColumn { column_def, .. } => {
+                                column(&at.name, column_def, &mut found)
+                            }
                             AlterTableOperation::Inherit { parent } => found.related(&at.name, parent),
                             AlterTableOperation::AttachPartitionOf { partition, .. } => {
                                 found.related(&at.name, partition)
@@ -1670,14 +1690,26 @@ impl Elsewhere {
             if let Some(text) = text {
                 let said = text.matches("ON UPDATE CASCADE").count() + text.matches("ON UPDATE SET ").count();
                 found.keys_unseen |= said > found.keys.len() - before;
+                let deleted = text.matches("ON DELETE CASCADE").count() + text.matches("ON DELETE SET ").count();
+                found.acting_unseen |= said + deleted > found.actions - acted;
             }
         }
         found
     }
 
-    fn key(&mut self, f: &ForeignKeyConstraint) {
+    /// Read one key of the table `from`.
+    fn key(&mut self, from: &ObjectName, f: &ForeignKeyConstraint) {
         use ReferentialAction::{Cascade, SetDefault, SetNull};
-        if !matches!(f.on_update, Some(Cascade | SetNull | SetDefault)) {
+        let acts = |a: &Option<ReferentialAction>| matches!(a, Some(Cascade | SetNull | SetDefault));
+        let actions = usize::from(acts(&f.on_delete)) + usize::from(acts(&f.on_update));
+        if actions > 0 {
+            self.actions += actions;
+            match (last_name(from), last_name(&f.foreign_table)) {
+                (Some(from), Some(to)) => self.acting.extend([from, to]),
+                _ => self.acting_unseen = true,
+            }
+        }
+        if !acts(&f.on_update) {
             return;
         }
         let cols = f.referred_columns.iter().map(crate::dml::fold_ident).collect();
@@ -1766,6 +1798,9 @@ impl Elsewhere {
             followed.sort_unstable();
             followed.dedup();
             t.stated.followed = followed;
+            t.stated.acted = self.acting_unseen
+                || relatives.iter().any(|r| self.acting.contains(r))
+                || (self.family_unseen && !self.acting.is_empty());
             t.stated.routed = self.key_expression && name.is_some_and(|n| self.partitioned.contains(n));
             // `relatives` starts with the table itself, which the reader has marked.
             let on_a_relative = relatives.iter().skip(1).any(|r| self.triggered.contains(r))

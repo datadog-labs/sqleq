@@ -351,3 +351,172 @@ fn what_sees_the_write_of_a_binding_is_refused() {
     }
 }
 
+
+/// Two tables the DDL creates, each kept in a heap of its own, with a key between them that
+/// refuses and does not act.
+const TWO: &str = "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT NOT NULL);
+                   CREATE TABLE u (k INT PRIMARY KEY, x INT, t_id INT REFERENCES t (id));";
+
+fn plan_over(ddl: &str, pair: &str) -> Value {
+    sqleq::lower_sql(&format!("{ddl}\n{pair}")).unwrap_or_else(|e| panic!("{pair} does not lower: {e}"))
+}
+
+fn refused_over(ddl: &str, pair: &str) -> String {
+    match sqleq::lower_sql(&format!("{ddl}\n{pair}")) {
+        Ok(_) => panic!("{pair} lowers over {ddl}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// A statement that writes two tables, one in a binding and one itself: a goal for each table,
+/// which is the pair the two statements on that table are by themselves, the binding being the
+/// rows it returns.
+#[test]
+fn a_statement_that_writes_several_tables_lists_a_goal_for_each() {
+    let pair = "WITH w AS (DELETE FROM t WHERE b = 2 RETURNING id) DELETE FROM u WHERE t_id IN (SELECT id FROM w);
+                WITH w AS (DELETE FROM t WHERE 2 = b RETURNING id) DELETE FROM u WHERE t_id IN (SELECT id FROM t WHERE b = 2);";
+    let plan = plan_over(TWO, pair);
+    let goals = ir::goals(&plan).expect("the list is read").expect("the plan lists its goals");
+    assert_eq!(goals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["rows:t", "rows:u"]);
+    assert_eq!(goals.iter().map(|g| g.role).collect::<Vec<_>>(), [ir::Role::Claim, ir::Role::Claim]);
+    for goal in &goals {
+        Input::parse(&goal.plan).unwrap_or_else(|e| panic!("goal {} is not a plan: {e}", goal.name));
+        assert!(goal.plan.get("goals").is_none(), "goal {} lists goals of its own", goal.name);
+    }
+    // The rows each `DELETE` removes, at the table's width.
+    let first = plan_over(TWO, "SELECT t.id, t.a, t.b FROM t WHERE b = 2; SELECT t.id, t.a, t.b FROM t WHERE 2 = b;");
+    assert_eq!(goals[0].plan["queries"], first["queries"]);
+    // The second under the binding it names, which is the rows the first returns.
+    let second = plan_over(
+        TWO,
+        "WITH w AS (SELECT id FROM t WHERE b = 2) SELECT u.k, u.x, u.t_id FROM u WHERE t_id IN (SELECT id FROM w);
+         SELECT u.k, u.x, u.t_id FROM u WHERE t_id IN (SELECT id FROM t WHERE b = 2);",
+    );
+    assert_eq!(goals[1].plan["queries"], second["queries"]);
+    // The plan's own two queries state both, and no order: nothing is returned.
+    Input::parse(&plan).expect("the plan of the pair is a plan");
+    for query in plan["queries"].as_array().expect("two queries") {
+        assert_eq!(query["union"].as_array().map(Vec::len), Some(2), "{query}");
+    }
+    assert!(plan.get("order").is_none());
+    // Three statements that write, and a query: four goals.
+    let three = "WITH x AS (DELETE FROM t WHERE b = 2 RETURNING id),
+                      y AS (UPDATE u SET x = 0 WHERE t_id IN (SELECT id FROM x) RETURNING k)
+                 SELECT k FROM y ORDER BY k";
+    let plan = plan_over(&format!("{TWO} CREATE TABLE s (n INT PRIMARY KEY);"), &format!(
+        "{three}; WITH z AS (SELECT 1 AS one), {} ;", three.strip_prefix("WITH ").unwrap()
+    ));
+    let goals = ir::goals(&plan).unwrap().unwrap();
+    assert_eq!(goals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["rows:t", "rows:u", "result"]);
+    assert_eq!(plan["order"]["finding"], "same");
+    // A block for each, the union of the ones before it being the first branch of the next.
+    fn blocks(rel: &Value) -> usize {
+        rel["union"].as_array().map_or(1, |branches| branches.iter().map(blocks).sum())
+    }
+    for query in plan["queries"].as_array().expect("two queries") {
+        assert_eq!(blocks(query), 3, "{query}");
+    }
+}
+
+/// A statement that writes and returns rows is the query over a binding that is that statement:
+/// the same table left, the same rows returned.
+#[test]
+fn a_statement_that_writes_is_compared_with_the_query_over_its_binding() {
+    let pair = "WITH w AS (UPDATE t SET a = 1 WHERE b = 2 RETURNING id, a) SELECT id, a FROM w;
+                UPDATE t SET a = 1 WHERE 2 = b RETURNING id, a;";
+    let plan = plan(pair);
+    let goals = ir::goals(&plan).unwrap().unwrap();
+    assert_eq!(goals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["rows", "result"]);
+    let bare = self::plan("UPDATE t SET a = 1 WHERE b = 2; UPDATE t SET a = 1 WHERE 2 = b;");
+    assert_eq!(goals[0].plan["queries"], bare["queries"]);
+    let read = self::plan(
+        "WITH w AS (SELECT id, a FROM (SELECT id, CAST(1 AS integer) AS a, b FROM t WHERE b = 2) AS t)
+         SELECT id, a FROM w;
+         SELECT id, a FROM (SELECT id, CAST(1 AS integer) AS a, b FROM t WHERE 2 = b) AS t;",
+    );
+    assert_eq!(goals[1].plan["queries"], read["queries"]);
+    assert!(plan.get("order").is_none());
+    // The statement's own rows come in no order, and the query's in the one it asks for: an order
+    // on one side only, as between two queries.
+    let ordered = self::plan(&pair.replace("FROM w;", "FROM w ORDER BY id;"));
+    assert_eq!(ordered["order"]["finding"], "unordered");
+    assert_eq!(ordered["order"]["reason"], "one-side");
+    assert_eq!(ordered["order"], ir::goals(&ordered).unwrap().unwrap()[1].plan["order"]);
+    // So for a statement under a binding of its own.
+    let under = "WITH gone AS (DELETE FROM u WHERE x = 0 RETURNING k) UPDATE t SET a = 1 WHERE b = 2 RETURNING id";
+    let ordered = plan_over(TWO, &format!(
+        "{under}; WITH gone AS (DELETE FROM u WHERE x = 0 RETURNING k),
+                       w AS (UPDATE t SET a = 1 WHERE b = 2 RETURNING id) SELECT id FROM w ORDER BY id;"
+    ));
+    assert_eq!(ordered["order"]["reason"], "one-side");
+    // One that returns nothing returns no rows to compare with a query's.
+    let e = refused_over(DDL, "WITH w AS (UPDATE t SET a = 1 RETURNING id) SELECT id FROM w; UPDATE t SET a = 1;");
+    assert!(e.contains("one statement returns rows and the other returns none"), "{e}");
+    // A query that writes nothing writes other tables than one that does.
+    let e = refused_over(DDL, "WITH w AS (DELETE FROM t RETURNING id) SELECT id FROM w; SELECT id FROM t;");
+    assert!(e.contains("do not write the same tables"), "{e}");
+}
+
+/// A statement that writes two tables is read as a statement on each only where no write of it
+/// can reach another's rows: two tables the DDL shows to be two heaps, with no foreign key that
+/// acts between them, and no trigger.
+#[test]
+fn tables_one_statement_may_write_through_one_another_are_refused() {
+    let pair = "WITH w AS (DELETE FROM t WHERE b = 2 RETURNING id) DELETE FROM u WHERE t_id IN (SELECT id FROM w);
+                WITH w AS (DELETE FROM t WHERE 2 = b RETURNING id) DELETE FROM u WHERE t_id IN (SELECT id FROM w);";
+    let t = "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT NOT NULL);";
+    let u = |key: &str| format!("{t} CREATE TABLE u (k INT PRIMARY KEY, x INT, t_id INT {key});");
+    let tie = "on tables a foreign key with an action may tie";
+    // A key that acts, on delete or on update, however it is declared.
+    for ddl in [
+        u("REFERENCES t (id) ON DELETE CASCADE"),
+        u("REFERENCES t (id) ON DELETE SET NULL"),
+        u("REFERENCES t ON UPDATE CASCADE"),
+        u("REFERENCES t (id) ON DELETE RESTRICT ON UPDATE SET DEFAULT"),
+        u(", FOREIGN KEY (t_id) REFERENCES t (id) ON DELETE CASCADE"),
+        format!("{} ALTER TABLE u ADD CONSTRAINT fk FOREIGN KEY (t_id) REFERENCES t (id) ON DELETE SET NULL;", u("")),
+        format!("{} ALTER TABLE ONLY public.u ADD FOREIGN KEY (t_id) REFERENCES public.t ON DELETE CASCADE;", u("")),
+    ] {
+        let e = refused_over(&ddl, pair);
+        assert!(e.contains(tie), "{ddl}: {e}");
+    }
+    // In a statement of the DDL that the parser does not read, it may be a key of any table.
+    let unread = format!("{} CREATE TABLE s (n INT REFERENCES t ON DELETE SET NULL (n));", u(""));
+    let e = sqleq::lower_with_ddl(pair, &unread, sqleq::CatalogSource::Declared).expect_err("refused").to_string();
+    assert!(e.contains(tie), "{e}");
+    sqleq::lower_with_ddl(pair, &u("REFERENCES t (id)"), sqleq::CatalogSource::Declared).expect("the DDL as it is lowers");
+    // A key that refuses writes nothing, and one that acts from or into a table the statement
+    // does not write reaches one of the two at most.
+    for ddl in [
+        u(""),
+        u("REFERENCES t (id)"),
+        u("REFERENCES t (id) ON DELETE RESTRICT ON UPDATE NO ACTION"),
+        format!("{} CREATE TABLE s (n INT REFERENCES t ON DELETE CASCADE);", u("REFERENCES t (id)")),
+        format!("{} CREATE TABLE s (n INT PRIMARY KEY); ALTER TABLE u ADD FOREIGN KEY (x) REFERENCES s ON DELETE CASCADE;", u("")),
+    ] {
+        plan_over(&ddl, pair);
+    }
+    // Two keys that act, each into a third table, reach it from both.
+    let both = format!(
+        "{} CREATE TABLE s (n INT REFERENCES t ON DELETE CASCADE, m INT REFERENCES u ON DELETE CASCADE);",
+        u("REFERENCES t (id)")
+    );
+    assert!(refused_over(&both, pair).contains(tie));
+    // A table that holds another's rows, or may: a partitioned table, one another inherits from.
+    let heap = "which the DDL does not show to keep its rows in one heap of its own";
+    for ddl in [
+        format!("{t} CREATE TABLE u (k INT, x INT, t_id INT) PARTITION BY LIST (k);"),
+        format!("{} CREATE TABLE u1 (extra INT) INHERITS (u);", u("")),
+    ] {
+        let e = refused_over(&ddl, pair);
+        assert!(e.contains(heap), "{ddl}: {e}");
+    }
+    // A trigger on either.
+    let triggered = format!("{} CREATE TRIGGER g AFTER DELETE ON u FOR EACH ROW EXECUTE FUNCTION f();", u(""));
+    let e = refused_over(&triggered, pair);
+    assert!(e.contains("which a trigger or rule names"), "{e}");
+    // One table written twice, by a binding and by the statement itself.
+    let twice = "WITH w AS (DELETE FROM t WHERE b = 2 RETURNING id) UPDATE t SET a = 0 WHERE b = 3";
+    let e = refused_over(t, &format!("{twice}; {twice};"));
+    assert!(e.contains("beside another statement that writes the same table"), "{e}");
+}

@@ -450,8 +450,9 @@
 //! ```
 //!
 //! Such a statement has two results, the tables it leaves and the rows its own query returns. A
-//! pair of them is two goals ([`writing`]): `rows`, what the two bindings leave, and `result`
-//! ([`GOAL_RESULT`]), the two queries. Each is a query over the tables as they were, by how
+//! pair of them, each with one binding that writes, is two goals ([`writing`]): `rows`, what the
+//! two bindings leave, and `result` ([`GOAL_RESULT`]), the two queries. (More than one statement
+//! that writes: the next section.) Each is a query over the tables as they were, by how
 //! Postgres runs the statement (17.11 and 18.7 agree on each of these):
 //!
 //! * **Every scan reads the rows as they were before the statement.** The binding's own
@@ -527,13 +528,76 @@
 //! defines stays a name like any other: one that reads a table by itself may see the write, in
 //! such a statement as in an `UPDATE`.
 //!
-//! **What is read.** One binding that writes on each side, an `UPDATE` or a `DELETE` whose
-//! `FROM` or `USING` only filters, under a statement that is a query. Refused: an `INSERT`; a
-//! second binding that writes, or a statement that writes itself, which may write one table twice
-//! or two tables a foreign key ties; an `UPDATE … FROM` whose `SET` reads its list, whose
-//! assumptions are not carried here; `WITH RECURSIVE`; a binding on one side only; two bindings
-//! of two kinds. `sqleq-fuzz` observes such a statement as it does a mutation with a `RETURNING`:
-//! by its rows and by the tables it leaves.
+//! **What is read.** A binding that is an `UPDATE` or a `DELETE` whose `FROM` or `USING` only
+//! filters. Refused: an `INSERT`; an `UPDATE … FROM` whose `SET` reads its list, whose
+//! assumptions are not carried here; `WITH RECURSIVE`; a binding under a clause of its own.
+//! `sqleq-fuzz` observes such a statement as it does a mutation with a `RETURNING`: by its rows
+//! and by the tables it leaves.
+//!
+//! ## Several statements that write
+//!
+//! A statement may write more than one table: by several bindings, and by itself under them.
+//!
+//! ```text
+//! WITH gone AS (DELETE FROM p WHERE g = 1 RETURNING id),
+//!      kids AS (DELETE FROM c WHERE pid IN (SELECT id FROM gone) RETURNING id)
+//! DELETE FROM d WHERE cid IN (SELECT id FROM kids)
+//! ```
+//!
+//! Every one of them reads the tables as they were and the rows the bindings before it return
+//! (17.11 and 18.7 agree): two bindings on two tables each read the other's table as it was,
+//! whichever is written first, and so does the statement itself, which stands after every
+//! binding and can name each. So each is read by itself, as the one binding above is, and a pair
+//! of such statements is a list of goals ([`writing`]):
+//!
+//! * for each table the two statements write, the rows the two leave of it: the goal of the two
+//!   statements on that table as a pair of their own, under the bindings each can name. Its name
+//!   is [`GOAL_ROWS`] where the pair writes one table and `rows:<table>` where it writes several;
+//! * [`GOAL_RESULT`], where the two statements return rows: a query's own rows, or the rows the
+//!   `RETURNING` of a statement that writes returns, read as a binding's are.
+//!
+//! The goals are matched by the table. The two statements must write the same tables, each by
+//! statements of one kind; which of a side's statements is a binding and which the statement
+//! itself, and the order they are written in, is not compared, since each reads the tables as
+//! they were. Both return rows or neither does. So a statement that writes and returns rows is
+//! compared with the query over a binding that is that statement:
+//!
+//! ```text
+//! UPDATE t SET … WHERE P RETURNING L   against   WITH w AS (UPDATE t SET … WHERE P RETURNING L) SELECT … FROM w
+//! ```
+//!
+//! The rows a statement itself returns come in no order, and a query's in the one it ends in:
+//! the order of such a pair is the order of the two queries of its `result` goal, as it is for
+//! two queries, so a query that sorts its rows beside a statement that returns them is an
+//! `ORDER BY` on one side only ([`order`][crate::order]).
+//!
+//! **In one query.** A block for each goal, in the union of `tagged_blocks`, under every
+//! binding of the statement. A goal by itself stands under the bindings before its statement, or
+//! under all of them where it is the statement itself or the rows returned.
+//!
+//! **Apart.** That each statement's write is all the whole statement does to its table holds
+//! where no two of them reach one row, and a statement is refused where they may (`Side::apart`
+//! in [`writing`]):
+//!
+//! * *one table written twice.* Of a `DELETE` in a binding and an `UPDATE` of the same row by
+//!   the statement itself, the `UPDATE` stands; the other way round the row is deleted; of two
+//!   bindings, the one the executor runs first writes the row and the other writes nothing. None
+//!   of that is read here;
+//! * *two tables that may hold one row.* A partitioned table holds its partitions' rows, a
+//!   table those of the ones that inherit from it, and a view a table's. So where a statement
+//!   writes more than one table, each is one the DDL creates and shows to keep its rows in one
+//!   heap of its own ([`Ctid::Key`][crate::catalog::Ctid]);
+//! * *a foreign key that acts.* `ON DELETE CASCADE` deletes another table's rows, `SET NULL` and
+//!   `SET DEFAULT` write them, and so do the three `ON UPDATE`: under `ON DELETE SET NULL` a
+//!   binding that updates a row of the referring table returns it with the key the statement
+//!   then sets to NULL. Where two of the written tables are at an end of such a key
+//!   ([`Stated::acted`][crate::catalog::Stated]), one write may reach the other's rows, or both
+//!   a third table's. A key that refuses (`NO ACTION`, `RESTRICT`) writes nothing, and a
+//!   statement it stops is outside the claim.
+//!
+//! A trigger or a rule on a written table is refused as it is for one statement. One statement
+//! that writes is asked none of the three: what a key's action then does is a function of the
+//! one write, as it is for a bare statement.
 //!
 //! ## Both sides have to be the same kind of statement
 //!
@@ -627,7 +691,7 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
     // A `DELETE` stores nothing. Two kinds reduced at once leave four queries, which
     // `collect_queries` refuses.
     let mut stores = [Stores::default(), Stores::default()];
-    let mut goals: Vec<&'static str> = Vec::new();
+    let mut goals: Vec<String> = Vec::new();
     // What each `RETURNING` reads again of the row its statement stores, read off the statements
     // before they are replaced: of the kind reduced last, whose stores are the ones returned.
     let returned: Vec<Reread> = if inserts.len() == 2 {
@@ -662,7 +726,7 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
             let (ra, rb) = match returning {
                 // Two lists that differ are a second goal: the rows each returns.
                 Returning::Differs => {
-                    goals = vec![GOAL_ROWS, GOAL_RETURNING];
+                    goals = vec![GOAL_ROWS.to_string(), GOAL_RETURNING.to_string()];
                     delete_returning(cat, a, b, which)?
                 }
                 // A list the two share is a projection of the deleted rows, which are compared.
@@ -700,7 +764,7 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
             install(&mut statements[i], qa)?;
             install(&mut statements[j], qb)?;
             stores = sa;
-            goals = named;
+            goals = named.iter().map(|goal| goal.to_string()).collect();
         }
         _ => return Err(unpaired(statements, "UPDATE")),
     }
@@ -754,8 +818,9 @@ pub struct Reduced {
     /// The names of the pair's goals in order, where the pair states more than one: the queries
     /// installed under [`Select::Joined`] are equivalent exactly where, for each of them, the
     /// queries installed under its [`Select::Goal`] are. Empty for a pair of one goal, which the
-    /// joined queries are.
-    pub goals: Vec<&'static str>,
+    /// joined queries are. A name is one of the constants below, or, where the pair's statements
+    /// write several tables, [`GOAL_ROWS`] with a table's name after a colon ([`writing`]).
+    pub goals: Vec<String>,
 }
 
 /// The goal of an `UPDATE` that every pair of them has: the table the statement leaves.
@@ -865,8 +930,12 @@ pub fn is_dml(st: &Statement) -> bool {
 /// reduction (`lower::set_returning_call_of`): after it, the call is where `unnest::lift` reads
 /// one.
 pub(crate) fn listed(st: &Statement) -> Vec<&Expr> {
-    // Of a query under a binding that writes, the binding's lists.
-    let st = writing::written(st).unwrap_or(st);
+    // Of a statement under bindings that write, their lists, then its own.
+    writing::written(st).into_iter().chain([st]).flat_map(lists).collect()
+}
+
+/// [`listed`], of one statement that writes.
+fn lists(st: &Statement) -> Vec<&Expr> {
     let (returning, assignments, on) = if let Some(d) = as_delete(st) {
         (d.returning.as_deref(), &[][..], None)
     } else if let Some(u) = as_update(st) {
@@ -1990,9 +2059,10 @@ fn update_pair(
         columns: tagged
             .then_some(None)
             .into_iter()
-            .chain((0..t.n_declared).map(|k| sets.iter().any(|(c, _)| *c == cols[k]).then(|| Store::of(t, k).updated(t, k))))
+            .chain((0..t.n_declared).map(|k| {
+                sets.iter().any(|(c, _)| *c == cols[k]).then(|| Store::of(t, k).updated(t, k).guarded(pred.is_some()))
+            }))
             .collect(),
-        guarded: pred.is_some(),
         insert: false,
     };
     let stored = [stores(&sets_a, pred_a), stores(&sets_b, pred_b)];
@@ -2292,23 +2362,55 @@ fn both_goals(rows: Block, returned: Block) -> Query {
 /// [`both_goals`], of two blocks whose widths their select lists do not say: `width` columns in
 /// the first and `listed` in the second, where an item of either may be a wildcard.
 fn goal_blocks(rows: Block, returned: Block, width: usize, listed: usize) -> Query {
-    let mut parsed = crate::parse::sql(
-        &crate::DIALECT,
-        "SELECT 0 AS q_goal, NULL FROM t UNION ALL SELECT 1 AS q_goal, NULL FROM t",
-    )
-    .expect("the skeleton is a constant");
-    let Some(Statement::Query(mut q)) = parsed.pop() else { unreachable!("the skeleton is one query") };
-    let SetExpr::SetOperation { left, right, .. } = &mut *q.body else { unreachable!("the skeleton is a union") };
-    for (block, (items, from, selection), before, after) in [(left, rows, 0, listed), (right, returned, width, 0)] {
-        let SetExpr::Select(s) = &mut **block else { unreachable!("each block is a SELECT") };
+    tagged_blocks(vec![(rows, width), (returned, listed)])
+}
+
+/// [`both_goals`], of any number of blocks, each with the width of its select list: block `k`
+/// carries the tag `k`, a `NULL` for each column of the blocks before it, its own items, and a
+/// `NULL` for each column of the blocks after it.
+///
+/// ```text
+///           SELECT 0 AS q_goal, <block 0>, NULL, …,   NULL, …   FROM … WHERE …
+/// UNION ALL SELECT 1 AS q_goal, NULL, …,   <block 1>, NULL, …   FROM … WHERE …
+/// UNION ALL SELECT 2 AS q_goal, NULL, …,   NULL, …,   <block 2> FROM … WHERE …
+/// ```
+///
+/// The tag partitions the union and each padding is one constant on both sides, so two such
+/// unions of blocks of the same widths are equal exactly where each block is.
+fn tagged_blocks(blocks: Vec<(Block, usize)>) -> Query {
+    let parsed = |sql: &str| -> Query {
+        let mut parsed = crate::parse::sql(&crate::DIALECT, sql).expect("the skeleton is a constant");
+        let Some(Statement::Query(q)) = parsed.pop() else { unreachable!("the skeleton is one query") };
+        *q
+    };
+    let total: usize = blocks.iter().map(|(_, width)| width).sum();
+    let mut before = 0;
+    let mut union: Option<Query> = None;
+    for (k, ((items, from, selection), width)) in blocks.into_iter().enumerate() {
+        let mut block = parsed(&format!("SELECT {k} AS q_goal, NULL FROM t"));
+        let SetExpr::Select(s) = &mut *block.body else { unreachable!("the skeleton is a SELECT") };
         let null = s.projection.pop().expect("the skeleton's NULL");
         s.projection.extend(std::iter::repeat_n(null.clone(), before));
         s.projection.extend(items);
-        s.projection.extend(std::iter::repeat_n(null, after));
+        s.projection.extend(std::iter::repeat_n(null, total - before - width));
         s.from = vec![from];
         s.selection = selection;
+        before += width;
+        union = Some(match union {
+            None => block,
+            // The union so far becomes the left branch of one more, and the block its right.
+            Some(mut so_far) => {
+                let mut joined = parsed("SELECT 0 AS q_goal FROM t UNION ALL SELECT 1 AS q_goal FROM t");
+                let SetExpr::SetOperation { left, right, .. } = &mut *joined.body else {
+                    unreachable!("the skeleton is a union")
+                };
+                std::mem::swap(left, &mut so_far.body);
+                *right = block.body;
+                joined
+            }
+        });
     }
-    *q
+    union.expect("a pair states a goal")
 }
 
 /// A pair of `DELETE`s whose `RETURNING` lists differ ([`Returning::Differs`]), as the query
@@ -3121,7 +3223,7 @@ fn insert_pair(
             (numbered(qa)?, numbered(qb)?)
         }
     };
-    let stored = Stores { columns, guarded: false, insert: true };
+    let stored = Stores { columns, insert: true };
     Ok((qa, qb, [stored.clone(), stored]))
 }
 
@@ -3324,9 +3426,6 @@ pub struct Stores {
     /// Parallel to the query's outputs: the column each one is stored in, or `None` for an output
     /// no assignment stores -- an `UPDATE`'s goal tag, and every column its `SET` does not name.
     columns: Vec<Option<Store>>,
-    /// Whether each stored value is the `THEN` of the `CASE` an `UPDATE`'s `WHERE` became
-    /// ([`project`]): the `ELSE` is the column's old value, which is not stored anew.
-    guarded: bool,
     /// Whether the query is an `INSERT`'s own source, as the statement wrote it, and not the
     /// blocks an `UPDATE` was reduced to.
     insert: bool,
@@ -3393,11 +3492,12 @@ impl Stores {
                     let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else {
                         break;
                     };
+                    let guarded = matches!(self.columns.get(k), Some(Some(store)) if store.guarded);
                     match e {
-                        Expr::Case { operand: None, conditions, .. } if self.guarded && conditions.len() == 1 => {
+                        Expr::Case { operand: None, conditions, .. } if guarded && conditions.len() == 1 => {
                             push(k, &conditions[0].result)
                         }
-                        _ if self.guarded => {}
+                        _ if guarded => {}
                         _ => push(k, e),
                     }
                 }
@@ -3426,6 +3526,9 @@ struct Store {
     /// exactly). A bare `numeric` keeps the scale it is given, and no other type whose `=` is not
     /// identity is known to store one spelling.
     one_spelling: bool,
+    /// Whether the stored value is the `THEN` of the `CASE` an `UPDATE`'s `WHERE` became
+    /// ([`project`]): the `ELSE` is the column's old value, which is not stored anew.
+    guarded: bool,
 }
 
 impl Store {
@@ -3436,7 +3539,15 @@ impl Store {
             declared: t.declared_types.get(k).cloned().unwrap_or_default(),
             read_by: t.generated_reading(k).or_else(|| t.routed_reading()),
             one_spelling: matches!(t.limits.get(k), Some(Some(crate::types::Limit::Numeric { .. }))),
+            guarded: false,
         }
+    }
+
+    /// The store an `UPDATE` makes under a `WHERE`, where `guarded` says it has one
+    /// ([`Store::guarded`]).
+    fn guarded(mut self, guarded: bool) -> Store {
+        self.guarded = guarded;
+        self
     }
 
     /// The store an `UPDATE` makes: one a foreign key may follow into another table
@@ -3517,7 +3628,7 @@ pub fn refuse_observed_stores(input: &mut Value, stores: &[Stores; 2], types: &[
             // and one that would hide such a value under another type is refused in `lower`.
             let Some(class) = types.get(k).and_then(|t| coarse_class(t)) else { continue };
             let Some(reader) = store.reader() else { continue };
-            stored_at(q, k, stored.guarded, &reader, class)?;
+            stored_at(q, k, store.guarded, &reader, class)?;
         }
     }
     Ok(())
@@ -3664,7 +3775,7 @@ mod tests {
         cat: &Catalog,
         sql: &str,
         which: Select,
-    ) -> std::result::Result<(Vec<String>, Vec<&'static str>), String> {
+    ) -> std::result::Result<(Vec<String>, Vec<String>), String> {
         let mut st = crate::parse::sql(&crate::DIALECT, sql).expect("parses");
         let said = reduce(cat, &mut st, which).map_err(|e| e.to_string())?;
         let queries = st
@@ -3807,16 +3918,18 @@ mod tests {
             assert!(e.contains("a data-modifying WITH binding") && e.contains(why), "{a}: {e}");
         };
         // On one side only: the other writes nothing.
-        refused(del, "SELECT a FROM t WHERE b = 1", "in one of the two queries only");
-        refused("SELECT a FROM t WHERE b = 1", del, "in one of the two queries only");
-        // Two kinds, two bindings that write, a statement that writes itself, an `INSERT`.
-        refused(del, "WITH x AS (UPDATE t SET b = 1 RETURNING a) SELECT a FROM x", "an UPDATE in one query and a DELETE");
-        let two = "WITH x AS (DELETE FROM t RETURNING a), y AS (DELETE FROM v RETURNING k) SELECT a FROM x";
-        refused(two, two, "beside another");
-        let main = "WITH x AS (DELETE FROM t RETURNING a) DELETE FROM v WHERE k IN (SELECT a FROM x)";
-        refused(main, main, "under a statement that writes itself");
+        let tables = "in a pair whose two statements do not write the same tables";
+        refused(del, "SELECT a FROM t WHERE b = 1", tables);
+        refused("SELECT a FROM t WHERE b = 1", del, tables);
+        refused(del, "WITH x AS (DELETE FROM v WHERE x = 1 RETURNING k) SELECT k FROM x", tables);
+        // Two kinds, an `INSERT` in a binding and as the statement itself, a statement of another kind.
+        refused(del, "WITH x AS (UPDATE t SET b = 1 RETURNING a) SELECT a FROM x", "an UPDATE in one statement and a DELETE");
         let insert = "WITH x AS (INSERT INTO v VALUES (1, 2) RETURNING k) SELECT k FROM x";
         refused(insert, insert, "that is an INSERT");
+        let main = "WITH x AS (DELETE FROM t RETURNING a) INSERT INTO v SELECT a, a FROM x";
+        refused(main, main, "under a statement that is itself an INSERT or a MERGE");
+        // One statement returns rows and the other none.
+        refused(del, "DELETE FROM t WHERE b = 1", "one statement returns rows and the other returns none");
         let recursive = "WITH RECURSIVE x AS (DELETE FROM t RETURNING a) SELECT a FROM x";
         refused(recursive, recursive, "under WITH RECURSIVE");
         // An `UPDATE ... FROM` whose `SET` reads the list takes an assumption this does not state.
@@ -3857,6 +3970,172 @@ mod tests {
         let earlier =
             "WITH w AS (SELECT k FROM v), x AS (DELETE FROM t WHERE a IN (SELECT k FROM w) RETURNING a) SELECT a FROM x";
         assert!(reduced(&cat, &format!("{earlier}; {earlier}")).is_ok());
+    }
+
+    #[test]
+    fn several_statements_that_write_are_a_goal_for_each_table_and_one_for_the_rows_returned() {
+        let cat = heaps(with_v(&["k", "x"]));
+        // Two bindings on two tables, in one order and in the other. The second of the first
+        // statement names the first; the one of the second that returns nothing is named by none.
+        let pair = "WITH x AS (DELETE FROM t WHERE b = 1 RETURNING a), \
+                    y AS (UPDATE v SET x = 0 WHERE k IN (SELECT a FROM x) RETURNING k) SELECT k FROM y; \
+                    WITH y AS (UPDATE v SET x = 0 WHERE k IN (SELECT a FROM t WHERE b = 1) RETURNING k), \
+                    x AS (DELETE FROM t WHERE 1 = b) SELECT k FROM y";
+        let goal = |k: usize| reduced_as(&cat, pair, Select::Goal(k)).unwrap();
+        // A goal for each table, in the order the first statement writes them, then the rows.
+        assert_eq!(goal(0).1, ["rows:t", "rows:v", GOAL_RESULT]);
+        let returned = "SELECT k FROM (SELECT k AS k, CAST(0 AS INTEGER) AS x FROM v WHERE k IN (SELECT a FROM t WHERE b = 1)) AS v";
+        // Each under the bindings its statement can name, one that writes being the rows it
+        // returns: none before the first statement's `DELETE`, one before the second's.
+        assert_eq!(
+            goal(0).0,
+            ["SELECT t.a, t.b FROM t WHERE b = 1".to_string(), format!("WITH y AS ({returned}) SELECT t.a, t.b FROM t WHERE 1 = b")]
+        );
+        assert_eq!(
+            goal(1).0,
+            [
+                "WITH x AS (SELECT a FROM t WHERE b = 1) \
+                 SELECT k AS k, CASE WHEN k IN (SELECT a FROM x) THEN 0 ELSE x END AS x FROM v",
+                "SELECT k AS k, CASE WHEN k IN (SELECT a FROM t WHERE b = 1) THEN 0 ELSE x END AS x FROM v",
+            ]
+        );
+        // The rows each returns, under every binding; one that returns nothing is left out.
+        assert_eq!(
+            goal(2).0,
+            [
+                "WITH x AS (SELECT a FROM t WHERE b = 1), y AS (SELECT k FROM (SELECT k AS k, CAST(0 AS INTEGER) AS x \
+                 FROM v WHERE k IN (SELECT a FROM x)) AS v) SELECT k FROM y"
+                    .to_string(),
+                format!("WITH y AS ({returned}) SELECT k FROM y"),
+            ]
+        );
+        assert!(reduced_as(&cat, pair, Select::Goal(3)).unwrap_err().contains("internal: goal 3"));
+        // In one query: a block for each goal, beside the columns of the others.
+        let (joined, _) = reduced_as(&cat, pair, Select::Joined).unwrap();
+        let blocks = "SELECT 0 AS q_goal, t.a, t.b, NULL, NULL, NULL FROM t WHERE b = 1 \
+                      UNION ALL SELECT 1 AS q_goal, NULL, NULL, k AS k, \
+                      CASE WHEN k IN (SELECT a FROM x) THEN 0 ELSE x END AS x, NULL FROM v \
+                      UNION ALL SELECT 2 AS q_goal, NULL, NULL, NULL, NULL, q_result.* FROM (SELECT k FROM y) AS q_result";
+        assert!(joined[0].ends_with(blocks), "{}", joined[0]);
+        assert!(joined[1].starts_with(&format!("WITH y AS ({returned}) SELECT 0 AS q_goal, t.a, t.b, NULL")), "{}", joined[1]);
+    }
+
+    #[test]
+    fn a_statement_that_writes_under_a_binding_that_writes_is_one_more_of_them() {
+        let cat = heaps(with_v(&["k", "x"]));
+        // It returns nothing: the pair is the two tables.
+        let pair = "WITH x AS (DELETE FROM t WHERE b = 1 RETURNING a) DELETE FROM v WHERE k IN (SELECT a FROM x); \
+                    WITH x AS (DELETE FROM t WHERE b = 1 RETURNING a) DELETE FROM v WHERE k IN (SELECT a FROM t WHERE b = 1)";
+        let goal = |k: usize| reduced_as(&cat, pair, Select::Goal(k)).unwrap();
+        assert_eq!(goal(0).1, ["rows:t", "rows:v"]);
+        assert_eq!(goal(0).0, ["SELECT t.a, t.b FROM t WHERE b = 1", "SELECT t.a, t.b FROM t WHERE b = 1"]);
+        // The statement itself stands after every binding, and names each.
+        assert_eq!(
+            goal(1).0,
+            [
+                "WITH x AS (SELECT a FROM t WHERE b = 1) SELECT v.k, v.x FROM v WHERE k IN (SELECT a FROM x)",
+                "WITH x AS (SELECT a FROM t WHERE b = 1) SELECT v.k, v.x FROM v WHERE k IN (SELECT a FROM t WHERE b = 1)",
+            ]
+        );
+        assert!(reduced_as(&cat, pair, Select::Goal(2)).unwrap_err().contains("internal: goal 2"));
+        // It returns rows: they are the pair's, as a query's are.
+        let pair = "WITH w AS (SELECT k FROM v), x AS (DELETE FROM t WHERE a IN (SELECT k FROM w) RETURNING a) \
+                    UPDATE v SET x = 1 WHERE k IN (SELECT a FROM x) RETURNING k, x; \
+                    WITH x AS (DELETE FROM t WHERE a IN (SELECT k FROM v) RETURNING a) \
+                    UPDATE v SET x = 1 WHERE k IN (SELECT a FROM x) RETURNING *";
+        let (returned, goals) = reduced_as(&cat, pair, Select::Goal(2)).unwrap();
+        assert_eq!(goals, ["rows:t", "rows:v", GOAL_RESULT]);
+        let rows = "FROM (SELECT k AS k, CAST(1 AS INTEGER) AS x FROM v WHERE k IN (SELECT a FROM x)) AS v";
+        assert_eq!(
+            returned,
+            [
+                format!("WITH w AS (SELECT k FROM v), x AS (SELECT a FROM t WHERE a IN (SELECT k FROM w)) SELECT k, x {rows}"),
+                format!("WITH x AS (SELECT a FROM t WHERE a IN (SELECT k FROM v)) SELECT v.k, v.x {rows}"),
+            ]
+        );
+        // One returns rows and the other none.
+        let one = "WITH x AS (DELETE FROM t RETURNING a) DELETE FROM v WHERE k IN (SELECT a FROM x)";
+        let e = err(&cat, &format!("{one}; {one} RETURNING k"));
+        assert!(e.contains("one statement returns rows and the other returns none"), "{e}");
+        // The target is the table, whatever is bound.
+        let e = err(&cat, "WITH v AS (SELECT a FROM t), x AS (DELETE FROM t RETURNING a) DELETE FROM v; \
+                           WITH v AS (SELECT a FROM t), x AS (DELETE FROM t RETURNING a) DELETE FROM v");
+        assert!(e.contains("under a statement whose target is called as a binding of its WITH is"), "{e}");
+    }
+
+    #[test]
+    fn a_statement_that_writes_is_the_query_over_the_rows_it_returns() {
+        // One table, so no more is asked of it than of a pair of two bare statements.
+        let cat = with_v(&["k", "x"]);
+        let pair = "WITH x AS (UPDATE t SET a = 0 WHERE b = 1 RETURNING a, b) SELECT a, b FROM x; \
+                    UPDATE t SET a = 0 WHERE b = 1 RETURNING a, b";
+        let goal = |k: usize| reduced_as(&cat, pair, Select::Goal(k)).unwrap();
+        assert_eq!(goal(0).1, [GOAL_ROWS, GOAL_RESULT]);
+        let left = "SELECT CASE WHEN b = 1 THEN 0 ELSE a END AS a, b AS b FROM t";
+        assert_eq!(goal(0).0, [left, left]);
+        let rows = "SELECT a, b FROM (SELECT CAST(0 AS INTEGER) AS a, b AS b FROM t WHERE b = 1) AS t";
+        assert_eq!(goal(1).0, [format!("WITH x AS ({rows}) SELECT a, b FROM x"), rows.to_string()]);
+        // Either way round, and with the other side a statement under a `WITH` that only reads.
+        let swapped = "UPDATE t SET a = 0 WHERE b = 1 RETURNING a, b; \
+                       WITH x AS (UPDATE t SET a = 0 WHERE b = 1 RETURNING a, b) SELECT a, b FROM x";
+        assert_eq!(reduced_as(&cat, swapped, Select::Goal(0)).unwrap().1, [GOAL_ROWS, GOAL_RESULT]);
+        let under = "WITH x AS (DELETE FROM t WHERE b = 1 RETURNING a) SELECT a FROM x; \
+                     WITH w AS (SELECT k FROM v) DELETE FROM t WHERE b = 1 AND a IN (SELECT k FROM w) RETURNING a";
+        assert_eq!(
+            reduced_as(&cat, under, Select::Goal(1)).unwrap().0,
+            [
+                "WITH x AS (SELECT a FROM t WHERE b = 1) SELECT a FROM x",
+                "WITH w AS (SELECT k FROM v) SELECT a FROM t WHERE b = 1 AND a IN (SELECT k FROM w)",
+            ]
+        );
+    }
+
+    #[test]
+    fn statements_that_may_write_one_anothers_rows_are_refused() {
+        // SOUNDNESS: each statement that writes is read by itself over the tables as they were,
+        // which is what the whole statement does only where no two of them reach one row.
+        let two = "WITH x AS (DELETE FROM t WHERE b = 1 RETURNING a) DELETE FROM v WHERE k IN (SELECT a FROM x)";
+        let refused = |cat: &Catalog, q: &str, why: &str| {
+            let e = err(cat, &format!("{q}; {q}"));
+            assert!(e.contains("a data-modifying WITH binding") && e.contains(why), "{q}: {e}");
+        };
+        // One table twice: by two bindings, and by a binding and the statement itself.
+        let cat = heaps(with_v(&["k", "x"]));
+        let twice = "beside another statement that writes the same table";
+        refused(&cat, "WITH x AS (DELETE FROM t WHERE b = 1 RETURNING a), y AS (UPDATE t SET b = 2 RETURNING a) SELECT a FROM x", twice);
+        refused(&cat, "WITH x AS (DELETE FROM t WHERE b = 1 RETURNING a) UPDATE t SET b = 2", twice);
+        // Under two names that are one table to the catalog.
+        refused(&cat, "WITH x AS (DELETE FROM t WHERE b = 1) UPDATE s.t SET b = 2", twice);
+        // A table the DDL does not show to keep its rows in one heap of its own: it may be a
+        // view over the other, or hold its rows as a partitioned table does.
+        let heap = "which the DDL does not show to keep its rows in one heap of its own";
+        refused(&with_v(&["k", "x"]), two, heap);
+        let mut one = heaps(with_v(&["k", "x"]));
+        one.tables[1].ctid = crate::catalog::Ctid::Tid;
+        refused(&one, two, heap);
+        // Two tables at an end of a foreign key that acts. One alone is at an end of a key into
+        // a table the statement does not write.
+        let mut tied = heaps(with_v(&["k", "x"]));
+        tied.tables[0].stated.acted = true;
+        assert!(reduced(&tied, &format!("{two}; {two}")).is_ok());
+        tied.tables[1].stated.acted = true;
+        refused(&tied, two, "on tables a foreign key with an action may tie");
+        // A trigger on either.
+        let mut triggered = heaps(with_v(&["k", "x"]));
+        triggered.tables[1].has_trigger = true;
+        let e = err(&triggered, &format!("{two}; {two}"));
+        assert!(e.contains("which a trigger or rule names"), "{e}");
+        // One statement that writes is asked none of it.
+        let alone = "WITH x AS (DELETE FROM t WHERE b = 1 RETURNING a) SELECT a FROM x";
+        let mut plain = with_v(&["k", "x"]);
+        plain.tables[0].stated.acted = true;
+        assert!(reduced(&plain, &format!("{alone}; {alone}")).is_ok());
+    }
+
+    /// `cat`, each of its tables one the DDL shows to keep its rows in one heap of its own.
+    fn heaps(mut cat: Catalog) -> Catalog {
+        cat.tables.iter_mut().for_each(|t| t.ctid = crate::catalog::Ctid::Key);
+        cat
     }
 
     #[test]

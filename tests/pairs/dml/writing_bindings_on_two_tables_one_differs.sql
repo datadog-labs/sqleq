@@ -4,14 +4,14 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit
 -- expect fuzz: counterexample
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: no-proof
+-- expect cvc5: model
 -- expect lean: unsupported
--- origin: a second binding that writes is refused, not lowered (docs/SOUNDNESS.md, "A `WITH`
---   binding that writes"): one statement may then write one table twice, and nothing here
---   compares more than one table
+-- origin: each table a statement writes is a goal of its own: two statements that agree on one
+--   table and on the rows they return are told apart by the other table (docs/SOUNDNESS.md,
+--   "Several statements that write")
 -- witness: t = {(1, 5, 1)}, u = {(1, 9), (2, 8)}: both return 1 and leave t empty; A leaves u =
 --   {(2, 8)} and B leaves u = {(1, 9)}
 CREATE TABLE t (id bigint PRIMARY KEY, a integer, b integer);

@@ -4,14 +4,13 @@
 -- Copyright 2026-Present Datadog, Inc.
 
 -- truth: not-equivalent
--- expect frontend: refuse:unsupported
+-- expect frontend: emit
 -- expect fuzz: counterexample
--- expect sqleq-solver: no-plan
--- expect cvc5: no-plan
+-- expect sqleq-solver: no-proof
+-- expect cvc5: model
 -- expect lean: unsupported
--- origin: a statement that writes, under a binding that writes, is refused, not lowered
---   (docs/SOUNDNESS.md, "A `WITH` binding that writes"). It reads the tables as they were,
---   the binding's target among them
+-- origin: a statement that writes under a binding that writes reads the tables as they were,
+--   the binding's target among them (docs/SOUNDNESS.md, "Several statements that write")
 -- witness: t = {(1, 5, 1)}, u = {(1, 9)}: A deletes the row of u, t holding id 1 still for the
 --   statement, and B leaves it; both leave t empty
 CREATE TABLE t (id bigint PRIMARY KEY, a integer, b integer);
