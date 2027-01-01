@@ -12,8 +12,11 @@
 //!
 //! **The engine is compiled in.** SQLite's own source, at the one version [`VERSION`] names,
 //! built with the crate and linked into `sqleq-fuzz`: no server, and the same engine on every
-//! machine. A build that links another version is refused ([`Session::open`]). Each pair runs in
-//! a database of its own, in memory, that is gone with the pair.
+//! machine. It is built with SQLite's mathematical functions ([`MATH_FUNCS`]), as the SQLite
+//! shell and the distributions' packages are; the crate that compiles it leaves them out unless
+//! the build asks, which `.cargo/config.toml` does (`LIBSQLITE3_FLAGS`). A build that links
+//! another version, or a SQLite without those functions, is refused ([`version`]). Each pair
+//! runs in a database of its own, in memory, that is gone with the pair.
 //!
 //! **The settings.** Every setting a statement's meaning rests on is set on each connection
 //! (`SETTINGS`, `PRAGMAS`), to the value SQLite ships with, but for one: foreign keys are
@@ -36,7 +39,8 @@
 //! `CREATE TABLE`, a `CREATE INDEX`, a `DROP TABLE` or a `DROP INDEX`, and each side is one
 //! `SELECT`, with no parameter. That is read off the text first (`read_ddl`, `read_query`), and
 //! then held by SQLite's authorizer while the statement is compiled (`Gate`): a side may read the
-//! pair's tables and call the functions of [`KNOWN_FUNCS`], and nothing else; the DDL may create
+//! pair's tables and call the functions of [`KNOWN_FUNCS`] and of the lists beside it, and
+//! nothing else; the DDL may create
 //! and drop tables and indexes of the pair's database, and nothing else. A view, a trigger, a
 //! virtual or temporary table, `ATTACH`, a `PRAGMA`, the schema tables, a function that is not a
 //! function of its arguments: none is run. Nor is a statement that names a collation, or the
@@ -202,13 +206,12 @@ const SPECIAL_STREAM: u64 = 0x5bec_1a15_5eed_3550;
 const DENSE_STREAM: u64 = 0xde5e_11e7_5eed_3550;
 
 /// The scalar and window functions a side may call: SQLite's own that return what their
-/// arguments determine, by the names SQLite resolves them to. The aggregates are in
-/// [`AGGREGATES`] and the date and time functions in [`DATE_FUNCS`]. `LIKE` and `GLOB` are the
-/// functions `like` and `glob` to SQLite.
+/// arguments determine, by the names SQLite resolves them to. The mathematical ones are in
+/// [`MATH_FUNCS`], the aggregates in [`AGGREGATES`] and the date and time functions in
+/// [`DATE_FUNCS`]. `LIKE` and `GLOB` are the functions `like` and `glob` to SQLite.
 ///
 /// Left out on purpose: the JSON functions and the full-text and R-tree ones, which no pair has
-/// been checked against; and the mathematical ones (`sqrt`, `pow`, `ceil`, ...), which this build
-/// of SQLite does not have.
+/// been checked against.
 pub const KNOWN_FUNCS: &[&str] = &[
     "abs", "char", "coalesce", "concat", "concat_ws", "format", "glob", "hex", "if", "ifnull", "iif", "instr",
     "length", "like", "likelihood", "likely", "lower", "ltrim", "max", "min", "nullif", "octet_length", "printf",
@@ -217,6 +220,20 @@ pub const KNOWN_FUNCS: &[&str] = &[
     // Window functions.
     "cume_dist", "dense_rank", "first_value", "lag", "last_value", "lead", "nth_value", "ntile", "percent_rank",
     "rank", "row_number",
+];
+
+/// SQLite's mathematical functions, which a side may call as well. SQLite has them only where it
+/// is compiled with `SQLITE_ENABLE_MATH_FUNCTIONS`: the shell, Python's module and the
+/// distributions' packages are, so SQL written for SQLite calls them freely. Here the build asks
+/// for them (`LIBSQLITE3_FLAGS` in `.cargo/config.toml`), and [`version`] refuses a SQLite
+/// without them. `exp`, `ln`, `pow`, the trigonometric ones and their kin are the C library's,
+/// whose last digit may differ from one C library to another: both sides of a pair run on the
+/// one library, and two floats that agree to one part in a thousand million are one value to
+/// this engine.
+pub const MATH_FUNCS: &[&str] = &[
+    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "ceiling", "cos", "cosh", "degrees",
+    "exp", "floor", "ln", "log", "log10", "log2", "mod", "pi", "pow", "power", "radians", "sin", "sinh", "sqrt",
+    "tan", "tanh", "trunc",
 ];
 
 /// SQLite's aggregate functions that a side may call. `min` and `max` are aggregates with one
@@ -462,7 +479,7 @@ impl Gate {
     fn function(&self, name: &str) -> Option<Denied> {
         let f = name.to_ascii_lowercase();
         let has = |list: &[&str]| list.contains(&f.as_str());
-        if has(KNOWN_FUNCS) || has(AGGREGATES) || DATE_FUNCS.iter().any(|(d, ..)| *d == f) {
+        if has(KNOWN_FUNCS) || has(MATH_FUNCS) || has(AGGREGATES) || DATE_FUNCS.iter().any(|(d, ..)| *d == f) {
             None
         } else if has(NONDET_FUNCS) {
             Some(Denied::Nondet(f))
@@ -522,15 +539,33 @@ pub struct Session {
     aside: Arc<Mutex<Connection>>,
 }
 
-/// SQLite's version, if it is the one this engine's verdicts are claims about.
+/// SQLite's version, if this build's SQLite is the one this engine's verdicts are claims about:
+/// the version [`VERSION`] names, compiled with its mathematical functions ([`MATH_FUNCS`]).
 pub fn version() -> Result<&'static str, String> {
     match rusqlite::version() {
-        VERSION => Ok(VERSION),
-        other => Err(format!(
-            "this build links SQLite {other}, and the SQLite engine's verdicts are claims about {VERSION}"
-        )),
+        VERSION => {}
+        other => {
+            return Err(format!(
+                "this build links SQLite {other}, and the SQLite engine's verdicts are claims about {VERSION}"
+            ))
+        }
     }
+    // SQLite says how it was compiled. A build made outside this repository, or with a
+    // `LIBSQLITE3_FLAGS` of its own in the environment, does not read `.cargo/config.toml`'s.
+    let conn = Connection::open_in_memory().map_err(|e| format!("cannot open SQLite: {e}"))?;
+    let with_math: i64 = conn
+        .query_row("SELECT sqlite_compileoption_used('ENABLE_MATH_FUNCTIONS')", [], |row| row.get(0))
+        .map_err(|e| format!("cannot ask SQLite how it was compiled: {e}"))?;
+    if with_math == 0 {
+        return Err(NO_MATH.to_string());
+    }
+    Ok(VERSION)
 }
+
+/// What [`version`] says of a SQLite compiled without its mathematical functions.
+pub const NO_MATH: &str = "this build compiled SQLite without its mathematical functions (`ceil`, `sqrt`, ...), \
+     and the SQLite engine's verdicts are claims about a SQLite that has them: build sqleq in its repository, \
+     whose .cargo/config.toml sets LIBSQLITE3_FLAGS, or with LIBSQLITE3_FLAGS=-DSQLITE_ENABLE_MATH_FUNCTIONS";
 
 /// An in-memory database with the settings of the module's "The settings".
 fn connect() -> Result<Connection, String> {
@@ -2602,7 +2637,8 @@ fn run_loaded(
             Err(Raised { end: End::Denied(denied), .. }) => return denied.verdict(),
             Err(e) => {
                 // SQLite's refusal of the statement, unless it ran out of time to compile it, or
-                // lacks a function (`sqrt`, `REGEXP`) that the application's SQLite may have.
+                // lacks a function (`REGEXP`, or one an extension brings) that the application's
+                // SQLite may have.
                 timing.engine_refused = e.end == End::Error && !e.msg.starts_with("no such function:");
                 return Verdict::Error(e.msg);
             }
@@ -2912,10 +2948,17 @@ mod tests {
             assert_eq!(one(&fresh, &format!("PRAGMA {pragma}")), value, "{pragma} on a connection as opened");
         }
         assert_eq!(one(&set, "PRAGMA temp_store"), Cell::Int(2));
-        // What the settings come to: `LIKE` without case, `"x"` a string, no math functions.
+        // What the settings come to: `LIKE` without case, `"x"` a string.
         assert_eq!(one(&set, "SELECT 'a' LIKE 'A'"), Cell::Int(1));
         assert_eq!(one(&set, "SELECT \"no such column\""), Cell::Text(b"no such column".to_vec()));
-        assert!(read(&set, "SELECT sqrt(4)", &[]).is_err());
+        // And what the build comes to: SQLite's mathematical functions, which the crate that
+        // compiles SQLite leaves out unless the build asks (`LIBSQLITE3_FLAGS`).
+        assert_eq!(one(&set, "SELECT sqlite_compileoption_used('ENABLE_MATH_FUNCTIONS')"), Cell::Int(1), "{NO_MATH}");
+        assert_eq!(one(&set, "SELECT sqrt(4)"), Cell::Real(2.0));
+        assert_eq!(one(&set, "SELECT ceil(1.5)"), Cell::Real(2.0));
+        assert_eq!(one(&set, "SELECT floor(-1.5)"), Cell::Real(-2.0));
+        assert_eq!(one(&set, "SELECT ceil(3)"), Cell::Int(3));
+        assert_eq!(one(&set, "SELECT sqrt(-1)"), Cell::Null);
         assert!(read(&set, "ATTACH DATABASE ':memory:' AS other", &[]).is_err());
         assert_eq!(version(), Ok(VERSION));
     }
@@ -2933,7 +2976,9 @@ mod tests {
                     .contains(&name)
         };
         let dates: Vec<&str> = DATE_FUNCS.iter().map(|(name, ..)| *name).collect();
-        let allowed = |name: &str| KNOWN_FUNCS.contains(&name) || AGGREGATES.contains(&name) || dates.contains(&name);
+        let allowed = |name: &str| {
+            KNOWN_FUNCS.contains(&name) || MATH_FUNCS.contains(&name) || AGGREGATES.contains(&name) || dates.contains(&name)
+        };
         let refused = |name: &str| NONDET_FUNCS.contains(&name) || SESSION_FUNCS.contains(&name) || CLOCK_FUNCS.contains(&name);
         // As SQLite opens a connection: before this engine puts its own date functions on one.
         let conn = connect().expect("open");
@@ -2954,8 +2999,13 @@ mod tests {
         for name in KNOWN_FUNCS.iter().chain(AGGREGATES).chain(&dates).chain(NONDET_FUNCS).chain(SESSION_FUNCS).chain(CLOCK_FUNCS) {
             assert!(names.contains(*name), "`{name}` is no function of SQLite {VERSION}");
         }
+        // The mathematical ones are there only in a SQLite compiled with them.
+        for name in MATH_FUNCS {
+            assert!(names.contains(*name), "`{name}` is no function of this build's SQLite {VERSION}: {NO_MATH}");
+        }
         let gate = Gate { mode: Mode::Side, tables: BTreeSet::new(), denied: None };
         assert_eq!(gate.function("ABS"), None);
+        assert_eq!(gate.function("CEIL"), None);
         assert_eq!(gate.function("Random"), Some(Denied::Nondet("random".to_string())));
         assert_eq!(gate.function("json"), Some(Denied::Unknown("json".to_string())));
     }
