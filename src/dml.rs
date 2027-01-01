@@ -430,6 +430,23 @@
 //! target there, since `F` may have one of the same name. A side whose `FROM` only filters is the
 //! semi-join it was, and assumes nothing.
 //!
+//! **A list that reads `F`.** A `RETURNING` item may read `F` too, and Postgres then returns,
+//! for each row it updates, the row of `F` it took beside the target's row as it leaves it. Such
+//! a statement is read over its join whatever its `SET` reads, under the same assumption, and
+//! its list is always a goal of its own, the query over the matches of the join
+//! ([`joined_list`]):
+//!
+//! ```text
+//! UPDATE t SET c = e FROM F WHERE P RETURNING L
+//!   ~>  SELECT L[c := CAST(e AS <the type of c>)] FROM t CROSS JOIN F WHERE P
+//! ```
+//!
+//! A row for every match, which is a row for every row updated where no row matches twice. The
+//! names of `L` are read where `P` and `e` are, and a column the statement assigns is written as
+//! the value it stores, whose own names are the row's as it was. Two lists of one text are
+//! still two queries, each over its own statement's join, so such a list is never compared by
+//! its text. Refused are a wildcard that holds `F`'s columns and an item that reads a whole row.
+//!
 //! **In one query.** Each assumption is one more block of the tagged union
 //! ([`with_assumptions`]): the first query holds each side's join and the second each side's
 //! semi-join, under a tag of its own and beside `NULL`s for the claims' columns. So the union's
@@ -757,8 +774,8 @@ pub fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Res
             };
             if named.iter().any(|goal| role(goal) == "assumption") && bindings(i) != bindings(j) {
                 return Err(unsupported(
-                    "UPDATE ... FROM whose SET may read the FROM list, under WITH clauses that differ between the \
-                     two queries",
+                    "UPDATE ... FROM whose SET or RETURNING may read the FROM list, under WITH clauses that differ \
+                     between the two queries",
                 ));
             }
             install(&mut statements[i], qa)?;
@@ -1688,6 +1705,8 @@ struct Joined {
     /// The `FROM` list and the `WHERE`, as the statement writes them.
     from: Vec<TableWithJoins>,
     selection: Option<Expr>,
+    /// Whether an item of the statement's `RETURNING` may read the list ([`joined_list`]).
+    listed: bool,
 }
 
 impl Joined {
@@ -1853,12 +1872,12 @@ fn set_map<'a>(cat: &Catalog, u: &'a Update) -> Result<Parts<'a>> {
     let (pred, joined) = match &u.from {
         None => (u.selection.clone(), None),
         Some(UpdateTableFromKind::AfterSet(from)) => match from_is_a_filter(cat, u, from)? {
-            true => (Some(exists(from.clone(), u.selection.clone())), None),
-            // A `SET` value reads the list: the statement is read over its join, and a row is
-            // one it matched where the marker says so.
-            false => {
+            Reads::Nothing => (Some(exists(from.clone(), u.selection.clone())), None),
+            // A `SET` value or a `RETURNING` item reads the list: the statement is read over its
+            // join, and a row is one it matched where the marker says so.
+            Reads::List { listed } => {
                 let over = left_joined(&u.table, from, u.selection.as_ref());
-                (Some(matched()), Some(Joined { over, from: from.clone(), selection: u.selection.clone() }))
+                (Some(matched()), Some(Joined { over, from: from.clone(), selection: u.selection.clone(), listed }))
             }
         },
         Some(UpdateTableFromKind::BeforeSet(_)) => return Err(unsupported("UPDATE FROM ... SET")),
@@ -1866,18 +1885,28 @@ fn set_map<'a>(cat: &Catalog, u: &'a Update) -> Result<Parts<'a>> {
     Ok((&u.table, sets, pred, joined))
 }
 
+/// What an `UPDATE ... FROM` reads of its `FROM` list beyond whether a row of it matches
+/// ([`from_is_a_filter`]).
+enum Reads {
+    /// Nothing: the list is a filter.
+    Nothing,
+    /// A `SET` value, or an item of the `RETURNING`, which is what `listed` says.
+    List { listed: bool },
+}
+
 /// Whether the `FROM` of an `UPDATE ... FROM` is no more than a filter.
 ///
 /// Postgres updates a target row once if some row of the join makes the predicate TRUE, and when
-/// several do, it takes the new values from an unspecified one of them. So the statement is the
-/// projection of the module docs over the rows `EXISTS (SELECT 1 FROM F WHERE P)` keeps exactly
-/// when nothing it computes reads `F`: then every matching row gives the same new values. That is
-/// `true`. `false` is a `SET` value that may read `F` (see [`may_read`]): the statement is then
-/// read over its join ([`Joined`]), under an assumption of its own. Refused are a `RETURNING` item
-/// that may read `F`, a bare `RETURNING *`, which expands to `F`'s columns too, an `F` relation
-/// named like the target, whose name would shadow the target's inside the `EXISTS`, and a statement
+/// several do, it takes the new values from an unspecified one of them, and returns that one's
+/// row. So the statement is the projection of the module docs over the rows
+/// `EXISTS (SELECT 1 FROM F WHERE P)` keeps exactly when nothing it computes reads `F`: then
+/// every matching row gives the same new values and the same row returned. That is
+/// [`Reads::Nothing`]. A `SET` value that may read `F` (see [`may_read`]), or a `RETURNING` item
+/// that may, a bare `*` among them, which holds `F`'s columns too: the statement is then read
+/// over its join ([`Joined`]), under an assumption of its own. Refused are an `F` relation named
+/// like the target, whose name would shadow the target's inside the `EXISTS`, and a statement
 /// read over its join that names the match marker ([`names_marker`]).
-fn from_is_a_filter(cat: &Catalog, u: &Update, from: &[TableWithJoins]) -> Result<bool> {
+fn from_is_a_filter(cat: &Catalog, u: &Update, from: &[TableWithJoins]) -> Result<Reads> {
     let qual = target_qual(&u.table)?;
     let mut factors = Vec::new();
     for twj in from {
@@ -1906,30 +1935,25 @@ fn from_is_a_filter(cat: &Catalog, u: &Update, from: &[TableWithJoins]) -> Resul
         }
     }
     let reads = |e: &Expr| may_read(e, &names, cols.as_deref());
-    for item in u.returning.iter().flatten() {
-        let bad = match item {
-            SelectItem::Wildcard(_) => true,
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
-                n.0.last().and_then(|p| p.as_ident()).is_none_or(|q| fold_ident(q) != qual)
-            }
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => reads(e),
-            _ => true,
-        };
-        if bad {
-            return Err(unsupported("UPDATE ... FROM with a RETURNING item that may read the FROM list"));
+    let listed = u.returning.iter().flatten().any(|item| match item {
+        SelectItem::Wildcard(_) => true,
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
+            n.0.last().and_then(|p| p.as_ident()).is_none_or(|q| fold_ident(q) != qual)
         }
-    }
-    if !u.assignments.iter().any(|a| reads(&a.value)) {
-        return Ok(true);
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => reads(e),
+        _ => true,
+    });
+    if !listed && !u.assignments.iter().any(|a| reads(&a.value)) {
+        return Ok(Reads::Nothing);
     }
     names.push(qual);
     if names_marker(u, &names) {
         return Err(unsupported(format!(
-            "UPDATE ... FROM whose SET may read the FROM list, in a statement that names {MARKER} or \
+            "UPDATE ... FROM whose SET or RETURNING may read the FROM list, in a statement that names {MARKER} or \
              {MARKER_COLUMN}, the frontend's own match marker"
         )));
     }
-    Ok(false)
+    Ok(Reads::List { listed })
 }
 
 /// Whether `e` may read one of an `UPDATE`'s `FROM` relations, judged conservatively: a name
@@ -1970,6 +1994,11 @@ fn may_read(e: &Expr, names: &[String], cols: Option<&[String]>) -> bool {
     .is_break()
 }
 
+/// One side of [`update_pair`], as the rows its `RETURNING` is read over are made of: its
+/// assignments, the relation its projection is over, its filter, and the name its target's
+/// columns are read through where other relations stand beside it.
+type Side<'a> = (&'a [(String, &'a Expr)], &'a TableWithJoins, Option<&'a Expr>, Option<&'a str>);
+
 /// Reduce a pair of `UPDATE`s to the pair of projections computing their final tables, and say
 /// which of their outputs each side's `SET` stores ([`Stores`]).
 ///
@@ -1978,9 +2007,11 @@ fn may_read(e: &Expr, names: &[String], cols: Option<&[String]>) -> bool {
 /// block of it alone: the same projection over the same relation, under the block's own filter and
 /// with no tag, since there is nothing to tell it from.
 ///
-/// A side whose `SET` reads its `FROM` list is read over its join ([`Joined`]) and adds a goal of
-/// its own after those, [`GOAL_DETERMINACY_A`] or [`GOAL_DETERMINACY_B`]: the assumption that it
-/// matches no row twice, whose two queries are both that side's ([`with_assumptions`]).
+/// A side whose `SET` or `RETURNING` reads its `FROM` list is read over its join ([`Joined`]) and
+/// adds a goal of its own after those, [`GOAL_DETERMINACY_A`] or [`GOAL_DETERMINACY_B`]: the
+/// assumption that it matches no row twice, whose two queries are both that side's
+/// ([`with_assumptions`]). A list that reads the `FROM` list is always the second goal, read over
+/// the matches of the join ([`joined_list`]).
 ///
 /// `params` counts the parameters of each whole statement, for [`shared_text`].
 fn update_pair(
@@ -1995,7 +2026,14 @@ fn update_pair(
     let (pred_a, pred_b) = (pred_a.as_ref(), pred_b.as_ref());
     same_target(ta, tb)?;
     let (qual_a, qual_b) = (target_qual(ta)?, target_qual(tb)?);
-    let returning = compare_returning(a.returning.as_deref(), b.returning.as_deref(), &qual_a, &qual_b, "UPDATE")?;
+    // A list that reads its `FROM` list is no projection of the target's row, whatever it is
+    // written as: two of one text are two queries, each over its own statement's join.
+    let listed = |j: &Option<Joined>| j.as_ref().is_some_and(|j| j.listed);
+    let returning =
+        match compare_returning(a.returning.as_deref(), b.returning.as_deref(), &qual_a, &qual_b, "UPDATE")? {
+            Returning::Shared if listed(&join_a) || listed(&join_b) => Returning::Differs,
+            compared => compared,
+        };
     if returning == Returning::Shared {
         shared_text("RETURNING list", params, [named(&a.returning), named(&b.returning)])?;
     }
@@ -2090,27 +2128,36 @@ fn update_pair(
                 return Err(differing("UPDATE", why));
             }
             let differs = |why: &str| differing("UPDATE", why);
-            let list = |u: &Update, qual: &str| {
-                returned_list(u.returning.as_deref().unwrap_or_default(), qual, &cols, &differs)
+            // The rows a side returns: its list over the rows its `WHERE` matched, each as the
+            // statement leaves it, or, where the list reads the `FROM` list, over the matches of
+            // its join ([`joined_list`]).
+            let returned = |u: &Update, joined: &Option<Joined>, qual: &str, side: Side| -> Result<Block> {
+                let (sets, over, pred, old) = side;
+                match joined {
+                    Some(j) if j.listed => {
+                        let list = joined_list(t, u, qual, &cols, sets)?;
+                        Ok((list, inner_joined(&u.table, &j.from), j.selection.clone()))
+                    }
+                    _ => {
+                        let list = returned_list(u.returning.as_deref().unwrap_or_default(), qual, &cols, &differs)?;
+                        let rows = select(stored_row(t, &cols, sets, old, &differs)?, over.clone(), pred.cloned());
+                        Ok((list, as_relation(rows, qual), None))
+                    }
+                }
             };
-            let (list_a, list_b) = (list(a, &qual_a)?, list(b, &qual_b)?);
-            same_width("UPDATE", &list_a, &list_b)?;
-            let left = |sets: &[(String, &Expr)], over: &TableWithJoins, pred: Option<&Expr>, qual: &str, old| {
-                let rows = select(stored_row(t, &cols, sets, old, &differs)?, over.clone(), pred.cloned());
-                Ok::<_, FrontendError>(as_relation(rows, qual))
-            };
-            let from_a = left(&sets_a, &over_a, pred_a, &qual_a, old_a)?;
-            let from_b = left(&sets_b, &over_b, pred_b, &qual_b, old_b)?;
+            let ret_a = returned(a, &join_a, &qual_a, (&sets_a, &over_a, pred_a, old_a))?;
+            let ret_b = returned(b, &join_b, &qual_b, (&sets_b, &over_b, pred_b, old_b))?;
+            same_width("UPDATE", &ret_a.0, &ret_b.0)?;
             match which {
-                Select::Joined => (
-                    both_goals((pa, over_a, None), (list_a, from_a, None)),
-                    both_goals((pb, over_b, None), (list_b, from_b, None)),
-                    stored,
-                ),
+                Select::Joined => {
+                    (both_goals((pa, over_a, None), ret_a), both_goals((pb, over_b, None), ret_b), stored)
+                }
                 Select::Goal(0) => (select(pa, over_a, None), select(pb, over_b, None), stored),
                 // The list is read, and no output of it is stored: each is a value the statement
                 // hands back, compared as a query's is.
-                Select::Goal(1) => (select(list_a, from_a, None), select(list_b, from_b, None), nothing_stored()),
+                Select::Goal(1) => {
+                    (select(ret_a.0, ret_a.1, ret_a.2), select(ret_b.0, ret_b.1, ret_b.2), nothing_stored())
+                }
                 Select::Goal(k) => return Err(no_goal(k)),
             }
         }
@@ -2204,6 +2251,184 @@ fn with_assumptions(mut claims: Query, assumed: Vec<Query>) -> Query {
         claims.body = union.body;
     }
     claims
+}
+
+/// `<target> CROSS JOIN <FROM item> CROSS JOIN …`: the statement's join as one relation, a row
+/// for every row of the target beside every row of its `FROM` list, which the statement's `WHERE`
+/// then keeps the matches of. Each item is one factor, in parentheses where it is a join of its
+/// own, as in [`left_joined`], and the names stay as they are.
+fn inner_joined(target: &TableWithJoins, from: &[TableWithJoins]) -> TableWithJoins {
+    let mut parsed =
+        crate::parse::sql(&crate::DIALECT, "SELECT 1 FROM t CROSS JOIN f").expect("the skeleton is a constant");
+    let Some(Statement::Query(q)) = parsed.pop() else { unreachable!("the skeleton is one query") };
+    let SetExpr::Select(mut outer) = *q.body else { unreachable!("the skeleton is a SELECT") };
+    let mut over = outer.from.pop().expect("the skeleton has one FROM item");
+    over.relation = target.relation.clone();
+    let cross = over.joins.pop().expect("the skeleton has one join");
+    let factor = |item: &TableWithJoins| match item.joins.is_empty() {
+        true => item.relation.clone(),
+        false => TableFactor::NestedJoin { table_with_joins: Box::new(item.clone()), alias: None },
+    };
+    over.joins = from.iter().map(|item| Join { relation: factor(item), ..cross.clone() }).collect();
+    over
+}
+
+/// A `RETURNING` list that may read the `FROM` list of its `UPDATE`, as the select list of the
+/// query that reads it: over the statement's join under its `WHERE` ([`inner_joined`]), a row for
+/// every match. Postgres returns one row for each row it updates, read off the target's row as
+/// the statement leaves it beside the row of the list it took, so the query's rows are the
+/// statement's where no row of the target matches twice: the side's assumption
+/// ([`GOAL_DETERMINACY_A`], [`GOAL_DETERMINACY_B`]).
+///
+/// The names of the list are read where the statement's `WHERE` and `SET` are, so an item is
+/// the expression it is but for the columns the statement assigns. Of those the row returned
+/// holds the value stored, and the join's row the value the column had: each is written as the
+/// cast of its assigned value to the column's declared type ([`stored_row`]), which reads the
+/// names of the row as it was.
+///
+/// Which names are the target's: a column under the target's qualifier, and a bare name the
+/// target declares. Postgres refuses a bare name that two relations have, so in a statement that
+/// runs such a name is the target's alone, whatever the list's columns are. Any other name is
+/// left as it is, for the lowering to find in the list or refuse.
+///
+/// Refused are the items [`returned_list`] refuses, a subquery, a system column and a whole
+/// row, here a list relation's too; and every wildcard but the target's own. A bare `*` holds
+/// the columns of each relation of the list, and those are known only for a table of the DDL's
+/// that no binding of an enclosing `WITH` hides, which nothing here sees.
+fn joined_list(
+    t: &Table,
+    u: &Update,
+    qual: &str,
+    cols: &[String],
+    sets: &[(String, &Expr)],
+) -> Result<Vec<SelectItem>> {
+    let refuse =
+        |why: &str| unsupported(format!("UPDATE ... FROM with a RETURNING item that may read the FROM list{why}"));
+    // The relations in scope, the target first.
+    let mut relations = vec![qual.to_string()];
+    let mut factors = Vec::new();
+    if let Some(UpdateTableFromKind::AfterSet(from)) = &u.from {
+        for twj in from {
+            using_factors(&twj.relation, &mut factors);
+            twj.joins.iter().for_each(|j| using_factors(&j.relation, &mut factors));
+        }
+    }
+    relations.extend(factors.into_iter().filter_map(factor_name));
+    // The value each assigned column holds once it is stored.
+    let mut stored: Vec<(&str, Expr)> = Vec::new();
+    for (c, value) in sets {
+        let k = cols.iter().position(|d| d == c).expect("update_pair checked the assigned columns");
+        let declared = t.declared_types.get(k).filter(|d| !d.is_empty());
+        let data_type = declared
+            .and_then(|d| crate::gather::declared(d))
+            .ok_or_else(|| refuse(&format!(", which assigns {c}, a column whose type the DDL does not spell")))?;
+        let cast = Expr::Cast { kind: CastKind::Cast, expr: Box::new((*value).clone()), data_type, format: None };
+        stored.push((c.as_str(), cast));
+    }
+    /// Writes the stored value of each assigned column of the target where an item names it,
+    /// and stops at what is no function of the join's row.
+    struct Stored<'a> {
+        qual: &'a str,
+        cols: &'a [String],
+        relations: &'a [String],
+        stored: &'a [(&'a str, Expr)],
+    }
+    impl Stored<'_> {
+        fn value(&self, c: &str) -> Option<Expr> {
+            self.stored.iter().find(|(set, _)| *set == c).map(|(_, value)| value.clone())
+        }
+    }
+    impl VisitorMut for Stored<'_> {
+        type Break = &'static str;
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {
+            ControlFlow::Break(": one holds a subquery")
+        }
+        fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+            // A wildcard inside an expression, `count(f.*)` or `row_to_json(t.*)`, is a whole row.
+            let whole = match e {
+                Expr::QualifiedWildcard(..) | Expr::Wildcard(_) => true,
+                Expr::Function(f) => match &f.args {
+                    FunctionArguments::List(l) => l.args.iter().any(|a| {
+                        !matches!(
+                            a,
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(_))
+                                | FunctionArg::Named { arg: FunctionArgExpr::Expr(_), .. }
+                                | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(_), .. }
+                        )
+                    }),
+                    FunctionArguments::Subquery(_) => return ControlFlow::Break(": one holds a subquery"),
+                    FunctionArguments::None => false,
+                },
+                _ => false,
+            };
+            if whole {
+                return ControlFlow::Break(": one reads a whole row");
+            }
+            ControlFlow::Continue(())
+        }
+        // After the node's own parts, so that the value written in is not read again: its names
+        // are the row's as it was.
+        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+            let (c, bare) = match e {
+                Expr::Identifier(c) => (fold_ident(c), true),
+                Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                    [q, c] if fold_ident(q) == self.qual => (fold_ident(c), false),
+                    [q, c] if self.relations.contains(&fold_ident(q)) => {
+                        return match SYSTEM_COLUMNS.contains(&fold_ident(c).as_str()) {
+                            true => ControlFlow::Break(": one reads a system column"),
+                            false => ControlFlow::Continue(()),
+                        };
+                    }
+                    _ => return ControlFlow::Break(": one names a column through a qualifier of no relation it has"),
+                },
+                _ => return ControlFlow::Continue(()),
+            };
+            let declared = self.cols.contains(&c);
+            if SYSTEM_COLUMNS.contains(&c.as_str()) && !declared {
+                return ControlFlow::Break(": one reads a system column");
+            }
+            if bare && !declared && self.relations.contains(&c) {
+                return ControlFlow::Break(": one reads a whole row");
+            }
+            match (declared, self.value(&c)) {
+                (true, Some(value)) => *e = value,
+                // Through the target, beside a list that may hold a relation the name is also
+                // one of.
+                (true, None) => *e = kept(&c, Some(self.qual)),
+                // A name of the list's, or of nothing: the lowering finds it or refuses it.
+                (false, _) => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let plain = |o: &WildcardAdditionalOptions| *o == WildcardAdditionalOptions::default();
+    let mut read = Stored { qual, cols, relations: &relations, stored: &stored };
+    let column = |c: &String| {
+        let value = stored.iter().find(|(set, _)| *set == c.as_str()).map(|(_, value)| value.clone());
+        SelectItem::ExprWithAlias { expr: value.unwrap_or_else(|| kept(c, Some(qual))), alias: spelled(c) }
+    };
+    let mut list = Vec::new();
+    for item in u.returning.as_deref().unwrap_or_default() {
+        match item {
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o)
+                if plain(o) && n.0.len() == 1 && n.0[0].as_ident().map(fold_ident).as_deref() == Some(qual) =>
+            {
+                list.extend(cols.iter().map(column))
+            }
+            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => {
+                let mut item = item.clone();
+                let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = &mut item else {
+                    unreachable!("matched above")
+                };
+                if let ControlFlow::Break(why) = VisitMut::visit(e, &mut read) {
+                    return Err(refuse(why));
+                }
+                list.push(item);
+            }
+            _ => return Err(refuse(": one is a wildcard that is not the target's own")),
+        }
+    }
+    Ok(list)
 }
 
 /// A `RETURNING` list as the select list of the query that reads it, for two lists that differ
@@ -3934,7 +4159,7 @@ mod tests {
         refused(recursive, recursive, "under WITH RECURSIVE");
         // An `UPDATE ... FROM` whose `SET` reads the list takes an assumption this does not state.
         let joined = "WITH x AS (UPDATE t SET a = v.x FROM v WHERE v.k = t.b RETURNING t.a) SELECT a FROM x";
-        refused(joined, joined, "UPDATE ... FROM whose SET may read the FROM list");
+        refused(joined, joined, "UPDATE ... FROM whose SET or RETURNING may read the FROM list");
         // A list that is no function of the row left, and a query whose width the text does not say.
         let sub = "WITH x AS (UPDATE t SET a = 0 RETURNING (SELECT count(*) FROM t)) SELECT * FROM x";
         refused(sub, sub, "whose RETURNING is read, one of them holding a subquery");
@@ -4939,9 +5164,78 @@ mod tests {
         // A `FROM` that only filters has no marker beside it.
         let filter = "UPDATE t SET a = 1 FROM u AS q_m WHERE q_m.b = t.q_match";
         assert!(reduced(&cat, &format!("{filter}; {filter};")).is_ok());
-        // What the list returns is still not read.
-        let e = err(&cat, "UPDATE t SET a = u.a FROM u RETURNING u.a; UPDATE t SET a = u.a FROM u RETURNING u.a;");
-        assert!(e.contains("RETURNING item that may read the FROM list"), "{e}");
+        // A list that reads the `FROM` list is read over the join too.
+        let listed = "UPDATE t SET a = 1 FROM u AS q_m WHERE q_m.b = t.b RETURNING q_m.a";
+        let e = err(&cat, &format!("{listed}; {listed};"));
+        assert!(e.contains(marker), "{e}");
+    }
+
+    /// A list that reads the `FROM` list is the query over the statement's join, a row for every
+    /// match, with the value stored in place of each column the statement assigns.
+    #[test]
+    fn a_list_that_reads_the_from_list_is_read_over_the_matches_of_the_join() {
+        let cat = catalog("t", &["a", "b"]);
+        let all = [GOAL_ROWS, GOAL_RETURNING, GOAL_DETERMINACY_A, GOAL_DETERMINACY_B];
+        // One text on both sides is still two queries, each over its own statement's join.
+        let list = "RETURNING t.a, b, u.c, u.a + a AS s";
+        let same = format!(
+            "UPDATE t SET a = u.a FROM u WHERE u.b = t.b {list}; UPDATE t SET a = u.a FROM u WHERE t.b = u.b {list};"
+        );
+        let (returned, goals) = reduced_as(&cat, &same, Select::Goal(1)).unwrap();
+        assert_eq!(goals, all);
+        let read = "SELECT CAST(u.a AS INTEGER), t.b, u.c, u.a + CAST(u.a AS INTEGER) AS s FROM t CROSS JOIN u";
+        assert_eq!(returned, [format!("{read} WHERE u.b = t.b"), format!("{read} WHERE t.b = u.b")]);
+        // The rows are still the projection over the left join, and the assumptions the same two.
+        let (rows, _) = reduced_as(&cat, &same, Select::Goal(0)).unwrap();
+        assert!(rows[0].contains("LEFT JOIN (u CROSS JOIN (SELECT 1 AS q_match) AS q_m)"), "{}", rows[0]);
+        let (assumed, _) = reduced_as(&cat, &same, Select::Goal(2)).unwrap();
+        assert_eq!(assumed[0], "SELECT t.a, t.b FROM t, u WHERE u.b = t.b");
+        // A `SET` that reads nothing of the list, under a list that does: the statement is read
+        // over its join all the same, since the row returned is the one of an unspecified match.
+        let only = "UPDATE t SET a = 1 FROM u WHERE u.b = t.b RETURNING u.c, a";
+        let (returned, goals) = reduced_as(&cat, &format!("{only}; {only};"), Select::Goal(1)).unwrap();
+        assert_eq!(goals, all);
+        assert_eq!(returned[0], "SELECT u.c, CAST(1 AS INTEGER) FROM t CROSS JOIN u WHERE u.b = t.b");
+        // One side that reads its list beside one that does not: one assumption, and the other
+        // side's list over the rows it matched.
+        let other = "UPDATE t SET a = 1 FROM u WHERE u.b = t.b RETURNING t.b, t.a";
+        let (returned, goals) = reduced_as(&cat, &format!("{only}; {other};"), Select::Goal(1)).unwrap();
+        assert_eq!(goals, [GOAL_ROWS, GOAL_RETURNING, GOAL_DETERMINACY_A]);
+        assert!(returned[1].starts_with("SELECT t.b, t.a FROM (SELECT CAST(1 AS INTEGER) AS a, b AS b FROM t"));
+        // The target's own wildcard is its row as the statement leaves it; the items of a list
+        // of several relations keep each as one factor.
+        let wide = "UPDATE t AS x SET a = u.a FROM u, v JOIN w ON v.a = w.a WHERE u.b = x.b RETURNING x.*, w.a";
+        let (returned, _) = reduced_as(&cat, &format!("{wide}; {wide};"), Select::Goal(1)).unwrap();
+        assert_eq!(
+            returned[0],
+            "SELECT CAST(u.a AS INTEGER) AS a, x.b AS b, w.a \
+             FROM t AS x CROSS JOIN u CROSS JOIN (v JOIN w ON v.a = w.a) WHERE u.b = x.b"
+        );
+        // In the union the list is the second block, over the join.
+        let whole = reduced(&cat, &format!("{only}; {only};")).unwrap();
+        let block = "UNION ALL SELECT 1 AS q_goal, NULL, NULL, u.c, CAST(1 AS INTEGER), NULL, NULL \
+                     FROM t CROSS JOIN u WHERE u.b = t.b";
+        assert!(whole[0].contains(block), "{}", whole[0]);
+    }
+
+    /// What a list over the join does not read is refused by name: a wildcard that holds the
+    /// list's columns, a whole row, a subquery, a system column.
+    #[test]
+    fn a_list_over_the_join_is_refused_where_an_item_is_no_function_of_the_names_it_reads() {
+        let cat = catalog("t", &["a", "b"]);
+        let reads = "UPDATE ... FROM with a RETURNING item that may read the FROM list";
+        for (list, why) in [
+            ("*", "a wildcard that is not the target's own"),
+            ("u.*", "a wildcard that is not the target's own"),
+            ("t.a, u", "reads a whole row"),
+            ("row_to_json(u)", "reads a whole row"),
+            ("u.a, t", "reads a whole row"),
+            ("u.a, (SELECT max(a) FROM v)", "holds a subquery"),
+        ] {
+            let update = format!("UPDATE t SET a = 1 FROM u WHERE u.b = t.b RETURNING {list}");
+            let e = err(&cat, &format!("{update}; {update};"));
+            assert!(e.contains(reads) && e.contains(why), "{list}: {e}");
+        }
     }
 
     /// Each query of such a pair holds a block about the other statement, so the two statements

@@ -1448,9 +1448,41 @@ what it is or refused:
     whose values do not depend on which it is, are not proved. Which row Postgres takes is not
     specified, and nothing here says two statements are given the same one.
 
-  A side whose `FROM` only filters is the semi-join it was and adds no goal. Still refused: a
-  `RETURNING` item that may read the `FROM` list, on an `UPDATE` or a `DELETE`. The pairs are
-  `tests/pairs/dml/update_from_*`.
+  A side whose `FROM` only filters is the semi-join it was and adds no goal. A `RETURNING` item
+  that may read the `FROM` list is the next entry; on a `DELETE`, one that may read the `USING`
+  list is still refused. The pairs are `tests/pairs/dml/update_from_*`.
+- **An `UPDATE … FROM` whose `RETURNING` reads the `FROM` list returns a row for every match,
+  where no row matches twice.** `UPDATE t SET c = e FROM u WHERE p RETURNING t.id, u.x` returns,
+  for each row it updates, the row of `u` it took beside the target's row as the statement
+  leaves it. Such a statement is read over its join whatever its `SET` reads, with the
+  assumption goal of the entry above, and its list is the pair's second goal, the query
+  `SELECT … FROM t CROSS JOIN u WHERE p` (`src/dml.rs`, "A list that reads `F`"). It rests on
+  this, the same on 17.11 and 18.7:
+  - *One row for each row updated, from one match.* A row of `t` that matches two rows of a
+    keyless `w` is returned once, with `w.x = 5` under one order of `w`'s rows and `6` under
+    another. So the query, which has a row for every match, is the statement only under the
+    assumption, and a `SET` that reads nothing of the list does not lift it.
+  - *Always a goal of its own.* A list the two sides share is elsewhere never read, the rows it
+    is applied to being compared in its place. Two lists of one text over two joins return two
+    things, so a list that reads the `FROM` list is read on both sides whatever its text.
+  - *The row as it is left.* A column of the target in the list is the value stored: after
+    `SET a = a + 1`, `RETURNING a, u.s` returns the new `a`, and after `SET a = 2.5` over an
+    `integer` column, `3`. So each assigned column is written as the cast of its assigned value
+    to the column's declared type, and the names inside that value are the row's as it was.
+  - *Whose name it is.* A column under the target's qualifier, and a bare name the target
+    declares: Postgres refuses a bare name two relations have (`column reference "x" is
+    ambiguous`), so in a statement that runs such a name is the target's alone, and a bare name
+    is a column before it is a relation's row. Every other name is left for the lowering to
+    find in the list or refuse.
+
+  Refused, by name: a wildcard other than the target's own (a bare `*` holds the list's columns
+  after the target's, and which columns a relation of the list has is known only for a table
+  that no binding of an enclosing `WITH` hides); an item that reads a whole row, the target's or
+  a list relation's (#535); a subquery; a system column. The two statements still need one
+  `WITH`, and the reading is as strict as the entry above: a list whose value does not depend
+  on which row matched (`RETURNING w.k` under `WHERE w.k = t.c`) is not proved without a key.
+  The pairs are `tests/pairs/dml/update_from_*returning*` and
+  `tests/pairs/refusals/update_from_returning_*`.
 - **A row assignment is the assignments of its fields.** `UPDATE t SET (a, b) = (x, y)` is
   `SET a = x, b = y`: each column takes the field at its place, and every field is read off the
   row as it was before the statement, as every value of a list of assignments is, so

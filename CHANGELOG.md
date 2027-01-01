@@ -9,6 +9,16 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **An `UPDATE … FROM` may return columns of its `FROM` list.**
+  `UPDATE t SET a = u.x FROM u WHERE u.k = t.c RETURNING t.id, u.s` was refused (a `RETURNING`
+  item that may read the `FROM` list). Such a statement is now read over its join, under the
+  assumption goal an `UPDATE … FROM` whose `SET` reads the list already has (no row of the
+  target matches twice), and its list is the pair's `returning` goal: the query over the
+  matches of the join, with each assigned column written as the value stored. Two lists of one
+  text are still read, each over its own statement's join. Refused, each by name: a bare `*`
+  or `u.*`, a whole row, a subquery, a system column. A `DELETE … USING` whose list reads the
+  `USING` list stays refused. See "An `UPDATE … FROM` whose `RETURNING` reads the `FROM` list"
+  in `docs/SOUNDNESS.md`.
 - **A statement that writes several tables is compared, table by table.** A pair such as
   `WITH gone AS (DELETE FROM p … RETURNING id) DELETE FROM c WHERE pid IN (SELECT id FROM gone)`
   against another spelling of it was refused (a second statement that writes). Each statement
