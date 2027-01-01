@@ -309,7 +309,7 @@ fn lower_inner(
             // the statements' own, final `ORDER BY` and all. Its plan states the rows alone, as
             // the block of the pair's plan does that it is the same question as: a sort key no
             // returned column holds is a column of neither.
-            let _alone = (*name == dml::GOAL_RESULT).then(order::rows_alone);
+            let _alone = (name == dml::GOAL_RESULT).then(order::rows_alone);
             let (mut plan, declared, _) = lower_pair(src, ddl_catalog.clone(), source, dml::Select::Goal(k))?;
             attach_constraints(&mut plan, &declared, source);
             Ok(json!({ "name": name, "role": dml::role(name), "plan": plan }))
@@ -320,7 +320,7 @@ fn lower_inner(
     // no `ORDER BY`, and says nothing of it. So here the goals must lower, and what that one
     // found is the pair's finding. No plan of the pair holds a key as a column (above), so an
     // order that would take one to compare is one that was not compared.
-    if goals.contains(&dml::GOAL_RESULT) {
+    if goals.iter().any(|name| name == dml::GOAL_RESULT) {
         let plans = plans?;
         let found = plans.iter().find(|g| g["name"] == dml::GOAL_RESULT).and_then(|g| order::Orderings::of_plan(&g["plan"]));
         if let Some(mut found) = found {
@@ -347,7 +347,7 @@ fn lower_pair(
     ddl_catalog: Option<catalog::Catalog>,
     source: CatalogSource,
     which: dml::Select,
-) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
+) -> Result<(Value, catalog::Catalog, Vec<String>)> {
     // In the SQLite dialect a slice is read only where no tie can change the rows it keeps, which
     // the audit of the plan asks of every slice the plan holds (`sqlite::check_plan`). A slice the
     // two queries end in alike is dropped from both before they are lowered, and the plan holds
@@ -368,7 +368,7 @@ fn lower_pair_once(
     ddl_catalog: Option<catalog::Catalog>,
     source: CatalogSource,
     which: dml::Select,
-) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
+) -> Result<(Value, catalog::Catalog, Vec<String>)> {
     // A pair whose two halves want a row value and an array at one `$N` is refused, and, for a
     // caller that asked ([`gathering`]), lowered under the gather rule where the rule binds it:
     // the plan is of the pair the rule makes of it, and says so ([`ir::binding`]). Where it does
@@ -402,7 +402,7 @@ fn lower_pair_under(
     source: CatalogSource,
     which: dml::Select,
     gathered: bool,
-) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
+) -> Result<(Value, catalog::Catalog, Vec<String>)> {
     // The functions the pair's DDL creates that are no function of their arguments are named
     // while the pair is read, and no longer (`parse_input`, where the catalog is).
     let _functions = lower::function_scope();
@@ -1195,7 +1195,7 @@ type ParsedInput = (
     [dml::Stores; 2],
     Option<FrontendError>,
     order::Aside,
-    Vec<&'static str>,
+    Vec<String>,
 );
 
 /// The head of [`parse_input`]: the `declare ... function` DSL lines split off, the rest parsed.
@@ -2287,6 +2287,10 @@ fn parse_input(
     // below, as it was when the call was found there.
     let listed_call = statements.iter().flat_map(dml::listed).find_map(lower::set_returning_call_of);
     let dml::Reduced { stores, goals } = dml::reduce(&catalog, &mut statements, which)?;
+    // A statement that writes and returns rows, beside a query one of whose bindings writes, is
+    // the query its `RETURNING` is (`dml`, "Several statements that write"): the pair returns
+    // rows, in the order of its two queries, and a statement's own rows come in none.
+    let returns_rows = returns_rows || goals.iter().any(|name| name == dml::GOAL_RESULT);
     // Then the normalizations, which are rewrites of a correct tree rather than repairs of a
     // wrong one — so each carries its equivalence argument and that argument's guards.
     //

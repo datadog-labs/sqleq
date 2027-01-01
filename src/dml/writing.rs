@@ -16,17 +16,17 @@ use sqlparser::ast::{
 
 use super::{
     as_relation, check_using, delete_scope, delete_target, delete_to_select, factor_name, find_target, fold_ident,
-    goal_blocks, no_default_keyword, no_trigger, resolve_returning, returned_list, same_target, select, set_map,
-    spelled, stamped, stored_row, target_name, target_qual, update_pair, update_scope, using_factors, Block, Reduced,
+    no_default_keyword, no_trigger, resolve_returning, returned_list, same_target, select, set_map, spelled, stamped,
+    stored_row, tagged_blocks, target_name, target_qual, update_pair, update_scope, using_factors, Block, Reduced,
     Reread, Select, Stores, GOAL_RESULT, GOAL_ROWS,
 };
-use crate::catalog::{obj_name, Catalog};
+use crate::catalog::{obj_name, Catalog, Ctid};
 use crate::dialect::{self, ByDialect};
 use crate::params::named;
 use crate::error::{schema, unsupported, FrontendError, Result};
 
-/// The name the statement's own query answers to in the query that states both goals
-/// ([`joined`]). It is the alias of a derived table and of nothing inside it, so no name of the
+/// The name the rows a statement returns answer to in the query that states every goal
+/// ([`reduce`]). It is the alias of a derived table and of nothing inside it, so no name of the
 /// statement's can meet it.
 const RESULT: &str = "q_result";
 
@@ -64,8 +64,8 @@ enum Seen {
     Call(&'static str),
 }
 
-/// The first thing in the statement `q`, any query and any binding of it included, that sees the
-/// binding's write where the reduction reads the tables as they were.
+/// The first thing in the statement `node`, any query and any binding of it included, that sees
+/// a write of the statement's where the reduction reads the tables as they were.
 ///
 /// Every scan of the statement returns the rows as they were before it: that much the snapshot
 /// keeps. It does not keep what the write leaves on those rows and on the transaction, and when
@@ -90,7 +90,7 @@ enum Seen {
 ///
 /// Matched on the last part of a name, in any query of the statement: more than Postgres reads
 /// as the column or the function.
-fn seen(q: &Query) -> Option<Seen> {
+fn seen<N: Visit>(node: &N) -> Option<Seen> {
     struct Look;
     impl Visitor for Look {
         type Break = Seen;
@@ -117,7 +117,7 @@ fn seen(q: &Query) -> Option<Seen> {
             }
         }
     }
-    match q.visit(&mut Look) {
+    match node.visit(&mut Look) {
         ControlFlow::Break(seen) => Some(seen),
         ControlFlow::Continue(()) => None,
     }
@@ -138,30 +138,42 @@ pub(super) fn mark_read(q: &Query) -> Option<String> {
     }
 }
 
-/// The statement a binding that writes is.
+/// A statement that writes, in a binding or as the statement itself.
 #[derive(Clone, Copy)]
 enum Writes<'a> {
     Update(&'a Update),
     Delete(&'a Delete),
 }
 
-/// One side of the pair, read: the query, the place of its binding that writes, and that
-/// binding's statement.
-struct Side<'a> {
-    query: &'a Query,
-    at: usize,
-    writes: Writes<'a>,
+impl<'a> Writes<'a> {
+    /// The table it writes, as it names it.
+    fn target(self) -> Result<&'a TableWithJoins> {
+        match self {
+            Writes::Update(u) => Ok(&u.table),
+            Writes::Delete(d) => delete_target(d),
+        }
+    }
 }
 
-impl<'a> Side<'a> {
-    fn with(&self) -> &'a With {
-        self.query.with.as_ref().expect("a side has a WITH")
-    }
+/// One of a side's statements that write.
+#[derive(Clone, Copy)]
+struct Writer<'a> {
+    /// The place of the binding it is, or `None` for the statement itself, which stands after
+    /// every binding and can name each.
+    at: Option<usize>,
+    writes: Writes<'a>,
+    /// The table it writes, by its place in the catalog.
+    table: usize,
+}
 
-    /// The name of the binding that writes, as Postgres folds it.
-    fn name(&self) -> String {
-        fold_ident(&self.with().cte_tables[self.at].alias.name)
-    }
+/// One side of the pair, read: its bindings, its statements that write in the order they are
+/// written (the bindings, then the statement itself where it writes), and its own query where
+/// it is one.
+struct Side<'a> {
+    st: &'a Statement,
+    with: Option<&'a With>,
+    writers: Vec<Writer<'a>>,
+    query: Option<&'a Query>,
 }
 
 /// The refusal for a binding that writes, in one voice.
@@ -170,21 +182,26 @@ fn refused(why: &str) -> FrontendError {
 }
 
 /// Read one side, refusing every shape the reduction does not state.
-fn side(st: &Statement) -> Result<Side<'_>> {
-    let Statement::Query(query) = st else { unreachable!("a side holds a binding that writes") };
-    let with = query.with.as_ref().expect("a side has a WITH");
+fn side<'a>(cat: &Catalog, st: &'a Statement) -> Result<Side<'a>> {
+    // The statement itself: a query, or an `UPDATE` or a `DELETE`, bare or under a `WITH`, which
+    // the parser hangs on a query whose body the statement is (`super::as_delete`).
+    let (with, own, query) = match st {
+        Statement::Query(q) => match &*q.body {
+            SetExpr::Update(Statement::Update(u)) => (q.with.as_ref(), Some(Writes::Update(u)), None),
+            SetExpr::Delete(Statement::Delete(d)) => (q.with.as_ref(), Some(Writes::Delete(d)), None),
+            body if writes(body) => return Err(refused("under a statement that is itself an INSERT or a MERGE")),
+            _ => (q.with.as_ref(), None, Some(&**q)),
+        },
+        Statement::Update(u) => (None, Some(Writes::Update(u)), None),
+        Statement::Delete(d) => (None, Some(Writes::Delete(d)), None),
+        _ => return Err(refused("beside a statement that is no query, UPDATE or DELETE")),
+    };
     // A recursive binding is a fixpoint, and one that writes beside it runs once all the same;
     // nothing here reads the two together.
-    if with.recursive {
+    if with.is_some_and(|w| w.recursive) {
         return Err(refused("under WITH RECURSIVE"));
     }
-    let [at] = writers(with)[..] else {
-        return Err(refused("beside another: one statement that writes two tables, or one table twice"));
-    };
-    if writes(&query.body) {
-        return Err(refused("under a statement that writes itself"));
-    }
-    match seen(query) {
+    match seen(st) {
         Some(Seen::Lock) => {
             return Err(refused("beside a row-locking clause, which skips a row the statement itself has written"));
         }
@@ -198,31 +215,52 @@ fn side(st: &Statement) -> Result<Side<'_>> {
         }
         None => {}
     }
-    let binding = &with.cte_tables[at];
-    let wrapper = &*binding.query;
-    let bare = binding.from.is_none()
-        && wrapper.with.is_none()
-        && wrapper.order_by.is_none()
-        && wrapper.limit_clause.is_none()
-        && wrapper.fetch.is_none()
-        && wrapper.locks.is_empty();
-    if !bare {
-        return Err(refused("under a clause of its own"));
+    let mut found: Vec<(Option<usize>, Writes<'a>)> = Vec::new();
+    for (at, binding) in with.iter().flat_map(|w| w.cte_tables.iter()).enumerate() {
+        let wrapper = &*binding.query;
+        if !writes(&wrapper.body) {
+            continue;
+        }
+        let bare = binding.from.is_none()
+            && wrapper.with.is_none()
+            && wrapper.order_by.is_none()
+            && wrapper.limit_clause.is_none()
+            && wrapper.fetch.is_none()
+            && wrapper.locks.is_empty();
+        if !bare {
+            return Err(refused("under a clause of its own"));
+        }
+        found.push((
+            Some(at),
+            match &*wrapper.body {
+                SetExpr::Update(Statement::Update(u)) => Writes::Update(u),
+                SetExpr::Delete(Statement::Delete(d)) => Writes::Delete(d),
+                SetExpr::Insert(_) => return Err(refused("that is an INSERT")),
+                _ => return Err(refused("that is no UPDATE or DELETE")),
+            },
+        ));
     }
-    let writes = match &*wrapper.body {
-        SetExpr::Update(Statement::Update(u)) => Writes::Update(u),
-        SetExpr::Delete(Statement::Delete(d)) => Writes::Delete(d),
-        SetExpr::Insert(_) => return Err(refused("that is an INSERT")),
-        _ => return Err(refused("that is no UPDATE or DELETE")),
-    };
-    let side = Side { query, at, writes };
+    found.extend(own.map(|own| (None, own)));
+    let mut writers = Vec::new();
+    for (at, writes) in found {
+        let name = target_name(writes.target()?)?;
+        let kind = match writes {
+            Writes::Update(_) => "UPDATE",
+            Writes::Delete(_) => "DELETE",
+        };
+        let table = find_target(cat, name)
+            .ok_or_else(|| schema(format!("no declared schema for {kind} target {}", obj_name(name))))?;
+        writers.push(Writer { at, writes, table });
+    }
+    let side = Side { st, with, writers, query };
     side.not_captured()?;
+    side.apart(cat)?;
     Ok(side)
 }
 
 impl Side<'_> {
-    /// Refuse a binding that writes where one of its names would be read as another relation once
-    /// its statement is written as a query. Two rules of Postgres make such names:
+    /// Refuse a statement that writes where one of its names would be read as another relation
+    /// once it is written as a query. Two rules of Postgres make such names:
     ///
     /// * **A binding is in scope after its own definition.** Inside the binding, a name it shares
     ///   with itself or with a later binding is the base table's:
@@ -230,7 +268,7 @@ impl Side<'_> {
     ///   the binding. The query that states the rows the binding leaves stands in the statement's
     ///   main query, where every binding is in scope, and would read the name as the binding
     ///   there. So no relation the binding's statement names may be called as it is, or as a later
-    ///   binding is.
+    ///   binding is. The statement itself stands after every binding, and names each as it is.
     /// * **The target of a statement that writes is a table, whatever is bound.** In
     ///   `WITH t AS (SELECT ..), w AS (UPDATE t SET .. RETURNING ..) ..` the `UPDATE` writes the
     ///   table `t` and every other `t` in it is the binding. As a query the target is one more
@@ -239,71 +277,131 @@ impl Side<'_> {
     ///   included: what [`super::target_not_shadowed`] says of a statement that writes under a
     ///   `WITH` of its own.
     fn not_captured(&self) -> Result<()> {
-        let with = self.with();
+        let Some(with) = self.with else { return Ok(()) };
         let names: Vec<String> = with.cte_tables.iter().map(|c| fold_ident(&c.alias.name)).collect();
-        let target = match self.writes {
-            Writes::Update(u) => target_name(&u.table)?,
-            Writes::Delete(d) => target_name(delete_target(d)?)?,
-        };
-        // On the bare name, as `target_not_shadowed` compares: a schema qualifier on the target is
-        // stripped later, and would not keep the two apart.
-        if target.0.last().and_then(|p| p.as_ident()).is_some_and(|i| names.contains(&fold_ident(i))) {
-            return Err(refused("whose target is called as a binding of its WITH is"));
-        }
-        let later = &names[self.at..];
-        // On the last part of each name, for the same reason: more than Postgres reads as one name.
-        let named = visit_relations(&*with.cte_tables[self.at].query, |name: &ObjectName| {
-            match name.0.last().and_then(|p| p.as_ident()) {
-                Some(i) if later.contains(&fold_ident(i)) => ControlFlow::Break(()),
-                _ => ControlFlow::Continue(()),
+        for w in &self.writers {
+            let target = target_name(w.writes.target()?)?;
+            // On the bare name, as `target_not_shadowed` compares: a schema qualifier on the target
+            // is stripped later, and would not keep the two apart.
+            if target.0.last().and_then(|p| p.as_ident()).is_some_and(|i| names.contains(&fold_ident(i))) {
+                return Err(refused(match w.at {
+                    Some(_) => "whose target is called as a binding of its WITH is",
+                    None => "under a statement whose target is called as a binding of its WITH is",
+                }));
             }
-        });
-        match named {
-            ControlFlow::Break(()) => {
-                Err(refused("that names a relation called as it is, or as a later binding of its WITH is"))
+            let Some(at) = w.at else { continue };
+            let later = &names[at..];
+            // On the last part of each name, for the same reason: more than Postgres reads as one
+            // name.
+            let named = visit_relations(&*with.cte_tables[at].query, |name: &ObjectName| {
+                match name.0.last().and_then(|p| p.as_ident()) {
+                    Some(i) if later.contains(&fold_ident(i)) => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                }
+            });
+            if named.is_break() {
+                return Err(refused("that names a relation called as it is, or as a later binding of its WITH is"));
             }
-            ControlFlow::Continue(()) => Ok(()),
         }
+        Ok(())
     }
 
-    /// Whether anything in the statement may name the binding that writes: a relation of its
-    /// name, wherever it stands. More than Postgres resolves to the binding, which costs a
-    /// refusal where the binding returns nothing ([`reduce`]).
-    fn read(&self) -> bool {
-        let name = self.name();
-        visit_relations(self.query, |n: &ObjectName| match n.0.as_slice() {
-            [part] if part.as_ident().is_some_and(|i| fold_ident(i) == name) => ControlFlow::Break(()),
+    /// Refuse a statement that may write one row twice, or whose writes may reach one another's
+    /// rows: each of its statements that write is then read by itself, over the tables as they
+    /// were, and what it leaves of its table is what the whole statement does (see the parent
+    /// module's docs, "Several statements that write").
+    ///
+    /// * **One table written twice.** Which of two writes of one row stands is by rules this does
+    ///   not read: the `DELETE` of a binding loses to the `UPDATE` of the statement itself, and of
+    ///   two bindings the one the executor runs first writes the row and the other writes nothing.
+    /// * **Two tables that may hold one row.** A partitioned table holds its partitions' rows and
+    ///   a table those of the ones that inherit from it, and a view holds a table's. So where
+    ///   more than one table is written, each is one the DDL creates and shows to keep its rows
+    ///   in one heap of its own ([`Ctid::Key`]).
+    /// * **A foreign key that acts.** `ON DELETE CASCADE` deletes the rows of another table,
+    ///   `SET NULL` and `SET DEFAULT` write them, and so do the three `ON UPDATE`. Where two of
+    ///   the written tables are at an end of such a key ([`Stated::acted`][crate::catalog::Stated]),
+    ///   one statement's write may reach the other's rows, or both a third table's. A key that
+    ///   refuses (`NO ACTION`, `RESTRICT`) writes nothing, and a statement that errors is outside
+    ///   the claim.
+    fn apart(&self, cat: &Catalog) -> Result<()> {
+        for (k, w) in self.writers.iter().enumerate() {
+            if self.writers[..k].iter().any(|v| v.table == w.table) {
+                return Err(refused(
+                    "beside another statement that writes the same table: one row may be written twice",
+                ));
+            }
+        }
+        if self.writers.len() < 2 {
+            return Ok(());
+        }
+        for w in &self.writers {
+            let t = &cat.tables[w.table];
+            if t.ctid != Ctid::Key {
+                return Err(refused(&format!(
+                    "beside another statement that writes, on {}, which the DDL does not show to keep its rows in one \
+                     heap of its own",
+                    t.name
+                )));
+            }
+        }
+        if self.writers.iter().filter(|w| cat.tables[w.table].stated.acted).count() > 1 {
+            return Err(refused(
+                "beside another statement that writes, on tables a foreign key with an action may tie",
+            ));
+        }
+        Ok(())
+    }
+
+    /// How many bindings the statement has.
+    fn bound(&self) -> usize {
+        self.with.map_or(0, |w| w.cte_tables.len())
+    }
+
+    /// Whether anything in the statement may name its binding at `at`: a relation of its name,
+    /// wherever it stands. More than Postgres resolves to the binding, which costs a refusal
+    /// where the binding returns nothing ([`reduce`]).
+    fn reads(&self, at: usize) -> bool {
+        let name = self.with.map(|w| fold_ident(&w.cte_tables[at].alias.name));
+        visit_relations(self.st, |n: &ObjectName| match n.0.as_slice() {
+            [part] if part.as_ident().map(fold_ident) == name => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         })
         .is_break()
     }
 
-    /// The statement's bindings, with the one that writes read as the rows it returns, or left
-    /// out where it returns none: a query like the others, which
-    /// [`inline_ctes`][crate::normalize::inline_ctes] puts where the statement names it.
-    fn bindings(&self, returned: Option<Query>) -> Option<With> {
-        let mut with = self.with().clone();
-        match returned {
-            Some(rows) => *with.cte_tables[self.at].query = rows,
-            None => {
-                with.cte_tables.remove(self.at);
+    /// The statement's first `upto` bindings, each one that writes read as the rows it returns,
+    /// or left out where it returns none: queries like the others, which
+    /// [`inline_ctes`][crate::normalize::inline_ctes] puts where the statement names them.
+    /// `returned` is parallel to the side's statements that write.
+    fn bindings(&self, upto: usize, returned: &[Option<Query>]) -> Option<With> {
+        let mut with = self.with?.clone();
+        with.cte_tables.truncate(upto);
+        // From the last, so that the places before it stay where they are.
+        for (w, rows) in self.writers.iter().zip(returned).rev() {
+            let Some(at) = w.at.filter(|at| *at < upto) else { continue };
+            match rows {
+                Some(rows) => *with.cte_tables[at].query = rows.clone(),
+                None => {
+                    with.cte_tables.remove(at);
+                }
             }
         }
         (!with.cte_tables.is_empty()).then_some(with)
     }
 
-    /// The bindings before the one that writes, which are the ones its statement can name.
-    fn before(&self) -> Option<With> {
-        let mut with = self.with().clone();
-        with.cte_tables.truncate(self.at);
-        (!with.cte_tables.is_empty()).then_some(with)
-    }
-
-    /// The statement's own query, with no bindings.
-    fn main(&self) -> Query {
-        let mut main = self.query.clone();
-        main.with = None;
-        main
+    /// The rows the statement returns, as a query with no bindings: its own query, or, where it
+    /// writes itself, the rows its `RETURNING` returns. `None` where it returns none.
+    fn result(&self, returned: &[Option<Query>]) -> Option<Query> {
+        match self.query {
+            Some(query) => {
+                let mut main = query.clone();
+                main.with = None;
+                Some(main)
+            }
+            // The statement itself is the last of those that write.
+            None => returned.last().cloned().flatten(),
+        }
     }
 }
 
@@ -460,48 +558,81 @@ fn factor_width(cat: &Catalog, tf: &TableFactor, bound: &[(String, Option<usize>
     }
 }
 
-/// The width of the statement's own query under its bindings, the one that writes being as wide
-/// as the list it returns.
-fn main_width(cat: &Catalog, s: &Side, returned: Option<&Query>) -> Option<usize> {
+/// The width of the rows a side returns (`result`, [`Side::result`]) under its bindings, each
+/// one that writes being as wide as the list it returns.
+fn result_width(cat: &Catalog, s: &Side, returned: &[Option<Query>], result: &Query) -> Option<usize> {
     let mut bound: Vec<(String, Option<usize>)> = Vec::new();
-    for (k, binding) in s.with().cte_tables.iter().enumerate() {
-        let w = match (k == s.at, returned) {
-            (true, Some(rows)) => width(cat, rows, &[]),
+    for (k, binding) in s.with.iter().flat_map(|w| w.cte_tables.iter()).enumerate() {
+        let w = match s.writers.iter().position(|w| w.at == Some(k)) {
             // A binding that returns nothing is no relation; a statement that names it is refused.
-            (true, None) => None,
-            (false, _) => width(cat, &binding.query, &bound),
+            Some(writer) => returned[writer].as_ref().and_then(|rows| width(cat, rows, &[])),
+            None => width(cat, &binding.query, &bound),
         };
         bound.push((fold_ident(&binding.alias.name), w));
     }
-    width(cat, &s.main(), &bound)
+    width(cat, result, &bound)
 }
 
-/// One side's two goals as a single query: the rows its binding leaves, and the rows the
-/// statement returns, in the tagged `UNION ALL` of [`goal_blocks`].
-///
-/// ```text
-/// WITH <the bindings, the one that writes as the rows it returns>
-///           SELECT 0 AS q_goal, <the rows goal's columns>, NULL, …  FROM … WHERE …
-/// UNION ALL SELECT 1 AS q_goal, NULL, …,                   q_result.* FROM (<the statement's query>) AS q_result
-/// ```
-///
-/// `rows` is the first block and `n` its width; `wide` is the width of the statement's own query.
-fn joined(s: &Side, rows: Block, n: usize, wide: usize, returned: Option<Query>) -> Query {
-    let mut parsed = crate::parse::sql(&crate::DIALECT, &format!("SELECT {RESULT}.* FROM t"))
-        .expect("the skeleton is a constant");
-    let Some(Statement::Query(q)) = parsed.pop() else { unreachable!("the skeleton is one query") };
-    let SetExpr::Select(mut skeleton) = *q.body else { unreachable!("the skeleton is a SELECT") };
-    let all = skeleton.projection.pop().expect("the skeleton's wildcard");
-    let mut union = goal_blocks(rows, (vec![all], as_relation(s.main(), RESULT), None), n, wide);
-    union.with = s.bindings(returned);
-    union
+/// What one table the pair writes is to it: on each side the rows goal's block and what it
+/// stores, the goal's width, and the rows each side's statement returns, where it returns any.
+struct Part {
+    rows: [Block; 2],
+    stores: [Stores; 2],
+    n: usize,
+    returned: [Option<Query>; 2],
 }
 
-/// Reduce a pair of queries each under a `WITH` one of whose bindings writes, to the queries
-/// `which` asks for. `None` where no statement of the pair is one, and in a dialect whose
-/// statements of this kind are not read (the pair is then refused where it was).
+/// Read the two statements that write one table, one of each side, as two statements of their
+/// kind are: the rows the two leave, with every check such a pair passes, and what each returns
+/// to the statement around it.
+fn part(cat: &Catalog, a: Writes, b: Writes, params: [&crate::params::Named; 2]) -> Result<Part> {
+    match (a, b) {
+        (Writes::Update(ua), Writes::Update(ub)) => {
+            let returned = [update_returns(cat, ua)?, update_returns(cat, ub)?];
+            // The table each leaves is the goal of an `UPDATE` with no list: the lists are read
+            // by the statements around them, and are no result of the pair's.
+            let bare = |u: &Update| Update { returning: None, ..u.clone() };
+            let (qa, qb, mut stores, assumed) = update_pair(cat, &bare(ua), &bare(ub), Select::Joined, params)?;
+            if !assumed.is_empty() {
+                return Err(refused("that is an UPDATE ... FROM whose SET may read the FROM list"));
+            }
+            for (stored, u) in stores.iter_mut().zip([ua, ub]) {
+                // What each list reads again of the row its statement stores.
+                stored.returned(&Reread::of_update(cat, u));
+                // The list an `UPDATE`'s checks did not see, on the statement as it is written.
+                resolve_returning(u.returning.as_deref(), &update_scope(cat, u))?;
+                stamped(u.returning.as_deref(), "UPDATE")?;
+            }
+            let n = stores[0].columns.len();
+            Ok(Part { rows: [block(qa), block(qb)], stores, n, returned })
+        }
+        (Writes::Delete(da), Writes::Delete(db)) => {
+            let read = |d: &Delete| -> Result<(Block, usize)> {
+                let target = delete_target(d)?;
+                let qual = target_qual(target)?;
+                resolve_returning(d.returning.as_deref(), &delete_scope(cat, d, target)?)?;
+                stamped(d.returning.as_deref(), "DELETE")?;
+                check_using(cat, d, target, &qual)?;
+                let (from, filter, qual, cols) = deleted(cat, d)?;
+                let column =
+                    |c: &String| SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![spelled(&qual), spelled(c)]));
+                Ok(((cols.iter().map(column).collect(), from, filter), cols.len()))
+            };
+            let ((rows_a, n), (rows_b, _)) = (read(da)?, read(db)?);
+            same_target(delete_target(da)?, delete_target(db)?)?;
+            no_trigger(cat, target_name(delete_target(da)?)?)?;
+            let returned = [delete_returns(cat, da)?, delete_returns(cat, db)?];
+            Ok(Part { rows: [rows_a, rows_b], stores: [Stores::default(), Stores::default()], n, returned })
+        }
+        _ => Err(refused("that is an UPDATE in one statement and a DELETE of the same table in the other")),
+    }
+}
+
+/// Reduce a pair of statements of which one at least is under a `WITH` binding that writes, to
+/// the queries `which` asks for. `None` where no statement of the pair is one, and in a dialect
+/// whose statements of this kind are not read (the pair is then refused where it was).
 ///
-/// See the parent module's docs, "A binding that writes".
+/// See the parent module's docs, "A binding that writes" and "Several statements that write".
 pub(super) fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select) -> Result<Option<Reduced>> {
     if !dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
         return Ok(None);
@@ -517,118 +648,141 @@ pub(super) fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select)
         .collect();
     // No pair at all is `collect_queries`'s to report.
     let [i, j] = pair[..] else { return Ok(None) };
-    if !(holds(&statements[i]) && holds(&statements[j])) {
-        return Err(refused("in one of the two queries only"));
-    }
     no_default_keyword(&statements[i])?;
     no_default_keyword(&statements[j])?;
     // The parameters each statement names, for `update_pair`.
     let params = [named(&statements[i]), named(&statements[j])];
-    let (a, b) = (side(&statements[i])?, side(&statements[j])?);
+    let (a, b) = (side(cat, &statements[i])?, side(cat, &statements[j])?);
 
-    // The rows the two bindings leave, compared as two statements of their kind are, and what
-    // each returns to the query around it.
-    let (rows_a, rows_b, mut stores, n, ret_a, ret_b) = match (a.writes, b.writes) {
-        (Writes::Update(ua), Writes::Update(ub)) => {
-            let (ret_a, ret_b) = (update_returns(cat, ua)?, update_returns(cat, ub)?);
-            // The table each leaves is the goal of an `UPDATE` with no list: the lists are read
-            // by the queries around them, and are no result of the pair's.
-            let bare = |u: &Update| Update { returning: None, ..u.clone() };
-            let (qa, qb, mut stored, assumed) =
-                update_pair(cat, &bare(ua), &bare(ub), Select::Joined, [&params[0], &params[1]])?;
-            if !assumed.is_empty() {
-                return Err(refused("that is an UPDATE ... FROM whose SET may read the FROM list"));
-            }
-            // What each list reads again of the row its statement stores.
-            for (stored, u) in stored.iter_mut().zip([ua, ub]) {
-                stored.returned(&Reread::of_update(cat, u));
-            }
-            let n = stored[0].columns.len();
-            (block(qa), block(qb), stored, n, ret_a, ret_b)
-        }
-        (Writes::Delete(da), Writes::Delete(db)) => {
-            let read = |d: &Delete| -> Result<(Block, usize)> {
-                let target = delete_target(d)?;
-                let qual = target_qual(target)?;
-                resolve_returning(d.returning.as_deref(), &delete_scope(cat, d, target)?)?;
-                stamped(d.returning.as_deref(), "DELETE")?;
-                check_using(cat, d, target, &qual)?;
-                let (from, filter, qual, cols) = deleted(cat, d)?;
-                let column = |c: &String| {
-                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![spelled(&qual), spelled(c)]))
-                };
-                Ok(((cols.iter().map(column).collect(), from, filter), cols.len()))
-            };
-            let ((block_a, n), (block_b, _)) = (read(da)?, read(db)?);
-            same_target(delete_target(da)?, delete_target(db)?)?;
-            no_trigger(cat, target_name(delete_target(da)?)?)?;
-            let (ret_a, ret_b) = (delete_returns(cat, da)?, delete_returns(cat, db)?);
-            (block_a, block_b, [Stores::default(), Stores::default()], n, ret_a, ret_b)
-        }
-        _ => return Err(refused("that is an UPDATE in one query and a DELETE in the other")),
+    // The two statements write the same tables, and each table by statements of one kind: a goal
+    // for each, in the order the first statement writes them.
+    let written = |s: &Side| {
+        let mut tables: Vec<usize> = s.writers.iter().map(|w| w.table).collect();
+        tables.sort_unstable();
+        tables
     };
-    // The list an `UPDATE`'s checks did not see, on the statement as it is written.
-    for s in [&a, &b] {
-        if let Writes::Update(u) = s.writes {
-            resolve_returning(u.returning.as_deref(), &update_scope(cat, u))?;
-            stamped(u.returning.as_deref(), "UPDATE")?;
-        }
+    if written(&a) != written(&b) {
+        return Err(refused("in a pair whose two statements do not write the same tables"));
+    }
+    // For each goal, the place of the second statement's writer among its own.
+    let theirs: Vec<usize> = a
+        .writers
+        .iter()
+        .map(|w| b.writers.iter().position(|v| v.table == w.table).expect("the two write the same tables"))
+        .collect();
+    let mut parts: Vec<Part> = Vec::new();
+    for (w, &k) in a.writers.iter().zip(&theirs) {
+        parts.push(part(cat, w.writes, b.writers[k].writes, [&params[0], &params[1]])?);
+    }
+    // What each side's statements return, parallel to its own writers.
+    let ret_a: Vec<Option<Query>> = parts.iter().map(|p| p.returned[0].clone()).collect();
+    let mut ret_b: Vec<Option<Query>> = vec![None; b.writers.len()];
+    for (p, &k) in parts.iter().zip(&theirs) {
+        ret_b[k] = p.returned[1].clone();
     }
     // A binding with no list is no relation, and Postgres refuses a statement that names it. Left
     // out of the bindings, its name would be read as a table's.
     for (s, returned) in [(&a, &ret_a), (&b, &ret_b)] {
-        if returned.is_none() && s.read() {
-            return Err(refused("with no RETURNING, under a statement that may name it"));
+        for (w, rows) in s.writers.iter().zip(returned) {
+            if w.at.is_some_and(|at| rows.is_none() && s.reads(at)) {
+                return Err(refused("with no RETURNING, under a statement that may name it"));
+            }
         }
     }
-    let asked = |s: &Side, rows: Block, returned: Option<Query>| -> Result<Query> {
+    // The rows each statement returns: both, or neither.
+    let (res_a, res_b) = (a.result(&ret_a), b.result(&ret_b));
+    if res_a.is_some() != res_b.is_some() {
+        return Err(refused("in a pair of which one statement returns rows and the other returns none"));
+    }
+    let mut goals: Vec<String> = match parts.len() {
+        1 => vec![GOAL_ROWS.to_string()],
+        _ => a.writers.iter().map(|w| format!("{GOAL_ROWS}:{}", cat.tables[w.table].name)).collect(),
+    };
+    if res_a.is_some() {
+        goals.push(GOAL_RESULT.to_string());
+    }
+    // A pair of one goal names none, and no statement read here is one: where one table is
+    // written and nothing returned, no binding writes.
+    if goals.len() < 2 {
+        return Err(unsupported("internal: a pair under a binding that writes that states one goal"));
+    }
+
+    let stated = |s: &Side, at: usize, returned: &[Option<Query>], result: Option<&Query>| -> Result<Query> {
+        // The place of the side's writer for each goal.
+        let writer = |k: usize| if at == 0 { k } else { theirs[k] };
         match which {
             Select::Joined => {
-                let wide = main_width(cat, s, returned.as_ref())
-                    .ok_or_else(|| refused("under a query whose text does not say how many columns it returns"))?;
-                Ok(joined(s, rows, n, wide, returned))
+                let mut blocks: Vec<(Block, usize)> = parts.iter().map(|p| (p.rows[at].clone(), p.n)).collect();
+                if let Some(result) = result {
+                    let wide = result_width(cat, s, returned, result)
+                        .ok_or_else(|| refused("under a query whose text does not say how many columns it returns"))?;
+                    blocks.push(((vec![all_of(RESULT)], as_relation(result.clone(), RESULT), None), wide));
+                }
+                let mut union = tagged_blocks(blocks);
+                union.with = s.bindings(s.bound(), returned);
+                Ok(union)
             }
-            // The rows the binding leaves, under the bindings its statement can name.
-            Select::Goal(0) => {
-                let mut q = select(rows.0, rows.1, rows.2);
-                q.with = s.before();
+            // The rows one of its statements leaves, under the bindings that statement can name.
+            Select::Goal(k) if k < parts.len() => {
+                let (items, from, filter) = parts[k].rows[at].clone();
+                let mut q = select(items, from, filter);
+                q.with = s.bindings(s.writers[writer(k)].at.unwrap_or(s.bound()), returned);
                 Ok(q)
             }
-            // The statement's own query, the binding being the rows it returns.
-            Select::Goal(1) => {
-                let mut q = s.main();
-                q.with = s.bindings(returned);
-                Ok(q)
-            }
-            Select::Goal(k) => Err(unsupported(format!("internal: goal {k} of a pair that states two"))),
+            // The rows the statement returns, each binding that writes being the rows it returns.
+            Select::Goal(k) => match result {
+                Some(result) if k == parts.len() => {
+                    let mut q = result.clone();
+                    q.with = s.bindings(s.bound(), returned);
+                    Ok(q)
+                }
+                _ => Err(unsupported(format!("internal: goal {k} of a pair that states {}", goals.len()))),
+            },
         }
     };
-    let (qa, qb) = (asked(&a, rows_a, ret_a)?, asked(&b, rows_b, ret_b)?);
-    match which {
-        // After the tag, and before the columns of the statement's own query, which store nothing.
-        Select::Joined => {
-            for stored in &mut stores {
-                if stored.stores_any() {
-                    stored.columns.insert(0, None);
-                }
+    let qa = stated(&a, 0, &ret_a, res_a.as_ref())?;
+    let qb = stated(&b, 1, &ret_b, res_b.as_ref())?;
+    let stores = match which {
+        // After the tag, each goal's columns in turn; the rows a statement returns store nothing.
+        Select::Joined => [0, 1].map(|at| {
+            if !parts.iter().any(|p| p.stores[at].stores_any()) {
+                return Stores::default();
             }
-        }
-        Select::Goal(0) => {}
-        Select::Goal(_) => stores = [Stores::default(), Stores::default()],
-    }
+            let mut columns = vec![None];
+            for p in &parts {
+                columns.extend((0..p.n).map(|k| p.stores[at].columns.get(k).cloned().flatten()));
+            }
+            Stores { columns, insert: false }
+        }),
+        Select::Goal(k) => match parts.get(k) {
+            Some(part) => part.stores.clone(),
+            None => [Stores::default(), Stores::default()],
+        },
+    };
     statements[i] = Statement::Query(Box::new(qa));
     statements[j] = Statement::Query(Box::new(qb));
-    Ok(Some(Reduced { stores, goals: vec![GOAL_ROWS, GOAL_RESULT] }))
+    Ok(Some(Reduced { stores, goals }))
 }
 
-/// The statement of a binding of `st` that writes, where `st` is a query under one such binding:
+/// The select item `name.*`.
+fn all_of(name: &str) -> SelectItem {
+    let mut parsed =
+        crate::parse::sql(&crate::DIALECT, &format!("SELECT {name}.* FROM t")).expect("the skeleton is a constant");
+    let Some(Statement::Query(q)) = parsed.pop() else { unreachable!("the skeleton is one query") };
+    let SetExpr::Select(mut skeleton) = *q.body else { unreachable!("the skeleton is a SELECT") };
+    skeleton.projection.pop().expect("the skeleton's wildcard")
+}
+
+/// The statements of the bindings of `st` that write, where `st` is a statement under a `WITH`:
 /// what [`super::listed`] reads the lists of.
-pub(super) fn written(st: &Statement) -> Option<&Statement> {
-    let Statement::Query(q) = st else { return None };
-    let with = q.with.as_ref()?;
-    let [at] = writers(with)[..] else { return None };
-    match &*with.cte_tables[at].query.body {
-        SetExpr::Update(st) | SetExpr::Delete(st) | SetExpr::Insert(st) => Some(st),
-        _ => None,
-    }
+pub(super) fn written(st: &Statement) -> Vec<&Statement> {
+    let Statement::Query(q) = st else { return Vec::new() };
+    let Some(with) = q.with.as_ref() else { return Vec::new() };
+    with.cte_tables
+        .iter()
+        .filter_map(|binding| match &*binding.query.body {
+            SetExpr::Update(st) | SetExpr::Delete(st) | SetExpr::Insert(st) => Some(st),
+            _ => None,
+        })
+        .collect()
 }

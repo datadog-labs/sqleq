@@ -1528,8 +1528,8 @@ what it is or refused:
     list, the target's whole row, an `UPDATE` of a table with a generated column. What is stored
     is what is read: after `SET i = 2.5` the query around the binding reads `3`.
 
-  Five things are refused, the first because the binding's statement is written as a query
-  where it was a statement, and the second because the rows are not all a statement can read.
+  These are refused, the first because the binding's statement is written as a query where it
+  was a statement, and the second because the rows are not all a statement can read.
   - *A name that changes hands.* A binding is in scope after its own definition, so inside
     `WITH t AS (DELETE FROM t RETURNING *)` the `t` is the table, and so is the name of a later
     binding. And the target of a statement that writes is a table whatever is bound before it:
@@ -1569,13 +1569,11 @@ what it is or refused:
     `SET a = (SELECT f())` and `SET a = f()` store two things under a volatile `f` that sums the
     column. `sqleq-fuzz` answers `not-comparable` where such a statement reads one of the three
     columns: they hold the id of the transaction that ran it.
-  - *A statement that writes twice.* A second binding that writes, or a statement under the
-    `WITH` that writes itself, may write one table twice, or two tables a foreign key ties.
-    Postgres does not say which write a row keeps, and nothing here compares more than one
-    table. An `INSERT` in a binding is refused too, and an `UPDATE … FROM` whose `SET` reads its
-    `FROM` list, whose assumption goals are not carried to this shape.
-  - *A binding on one side only*, and two bindings of two kinds: the two sides have no table
-    goal in common.
+  - *An `INSERT` in a binding*, and an `UPDATE … FROM` whose `SET` reads its `FROM` list, whose
+    assumption goals are not carried to this shape.
+  - *Two statements that do not write the same tables*, a binding on one side only among them,
+    and two statements of two kinds on one table: the two sides have no table goal in common.
+    More than one statement that writes is the next entry.
 
   A parameter is typed by the whole statement, and the binding comes first in it: Postgres reads
   the binding's `WHERE`, then its list, read or not, then its `SET`, and the query around the
@@ -1587,6 +1585,73 @@ what it is or refused:
   together, so a parameter named in a list nothing reads and in a part that is kept is refused
   (`tests/pairs/dml/writing_binding_list_nothing_reads_that_types_a_parameter.sql`), and a
   parameter a list that is read narrows is refused as it is anywhere else.
+- **Several statements that write are a goal for each table they write.** A statement may
+  write more than one table, by several bindings and by itself under them:
+
+  ```sql
+  WITH gone AS (DELETE FROM p WHERE g = $1 RETURNING id),
+       kids AS (DELETE FROM c WHERE pid IN (SELECT id FROM gone) RETURNING id)
+  DELETE FROM d WHERE cid IN (SELECT id FROM kids);
+  ```
+
+  Each of them is read by itself, as the one binding of the entry above is, and a pair of such
+  statements is a list of goals: `rows:<table>` for each table the two write, which is the
+  goal of the two statements on that table as a pair of their own, and `result` where the two
+  return rows (`src/dml.rs`, "Several statements that write"). It rests on this, the same on
+  17.11 and 18.7:
+  - *Each reads the tables as they were, and the rows the bindings before it return.* Two
+    bindings on two tables each read the other's table as it was, whichever is written first,
+    and one that nothing names runs all the same.
+  - *The statement itself is one more of them.* It stands after every binding and can name
+    each. Its `RETURNING` is the rows the statement returns, as a query's rows are: so
+    `UPDATE … RETURNING L` and `WITH w AS (UPDATE … RETURNING L) SELECT … FROM w` are compared,
+    and return the same rows and leave the same table. The statement's own rows come in no
+    order, so a query that sorts them is an `ORDER BY` on one side only, and the pair is
+    `-unordered` as two queries would be
+    (`tests/pairs/dml/writing_statement_update_against_an_ordered_query_over_its_binding.sql`).
+  - *The goals are matched by the table.* The two statements must write the same tables, each
+    by statements of one kind, and both return rows or neither does. Which of a side's
+    statements is a binding, and in what order they are written, is not compared:
+    `WITH w AS (DELETE FROM t …) DELETE FROM u …` and
+    `WITH w AS (DELETE FROM u …) DELETE FROM t …` leave the same two tables.
+
+  That each statement's write is all the whole statement does to its table holds where no two
+  of them reach one row. So a statement is refused where they may:
+  - *One table written twice.* Over `t = {(1, 5, 1)}`,
+    `WITH w AS (DELETE FROM t WHERE id = 1) UPDATE t SET a = 9 WHERE id = 1` leaves `(1, 9, 1)`
+    and `WITH w AS (UPDATE t SET a = 9 WHERE id = 1) DELETE FROM t WHERE id = 1` leaves no row;
+    of two bindings that update one row, the one the executor runs first writes it and the other
+    returns nothing. Read each by itself, the two statements of that pair delete the same rows
+    and update the same rows.
+  - *Two tables that may hold one row.* A partitioned table holds its partitions' rows, a
+    table those of the ones that inherit from it, a view a table's. Over a table `u` partitioned
+    by list, its partition `u9` and the row `(1, 9)`,
+    `WITH w AS (DELETE FROM u9 WHERE k = 1) UPDATE u SET k = 5 WHERE k = 1` leaves `(5, 9)` and
+    the same two statements the other way round leave no row. So where a statement writes more
+    than one table, each must be one the DDL creates and shows neither partitioned nor
+    inherited from: the tables whose `ctid` is a key (see "`ctid` is the place of a row").
+  - *A foreign key that acts.* `ON DELETE CASCADE` deletes the rows of another table, `SET NULL`
+    and `SET DEFAULT` write them, and the three `ON UPDATE` do the same. Under
+    `ON DELETE SET NULL`, a binding that updates a row of the referring table returns it with
+    the key the statement then sets to NULL. So a statement is refused where two of the tables
+    it writes are each at an end of such a key, whatever tables the keys tie: one write may
+    reach the other's rows, or both a third table's. The keys are read off the whole DDL by
+    their words (in a statement the parser rejects, the words alone, which then count for every
+    table), by last names, and through the tables that hold one another's rows. A key that only
+    refuses (`NO ACTION`, `RESTRICT`) writes nothing, and a statement it stops is outside the
+    claim.
+  - *A trigger or a rule* on a table it writes, as for one statement.
+  - *An `INSERT`*, in a binding or as the statement itself, and a `MERGE`.
+
+  One statement that writes is asked none of the first three beyond what a bare statement is:
+  what a key's action then does is a function of the one write. `sqleq-fuzz` runs such a pair
+  as it runs any that writes, observing the rows returned and every table the pair names, and
+  now compares a query one of whose bindings writes with a statement that writes and returns
+  rows, where it answered `not-comparable` (two kinds). The pairs are
+  `tests/pairs/dml/writing_statement_*` and `tests/pairs/dml/writing_bindings_*` (those that
+  must prove, and near misses each with rows that tell the two sides apart on both servers) and
+  `tests/pairs/refusals/writing_statement*` and `writing_binding_under_an_insert` (the
+  refusals, three of them with such rows).
 
   The order of the pair's rows is the order of the two queries, read off the `result` goal's
   plan; a sort key no returned column holds is not compared for such a pair, which is then

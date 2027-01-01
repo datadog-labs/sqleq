@@ -9,8 +9,8 @@
 -- expect sqleq-solver: no-plan
 -- expect cvc5: no-plan
 -- expect lean: unsupported
--- origin: a binding that writes in one of the two statements only is refused, not lowered
---   (docs/SOUNDNESS.md, "A `WITH` binding that writes")
+-- origin: two statements that do not write the same tables are refused, not lowered: a binding
+--   that writes in one of the two only (docs/SOUNDNESS.md, "A `WITH` binding that writes")
 -- witness: t = {(1, 5, 1)}: both return 1; A leaves no row and B leaves t as it was
 CREATE TABLE t (id bigint PRIMARY KEY, a integer, b integer);
 CREATE TABLE u (k bigint PRIMARY KEY, x integer);
