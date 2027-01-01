@@ -1069,18 +1069,6 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
-- **`sqleq-solver` asks Z3 the same thing in the same way on every run** (#599). The encoder kept
-  its Z3 terms in hash maps, whose order changes from one process to the next, and Z3 followed
-  that order twice. The facts that keep constants of different values apart were numbered, and
-  given, in it. And the terms of one question were released in it: Z3 gives a new term the
-  number of the one released last, so the next question, the same text letter for letter, was
-  built of terms numbered another way and took another time to answer. Under the rungs' time
-  limits another time is another answer: a `MIN` pushed through a `UNION ALL` over a nine-column
-  table was proved in about 4 s on some runs and ran out of the last rung's time on others, same
-  binary and same file. The terms are now kept, given and released in the order the encoder made
-  them. What this does not reach: on some questions Z3's own time depends on where its memory
-  lies, which the system moves on every run, so a pair whose proof is within a second of a limit
-  can still be proved on one run and not on the next.
 - **A function the DDL creates is read by its declaration** (#591). A call of a function the
   frontend does not know is read as a function of its arguments, and so was a call of one the
   pair's own DDL creates otherwise. Beside `CREATE FUNCTION r() … AS 'SELECT random()'`, which
