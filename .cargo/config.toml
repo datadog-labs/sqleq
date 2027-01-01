@@ -17,6 +17,15 @@
 # sqleq-cvc5 links the cvc5 library that `sh tools/build_cvc5.sh` installs under target/cvc5/, so
 # `cargo build --features cvc5` and `cargo test --features cvc5` find it without further setup. A
 # CVC5_LIB_DIR in the environment takes precedence, for a cvc5 built elsewhere.
+#
+# With the `sqlite` feature, SQLite is compiled from the source `libsqlite3-sys` carries, and
+# LIBSQLITE3_FLAGS is how that crate's build script takes compile-time options. The one below
+# gives sqleq-fuzz's SQLite engine SQLite's mathematical functions (`ceil`, `floor`, `sqrt`,
+# `pow`, `ln`, ...), which the crate leaves out by default and which the SQLite shell and the
+# distributions' packages have -- see src/fuzz/lite.rs. A LIBSQLITE3_FLAGS in the environment
+# takes precedence and has to carry the option itself; the engine refuses to run on a SQLite
+# compiled without it.
 [env]
 DUCKDB_DOWNLOAD_LIB = "1"
 CVC5_LIB_DIR = { value = "target/cvc5/install/lib", relative = true }
+LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_MATH_FUNCTIONS"

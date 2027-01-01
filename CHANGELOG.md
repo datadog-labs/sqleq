@@ -1069,6 +1069,20 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-fuzz`'s SQLite engine has SQLite's mathematical functions** (#600). The crate that
+  compiles SQLite into `sqleq-fuzz` leaves them out unless the build asks, so a pair that calls
+  `CEIL`, `FLOOR`, `SQRT`, `POW`, `LN` or any other of them was an `error`
+  (`no such function: CEIL`), where the SQLite shell, Python's module and the distributions'
+  packages run it. The build now asks (`LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_MATH_FUNCTIONS"` in
+  `.cargo/config.toml`), and a side may call them (`MATH_FUNCS` in `src/fuzz/lite.rs`):
+  `SELECT id, CEIL(pay) FROM emp` against `SELECT id, FLOOR(pay) FROM emp` over a float column
+  is a `counterexample`. The engine refuses to run on a SQLite compiled without them, as it
+  refuses another version, so a build made outside the repository, or with a `LIBSQLITE3_FLAGS`
+  of its own, says what it lacks and does not answer for another SQLite. They are SQLite's,
+  with SQLite's answers, and two pins say where those part from PostgreSQL's: `CEIL` of an
+  integer is that integer, so `CEIL(pay) / 2` divides integers, and `SQRT` of a negative number
+  is NULL. The frontend still refuses them in the SQLite dialect (#515).
+
 - **A function the DDL creates is read by its declaration** (#591). A call of a function the
   frontend does not know is read as a function of its arguments, and so was a call of one the
   pair's own DDL creates otherwise. Beside `CREATE FUNCTION r() … AS 'SELECT random()'`, which

@@ -308,9 +308,14 @@ runs far more of SQLite than the frontend reads: it needs no plan.
 - **The engine is compiled in.** SQLite's own source, at 3.55.0, is built with the crate (the
   `rusqlite` crate's `bundled` source) and linked into `sqleq-fuzz`. There is no server to start
   or to name, nothing is downloaded, and the engine is the same on every machine; a build that
-  links another SQLite is refused. Each pair runs in a database of its own, in memory, that is
-  gone with the pair. The feature needs Rust 1.89, one release above the crate's own floor: that
-  is `rusqlite`'s.
+  links another SQLite is refused. It is compiled with SQLite's mathematical functions
+  (`SQLITE_ENABLE_MATH_FUNCTIONS`), as the SQLite shell and the distributions' packages are.
+  The crate leaves them out unless the build asks, and `.cargo/config.toml` asks, through
+  `LIBSQLITE3_FLAGS`: a build made outside the repository, or with a `LIBSQLITE3_FLAGS` of its
+  own in the environment, has to carry `-DSQLITE_ENABLE_MATH_FUNCTIONS` itself, and the engine
+  refuses to run on a SQLite compiled without it. Each pair runs in a database of its own, in
+  memory, that is gone with the pair. The feature needs Rust 1.89, one release above the
+  crate's own floor: that is `rusqlite`'s.
 - **The settings are pinned.** Every setting a statement's meaning rests on is set on each
   connection to the value SQLite ships with (`SETTINGS` and `PRAGMAS` in `src/fuzz/lite.rs`):
   a double-quoted string is read, `LIKE` ignores the case of ASCII letters, a `CHECK` is
@@ -345,15 +350,21 @@ runs far more of SQLite than the frontend reads: it needs no plan.
   `_rowid_`) where no column of every table declares that name: it is the order the rows were
   stored in. So there are no mutations, no parameters and no views on this engine.
 - **Only a function known to be one of its arguments is called**: the scalar and window
-  functions of `KNOWN_FUNCS` in `src/fuzz/lite.rs`, the aggregates `AVG`, `COUNT`,
-  `GROUP_CONCAT`, `MAX`, `MIN`, `STRING_AGG`, `SUM` and `TOTAL`, and the date and time functions.
+  functions of `KNOWN_FUNCS` in `src/fuzz/lite.rs`, the mathematical ones of `MATH_FUNCS`
+  (`CEIL`, `FLOOR`, `TRUNC`, `SQRT`, `POW`, `MOD`, `EXP`, `LN`, `LOG`, `PI` and the trigonometric
+  and hyperbolic ones), the aggregates `AVG`, `COUNT`, `GROUP_CONCAT`, `MAX`, `MIN`,
+  `STRING_AGG`, `SUM` and `TOTAL`, and the date and time functions. The mathematical ones are
+  SQLite's own, with SQLite's answers: `CEIL` of an integer is that integer and no float, and
+  `SQRT` of a negative number is NULL and no error. `EXP`, `LN`, `POW` and the trigonometric
+  ones are the C library's, both sides of a pair run on the one library, and two floats that
+  agree to one part in a thousand million are one value.
   A test lists every function this SQLite has and fails on one that is neither on a list nor
   left out by name, so a new SQLite cannot add one unseen. `random()` and `randomblob()` are
   `NONDET-SKIP`. `changes()`, `sqlite_version()` and the others that read the connection or the
   library are `NOT-COMPARABLE`, and so are the JSON, full-text and R-tree functions, which no
-  pair has been checked against. This build of SQLite has no mathematical functions (`sqrt`,
-  `pow`, `ceil`), so a side that calls one is an `ERROR`, SQLite's own, with no `engine refused: …`
-  line, since a SQLite built with them takes it.
+  pair has been checked against. A side that calls a function this SQLite does not have (`REGEXP`,
+  which an application registers, or one an extension brings) is an `ERROR`, SQLite's own, with
+  no `engine refused: …` line, since the application's SQLite may take it.
 - **The clock is not read.** SQLite gives no way to hold it. A side that reads it
   (`CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `date('now')`, a date function with no
   time value, which means now, and one whose time value is `'subsec'` or `'subsecond'`, which
@@ -994,8 +1005,8 @@ application's own database:
 - any error, in a pair with a stood-in type;
 - beside a `$n`, any error but a syntax error or a missing column, table or schema.
 
-On SQLite a missing function is left out too: the application's SQLite may be compiled with it
-(`sqrt`), or the application may register it (`REGEXP`).
+On SQLite a missing function is left out too: the application may register it (`REGEXP`), or
+load an extension that has it.
 
 `csv` mode takes each name in `names.txt` to the corpus row its digits number (`pairNNNN` is row
 `NNNN`), prints a `name: LABEL Tms` line per row as it finishes (with `(ok=K/N)` after the label when

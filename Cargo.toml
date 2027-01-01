@@ -137,7 +137,9 @@ mysql = { version = "28", default-features = false, features = ["minimal-rust"],
 # server to provide. `hooks` is the authorizer and the progress handler, `functions` the date and
 # time functions the engine holds off the clock, `limits` the bounds on what a statement may
 # allocate. The version is exact: another `libsqlite3-sys` is another SQLite, and the engine
-# refuses any but the one it names (src/fuzz/lite.rs).
+# refuses any but the one it names (src/fuzz/lite.rs). The crate compiles SQLite without its
+# mathematical functions unless `LIBSQLITE3_FLAGS` asks for them, which .cargo/config.toml does;
+# the engine refuses a SQLite without them as well.
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "hooks", "functions", "limits"], optional = true }
 
 # sqleq-solver. "vendored": Z3 itself is compiled from the source crate `z3-src` (checksum-pinned in
