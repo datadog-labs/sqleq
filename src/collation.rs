@@ -269,6 +269,7 @@ pub fn narrow(cat: &Catalog, queries: &[Query]) -> Option<Catalog> {
         row_types: cat.row_types.clone(),
         unsupported: cat.unsupported.clone(),
         also: cat.also.clone(),
+        unread_functions: cat.unread_functions.clone(),
     })
 }
 

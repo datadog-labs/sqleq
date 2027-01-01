@@ -1194,8 +1194,10 @@ what it is or refused:
   functions those are is read off Postgres's catalog (`SET_RETURNING_FUNCTIONS`): every function
   `pg_catalog` marks as returning a set, 83 names in PostgreSQL 17, the ones of the extensions it
   ships, and Spark's. A call of one in an expression is refused wherever it stands, whether or not
-  the lowering reads that expression, but for the shape of the next point. A set-returning function
-  a user defines is a name like any other, as a volatile one is.
+  the lowering reads that expression, but for the shape of the next point. A function the pair's
+  DDL creates as returning a set is refused by its declaration ("A function the DDL creates is
+  read by its declaration", below); one that no DDL creates is a name like any other, as a
+  volatile one is.
 - **Where only the set of a function's rows is asked, the rows are read as one array.** `x IN
   (SELECT f(A))`, `x = ANY (SELECT f(A))`, `x NOT IN (SELECT f(A))` and `x <> ALL (SELECT f(A))`
   ask which values `f(A)` returns and not how many times, so there the call is not a scalar's
@@ -1297,8 +1299,75 @@ what it is or refused:
 - **A volatile function is not a function.** `random()`, `nextval`, `clock_timestamp()` and every
   other function Postgres declares volatile, in its core or in `pgcrypto` and `uuid-ossp`
   (`sqleq::VOLATILE_FUNCTIONS`), can give two calls with equal arguments two values, so a
-  call to one is refused rather than read as an uninterpreted function. A volatile function a user
-  defines is a name like any other.
+  call to one is refused rather than read as an uninterpreted function. So is a call of a function
+  the pair's own DDL creates volatile (the next point). A volatile function that no DDL creates
+  is a name like any other.
+- **A function the DDL creates is read by its declaration.** A call of a function the frontend
+  does not know is read as a function of its arguments: one value for equal arguments, one row
+  for each row. PostgreSQL reads the function by its declaration, and where the pair comes with
+  its DDL the declaration is there to read. It was not, and both provers proved each of these
+  pairs (#591):
+
+  ```sql
+  CREATE TABLE t (id bigint PRIMARY KEY, a integer, b integer);
+  CREATE FUNCTION r() RETURNS double precision LANGUAGE sql AS 'SELECT random()';
+  SELECT r() = r() FROM t;                         -- false, of almost every row
+  SELECT true FROM t;
+
+  CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT sum(a) FROM t';
+  UPDATE t SET a = (SELECT f());                   -- {(1, 10), (2, 20)}: 30 and 30
+  UPDATE t SET a = f();                            -- 30 and 50
+
+  CREATE FUNCTION g() RETURNS SETOF integer LANGUAGE sql IMMUTABLE AS 'SELECT 1 UNION ALL SELECT 2';
+  SELECT count(*) FROM (SELECT g() FROM t) AS s;   -- two rows for each row of t
+  SELECT count(*) FROM t;
+  ```
+
+  A function created without `IMMUTABLE` or `STABLE` is volatile: two calls need not agree, and
+  in a statement that writes it sees the rows the statement has written so far, where the
+  subquery of the first `UPDATE` is run once, before any. One that `RETURNS SETOF` or `RETURNS
+  TABLE` returns a row for each value, in a select list too. An aggregate (`CREATE AGGREGATE`)
+  returns one row for many. So a pair is refused when a statement of it calls, anywhere, a
+  function that a statement of its DDL
+
+  - creates without saying `IMMUTABLE` or `STABLE`, or as returning a set;
+  - creates as an aggregate;
+  - alters, other than to change its owner (which every dump does);
+  - creates in a statement the frontend's parser does not read, so that nothing says which of
+    these it is.
+
+  The call is found by the last part of its name, without the case, the schema or the
+  arguments, so one volatile `f` among overloaded ones makes every `f` one; that can only refuse
+  more. It is looked for in the whole statement, and not only where an expression is lowered: a
+  `RETURNING` list the two statements spell alike is never lowered, and a volatile function there
+  returns of each row what the rows written before it make it, which depends on an order no goal
+  compares. A function a `ROLLBACK` in the DDL undid counts. A DDL with such a statement whose
+  function's name cannot be read is not read at all. The check that two sides are one query
+  after normalization takes no DDL; beside a DDL of its own (`--ddl`, a corpus row) it is told
+  the DDL's functions, so that a binding read twice is not its inlined form where the binding
+  calls one.
+
+  A function created `IMMUTABLE` or `STABLE` that returns one value is read as a function of its
+  arguments, as before. That is what PostgreSQL promises of it within one statement: a stable
+  function reads the rows as they were when its statement began, like every scan of the
+  statement, so `UPDATE t SET a = f()` under the `f` above declared `STABLE` leaves 30 in both
+  rows (17.11 and 18.7). Its body is not read, and a function declared so that is not so is the
+  schema's error, which PostgreSQL does not catch either. **A function no statement of the DDL
+  creates is still a name like any other**, and so is every function where the catalog is
+  inferred from the queries alone and the input has no DDL: the assumption stands where there
+  is no declaration to read.
+
+  `sqleq-fuzz` runs a pair that calls such a function, and a volatile function that only reads
+  tables gives it the same rows on every run. It answers `NONDET-SKIP` where the pair calls a
+  function of a DDL one of whose functions calls a truly nondeterministic one (`random()`, a
+  sequence, a moving clock), as it does of a pair that calls that function itself; before, it
+  reported a counterexample between `SELECT r() FROM t` and the same query under `WHERE true`.
+
+  Pinned by `tests/pairs/refusals/function_the_ddl_creates_volatile_in_a_set.sql`,
+  `…_volatile_called_twice.sql`, `…_returning_setof.sql`, `…_returning_table.sql` and
+  `tests/pairs/refusals/aggregate_the_ddl_creates.sql`, each not equivalent on PostgreSQL 17 and
+  18, and by `tests/pairs/calls/function_the_ddl_creates_stable_in_an_update.sql`, which must
+  still prove.
 - **An aggregate is not a per-row function.** Every built-in Postgres aggregate is modelled or
   refused: modelled as the prover's own (`count`, `sum`, `avg`, `min`, `max`) or as an uninterpreted
   function of the bag of its inputs (`bool_or`, `bit_or`, `var_pop` over an exact type, `regr_count`,

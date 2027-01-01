@@ -1043,6 +1043,25 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A function the DDL creates is read by its declaration** (#591). A call of a function the
+  frontend does not know is read as a function of its arguments, and so was a call of one the
+  pair's own DDL creates otherwise. Beside `CREATE FUNCTION r() … AS 'SELECT random()'`, which
+  is volatile unless it says `IMMUTABLE` or `STABLE`, both provers proved `SELECT r() = r() FROM
+  t` against `SELECT true FROM t`; under a volatile `f` that sums the table, cvc5 proved
+  `UPDATE t SET a = (SELECT f())` against `UPDATE t SET a = f()`, which leave 30, 30 and 30, 50
+  over two rows on PostgreSQL 17 and 18; and beside a function that `RETURNS SETOF`, or an
+  aggregate of the DDL's, both proved `SELECT count(*) FROM (SELECT g() FROM t) AS s` against
+  `SELECT count(*) FROM t`. A pair is now refused when a statement of it calls a function its
+  DDL creates volatile, as returning a set (`RETURNS SETOF`, `RETURNS TABLE`), or as an
+  aggregate; one it alters, other than in its owner; and one it creates in a statement the
+  frontend's parser does not read. The call is found by the last part of its name, anywhere in
+  the statement, a `RETURNING` list the two statements share included. A function created
+  `IMMUTABLE` or `STABLE` that returns one value is read as before, and so is a function no
+  statement of the DDL creates. `sqleq-fuzz` answers `NONDET-SKIP` of a pair that calls a
+  function of a DDL one of whose functions calls `random()`, a sequence or a moving clock,
+  where it reported a counterexample between a query and itself under `WHERE true`. The library
+  has `sqleq::beside_ddl`, for the reflexive check beside a DDL of its own. See "A function the
+  DDL creates is read by its declaration" in `docs/SOUNDNESS.md`.
 - **A parameter beside two Postgres types the plan types alike is refused** (#584). Postgres
   types an untyped `$N` at its first use, statement by statement, and converts between a `real`
   and a `double precision`, and between a `date`, a `timestamp` and a `timestamptz`, by itself.

@@ -3643,6 +3643,7 @@ mod tests {
             row_types: Default::default(),
             unsupported: None,
             also: Vec::new(),
+            unread_functions: Vec::new(),
         }
     }
 

@@ -2274,7 +2274,7 @@ fn run_pair(
     if pat::has_explain(a, b) {
         return Verdict::NotComparable("explain".to_string());
     }
-    if pat::has_hard_nondet(a, b) {
+    if pat::has_hard_nondet(a, b) || pat::calls_nondet_function_of(a, b, ddl) {
         return Verdict::NondetSkip;
     }
     // Not every PostgreSQL 17 is built with ICU -- the one the build fetches is not -- so a pair that

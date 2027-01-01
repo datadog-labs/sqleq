@@ -1781,7 +1781,14 @@ pub fn build_inferred(
             ctid: Default::default(),
         });
     }
-    Ok(Catalog { tables, unread: Vec::new(), row_types: Default::default(), unsupported: None, also: Vec::new() })
+    Ok(Catalog {
+        tables,
+        unread: Vec::new(),
+        row_types: Default::default(),
+        unsupported: None,
+        also: Vec::new(),
+        unread_functions: Vec::new(),
+    })
 }
 
 #[cfg(test)]

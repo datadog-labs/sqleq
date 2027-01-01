@@ -13,6 +13,6 @@
 --   replaced by its mask, so the pair was one plan
 -- witness: t = {(1)}: A calls the declared function and returns (7, 1) twice; B returns (0, 1) and (1, 1)
 create table t (a integer);
-create function "grouping"(integer) returns integer language sql as $$ select 7 $$;
+create function "grouping"(integer) returns integer language sql immutable as $$ select 7 $$;
 SELECT "grouping"(a) AS g, count(*) AS n FROM t GROUP BY ROLLUP(a);
 SELECT GROUPING(a) AS g, count(*) AS n FROM t GROUP BY ROLLUP(a);

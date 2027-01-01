@@ -117,7 +117,7 @@ pub mod solver;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub mod internals {
-    pub use crate::catalog::{enforced_per_statement, obj_name, Catalog, SYSTEM_COLUMNS};
+    pub use crate::catalog::{enforced_per_statement, obj_name, Catalog, UnreadFunction, SYSTEM_COLUMNS};
     pub use crate::infer::{declares, nid};
     pub use crate::normalize::system_relation;
 
@@ -161,7 +161,7 @@ pub use dialect::{ByDialect, Dialect};
 pub use error::{FrontendError, Result};
 pub use gather::{gathering, Gathering};
 pub use order::{rows_alone, Order, Orderings, RowsAlone, SortKeys, Unordered};
-pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
+pub use lower::{is_set_returning, is_volatile, FunctionScope, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
 
 /// The dialect every parse in this crate goes through, named once because the choice is load-bearing
 /// rather than a default.
@@ -403,6 +403,9 @@ fn lower_pair_under(
     which: dml::Select,
     gathered: bool,
 ) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
+    // The functions the pair's DDL creates that are no function of their arguments are named
+    // while the pair is read, and no longer (`parse_input`, where the catalog is).
+    let _functions = lower::function_scope();
     // 1-2. Split out the `declare ... function` DSL lines, parse, build the declared catalog, reduce
     //      the DML, collect the two queries.
     let (fns, declared, queries, seen, stores, unread, order, goals) =
@@ -1783,6 +1786,20 @@ pub fn reflexive(src: &str) -> bool {
     reflexive_with(src, Rewrites::ALL)
 }
 
+/// Until the value returned is dropped, a pair this thread reads is read beside the functions the
+/// raw DDL `ddl` creates (`catalog::UnreadFunction`): a call of one it creates volatile is a
+/// volatile call. For [`reflexive`] and its kin, which take the pair and no DDL, where the DDL
+/// is a text of its own (`--ddl`, a corpus row): a pair that reads a `WITH` binding twice and the
+/// pair with the binding written out twice are one tree to them unless the binding calls a
+/// volatile function, and only the DDL says that a function it creates is one. A pair file's own
+/// DDL needs no such scope: a pair file with a `CREATE FUNCTION` is not compared at all.
+#[must_use = "the functions the DDL creates are names like any other again when this is dropped"]
+pub fn beside_ddl(ddl: &str) -> FunctionScope {
+    let scope = lower::function_scope();
+    lower::declare_unread(&pgddl::unread_functions(ddl));
+    scope
+}
+
 /// What `sqleq-frontend <input.sql>` writes to stderr when it refuses a pair that [`reflexive`]
 /// nonetheless settles: the single-file counterpart of the corpus report's `reflexive` status. It is
 /// a line of its own, written *before* the refusal, so the refusal stays the last line -- the one a
@@ -2233,6 +2250,13 @@ fn parse_input(
         catalog::check_pair_file_beside_ddl(&statements, schema)?;
     }
     let mut catalog = ddl_catalog.unwrap_or_else(|| catalog::scan_ddl(&statements));
+    // From here on a call of a function the DDL creates volatile, returning a set or as an
+    // aggregate is a call of one, to every pass that asks ([`lower::is_volatile`]) and to the
+    // lowering, which refuses it (#591). Until the pair is read ([`lower::function_scope`]).
+    lower::declare_unread(&catalog.unread_functions);
+    // And of the pair's own statements it is asked here, of every part of them: a part the two
+    // share by its text, a `RETURNING` list or an `ON CONFLICT` clause, is never lowered.
+    lower::refuse_unread_calls(&statements)?;
     // First of the catalog's own refusals: a DDL that drops, renames or moves what it declared is
     // not read, so nothing else the catalog says of it is asked.
     catalog.check_supported()?;

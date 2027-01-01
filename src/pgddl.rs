@@ -323,6 +323,17 @@ pub fn parse_provided_schema(raw: &str) -> Catalog {
     parse_reporting(raw).0
 }
 
+/// The functions raw DDL creates or alters that no call of is read as a function of its
+/// arguments (`Catalog::unread_functions`): for a reader that keeps no catalog of it. A DDL
+/// without the words is not parsed to find out.
+pub(crate) fn unread_functions(raw: &str) -> Vec<crate::catalog::UnreadFunction> {
+    let lower = raw.to_ascii_lowercase();
+    if !["function", "aggregate", "routine"].iter().any(|w| lower.contains(w)) {
+        return Vec::new();
+    }
+    parse_provided_schema(raw).unread_functions
+}
+
 /// Why raw DDL is not read at all, if it is not (`Catalog::unsupported`): for a reader that
 /// keeps no catalog of it.
 pub fn unsupported(raw: &str) -> Option<String> {
