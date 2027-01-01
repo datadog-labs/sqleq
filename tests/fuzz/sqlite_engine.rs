@@ -676,11 +676,9 @@ fn what_sqlite_rejects_is_an_error() {
     assert_eq!(raised.verdict.label(), "ERROR:datatype mismatch");
     assert!(!raised.timing.engine_refused);
     // Nor is the error of a function that this build lacks and another SQLite may have.
-    for a in ["SELECT sqrt(a) FROM t", "SELECT a FROM t WHERE a REGEXP '^1'"] {
-        let missing = lite.outcome(a, taken, NUMBERS);
-        assert!(missing.verdict.label().starts_with("ERROR:no such function: "), "{}", missing.verdict.label());
-        assert!(!missing.timing.engine_refused, "{a}");
-    }
+    let missing = lite.outcome("SELECT a FROM t WHERE a REGEXP '^1'", taken, NUMBERS);
+    assert!(missing.verdict.label().starts_with("ERROR:no such function: "), "{}", missing.verdict.label());
+    assert!(!missing.timing.engine_refused);
     // A wrong call of a function it has is a refusal.
     assert!(lite.outcome("SELECT abs(a, 1) FROM t", taken, NUMBERS).timing.engine_refused);
     // A sum past 64 bits raises an error, on the rows that reach it and on no others: the
@@ -693,6 +691,35 @@ fn what_sqlite_rejects_is_an_error() {
     assert!(ok > 0 && (why.contains("integer overflow") || why.contains("another order")), "{ok} {why}");
     let o = lite.outcome("SELECT a + 9223372036854775807 FROM t WHERE a < 0", "SELECT a FROM t WHERE 1 = 0", NUMBERS);
     assert_eq!(o.verdict.label(), DIFFER, "{:?}", o.verdict.partial());
+}
+
+/// SQLite's mathematical functions are this build's, as they are the SQLite shell's, and a side
+/// may call them (#600): a pair that does is run, and is not an error of a function that is
+/// missing.
+#[test]
+fn the_mathematical_functions_are_called() {
+    let lite = Lite::open();
+    // The pair of #600: a float with a fraction tells the two apart.
+    lite.expect("SELECT id, CEIL(f) FROM t", "SELECT id, FLOOR(f) FROM t", FLOATS, DIFFER);
+    lite.expect("SELECT id, CEIL(f) FROM t", "SELECT id, -FLOOR(-f) FROM t", FLOATS, SAME);
+    // Of an integer each is that integer, where PostgreSQL's is a float: the quotient is the
+    // integers'.
+    lite.expect("SELECT id, CEIL(a) / 2 FROM t", "SELECT id, a / 2 FROM t", NUMBERS, SAME);
+    lite.expect("SELECT id, CEIL(a) / 2 FROM t", "SELECT id, CAST(a AS REAL) / 2 FROM t", NUMBERS, DIFFER);
+    // A negative number has no root, which is NULL to SQLite and no error.
+    let floats = "CREATE TABLE t (id INTEGER PRIMARY KEY, f REAL)";
+    lite.expect("SELECT id FROM t WHERE SQRT(f) IS NULL", "SELECT id FROM t WHERE f IS NULL OR f < 0", floats, SAME);
+    lite.expect("SELECT id FROM t WHERE SQRT(f) IS NULL", "SELECT id FROM t WHERE f IS NULL", floats, DIFFER);
+    // Each of them, by the name a query writes: the rows are compared, whatever they hold.
+    for name in lite::MATH_FUNCS {
+        let call = match *name {
+            "pi" => "PI()".to_string(),
+            "atan2" | "mod" | "pow" | "power" => format!("{}(f, 2)", name.to_uppercase()),
+            _ => format!("{}(f)", name.to_uppercase()),
+        };
+        lite.expect(&format!("SELECT id, {call} FROM t"), &format!("SELECT {call}, id FROM t"), floats, DIFFER);
+        lite.expect(&format!("SELECT id, {call} FROM t"), &format!("SELECT id, {call} + 0 FROM t"), floats, SAME);
+    }
 }
 
 /// The keywords of the SQLite this build compiles, by its own count and its own names.
