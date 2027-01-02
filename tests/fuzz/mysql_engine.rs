@@ -34,6 +34,7 @@ const CFG: Config = Config {
     trials: 120,
     nrows: 5,
     seed: 0,
+    further: None,
 };
 
 fn required() -> bool {
@@ -1059,4 +1060,47 @@ fn the_engine_says_what_it_needs() {
         let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(!said.contains("hunter2"), "{said}");
     }
+}
+
+// ---- Further rounds, past the fixed schedule (issue #604)
+
+/// A table with a one-column key, which its small domain holds to three rows.
+const STAFF: &str = "CREATE TABLE staff (id INT PRIMARY KEY, boss INT, pay INT NOT NULL)";
+const AT_LEAST_4: &str = "SELECT boss FROM staff GROUP BY boss HAVING count(*) >= 4";
+const AT_LEAST_5: &str = "SELECT boss FROM staff GROUP BY boss HAVING count(*) >= 5";
+
+/// The fixed schedule's ordinary trials draw a key from three values, so `staff` holds at most
+/// three rows there, and the few more its literal trials give it make no group of exactly four:
+/// the pair has no counterexample there. A further round gives a repeated key a value of its
+/// own, so the table holds the rows it draws, and a group of exactly four tells the two apart.
+/// The round is fixed by its number, and leaves the fixed schedule after it as it was.
+#[test]
+fn a_further_round_fills_a_table_its_key_held_to_three_rows() {
+    let Some(mut my) = My::open() else { return };
+    assert_eq!(my.kind(AT_LEAST_4, AT_LEAST_5, STAFF), "NO-COUNTEREXAMPLE");
+    let round = test_pair_mysql(&mut my.0, AT_LEAST_4, AT_LEAST_5, STAFF, CFG.round(1, None)).verdict;
+    let found = match &round {
+        Verdict::NotEquivalent(w) => w.clone(),
+        v => panic!("{}", v.label()),
+    };
+    assert!(found.matches('(').count() >= 4 && found.contains("(3,"), "{found}");
+    match test_pair_mysql(&mut my.0, AT_LEAST_4, AT_LEAST_5, STAFF, CFG.round(1, None)).verdict {
+        Verdict::NotEquivalent(again) => assert_eq!(again, found),
+        v => panic!("{}", v.label()),
+    }
+    assert_eq!(my.kind(AT_LEAST_4, AT_LEAST_5, STAFF), "NO-COUNTEREXAMPLE");
+    // A key over two columns holds more than the nine rows two small domains give it.
+    let visits = "CREATE TABLE visits (guest INT NOT NULL, day DATE NOT NULL, spent INT, PRIMARY KEY (guest, day))";
+    let (a, b) = (
+        "SELECT guest FROM visits GROUP BY guest HAVING count(*) > 9",
+        "SELECT guest FROM visits GROUP BY guest HAVING count(*) > 10",
+    );
+    assert_eq!(my.kind(a, b, visits), "NO-COUNTEREXAMPLE");
+    let found = test_pair_mysql(&mut my.0, a, b, visits, CFG.round(2, None)).verdict;
+    assert!(matches!(found, Verdict::NotEquivalent(_)), "{}", found.label());
+    // A round past its time begins no trial.
+    let over = CFG.round(1, Some(Instant::now()));
+    let o = test_pair_mysql(&mut my.0, AT_LEAST_4, AT_LEAST_5, STAFF, over);
+    assert!(o.timing.trial_ms.is_empty(), "{} trials ran", o.timing.trial_ms.len());
+    assert!(!matches!(o.verdict, Verdict::NotEquivalent(_)), "{}", o.verdict.label());
 }

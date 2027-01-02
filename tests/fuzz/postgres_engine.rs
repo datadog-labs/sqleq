@@ -21,6 +21,7 @@ const CFG: Config = Config {
     trials: 120,
     nrows: 5,
     seed: 0,
+    further: None,
 };
 
 /// A private cluster, or `None` when no Postgres is there to start and none is required.
@@ -2367,4 +2368,87 @@ fn the_constraint_trials_come_after_every_other_and_count_toward_nothing() {
     ) {
         assert_eq!(o.timing.constraint_trials, 0, "{:?}", o.verdict);
     }
+}
+
+// ---- Further rounds, past the fixed schedule (issue #604)
+
+/// A table with a one-column key, which its small domain holds to three rows.
+const STAFF: &str = "CREATE TABLE staff (id int PRIMARY KEY, boss int, pay int NOT NULL)";
+const AT_LEAST_4: &str = "SELECT boss FROM staff GROUP BY boss HAVING count(*) >= 4";
+const AT_LEAST_5: &str = "SELECT boss FROM staff GROUP BY boss HAVING count(*) >= 5";
+
+/// The fixed schedule's ordinary trials draw a key from three values, so `staff` holds at most
+/// three rows there, and the few more its literal trials give it make no group of exactly four:
+/// the pair has no counterexample there. A further round gives a repeated key a value of its
+/// own, so the table holds the rows it draws, and a group of exactly four tells the two apart.
+#[test]
+fn a_further_round_fills_a_table_its_key_held_to_three_rows() {
+    let Some(server) = server() else { return };
+    let mut client = server.worker(0).expect("connect");
+    let fixed = test_pair_pg(&mut client, AT_LEAST_4, AT_LEAST_5, STAFF, CFG);
+    assert!(matches!(fixed.verdict, Verdict::NoCounterexample), "{}", fixed.verdict.label());
+    let round = test_pair_pg(&mut client, AT_LEAST_4, AT_LEAST_5, STAFF, CFG.round(1, None));
+    match &round.verdict {
+        // A group of four rows, in a table of more keys than the domain has values.
+        Verdict::NotEquivalent(w) => assert!(w.matches("('").count() >= 4 && w.contains("('3',"), "{w}"),
+        v => panic!("{}", v.label()),
+    }
+    // The round is fixed by its number: the same again.
+    let again = test_pair_pg(&mut client, AT_LEAST_4, AT_LEAST_5, STAFF, CFG.round(1, None));
+    assert_eq!(again.verdict.label(), round.verdict.label());
+    match (&again.verdict, &round.verdict) {
+        (Verdict::NotEquivalent(x), Verdict::NotEquivalent(y)) => assert_eq!(x, y),
+        _ => unreachable!(),
+    }
+    // And the fixed schedule after it is what it was: nothing of the round stays in the session.
+    let after = test_pair_pg(&mut client, AT_LEAST_4, AT_LEAST_5, STAFF, CFG);
+    assert!(matches!(after.verdict, Verdict::NoCounterexample), "{}", after.verdict.label());
+    assert_eq!(after.timing.trials, fixed.timing.trials);
+}
+
+/// A round past its time begins no trial, and one with a key over two columns fills its table
+/// as one with a key over one does.
+#[test]
+fn a_round_past_its_time_runs_no_trial() {
+    let Some(server) = server() else { return };
+    let mut client = server.worker(0).expect("connect");
+    let over = CFG.round(1, Some(std::time::Instant::now()));
+    let o = test_pair_pg(&mut client, AT_LEAST_4, AT_LEAST_5, STAFF, over);
+    assert!(o.timing.trial_ms.is_empty(), "{} trials ran", o.timing.trial_ms.len());
+    assert!(!matches!(o.verdict, Verdict::NotEquivalent(_)), "{}", o.verdict.label());
+    // More than the nine rows two small domains give a key over two columns.
+    let visits = "CREATE TABLE visits (guest int NOT NULL, day date NOT NULL, spent int, PRIMARY KEY (guest, day))";
+    let (a, b) = (
+        "SELECT guest FROM visits GROUP BY guest HAVING count(*) > 9",
+        "SELECT guest FROM visits GROUP BY guest HAVING count(*) > 10",
+    );
+    assert!(matches!(test_pair_pg(&mut client, a, b, visits, CFG).verdict, Verdict::NoCounterexample));
+    let found = test_pair_pg(&mut client, a, b, visits, CFG.round(2, None)).verdict;
+    assert!(matches!(found, Verdict::NotEquivalent(_)), "{}", found.label());
+}
+
+/// A statement of a round is given a second, where the session gives it ten: a join of six
+/// tables of forty rows is not waited for, and ends the round with no verdict on the pair.
+#[test]
+fn a_rounds_statement_is_given_a_second() {
+    let Some(server) = server() else { return };
+    let mut client = server.worker(0).expect("connect");
+    let (a, b) = (
+        "SELECT count(*) FROM staff a, staff b, staff c, staff d, staff e, staff f",
+        "SELECT count(f.id) FROM staff a, staff b, staff c, staff d, staff e, staff f",
+    );
+    let began = std::time::Instant::now();
+    let o = test_pair_pg(&mut client, a, b, STAFF, CFG.round(2, None));
+    let took = began.elapsed();
+    match &o.verdict {
+        Verdict::Error(e) => assert!(e.contains("statement timeout"), "{e}"),
+        v => panic!("{}", v.label()),
+    }
+    assert!(took < std::time::Duration::from_secs(8), "{took:?}");
+    // The session's own limit is back: the same pair on the fixed schedule, whose tables the
+    // key holds to three rows, runs through.
+    let fixed = test_pair_pg(&mut client, a, b, STAFF, CFG);
+    assert!(matches!(fixed.verdict, Verdict::NoCounterexample), "{}", fixed.verdict.label());
+    let limit: String = client.query_one("SHOW statement_timeout", &[]).expect("a setting").get(0);
+    assert_eq!(limit, "10s");
 }

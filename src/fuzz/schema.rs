@@ -208,6 +208,51 @@ impl Table {
                     .any(|other| idx.iter().all(|&i| other[i] == row[i]))
         })
     }
+
+    /// Give `row` a value of its own where it repeats a row of `kept` on a key, or in a
+    /// [`Column::sequenced`] column: what a further round does to the rows it draws
+    /// ([`crate::fuzz::pair::Further`]), and no trial of the fixed schedule.
+    ///
+    /// The small domains hold three values, so a table with a one-column key holds three rows
+    /// whatever size is asked for, and one with a key over two columns nine. Here the repeated
+    /// key keeps its row: one of its columns, drawn by `rng` where it has several, takes
+    /// `beyond(column)`, a value no row of the table holds yet
+    /// ([`crate::fuzz::gen::beyond`]); `None` of a column that has none, in which case the next
+    /// column of the key is asked. A key with a NULL in it repeats nothing, but for one declared
+    /// `NULLS NOT DISTINCT`. The engine is still the judge of the row: a value that a `CHECK` or
+    /// a foreign key does not let in leaves the row out, as the repeated key did.
+    pub fn widen<V: PartialEq>(
+        &self,
+        kept: &[Vec<V>],
+        row: &mut [V],
+        null: &V,
+        rng: &mut rand::rngs::StdRng,
+        mut beyond: impl FnMut(usize) -> Option<V>,
+    ) {
+        use rand::RngExt;
+        let sequenced = self.cols.iter().enumerate().filter(|(_, c)| c.sequenced).map(|(i, _)| (vec![i], false));
+        let keys = self.keys.iter().filter_map(|key| {
+            let idx: Vec<usize> =
+                key.iter().filter_map(|c| self.cols.iter().position(|col| &col.name == c)).collect();
+            (idx.len() == key.len() && !idx.is_empty()).then(|| (idx, self.nnd_keys.contains(key)))
+        });
+        for (idx, nulls_count) in sequenced.chain(keys).collect::<Vec<_>>() {
+            if !nulls_count && idx.iter().any(|&i| row[i] == *null) {
+                continue;
+            }
+            if !kept.iter().any(|other| idx.iter().all(|&i| other[i] == row[i])) {
+                continue;
+            }
+            let from = if idx.len() > 1 { rng.random_range(0..idx.len()) } else { 0 };
+            for k in 0..idx.len() {
+                let i = idx[(from + k) % idx.len()];
+                if let Some(v) = beyond(i) {
+                    row[i] = v;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Table key -> table.
@@ -2115,4 +2160,88 @@ pub fn parse_schema_stats(ddl: &str) -> (Schema, usize) {
         }
     }
     r.finish()
+}
+
+#[cfg(test)]
+mod widening {
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    use super::{parse_schema, Table};
+    use crate::fuzz::gen::{beyond, Val};
+
+    fn table(ddl: &str) -> Table {
+        parse_schema(ddl).into_values().next().expect("a table")
+    }
+
+    /// The rows `drawn`, each widened against the ones before it, as a further round draws a
+    /// table ([`Table::widen`]).
+    fn fill(table: &Table, drawn: &[Vec<Val>]) -> Vec<Vec<Val>> {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut kept: Vec<Vec<Val>> = Vec::new();
+        let mut past = 0usize;
+        for row in drawn {
+            let mut row = row.clone();
+            table.widen(&kept, &mut row, &Val::Null, &mut rng, |j| {
+                let v = beyond(table.cols[j].vt, past)?;
+                past += 1;
+                Some(v)
+            });
+            kept.push(row);
+        }
+        kept
+    }
+
+    /// A table with a one-column key held three rows, whatever size was asked for. Widened, it
+    /// holds every row drawn: the first of each key as drawn, and every repeat with a key of its
+    /// own. No other column changes.
+    #[test]
+    fn a_repeated_one_column_key_takes_a_value_of_its_own() {
+        for ddl in [
+            "CREATE TABLE t (id int PRIMARY KEY, v int)",
+            "CREATE TABLE t (id int UNIQUE, v int)",
+            "CREATE TABLE t (id int, v int); CREATE UNIQUE INDEX t_id ON t (id)",
+            "CREATE TABLE t (id serial, v int)",
+        ] {
+            let t = table(ddl);
+            let drawn: Vec<Vec<Val>> = (0..12).map(|i| vec![Val::Int(i % 3), Val::Int(i % 2)]).collect();
+            let kept = fill(&t, &drawn);
+            let ids: Vec<&Val> = kept.iter().map(|r| &r[0]).collect();
+            let want: Vec<Val> = (0..12).map(Val::Int).collect();
+            assert_eq!(ids, want.iter().collect::<Vec<_>>(), "{ddl}");
+            assert!(kept.iter().zip(&drawn).all(|(k, d)| k[1] == d[1]), "{ddl}");
+        }
+    }
+
+    /// A key over two columns held nine rows. Widened, a repeated pair changes in one of its
+    /// two columns, so that the other still holds a value many rows share.
+    #[test]
+    fn a_repeated_key_over_two_columns_changes_in_one_of_them() {
+        let t = table("CREATE TABLE t (a int, b varchar(8), v int, PRIMARY KEY (a, b))");
+        let drawn: Vec<Vec<Val>> = (0..40).map(|i| vec![Val::Int(0), Val::Str("a".into()), Val::Int(i)]).collect();
+        let kept = fill(&t, &drawn);
+        for (i, row) in kept.iter().enumerate() {
+            assert!(!kept[..i].iter().any(|r| r[0] == row[0] && r[1] == row[1]), "row {i} repeats a key");
+            assert!(row[0] == Val::Int(0) || row[1] == Val::Str("a".into()), "row {i} changed in both: {row:?}");
+            assert_eq!(row[2], Val::Int(i as i64));
+        }
+        // Both columns took their turn.
+        assert!(kept.iter().any(|r| r[0] != Val::Int(0)) && kept.iter().any(|r| r[1] != Val::Str("a".into())));
+    }
+
+    /// What repeats no key is left as it was drawn: a table with no key, a key with a NULL in
+    /// it (two NULLs are no repeat), and a row whose key is new. So is a key of a type with no
+    /// value past its domain, which the engine then rejects as it did.
+    #[test]
+    fn a_row_that_repeats_no_key_is_left_as_drawn() {
+        let same = |ddl: &str, drawn: Vec<Vec<Val>>| assert_eq!(fill(&table(ddl), &drawn), drawn, "{ddl}");
+        same("CREATE TABLE t (id int, v int)", vec![vec![Val::Int(1), Val::Int(1)]; 5]);
+        same("CREATE TABLE t (id int UNIQUE, v int)", vec![vec![Val::Null, Val::Int(1)]; 5]);
+        same("CREATE TABLE t (id int PRIMARY KEY, v int)", (0..3).map(|i| vec![Val::Int(i), Val::Int(0)]).collect());
+        same("CREATE TABLE t (id boolean PRIMARY KEY)", vec![vec![Val::Bool(true)]; 3]);
+        // A key declared `NULLS NOT DISTINCT` holds one NULL: a second takes a value.
+        let t = table("CREATE TABLE t (id int, v int, UNIQUE NULLS NOT DISTINCT (id))");
+        let kept = fill(&t, &vec![vec![Val::Null, Val::Int(1)]; 3]);
+        assert_eq!(kept.iter().map(|r| r[0].clone()).collect::<Vec<_>>(), [Val::Null, Val::Int(3), Val::Int(4)]);
+    }
 }

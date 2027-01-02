@@ -13,7 +13,9 @@
 //! -- the tool's defaults are free to change, and a pinned `no-counterexample` is only a claim about
 //! one budget. The seed is the caller's to choose (`--fuzz-seed`): another seed draws other
 //! instances, so it can refute a pair the default one finds nothing on. A pin is a claim at the
-//! default seed, and a pinned run takes no other.
+//! default seed, and a pinned run takes no other. So is the time past those trials
+//! (`--fuzz-budget`): sqleq-fuzz then goes on with further rounds where the trials found nothing
+//! ([`more_args`]), which a pinned run and a portfolio never ask for.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,6 +69,17 @@ pub fn fuzz_args(seed: u64, dialect: crate::Dialect, ordered: bool) -> Vec<Strin
     args.extend(["--engine".to_string(), engine(dialect).to_string()]);
     args.extend(order_args(ordered));
     args
+}
+
+/// `--budget SECONDS` for a run that gives sqleq-fuzz a budget (`--fuzz-budget`), and nothing for
+/// one that does not, which asks it exactly what every run before the option did.
+///
+/// With a budget, a pair the fixed trials found no counterexample for is run on further rounds,
+/// of larger tables and of other seeds, until it has had that long (`crate::fuzz::Further`).
+/// Those count toward nothing: the answer changes only by a counterexample, and the record then
+/// names the round it is from ([`fuzz_one`]).
+pub fn more_args(budget: Option<f64>) -> Vec<String> {
+    budget.map(|b| vec!["--budget".to_string(), b.to_string()]).unwrap_or_default()
 }
 
 /// `--order ignore` when `ordered` is off, and nothing when it is on: sqleq-fuzz's default, so a
@@ -182,11 +195,20 @@ impl Answer {
 /// exactly as it is in a whole-corpus run.
 ///
 /// A seed other than the default is written into the answer's record, so a result file says which
-/// seed each of its answers is from.
+/// seed each of its answers is from. So is a `budget` ([`more_args`]), and the further round a
+/// counterexample is from, where it is from one: such an answer is not one the fixed trials give.
 ///
 /// `dialect` is the pair's, and picks the engine ([`fuzz_args`]); `ordered` is off under
 /// `--order ignore`.
-pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: crate::Dialect, ordered: bool) -> Answer {
+pub fn fuzz_one(
+    fuzz_bin: &str,
+    pair: Pair,
+    timeout_s: f64,
+    seed: u64,
+    budget: Option<f64>,
+    dialect: crate::Dialect,
+    ordered: bool,
+) -> Answer {
     let tmp;
     let (argv_tail, dir): (Vec<String>, std::path::PathBuf) = match pair {
         Pair::File(path) => {
@@ -208,6 +230,7 @@ pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: 
     let mut argv = vec![fuzz_bin.to_string()];
     argv.extend(argv_tail);
     argv.extend(fuzz_args(seed, dialect, ordered));
+    argv.extend(more_args(budget));
     let r = crate::check::proc::run_cmd(&argv, &dir, timeout_s, &[]);
     let ms = (r.wall * 1000.0) as u64;
     if r.timed_out {
@@ -234,6 +257,13 @@ pub fn fuzz_one(fuzz_bin: &str, pair: Pair, timeout_s: f64, seed: u64, dialect: 
     let mut raw = json!({ "label": label });
     if seed != DEFAULT_SEED {
         raw["seed"] = json!(seed);
+    }
+    if let Some(budget) = budget {
+        raw["budget_s"] = json!(budget);
+    }
+    // The counterexample is a further round's: no trial of the fixed schedule found one.
+    if let Some(round) = lines[1..].iter().find_map(|l| l.strip_prefix("further: ")) {
+        raw["further"] = json!(round);
     }
     let ran = lines[1..].iter().find_map(|l| l.strip_prefix("engine: "));
     if let Some(note) = other_engine(ran, dialect) {
@@ -288,12 +318,14 @@ pub struct Stats {
 
 /// Run sqleq-fuzz over every case with a pair -- `.sql` files and corpus rows -- and attach its
 /// verdicts in place, calling `done` on each case as its answer lands.
+#[allow(clippy::too_many_arguments)]
 pub fn run_fuzz(
     cases: &mut [Case],
     fuzz_bin: &str,
     jobs: usize,
     timeout_s: f64,
     seed: u64,
+    budget: Option<f64>,
     ordered: bool,
     done: &(dyn Fn(&Case) + Sync),
 ) -> Stats {
@@ -307,7 +339,7 @@ pub fn run_fuzz(
                 let Some(slot) = shared.get(k) else { break };
                 let mut c = slot.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pair) = Pair::of(&c) {
-                    let a = fuzz_one(fuzz_bin, pair, timeout_s, seed, c.dialect, ordered);
+                    let a = fuzz_one(fuzz_bin, pair, timeout_s, seed, budget, c.dialect, ordered);
                     a.attach(&mut c);
                     done(&c);
                 }
@@ -348,5 +380,13 @@ mod tests {
         assert!(!run_args(DEFAULT_SEED, both(), true).iter().any(|a| a == "--order"));
         assert!(run_args(DEFAULT_SEED, both(), false).ends_with(&["--order".to_string(), "ignore".to_string()]));
         assert!(run_args(DEFAULT_SEED, [pg].into_iter(), false).ends_with(&["--order".to_string(), "ignore".to_string()]));
+    }
+
+    /// A run with no `--fuzz-budget` asks sqleq-fuzz for nothing past its fixed trials.
+    #[test]
+    fn a_budget_is_asked_for_only_where_one_is_given() {
+        assert!(more_args(None).is_empty());
+        assert_eq!(more_args(Some(8.0)), ["--budget", "8"]);
+        assert_eq!(more_args(Some(7.5)), ["--budget", "7.5"]);
     }
 }

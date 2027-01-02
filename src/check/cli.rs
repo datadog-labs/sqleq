@@ -272,6 +272,14 @@ pub struct Args {
     #[arg(long, value_name = "N", default_value_t = 0)]
     pub fuzz_seed: u64,
 
+    /// Let sqleq-fuzz go on where its fixed trials find no counterexample, with further rounds of
+    /// larger and of other tables, until a pair has had this many seconds (its --budget). A
+    /// round changes an answer only by a counterexample. Less than --timeout, which still ends
+    /// sqleq-fuzz with no answer. Not with --expect pinned, whose pins are answers of the fixed
+    /// trials, nor with --portfolio, where the fuzz holds up the verdict.
+    #[arg(long, value_name = "SECONDS")]
+    pub fuzz_budget: Option<f64>,
+
     /// Write full results as JSON.
     #[arg(long, value_name = "FILE")]
     pub json: Option<String>,

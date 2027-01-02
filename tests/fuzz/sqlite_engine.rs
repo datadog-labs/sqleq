@@ -30,6 +30,7 @@ const CFG: Config = Config {
     trials: 120,
     nrows: 5,
     seed: 0,
+    further: None,
 };
 
 /// The engine.
@@ -2385,5 +2386,112 @@ fn the_command_line_names_the_engine() {
     assert!(verdict("row2").starts_with("NOT-COMPARABLE"), "{v}");
     assert_eq!(verdict("row3"), "NO-COUNTEREXAMPLE-UNORDERED", "{v}");
     assert_eq!(v["row0"]["engine"].as_str(), Some(format!("sqlite {}", lite::VERSION).as_str()), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Further rounds, past the fixed schedule (issue #604)
+
+/// A table with a one-column key, which its small domain holds to three rows.
+const STAFF: &str = "CREATE TABLE staff (id INTEGER PRIMARY KEY, boss INTEGER, pay INTEGER NOT NULL)";
+const AT_LEAST_4: &str = "SELECT boss FROM staff GROUP BY boss HAVING count(*) >= 4";
+const AT_LEAST_5: &str = "SELECT boss FROM staff GROUP BY boss HAVING count(*) >= 5";
+
+/// The fixed schedule's ordinary trials draw a key from three values, so `staff` holds at most
+/// three rows there, and the few more its literal trials give it make no group of exactly four:
+/// the pair has no counterexample there. A further round gives a repeated key a value of its
+/// own, so the table holds the rows it draws, and a group of exactly four tells the two apart.
+/// The round is fixed by its number, and leaves the fixed schedule after it as it was.
+#[test]
+fn a_further_round_fills_a_table_its_key_held_to_three_rows() {
+    let lite = Lite::open();
+    lite.expect(AT_LEAST_4, AT_LEAST_5, STAFF, "NO-COUNTEREXAMPLE");
+    let round = test_pair_sqlite(&lite.0, AT_LEAST_4, AT_LEAST_5, STAFF, CFG.round(1, None)).verdict;
+    let found = match &round {
+        Verdict::NotEquivalent(w) => w.clone(),
+        v => panic!("{}", v.label()),
+    };
+    assert!(found.matches('(').count() >= 4 && found.contains("(3,"), "{found}");
+    match test_pair_sqlite(&lite.0, AT_LEAST_4, AT_LEAST_5, STAFF, CFG.round(1, None)).verdict {
+        Verdict::NotEquivalent(again) => assert_eq!(again, found),
+        v => panic!("{}", v.label()),
+    }
+    lite.expect(AT_LEAST_4, AT_LEAST_5, STAFF, "NO-COUNTEREXAMPLE");
+    // A key over two columns holds more than the nine rows two small domains give it.
+    let visits = "CREATE TABLE visits (guest INTEGER NOT NULL, day DATE NOT NULL, spent INTEGER, PRIMARY KEY (guest, day))";
+    let (a, b) = (
+        "SELECT guest FROM visits GROUP BY guest HAVING count(*) > 9",
+        "SELECT guest FROM visits GROUP BY guest HAVING count(*) > 10",
+    );
+    lite.expect(a, b, visits, "NO-COUNTEREXAMPLE");
+    let found = test_pair_sqlite(&lite.0, a, b, visits, CFG.round(2, None)).verdict;
+    assert!(matches!(found, Verdict::NotEquivalent(_)), "{}", found.label());
+    // A round past its time begins no trial.
+    let over = CFG.round(1, Some(std::time::Instant::now()));
+    let o = test_pair_sqlite(&lite.0, AT_LEAST_4, AT_LEAST_5, STAFF, over);
+    assert!(o.timing.trial_ms.is_empty(), "{} trials ran", o.timing.trial_ms.len());
+    assert!(!matches!(o.verdict, Verdict::NotEquivalent(_)), "{}", o.verdict.label());
+}
+
+/// A statement of a round is given a second, where a statement of the fixed schedule is given
+/// ten: a join of six tables of forty rows is not waited for, and ends the round with no
+/// verdict on the pair.
+#[test]
+fn a_rounds_statement_is_given_a_second() {
+    let lite = Lite::open();
+    let (a, b) = (
+        "SELECT count(*) FROM staff a, staff b, staff c, staff d, staff e, staff f",
+        "SELECT count(f.id) FROM staff a, staff b, staff c, staff d, staff e, staff f",
+    );
+    let began = std::time::Instant::now();
+    let o = test_pair_sqlite(&lite.0, a, b, STAFF, CFG.round(2, None));
+    let took = began.elapsed();
+    assert!(!o.verdict.found_none() && !matches!(o.verdict, Verdict::NotEquivalent(_)), "{}", o.verdict.label());
+    assert!(took < std::time::Duration::from_secs(8), "{took:?}");
+    // The same pair on the fixed schedule, whose tables the key holds to three rows, runs through.
+    lite.expect(a, b, STAFF, "NO-COUNTEREXAMPLE");
+}
+
+/// `sqleq-fuzz --budget` goes on past the fixed schedule and names the round that found the
+/// counterexample; `--further` with that number finds it again, and one round fewer does not.
+/// Neither option, and the pair is answered as it always was.
+#[test]
+fn further_n_repeats_what_a_budget_found() {
+    let dir = scratch("further");
+    let pair = dir.join("visits.sql");
+    std::fs::write(
+        &pair,
+        "-- dialect: sqlite\n\
+         CREATE TABLE visits (guest INTEGER NOT NULL, day DATE NOT NULL, spent INTEGER, PRIMARY KEY (guest, day));\n\
+         SELECT guest FROM visits GROUP BY guest HAVING count(*) > 9;\n\
+         SELECT guest FROM visits GROUP BY guest HAVING count(*) > 10;\n",
+    )
+    .expect("write");
+    let run = |more: &[&str]| {
+        let out = Command::new(BIN).arg("file").arg(&pair).args(more).output().expect("run sqleq-fuzz");
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (code, fixed, _) = run(&[]);
+    assert_eq!(code, Some(0));
+    assert!(fixed.starts_with("NO-COUNTEREXAMPLE\n") && !fixed.contains("further:"), "{fixed}");
+    let (_, budgeted, _) = run(&["--budget", "30"]);
+    assert!(budgeted.starts_with("NOT-EQUIVALENT\ncounterexample: visits=["), "{budgeted}");
+    let round = budgeted.lines().find_map(|l| l.strip_prefix("further: round ")).expect("the round is named");
+    let n: usize = round.split(' ').next().and_then(|n| n.parse().ok()).expect("a number");
+    assert_eq!(round, format!("{n} (40 rows, 16 trials)"), "{budgeted}");
+    assert_eq!(n, 2);
+    // The same report from the rounds alone, and with more of them allowed.
+    assert_eq!(run(&["--further", &n.to_string()]).1, budgeted);
+    assert_eq!(run(&["--further", "9"]).1, budgeted);
+    assert_eq!(run(&["--further", "9", "--budget", "30"]).1, budgeted);
+    // One round fewer is the fixed schedule's answer, and so are no rounds and no time.
+    assert_eq!(run(&["--further", &(n - 1).to_string()]).1, fixed);
+    assert_eq!(run(&["--further", "0"]).1, fixed);
+    assert_eq!(run(&["--budget", "0"]).1, fixed);
+    // Neither option takes anything but a number.
+    for bad in [&["--budget", "soon"][..], &["--budget", "-1"], &["--further", "-1"], &["--further", "2.5"], &["--budget"]] {
+        let (code, out, err) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {out}{err}");
+        assert!(out.is_empty() && err.contains("takes a number of"), "{bad:?}: {out}{err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

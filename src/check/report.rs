@@ -529,7 +529,7 @@ pub fn print_solver_line(c: Color, case: &Case, name_w: usize) {
     println!("  {:<22} {:<name_w$}{note}", s, case.name);
 }
 
-pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64) {
+pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64, budget: Option<f64>) {
     let scored: Vec<&Case> = cases.iter().filter(|x| x.f_verdict.is_some()).collect();
     if scored.is_empty() {
         return;
@@ -590,6 +590,19 @@ pub fn print_fuzz(c: Color, cases: &[Case], stats: &fuzz::Stats, seed: u64) {
             if seed == fuzz::DEFAULT_SEED { String::new() } else { format!(" at seed {seed}") }
         ))
     );
+    // Said only of a run that was given one (`--fuzz-budget`).
+    if let Some(budget) = budget {
+        let further =
+            scored.iter().filter(|x| x.f_raw.as_ref().is_some_and(|r| r.get("further").is_some())).count();
+        println!(
+            "{}",
+            c.dim(&format!(
+                "  note  past those trials, each pair with no counterexample was run on further rounds until it \
+                 had had {budget} s:\n        {further} counterexample(s) above are from one, and not from the \
+                 fixed trials."
+            ))
+        );
+    }
 }
 
 /// The provers whose proof a portfolio's `equivalent` can rest on, in the report's order.

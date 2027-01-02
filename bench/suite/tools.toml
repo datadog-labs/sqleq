@@ -72,6 +72,7 @@ option = "fuzz"
 items = "cases"
 python = "python3"
 needs = ["SQLEQ_BIN", "PG_BIN"]
+settings = ["FUZZ_BUDGET"]
 reads = { postgres = "postgres", mysql = "mysql", sqlite = "sqlite", calcite = "postgres", standard = "postgres", cockroach = "postgres", spark = "mysql" }
 answers = ["NEQ"]
 family = "fuzz"

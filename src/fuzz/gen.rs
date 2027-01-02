@@ -403,6 +403,39 @@ pub fn randval(vt: VType, nullable: bool, rng: &mut StdRng) -> Val {
     }
 }
 
+/// The `n`th value past the small domain of `vt`, counting from 0, for the types a key is
+/// declared over: `3`, `4`, ... for a number, `d`, `e`, ..., `z`, `aa`, ... for a string, the days
+/// after the date domain for a date, midnight of those days for a timestamp, and the next of the
+/// uuids. `None` for any other type. What a further round gives a row that repeats an earlier one
+/// on a key ([`crate::fuzz::schema::Table::widen`]): each `n` is another value, and none is one
+/// [`randval`] draws.
+pub fn beyond(vt: VType, n: usize) -> Option<Val> {
+    let past = 3 + n as i64;
+    let day = || {
+        let first = crate::fuzz::literals::days(DATES[0])?;
+        Some(crate::fuzz::literals::date(first + past))
+    };
+    match vt {
+        VType::Integer => Some(Val::Int(past)),
+        VType::Double | VType::Decimal(..) => Some(Val::Dbl(past as f64)),
+        VType::Varchar => {
+            // Bijective base 26: `a` to `z`, then `aa`.
+            let (mut k, mut letters) = (past + 1, Vec::new());
+            while k > 0 {
+                k -= 1;
+                letters.push(b'a' + (k % 26) as u8);
+                k /= 26;
+            }
+            letters.reverse();
+            Some(Val::Str(String::from_utf8(letters).ok()?))
+        }
+        VType::Date => day().map(Val::Date),
+        VType::Timestamp | VType::TimestampTz => day().map(|d| Val::Ts(format!("{d} 00:00:00"))),
+        VType::Uuid => Some(Val::Uuid(format!("00000000-0000-0000-0000-{:012x}", past + 1))),
+        _ => None,
+    }
+}
+
 /// Generate a value for a column, wrapping it in a list when the DDL declares the column an array.
 ///
 /// **No NULL among the elements**, which is load-bearing rather than incidental: DuckDB reports
@@ -620,6 +653,43 @@ mod tests {
     use rand::SeedableRng;
 
     use super::*;
+
+    /// What a further round gives a repeated key: for each type a key is declared over, values
+    /// that are all different, and none of them one the small domain holds.
+    #[test]
+    fn the_values_past_a_domain_are_new_ones() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let keyed = [
+            VType::Integer,
+            VType::Double,
+            VType::Decimal(10, 2),
+            VType::Varchar,
+            VType::Date,
+            VType::Timestamp,
+            VType::TimestampTz,
+            VType::Uuid,
+        ];
+        for vt in keyed {
+            let small: Vec<Val> = (0..200).map(|_| randval(vt, false, &mut rng)).collect();
+            let mut seen: Vec<Val> = Vec::new();
+            for n in 0..60 {
+                let v = beyond(vt, n).unwrap_or_else(|| panic!("{vt:?} has no value {n} past its domain"));
+                assert!(!small.contains(&v), "{vt:?}: {v:?} is in the small domain");
+                assert!(!seen.contains(&v), "{vt:?}: {v:?} twice");
+                seen.push(v);
+            }
+        }
+        assert_eq!(beyond(VType::Integer, 0), Some(Val::Int(3)));
+        assert_eq!(beyond(VType::Varchar, 0), Some(Val::Str("d".to_string())));
+        assert_eq!(beyond(VType::Varchar, 22), Some(Val::Str("z".to_string())));
+        assert_eq!(beyond(VType::Varchar, 23), Some(Val::Str("aa".to_string())));
+        assert_eq!(beyond(VType::Date, 0), Some(Val::Date("2020-01-04".to_string())));
+        assert_eq!(beyond(VType::Date, 28), Some(Val::Date("2020-02-01".to_string())));
+        assert_eq!(beyond(VType::Timestamp, 0), Some(Val::Ts("2020-01-04 00:00:00".to_string())));
+        // A type with two values, or whose values are documents, has none.
+        assert_eq!(beyond(VType::Boolean, 0), None);
+        assert_eq!(beyond(VType::Json, 0), None);
+    }
 
     /// The load-bearing property of [`randval_col`]: no NULL *element*. DuckDB and Postgres disagree
     /// on containment with a NULL element (`[NULL] @> [NULL]` is TRUE in DuckDB, FALSE in Postgres,
