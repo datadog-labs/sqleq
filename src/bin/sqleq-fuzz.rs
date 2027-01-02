@@ -416,11 +416,10 @@ impl Worker {
 
     /// The pair's verdict, what it rests on beyond the DDL as written ([`pg::Timing::caveat`]), how
     /// many trials it was given ([`pg::Timing::trials`]), whether its error is the engine's
-    /// refusal of a statement ([`pg::Timing::engine_refused`]), and how long its set-up took
-    /// ([`pg::Timing::ddl_ms`]: the schema in a database of its own, and on the MySQL engine the
-    /// database of the run before dropped), which is what a further round pays before its first
-    /// trial ([`begins`]). `sort` is the returned columns each query sorts by, for the two lists
-    /// to be compared by ([`orderings_of`]); the DuckDB engine compares the rows alone.
+    /// refusal of a statement ([`pg::Timing::engine_refused`]), and what its schema cost beside
+    /// its trials ([`Cost`]), which a further round pays over again ([`begins`]). `sort` is the
+    /// returned columns each query sorts by, for the two lists to be compared by
+    /// ([`orderings_of`]); the DuckDB engine compares the rows alone.
     fn test(
         &mut self,
         a: &str,
@@ -428,48 +427,48 @@ impl Worker {
         ddl: &str,
         cfg: Config,
         sort: &[Option<sqleq::SortKeys>; 2],
-    ) -> (Verdict, Option<String>, usize, bool, Duration) {
+    ) -> (Verdict, Option<String>, usize, bool, Cost) {
         match self {
             #[cfg(feature = "duckdb")]
-            Worker::Duck => (guarded_test(a, b, ddl, cfg), None, cfg.total_trials(), false, Duration::ZERO),
+            Worker::Duck => (guarded_test(a, b, ddl, cfg), None, cfg.total_trials(), false, Cost::default()),
             Worker::Pg(client) => {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let mut engine_refused = false;
-                let mut setup = Duration::ZERO;
+                let mut cost = Cost::default();
                 let v = guarded(|| {
                     let o = pg::test_pair_pg_sorted(client, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     engine_refused = o.timing.engine_refused;
-                    setup = set_up(o.timing.ddl_ms);
+                    cost = Cost::of(&o.timing);
                     o.verdict
                 });
                 if v.label().starts_with("ERROR:panic") {
                     // A panic can leave the pair's transaction open.
                     let _ = client.batch_execute("ROLLBACK");
                 }
-                (v, caveat, trials, engine_refused, setup)
+                (v, caveat, trials, engine_refused, cost)
             }
             #[cfg(feature = "mysql")]
             Worker::My(session) => {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let mut engine_refused = false;
-                let mut setup = Duration::ZERO;
+                let mut cost = Cost::default();
                 let v = guarded(|| {
                     let o = my::test_pair_mysql_sorted(session, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     engine_refused = o.timing.engine_refused;
-                    setup = set_up(o.timing.ddl_ms);
+                    cost = Cost::of(&o.timing);
                     o.verdict
                 });
                 if v.label().starts_with("ERROR:panic") {
                     // A panic can leave the pair's transaction open and its database in place.
                     session.recover();
                 }
-                (v, caveat, trials, engine_refused, setup)
+                (v, caveat, trials, engine_refused, cost)
             }
             // A pair's database is its own and is gone with the pair, a panic or none.
             #[cfg(feature = "sqlite")]
@@ -477,16 +476,16 @@ impl Worker {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let mut engine_refused = false;
-                let mut setup = Duration::ZERO;
+                let mut cost = Cost::default();
                 let v = guarded(|| {
                     let o = lite::test_pair_sqlite_sorted(session, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     engine_refused = o.timing.engine_refused;
-                    setup = set_up(o.timing.ddl_ms);
+                    cost = Cost::of(&o.timing);
                     o.verdict
                 });
-                (v, caveat, trials, engine_refused, setup)
+                (v, caveat, trials, engine_refused, cost)
             }
         }
     }
@@ -499,27 +498,58 @@ const MOST_BUDGET: f64 = 86_400.0;
 /// The least time a further round is begun with: less would go on the pair's DDL alone.
 const ROUND_LEAST: Duration = Duration::from_millis(150);
 
-/// A pair's set-up time as a `Duration`, from the milliseconds its engine measured
-/// ([`pg::Timing::ddl_ms`]); none where the pair ended before its schema was in place.
-fn set_up(ddl_ms: f64) -> Duration {
-    if ddl_ms.is_finite() && ddl_ms > 0.0 {
-        Duration::from_secs_f64(ddl_ms / 1000.0)
+/// What a pair's schema costs beside its trials, as its engine timed it on the pair: the time
+/// to put it in place ([`pg::Timing::ddl_ms`]) and the time to put it away again
+/// ([`pg::Timing::down_ms`]). A further round pays both over again, whatever it then runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cost {
+    up: Duration,
+    down: Duration,
+}
+
+impl Cost {
+    fn of(timing: &pg::Timing) -> Cost {
+        Cost { up: millis(timing.ddl_ms), down: millis(timing.down_ms) }
+    }
+
+    /// The longer of each part: a server that has grown busier since the fixed schedule shows in
+    /// a round's own cost.
+    fn longest(self, other: Cost) -> Cost {
+        Cost { up: self.up.max(other.up), down: self.down.max(other.down) }
+    }
+
+    fn both(self) -> Duration {
+        self.up.saturating_add(self.down)
+    }
+}
+
+/// A time an engine measured in milliseconds; none for a pair that ended before it was measured.
+fn millis(ms: f64) -> Duration {
+    if ms.is_finite() && ms > 0.0 {
+        Duration::from_secs_f64(ms / 1000.0)
     } else {
         Duration::ZERO
     }
 }
 
-/// Whether a further round is begun with `left` of the budget to go, on a pair whose set-up has
-/// taken `setup` at the longest so far.
+/// Whether a further round is begun with `left` of the budget to go, on a pair whose schema has
+/// cost `cost` at the longest so far.
 ///
-/// A round begins with the pair's set-up over again, and nothing holds that to the budget: the
-/// round's statement limit is for its `SELECT`s. On a schema of many tables and a server busy
-/// with other pairs the set-up takes seconds, and a round begun with less than that left ran
-/// past the budget on its set-up alone, without a trial (#609). So a round is begun only with
-/// more than twice the set-up left, which leaves its trials at least as long as its set-up,
-/// and never with [`ROUND_LEAST`] or less.
-fn begins(left: Duration, setup: Duration) -> bool {
-    left > ROUND_LEAST.max(setup.saturating_mul(2))
+/// A round puts the pair's schema in place over again and puts it away at its end, and nothing
+/// holds either to the budget: the round's statement limit is for its `SELECT`s. On a schema of
+/// many tables, on a MySQL server busy with other pairs, each takes a second or two, and a round
+/// begun near the end ran that far past the budget (#609). So a round is begun only with more
+/// left than twice what the schema costs, which leaves its trials at least as long as that, and
+/// never with [`ROUND_LEAST`] or less. Its trials are over early enough for the schema to be put
+/// away by the budget's end ([`trials_until`]).
+fn begins(left: Duration, cost: Cost) -> bool {
+    left > ROUND_LEAST.max(cost.both().saturating_mul(2))
+}
+
+/// When the trials of a round are over, for a budget that ends at `end`: before it by what
+/// putting the schema away takes.
+fn trials_until(end: Instant, cost: Cost) -> Instant {
+    end.checked_sub(cost.down).unwrap_or(end)
 }
 
 /// What `--budget` and `--further` ask for once the fixed schedule has found no counterexample:
@@ -530,8 +560,9 @@ fn begins(left: Duration, setup: Duration) -> bool {
 struct More {
     /// `--further N`: this many rounds and no more.
     rounds: Option<usize>,
-    /// `--budget SECONDS`: no round goes on once the pair has had this long, and none is begun
-    /// that what is left of it does not cover ([`begins`]).
+    /// `--budget SECONDS`: the pair is through when it has had this long. No round is begun
+    /// that what is left does not cover ([`begins`]), and a round's trials are over in time for
+    /// its schema to be put away by then ([`trials_until`]).
     budget: Option<Duration>,
     /// When the pair was begun, where that is before its fixed schedule was: the start of the
     /// process, which `file` and `row` mode count a budget from, since that is what their
@@ -573,7 +604,7 @@ impl Worker {
         more: More,
     ) -> (Verdict, Option<String>, usize, bool, Option<Round>) {
         let begun = more.begun.unwrap_or_else(Instant::now);
-        let (v, caveat, trials, engine_refused, mut setup) = self.test(a, b, ddl, cfg, sort);
+        let (v, caveat, trials, engine_refused, mut cost) = self.test(a, b, ddl, cfg, sort);
         #[cfg(feature = "duckdb")]
         if matches!(self, Worker::Duck) {
             return (v, caveat, trials, engine_refused, None);
@@ -589,14 +620,12 @@ impl Worker {
             if self.lost() || more.rounds.is_some_and(|n| r > n) || failed >= sqleq::fuzz::pair::ROUNDS.len() {
                 break;
             }
-            if until.is_some_and(|t| !begins(t.saturating_duration_since(Instant::now()), setup)) {
+            if until.is_some_and(|t| !begins(t.saturating_duration_since(Instant::now()), cost)) {
                 break;
             }
-            let round = cfg.round(r, until);
+            let round = cfg.round(r, until.map(|t| trials_until(t, cost)));
             let (found, rests_on, _, _, took) = self.test(a, b, ddl, round, sort);
-            // The longest so far: a server that has grown busier since the fixed schedule shows
-            // in the round's own set-up.
-            setup = setup.max(took);
+            cost = cost.longest(took);
             if matches!(found, Verdict::NotEquivalent(_) | Verdict::NotEquivalentOrder(_)) {
                 return (found, rests_on, trials, false, Some((r, round)));
             }
@@ -948,37 +977,56 @@ fn report(
 
 #[cfg(test)]
 mod tests {
-    use super::{begins, default_out, guarded, set_up, written_for, ENGINES, ENGINES_LISTED, ROUND_LEAST};
+    use super::{begins, default_out, guarded, millis, trials_until, written_for, Cost, ENGINES, ENGINES_LISTED, ROUND_LEAST};
     use sqleq::fuzz::Verdict;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    /// A further round is begun only with more left of the budget than twice the pair's set-up
-    /// (#609): a round begun with less ran past the budget on its set-up alone.
+    fn cost(up: u64, down: u64) -> Cost {
+        Cost { up: Duration::from_millis(up), down: Duration::from_millis(down) }
+    }
+
+    /// A further round is begun only with more left of the budget than twice what the pair's
+    /// schema costs to put in place and away (#609): a round begun with less ran past the budget.
     #[test]
-    fn a_round_is_begun_only_where_the_time_left_covers_the_set_up_twice() {
+    fn a_round_is_begun_only_where_the_time_left_is_twice_what_the_schema_costs() {
         let ms = Duration::from_millis;
-        // A pair whose set-up is quick: the least a round is begun with decides, as it did.
-        assert!(begins(ROUND_LEAST + ms(1), ms(10)));
-        assert!(!begins(ROUND_LEAST, ms(10)));
-        assert!(begins(ROUND_LEAST + ms(1), Duration::ZERO));
-        assert!(!begins(Duration::ZERO, Duration::ZERO));
-        // A pair whose set-up takes three seconds: two seconds left would all go on the set-up,
-        // and six are as much for the trials as for the set-up.
-        assert!(!begins(ms(2_000), ms(3_000)));
-        assert!(!begins(ms(6_000), ms(3_000)));
-        assert!(begins(ms(6_001), ms(3_000)));
-        // A set-up too long to double is one no budget covers.
-        assert!(!begins(Duration::from_secs(86_400), Duration::MAX));
+        // A schema that costs next to nothing: the least a round is begun with decides, as it did.
+        assert!(begins(ROUND_LEAST + ms(1), cost(10, 0)));
+        assert!(!begins(ROUND_LEAST, cost(10, 0)));
+        assert!(begins(ROUND_LEAST + ms(1), Cost::default()));
+        assert!(!begins(Duration::ZERO, Cost::default()));
+        // One that takes 1.2 s to put in place and 1.8 s to put away: three seconds left would
+        // all go on the schema, and six are as much for the trials as for it.
+        assert!(!begins(ms(3_000), cost(1_200, 1_800)));
+        assert!(!begins(ms(6_000), cost(1_200, 1_800)));
+        assert!(begins(ms(6_001), cost(1_200, 1_800)));
+        // A cost too long to double is one no budget covers.
+        assert!(!begins(Duration::from_secs(86_400), Cost { up: Duration::MAX, down: Duration::MAX }));
+    }
+
+    /// A round's trials are over before the budget's end by what putting the schema away takes.
+    #[test]
+    fn a_rounds_trials_end_in_time_for_the_schema_to_be_put_away() {
+        let end = Instant::now() + Duration::from_secs(8);
+        assert_eq!(trials_until(end, cost(1_200, 1_800)), end - Duration::from_millis(1_800));
+        assert_eq!(trials_until(end, cost(1_200, 0)), end);
+        assert_eq!(trials_until(end, Cost::default()), end);
+        // A time to put away longer than the clock has run is no time before the end.
+        assert_eq!(trials_until(end, Cost { up: Duration::ZERO, down: Duration::MAX }), end);
     }
 
     #[test]
-    fn a_pairs_set_up_is_the_time_its_engine_measured() {
-        assert_eq!(set_up(2_500.0), Duration::from_millis(2_500));
-        assert_eq!(set_up(0.0), Duration::ZERO);
+    fn a_schemas_cost_is_what_its_engine_measured_at_the_longest() {
+        assert_eq!(millis(2_500.0), Duration::from_millis(2_500));
+        assert_eq!(millis(0.0), Duration::ZERO);
         // A pair that ended before its schema was in place has none, and no measurement is one.
-        assert_eq!(set_up(-1.0), Duration::ZERO);
-        assert_eq!(set_up(f64::NAN), Duration::ZERO);
-        assert_eq!(set_up(f64::INFINITY), Duration::ZERO);
+        assert_eq!(millis(-1.0), Duration::ZERO);
+        assert_eq!(millis(f64::NAN), Duration::ZERO);
+        assert_eq!(millis(f64::INFINITY), Duration::ZERO);
+        let timing = sqleq::fuzz::pg::Timing { ddl_ms: 1_200.0, down_ms: 1_800.0, ..Default::default() };
+        assert_eq!(Cost::of(&timing), cost(1_200, 1_800));
+        assert_eq!(cost(1_200, 300).longest(cost(900, 1_800)), cost(1_200, 1_800));
+        assert_eq!(cost(1_200, 1_800).both(), Duration::from_millis(3_000));
     }
 
     /// A panic inside one pair's test is that pair's `ERROR` verdict. It used to unwind through the

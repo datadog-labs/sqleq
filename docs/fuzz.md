@@ -1328,13 +1328,20 @@ mode from the start of each row. A round that is under way at the end stops befo
 trial, so `sqleq-fuzz` is through about when the budget is, and a caller that kills it should
 leave a second or two past it.
 
-**When a round is begun.** A round begins with the pair's set-up over again: its schema in a
-database of its own. Nothing holds that to the budget, since a round's statement limit is for
-its `SELECT`s, and on a schema of many tables and a server busy with other pairs it takes
-seconds. So a round is begun only with more left of the budget than twice what the pair's
-set-up has taken, as the engine timed it on the pair itself (the longest of the fixed schedule
-and the rounds so far), and never with 150 ms or less. A round begun with less ran past the
-budget on its set-up alone, without a trial (#609).
+**When a round is begun, and when its trials end.** A round puts the pair's schema in place
+over again, in a database of its own, and puts it away at its end. Nothing holds either to the
+budget, since a round's statement limit is for its `SELECT`s, and on a schema of many tables,
+on a MySQL server busy with other pairs, each takes a second or two. So the engine times the
+set-up on the pair itself, and the MySQL engine the drop of the pair's database as well
+(PostgreSQL rolls a pair's transaction back, and a SQLite database is the pair's own). With the
+longest of each, over the fixed schedule and the rounds so far:
+
+- a round is begun only with more left of the budget than twice what the schema costs to put
+  in place and away, which leaves its trials at least as long as that, and never with 150 ms
+  or less;
+- a round's trials are over before the budget's end by what putting the schema away takes.
+
+A round begun with less ran past the budget by up to that cost, without a trial (#609).
 
 What a budget does not change: which pairs are compared (a pair the fixed schedule withdrew, or
 could not run, gets no round), the gather rule's pairs, and the DuckDB engine, which has no

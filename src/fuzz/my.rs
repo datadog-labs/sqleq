@@ -2972,7 +2972,10 @@ fn attempt(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, sort: &[Op
     let mut timing = Timing::default();
     let verdict = run_pair(s, a, b, ddl, cfg, sort, &mut timing);
     if !s.lost() {
+        // Timed, since a caller that counts a pair's time counts this too (`sqleq-fuzz --budget`).
+        let put_away = Instant::now();
         s.close_database();
+        timing.down_ms = put_away.elapsed().as_secs_f64() * 1000.0;
         // What a further round gave a `SELECT` is not the next pair's.
         if cfg.further.is_some() {
             let pinned = PINNED.iter().find(|(name, _)| *name == "max_execution_time");

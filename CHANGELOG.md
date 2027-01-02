@@ -1087,14 +1087,17 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
-- **`sqleq-fuzz --budget`: a round is begun only where the time left covers the pair's
-  set-up** (#609). A further round was begun whenever more than 150 ms of the budget were left,
-  and it begins with the pair's set-up over again: its schema in a database of its own. Nothing
-  holds that to the budget, so on a schema of many tables and a server busy with other pairs
-  (21 tables and 22 pairs at once on one MySQL server: three seconds) a pair ran past its
-  budget by up to its set-up, and `sqleq-check --fuzz-budget 8 -t 10` cut at 10 s a pair that
-  the fixed trials alone answer. A round is now begun only with more left than twice the
-  pair's set-up, as its engine timed it on the pair itself, the longest so far.
+- **`sqleq-fuzz --budget`: a pair is through by its budget where its schema is slow to put in
+  place and away** (#609). A further round was begun whenever more than 150 ms of the budget
+  were left. A round puts the pair's schema in place over again, in a database of its own, and
+  puts it away at its end, and nothing held either to the budget. On a schema of many tables,
+  on a MySQL server busy with other pairs (21 tables and 22 pairs at once: over a second to
+  create, and nearly two to drop), a pair ran up to two seconds past its budget, and
+  `sqleq-check --fuzz-budget 8 -t 10` cut at 10 s a pair that the fixed trials alone answer.
+  Both are now timed on the pair itself (the drop by the MySQL engine, the one engine with a
+  database to drop); a round is begun only with more left than twice what the schema costs,
+  and its trials are over in time for the schema to be put away by the budget's end. A round
+  that no longer fits is not begun, so such a pair ends before its budget, by up to that cost.
 - **`sqleq-fuzz`: a table its own constraints kept empty now holds rows** (#603). Every row
   was drawn column by column, from a small domain or from a value the pair names. A table with
   a `NOT NULL` column under `CHECK (state IN ('on', 'off'))` or `CHECK (level >= 10)` took none
