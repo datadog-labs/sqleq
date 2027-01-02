@@ -591,7 +591,7 @@ fn fuzz_labels_map_to_their_kind() {
         let fake = exe(&f.path().join(format!("fz{i}")), &format!("{body}\n"));
         let path = case.to_string_lossy();
         let a = spawning(|| {
-            sqleq::check::axes::fuzz::fuzz_one(&fake.to_string_lossy(), Pair::File(&path), 10.0, 0, sqleq::Dialect::Postgres, true)
+            sqleq::check::axes::fuzz::fuzz_one(&fake.to_string_lossy(), Pair::File(&path), 10.0, 0, None, sqleq::Dialect::Postgres, true)
         });
         assert_eq!((a.word.as_str(), a.note.as_str()), (*word, *note), "{body}");
         // The default seed is not written out, so a default run's record is the one it always was.

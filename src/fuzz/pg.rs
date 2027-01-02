@@ -47,7 +47,7 @@ use crate::fuzz::constraints::{self, Fk, Pool};
 use crate::fuzz::forms::{table_forms, RowData};
 use crate::fuzz::gather::{self, Gather};
 use crate::fuzz::gen::{
-    self, array_element_type, cast_target, clocks, extended_scalars, like_pattern, randval, randval_cast,
+    self, array_element_type, beyond, cast_target, clocks, extended_scalars, like_pattern, randval, randval_cast,
     randval_col, randval_extended, randval_need, specials, CastTarget, Shape, Val,
 };
 use crate::fuzz::limits::{self, Count};
@@ -635,7 +635,13 @@ fn msg(e: &postgres::Error) -> String {
 /// What one pair cost, beside its verdict.
 #[derive(Clone, Debug, Default)]
 pub struct Timing {
+    /// What the pair's set-up took, in milliseconds: its schema as written, in place.
     pub ddl_ms: f64,
+    /// What putting the pair's schema away took, in milliseconds. The MySQL engine times it: a
+    /// pair's database is dropped on a server it shares with other pairs, and a schema of many
+    /// tables takes as long to drop as to create. The other engines leave it at zero: Postgres
+    /// rolls the pair's transaction back, and a SQLite database is the pair's own.
+    pub down_ms: f64,
     pub trial_ms: Vec<f64>,
     /// The trials the pair was given whose agreement counts toward its verdict:
     /// [`Config::total_trials`], the literal trials where a column is compared with a literal, the
@@ -1411,6 +1417,20 @@ struct Extended {
     pool: Vec<Val>,
     /// Whether the type has no ordinary domain, so that these are all the values the column takes.
     only: bool,
+}
+
+/// A value past the small domain for column `j` of `table`, and another each time
+/// ([`crate::fuzz::gen::beyond`], counted by `past`): what a further round gives a row that
+/// repeats an earlier one on a key ([`Table::widen`]). `None` for an array and for a column whose
+/// type takes its own values alone (`own`), which holds none of them.
+fn past_domain(table: &Table, own: Option<&Vec<Extended>>, j: usize, past: &mut usize) -> Option<Val> {
+    let c = &table.cols[j];
+    if c.array || own.is_some_and(|cols| cols[j].only) {
+        return None;
+    }
+    let v = beyond(c.vt, *past)?;
+    *past += 1;
+    Some(v)
 }
 
 fn insert_sql(t: &Target, rows: &[&Vec<Val>]) -> Option<String> {
@@ -3328,6 +3348,10 @@ fn run_pair(
     let mut before_rows: Option<(Option<String>, usize)> = None;
     let given = timing.trials + row_trials + extended_trials + null_trials + pattern_trials + constraint_trials;
     for i in 0..given {
+        // A further round is over at its time, whatever it has run ([`crate::fuzz::Further`]).
+        if cfg.over() {
+            break;
+        }
         let block = trial_block(
             i,
             cfg.total_trials(),
@@ -3377,6 +3401,13 @@ fn run_pair(
             before_rows = Some((last_err.clone(), ok_trials));
         }
         let t_trial = Instant::now();
+        // A further round gives a statement less time than the session does, and no more than is
+        // left of the round. Set in the trial, so that it is gone with it.
+        if let Some(limit) = cfg.statement_limit() {
+            if let Err(e) = db.exec(&format!("SET LOCAL statement_timeout = {}", limit.as_millis().max(1))) {
+                return Verdict::Error(e);
+            }
+        }
         // By the trial's number, not the generator, so every value drawn is the one it would be.
         let clock = clocked.then(|| clocks[i % clocks.len()].as_str());
         if let Some(c) = clock {
@@ -3446,8 +3477,9 @@ fn run_pair(
             // An extended trial draws each column its own way (`randval_extended`), and from no
             // other pool.
             let extended_cols = extended_pools.get(t).filter(|_| extended);
+            let mut past = 0usize;
             for _ in 0..size {
-                let row: Vec<Val> = table
+                let mut row: Vec<Val> = table
                     .cols
                     .iter()
                     .enumerate()
@@ -3459,6 +3491,10 @@ fn run_pair(
                         _ => randval_col(c, rng),
                     })
                     .collect();
+                if cfg.further.is_some() {
+                    let own = |j: usize| past_domain(table, extended_pools.get(t), j, &mut past);
+                    table.widen(&rows, &mut row, &Val::Null, rng, own);
+                }
                 if table.admits(&rows, &row) {
                     rows.push(row);
                 }
@@ -3478,6 +3514,7 @@ fn run_pair(
                 let nullable: Vec<bool> = table.cols.iter().map(|c| !c.notnull).collect();
                 let own_values = extended_pools.get(t);
                 let mut rows: Vec<Vec<Val>> = Vec::with_capacity(cfg.nrows);
+                let mut past = 0usize;
                 for _ in 0..cfg.nrows {
                     let mut row: Vec<Val> = table
                         .cols
@@ -3492,6 +3529,10 @@ fn run_pair(
                         })
                         .collect();
                     constraints::refer(&mut row, &fks[ti], ti, &taken, &rows, &nullable, &Val::Null, rng);
+                    if cfg.further.is_some() {
+                        let own = |j: usize| past_domain(table, own_values, j, &mut past);
+                        table.widen(&rows, &mut row, &Val::Null, rng, own);
+                    }
                     if table.admits(&rows, &row) {
                         rows.push(row);
                     }

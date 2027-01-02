@@ -59,6 +59,7 @@ tmp = "/tmp/sb"          # a slot's TMPDIR is made here and removed after every 
 
 [settings]               # what a tool needs said (`settings` in tools.toml), and any variable of config.sh
 CVC5_BOUND = "40"
+FUZZ_BUDGET = "8"        # sqleq_fuzz: seconds of the limit it may go on for; "0" for its fixed trials alone
 ```
 
 Where each tool is installed is `../verieql-comparison/config.sh`'s to say (and `config.local.sh`'s

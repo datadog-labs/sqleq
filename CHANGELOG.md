@@ -9,6 +9,24 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`sqleq-fuzz --budget SECONDS` and `--further N`: further rounds past the fixed trials (#604).**
+  The fixed trials are over in about a second, draw tables of five rows, and hold a table with a
+  one-column key to three, since a key is drawn from three values. A pair that differs only on
+  a larger table (`HAVING count(*) >= 5`, the rows past a `LIMIT`), or on an instance a few
+  more trials would reach, had no counterexample. With a budget, a pair the fixed trials found
+  nothing for is run on further rounds until it has had that long: each round is the engine's
+  whole schedule at another size (12, 40, 24 and 80 rows a table, in turn) and a seed of its
+  own, with a repeated key given a value of its own so that the table holds the rows drawn,
+  and a statement given one second. A round counts toward nothing: it changes the answer only
+  by a counterexample, which the report then names (`further: round 2 (40 rows, 16 trials)`),
+  and `--further 2` runs it again on any machine. Off by default, so a pair is answered as
+  before without it, and the DuckDB engine runs no round.
+  `sqleq-check --fuzz-budget SECONDS` passes a budget on and records it and the round
+  (`f_raw.budget_s`, `f_raw.further`); it is refused with `--expect pinned`, whose pins are
+  answers of the fixed trials, and with `--portfolio`. The suite harness's `sqleq_fuzz` row
+  takes its budget from the run's new setting `FUZZ_BUDGET` (8 of a limit of 10 seconds in
+  `run.toml`; `"0"` for the fixed trials alone). See "Further rounds, up to a time limit" in
+  `docs/fuzz.md`.
 - **An `UPDATE … FROM` may return columns of its `FROM` list.**
   `UPDATE t SET a = u.x FROM u WHERE u.k = t.c RETURNING t.id, u.s` was refused (a `RETURNING`
   item that may read the `FROM` list). Such a statement is now read over its join, under the
@@ -1077,7 +1095,17 @@ the command line, the IR or the library's API.
   a `left_out` of its own, as each of its tables does, and `cvc5` answers `no-proof` and
   `cvc5-bounded` `unknown`, with the reason in the note. This holds of pairs that are not equivalent
   too. No proof changes. In the library, `ir::Input` has the list as its `left_out`.
-
+- **`sqleq-fuzz --budget`: a pair is through by its budget where its schema is slow to put in
+  place and away** (#609). A further round was begun whenever more than 150 ms of the budget
+  were left. A round puts the pair's schema in place over again, in a database of its own, and
+  puts it away at its end, and nothing held either to the budget. On a schema of many tables,
+  on a MySQL server busy with other pairs (21 tables and 22 pairs at once: over a second to
+  create, and nearly two to drop), a pair ran up to two seconds past its budget, and
+  `sqleq-check --fuzz-budget 8 -t 10` cut at 10 s a pair that the fixed trials alone answer.
+  Both are now timed on the pair itself (the drop by the MySQL engine, the one engine with a
+  database to drop); a round is begun only with more left than twice what the schema costs,
+  and its trials are over in time for the schema to be put away by the budget's end. A round
+  that no longer fits is not begun, so such a pair ends before its budget, by up to that cost.
 - **`sqleq-fuzz`: a table its own constraints kept empty now holds rows** (#603). Every row
   was drawn column by column, from a small domain or from a value the pair names. A table with
   a `NOT NULL` column under `CHECK (state IN ('on', 'off'))` or `CHECK (level >= 10)` took none

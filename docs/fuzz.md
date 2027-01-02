@@ -958,7 +958,9 @@ ask Postgres too, for the pairs the two databases answer differently.
 `sqleq-check` passes the trial budget explicitly (`--trials 120 --rows 5 --seed 0`), so a change to
 the defaults below cannot move its answers. Its `--fuzz-seed N` passes another seed, for a second
 look at pairs that seed 0 does not refute: a counterexample is sound whatever seed found it, and
-a `no-counterexample` is the verdict of the seeds that were tried. On its own:
+a `no-counterexample` is the verdict of the seeds that were tried. Its `--fuzz-budget SECONDS`
+gives each pair that long for further rounds past those trials
+([Further rounds, up to a time limit](#further-rounds-up-to-a-time-limit)). On its own:
 
 ```
 sqleq-fuzz csv  <corpus.csv> <names.txt> [out.json]   # batch (rows are a,b,ddl); names are pairNNNN
@@ -968,7 +970,11 @@ sqleq-fuzz file <pair.sql>                            # DDL (CREATE, ALTER, DROP
 options: -j/--jobs N (csv workers, default 1)  --trials N (default 120)  --rows N (default 5)
          --seed N (default 0)  --engine postgres|duckdb|mysql|sqlite (default $SQLEQ_FUZZ_ENGINE, else postgres)
          --order compare|ignore (default compare)
+         --budget SECONDS, --further N (further rounds past those trials; off by default)
 ```
+
+`--budget` and `--further` are described under
+[Further rounds, up to a time limit](#further-rounds-up-to-a-time-limit).
 
 On the MySQL engine, `file` cuts the file into statements as MySQL's lexer does (a backslash
 escapes in a string, `"…"` is a string, `#` starts a comment), and on the SQLite engine as
@@ -1263,6 +1269,87 @@ compares two columns (`a <= b`) or an expression of one (`length(s) > 3`), the `
 Postgres domain, and anything a trigger enforces. On the MySQL engine a `REFERENCES` written on
 a column is no foreign key, as it is none to MySQL. The DuckDB engine enforces neither
 constraint, and runs none of these trials.
+
+### Further rounds, up to a time limit
+
+The trials above are a fixed schedule: the same for every pair, on every machine, and over in
+about a second. Two kinds of difference they do not reach (#604):
+
+- **One that needs a larger table.** `HAVING count(*) >= 5`, the third row of a `LIMIT 3`, a
+  window five rows wide: no table of five rows shows it, and a table with a one-column key does
+  not even hold five, since its key is drawn from three values.
+- **One that a few more instances would show.** Another seed finds what seed 0 does not
+  (`sqleq-check --fuzz-seed`), and so do more trials at the same seed.
+
+`--budget SECONDS` goes on where the fixed schedule found no counterexample, with **further
+rounds**, until the pair has had that long. It is off by default, and without it a pair is
+answered exactly as before.
+
+- **A round is a run of the engine's whole schedule at another size and seed**: its ordinary,
+  small, literal, special and constraint trials, and on the Postgres engine the others too. The
+  rounds go through four sizes in turn, and each has a seed of its own:
+
+  | round | rows a table | trials (`--trials`) |
+  |-------|--------------|---------------------|
+  | 1, 5, 9, …  | 12 | 40 |
+  | 2, 6, 10, … | 40 | 16 |
+  | 3, 7, 11, … | 24 | 24 |
+  | 4, 8, 12, … | 80 | 8  |
+
+  Every size is past the fixed schedule's five rows: measured on pairs known to differ, a round
+  of five-row tables found the least of any size, since that is where the fixed schedule has
+  already looked, and the larger sizes about as much as one another. With `--rows` and
+  `--trials` other than their defaults, both columns scale by the same factor.
+- **A repeated key keeps its row.** In a round, a row that repeats an earlier row of its table
+  on a key (a primary key, a `UNIQUE`, a unique index, or a sequenced column) takes a value of
+  its own in one column of the key: `3`, `4`, … for a number, `d`, `e`, … for a string, the
+  days after the date domain for a date or a timestamp. A table with a one-column key then
+  holds as many rows as the round draws. The other columns keep their small domains, so a
+  column that refers to the key still meets it, and many rows share a value of it.
+- **A statement gets one second**, where a trial of the fixed schedule gives it ten, and never
+  more than half of what is left of the budget. One that is not through ends the round, and the
+  next goes on at another size.
+- **A round counts toward nothing.** Its only way to change the answer is a counterexample.
+  Whatever else it comes to (an error, a statement out of time, no difference) is dropped, and
+  the pair is answered as the fixed schedule left it: the same label, the same `partial:` and
+  `caveat:` lines. So with a budget a pair can only gain a counterexample.
+- **The report names the round.** A counterexample from one is followed by
+  `further: round 3 (24 rows, 24 trials)`. No such line means a trial of the fixed schedule
+  found it.
+
+`--further N` runs `N` rounds however long they take. The rounds are fixed by the seed and their
+number, so `--further 3` runs again what `further: round 3` was found by under a budget, on any
+machine. The one thing that can differ between two runs is a statement that ran into its limit
+on one and not on the other. Both options together run at most `N` rounds within the budget.
+
+The budget is counted from the start of `sqleq-fuzz` in `file` and `row` mode, its database
+server's start included, since that is what a caller's own time limit is counted from; in `csv`
+mode from the start of each row. A round that is under way at the end stops before its next
+trial, so `sqleq-fuzz` is through about when the budget is, and a caller that kills it should
+leave a second or two past it.
+
+**When a round is begun, and when its trials end.** A round puts the pair's schema in place
+over again, in a database of its own, and puts it away at its end. Nothing holds either to the
+budget, since a round's statement limit is for its `SELECT`s, and on a schema of many tables,
+on a MySQL server busy with other pairs, each takes a second or two. So the engine times the
+set-up on the pair itself, and the MySQL engine the drop of the pair's database as well
+(PostgreSQL rolls a pair's transaction back, and a SQLite database is the pair's own). With the
+longest of each, over the fixed schedule and the rounds so far:
+
+- a round is begun only with more left of the budget than twice what the schema costs to put
+  in place and away, which leaves its trials at least as long as that, and never with 150 ms
+  or less;
+- a round's trials are over before the budget's end by what putting the schema away takes.
+
+A round begun with less ran past the budget by up to that cost, without a trial (#609).
+
+What a budget does not change: which pairs are compared (a pair the fixed schedule withdrew, or
+could not run, gets no round), the gather rule's pairs, and the DuckDB engine, which has no
+limit to hold a statement over a large table to and runs no round.
+
+`sqleq-check --fuzz-budget SECONDS` passes a budget on, and records it, and the round of each
+counterexample that is from one, in the answer (`f_raw.budget_s`, `f_raw.further`). It refuses
+one with `--expect pinned`, whose pins are answers of the fixed schedule, and with `--portfolio`.
 
 ## Validation
 

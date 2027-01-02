@@ -22,6 +22,7 @@ const CFG: Config = Config {
     trials: 120,
     nrows: 5,
     seed: 0,
+    further: None,
 };
 
 /// The part of the pair's label before its `:`, or `None` when no Postgres is there to ask.

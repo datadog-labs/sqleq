@@ -44,6 +44,7 @@ tmp = "/tmp/sb"    # a short path: unix sockets live under it
 
 [settings]
 CVC5_BOUND = "40"            # sqleq_cvc5_bounded: the largest bound it tries
+FUZZ_BUDGET = "8"            # sqleq_fuzz: the seconds of a pair's limit it goes on for with no counterexample; "0" for its fixed trials alone
 SQLUTION_BOUND = "40"        # sqlution: the largest bound it tries
 POLYGON_BOUND = "2"          # polygon, for a set its authors set no bound for: their LeetCode values
 POLYGON_K = "4"

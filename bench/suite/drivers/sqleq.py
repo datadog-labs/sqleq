@@ -23,7 +23,15 @@ the options ../../verieql-comparison/run_sqleq.sh gives it:
 | sqleq-solver | `--sqleq-solver-bin`, `--sqleq-solver-jobs 1`             | `s_bucket`: proved, proved-literal EQ; no-proof UNKNOWN; timeout; unsupported |
 | cvc5         | `--cvc5-bin`, `-t` such that cvc5's own limit is T (T + 0.5) | `c_bucket`: proved, proved-literal EQ; model NEQ; no-proof, unknown UNKNOWN; timeout; unsupported |
 | cvc5-bounded | the same, and `--cvc5-bound $CVC5_BOUND`                  | `b_bucket`: model NEQ; no-model BOUNDED; timeout or unknown with every database up to k >= 1 rows a table ruled out BOUNDED, else TIMEOUT or UNKNOWN; proved-literal EQ; unsupported |
-| fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself     | `f_verdict`: counterexample NEQ; counterexample-order NEQ or UNKNOWN (below); no-counterexample, no-counterexample-unordered UNKNOWN; timeout; error ENGINE-REFUSED, UNSUPPORTED or ERROR (below); any other word UNSUPPORTED |
+| fuzz         | `--axes fuzz` alone: the fuzzer reads the pair itself; `--fuzz-budget $FUZZ_BUDGET` unless that is 0 | `f_verdict`: counterexample NEQ; counterexample-order NEQ or UNKNOWN (below); no-counterexample, no-counterexample-unordered UNKNOWN; timeout; error ENGINE-REFUSED, UNSUPPORTED or ERROR (below); any other word UNSUPPORTED |
+
+**The fuzzer's budget.** Its fixed trials take a second or so of a pair's limit. With
+`FUZZ_BUDGET` seconds (a setting of the run, below T) it goes on where those find no
+counterexample, with further rounds of larger and of other tables, until the pair has had that
+long, its server's start included: the rest of T is for a round's last statements and for the
+server to stop in. A round changes the answer only by a counterexample, and the row's `further`
+then names the round (`round 3 (12 rows, 40 trials)`): the fixed trials found none.
+`FUZZ_BUDGET = "0"` runs the fixed trials alone.
 
 A pair the frontend does not lower is UNSUPPORTED for the three provers (TIMEOUT or ERROR when the
 frontend ran out of time or failed), with the frontend's reason in `note`. Anything else is ERROR.
@@ -256,7 +264,11 @@ def ans_fuzz(r):
         if w.endswith(UNORDERED):   # it compared the rows alone: the fuzzer's own finding is in its `order`
             said += f", which compared the rows and not their order ({fuzz_order(r) or 'no reason given'})"
         note = "; ".join(x for x in (said, note) if x)
-    return verdict, float(r.get("f_ms") or 0) / 1000, {"raw": w, "note": note}
+    more = {"raw": w, "note": note}
+    further = r["f_raw"].get("further") if isinstance(r.get("f_raw"), dict) else None
+    if further:   # the counterexample is a further round's, and not one of the fixed trials
+        more["further"] = further
+    return verdict, float(r.get("f_ms") or 0) / 1000, more
 
 
 ANSWER = {"sqleq-solver": ans_sqleq_solver, "cvc5": ans_cvc5, "cvc5-bounded": ans_bounded, "fuzz": ans_fuzz}
@@ -534,6 +546,12 @@ def command(axis, env):
         limit, more = cvc5_budget(rows.T), ["--cvc5-bin", os.path.join(bin_dir, "sqleq-cvc5")]
         if axis == "cvc5-bounded":
             more += ["--cvc5-bound", need(env, "CVC5_BOUND")]
+    elif axis == "fuzz":
+        budget = float(need(env, "FUZZ_BUDGET"))
+        if not 0 <= budget < rows.T:
+            raise ValueError(f"FUZZ_BUDGET is {budget:g}: the seconds the fuzzer goes on for, from 0 and below T ({rows.T:g})")
+        if budget:   # and 0 for its fixed trials alone
+            more = ["--fuzz-budget", f"{budget:g}"]
     axes = "fuzz" if axis == "fuzz" else f"frontend,{axis}"
     cmd = [os.path.join(bin_dir, "sqleq-check"), "--expect", "report-only", "--no-retry", "-q", "-t", f"{limit:g}", "-j", "1",
            "--axes", axes, "--bin-dir", bin_dir] + more
@@ -549,6 +567,8 @@ def main():
         cmd = command(axis, env)
     except KeyError as e:
         sys.exit(f"sqleq.py: {e.args[0]} is not set")
+    except ValueError as e:
+        sys.exit(f"sqleq.py: {e}")
     if not os.path.isfile(cmd[0]):
         sys.exit(f"sqleq.py: no {cmd[0]}")
 

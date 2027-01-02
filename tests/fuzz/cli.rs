@@ -207,7 +207,7 @@ fn an_error_says_whether_the_engine_refused_a_query() {
         let why = &c["why"];
         std::fs::write(&pair, c["pair"].as_str().unwrap()).unwrap();
         let path = pair.to_string_lossy();
-        let said = fuzz_one(BIN, Pair::File(&path), 60.0, 0, sqleq::Dialect::Postgres, true);
+        let said = fuzz_one(BIN, Pair::File(&path), 60.0, 0, None, sqleq::Dialect::Postgres, true);
         assert_eq!(said.word, "error", "{why}");
         // The file is named by its whole path, which is this machine's.
         assert_eq!(said.note.replace(&*path, "pair.sql"), c["f_note"].as_str().unwrap(), "{why}");

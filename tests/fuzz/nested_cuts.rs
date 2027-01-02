@@ -23,6 +23,7 @@ const CFG: Config = Config {
     trials: 120,
     nrows: 5,
     seed: 0,
+    further: None,
 };
 
 /// The part of a label before its `:`.

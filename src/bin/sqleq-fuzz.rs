@@ -24,9 +24,14 @@
 //! `ORDER BY` never gives are `NOT-EQUIVALENT-ORDER`, and a pair with no counterexample whose two
 //! queries the frontend does not show ordered alike is `NO-COUNTEREXAMPLE-UNORDERED`; `ignore`
 //! compares the rows alone and says `NO-COUNTEREXAMPLE`, as before #474; see [`orderings_of`]).
+//! `--budget SECONDS` and `--further N` go on where those trials found no counterexample, with
+//! further rounds of larger and of other tables ([`More`], `sqleq::fuzz::Further`): for as long as
+//! the pair has been given less than `SECONDS`, or for `N` rounds. A round changes the answer
+//! only by a counterexample, and the report then names it on a `further:` line.
 //! Any
 //! verdict exits 0; an input that cannot be read, a missing argument, or an engine this build has
-//! not got, exits 1; no mode, an unknown one, an unknown engine, or an unknown `--order`, prints the
+//! not got, exits 1; no mode, an unknown one, an unknown engine, an unknown `--order`, or a
+//! `--budget` or `--further` that is no number, prints the
 //! usage and exits 2, and so does, with its reason alone, a pair file whose `-- dialect:` header
 //! and `--engine` name two dialects. A
 //! panic while testing one pair is that pair's `ERROR:panic: …` verdict, and in `csv` mode the
@@ -38,6 +43,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sqleq::fuzz::lex::{split_statements, split_statements_mysql, split_statements_sqlite};
 #[cfg(feature = "sqlite")]
@@ -95,11 +101,20 @@ options:
                  are NOT-EQUIVALENT-ORDER; no counterexample, where the frontend does not show
                  the two results ordered alike, is NO-COUNTEREXAMPLE-UNORDERED, with the reason
                  on an `order:` line. ignore: the rows alone are compared, and no counterexample
-                 is NO-COUNTEREXAMPLE";
+                 is NO-COUNTEREXAMPLE
+  --budget S     where the trials above find no counterexample, go on with further rounds, of
+                 tables up to sixteen times the size and of other seeds, until the pair has had S
+                 seconds (in file and row mode, counted from the start of sqleq-fuzz). A round
+                 changes the answer only by a counterexample, which a `further:` line then names.
+                 Not on the duckdb engine. Off by default
+  --further N    the same, for N rounds and however long they take: `--further 3` repeats what
+                 `further: round 3` found under a budget";
 
 fn main() -> ExitCode {
+    let begun = Instant::now();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::default();
+    let mut more = More::default();
     let mut jobs = 1usize;
     // What `--engine` names, where the command line has it. `$SQLEQ_FUZZ_ENGINE` is a default; only
     // this is a statement about the pair at hand, which a pair file's header is held against
@@ -138,6 +153,23 @@ fn main() -> ExitCode {
                 i += 1;
                 order = raw.get(i).cloned().unwrap_or_default();
             }
+            "--budget" => {
+                i += 1;
+                let seconds = raw.get(i).and_then(|v| v.parse::<f64>().ok()).filter(|s| s.is_finite() && *s >= 0.0);
+                let Some(seconds) = seconds else {
+                    eprintln!("--budget takes a number of seconds\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                more.budget = Some(Duration::from_secs_f64(seconds.min(MOST_BUDGET)));
+            }
+            "--further" => {
+                i += 1;
+                let Some(rounds) = raw.get(i).and_then(|v| v.parse::<usize>().ok()) else {
+                    eprintln!("--further takes a number of rounds\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                more.rounds = Some(rounds);
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -164,9 +196,9 @@ fn main() -> ExitCode {
         }
     };
     let result = match pos.first().map(String::as_str) {
-        Some("csv") => run_csv(&pos[1..], cfg, jobs.max(1), &engine, ordered),
-        Some("row") => run_row(&pos[1..], cfg, &engine, ordered),
-        Some("file") => match run_file(&pos[1..], cfg, &engine, flag.as_deref(), ordered) {
+        Some("csv") => run_csv(&pos[1..], cfg, jobs.max(1), &engine, ordered, more),
+        Some("row") => run_row(&pos[1..], cfg, &engine, ordered, more.since(begun)),
+        Some("file") => match run_file(&pos[1..], cfg, &engine, flag.as_deref(), ordered, more.since(begun)) {
             // What the file says it is written in does not go with what the command line says: a
             // mistake in how the tool was called, as an unknown engine is.
             Err(FileError::Dialect(e)) => {
@@ -383,10 +415,11 @@ impl Worker {
     }
 
     /// The pair's verdict, what it rests on beyond the DDL as written ([`pg::Timing::caveat`]), how
-    /// many trials it was given ([`pg::Timing::trials`]), and whether its error is the engine's
-    /// refusal of a statement ([`pg::Timing::engine_refused`]). `sort` is the returned columns each
-    /// query sorts by, for the two lists to be compared by ([`orderings_of`]); the DuckDB engine
-    /// compares the rows alone.
+    /// many trials it was given ([`pg::Timing::trials`]), whether its error is the engine's
+    /// refusal of a statement ([`pg::Timing::engine_refused`]), and what its schema cost beside
+    /// its trials ([`Cost`]), which a further round pays over again ([`begins`]). `sort` is the
+    /// returned columns each query sorts by, for the two lists to be compared by
+    /// ([`orderings_of`]); the DuckDB engine compares the rows alone.
     fn test(
         &mut self,
         a: &str,
@@ -394,44 +427,48 @@ impl Worker {
         ddl: &str,
         cfg: Config,
         sort: &[Option<sqleq::SortKeys>; 2],
-    ) -> (Verdict, Option<String>, usize, bool) {
+    ) -> (Verdict, Option<String>, usize, bool, Cost) {
         match self {
             #[cfg(feature = "duckdb")]
-            Worker::Duck => (guarded_test(a, b, ddl, cfg), None, cfg.total_trials(), false),
+            Worker::Duck => (guarded_test(a, b, ddl, cfg), None, cfg.total_trials(), false, Cost::default()),
             Worker::Pg(client) => {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let mut engine_refused = false;
+                let mut cost = Cost::default();
                 let v = guarded(|| {
                     let o = pg::test_pair_pg_sorted(client, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     engine_refused = o.timing.engine_refused;
+                    cost = Cost::of(&o.timing);
                     o.verdict
                 });
                 if v.label().starts_with("ERROR:panic") {
                     // A panic can leave the pair's transaction open.
                     let _ = client.batch_execute("ROLLBACK");
                 }
-                (v, caveat, trials, engine_refused)
+                (v, caveat, trials, engine_refused, cost)
             }
             #[cfg(feature = "mysql")]
             Worker::My(session) => {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let mut engine_refused = false;
+                let mut cost = Cost::default();
                 let v = guarded(|| {
                     let o = my::test_pair_mysql_sorted(session, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     engine_refused = o.timing.engine_refused;
+                    cost = Cost::of(&o.timing);
                     o.verdict
                 });
                 if v.label().starts_with("ERROR:panic") {
                     // A panic can leave the pair's transaction open and its database in place.
                     session.recover();
                 }
-                (v, caveat, trials, engine_refused)
+                (v, caveat, trials, engine_refused, cost)
             }
             // A pair's database is its own and is gone with the pair, a panic or none.
             #[cfg(feature = "sqlite")]
@@ -439,17 +476,169 @@ impl Worker {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let mut engine_refused = false;
+                let mut cost = Cost::default();
                 let v = guarded(|| {
                     let o = lite::test_pair_sqlite_sorted(session, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     engine_refused = o.timing.engine_refused;
+                    cost = Cost::of(&o.timing);
                     o.verdict
                 });
-                (v, caveat, trials, engine_refused)
+                (v, caveat, trials, engine_refused, cost)
             }
         }
     }
+}
+
+/// The longest `--budget`, in seconds: a day, which no pair is given, and which an `Instant`
+/// holds whatever number was typed.
+const MOST_BUDGET: f64 = 86_400.0;
+
+/// The least time a further round is begun with: less would go on the pair's DDL alone.
+const ROUND_LEAST: Duration = Duration::from_millis(150);
+
+/// What a pair's schema costs beside its trials, as its engine timed it on the pair: the time
+/// to put it in place ([`pg::Timing::ddl_ms`]) and the time to put it away again
+/// ([`pg::Timing::down_ms`]). A further round pays both over again, whatever it then runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cost {
+    up: Duration,
+    down: Duration,
+}
+
+impl Cost {
+    fn of(timing: &pg::Timing) -> Cost {
+        Cost { up: millis(timing.ddl_ms), down: millis(timing.down_ms) }
+    }
+
+    /// The longer of each part: a server that has grown busier since the fixed schedule shows in
+    /// a round's own cost.
+    fn longest(self, other: Cost) -> Cost {
+        Cost { up: self.up.max(other.up), down: self.down.max(other.down) }
+    }
+
+    fn both(self) -> Duration {
+        self.up.saturating_add(self.down)
+    }
+}
+
+/// A time an engine measured in milliseconds; none for a pair that ended before it was measured.
+fn millis(ms: f64) -> Duration {
+    if ms.is_finite() && ms > 0.0 {
+        Duration::from_secs_f64(ms / 1000.0)
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Whether a further round is begun with `left` of the budget to go, on a pair whose schema has
+/// cost `cost` at the longest so far.
+///
+/// A round puts the pair's schema in place over again and puts it away at its end, and nothing
+/// holds either to the budget: the round's statement limit is for its `SELECT`s. On a schema of
+/// many tables, on a MySQL server busy with other pairs, each takes a second or two, and a round
+/// begun near the end ran that far past the budget (#609). So a round is begun only with more
+/// left than twice what the schema costs, which leaves its trials at least as long as that, and
+/// never with [`ROUND_LEAST`] or less. Its trials are over early enough for the schema to be put
+/// away by the budget's end ([`trials_until`]).
+fn begins(left: Duration, cost: Cost) -> bool {
+    left > ROUND_LEAST.max(cost.both().saturating_mul(2))
+}
+
+/// When the trials of a round are over, for a budget that ends at `end`: before it by what
+/// putting the schema away takes.
+fn trials_until(end: Instant, cost: Cost) -> Instant {
+    end.checked_sub(cost.down).unwrap_or(end)
+}
+
+/// What `--budget` and `--further` ask for once the fixed schedule has found no counterexample:
+/// further rounds ([`sqleq::fuzz::Further`]), each a run of the engine's own schedule at another
+/// size and seed ([`Config::round`]). With neither, none is run, and a pair is answered as it
+/// always was.
+#[derive(Clone, Copy, Debug, Default)]
+struct More {
+    /// `--further N`: this many rounds and no more.
+    rounds: Option<usize>,
+    /// `--budget SECONDS`: the pair is through when it has had this long. No round is begun
+    /// that what is left does not cover ([`begins`]), and a round's trials are over in time for
+    /// its schema to be put away by then ([`trials_until`]).
+    budget: Option<Duration>,
+    /// When the pair was begun, where that is before its fixed schedule was: the start of the
+    /// process, which `file` and `row` mode count a budget from, since that is what their
+    /// caller's own time limit is counted from.
+    begun: Option<Instant>,
+}
+
+impl More {
+    fn since(self, begun: Instant) -> More {
+        More { begun: Some(begun), ..self }
+    }
+
+    fn asked(&self) -> bool {
+        self.rounds.is_some() || self.budget.is_some()
+    }
+}
+
+/// The further round that found a pair's counterexample: its number, counting from 1, and what
+/// it ran at.
+type Round = (usize, Config);
+
+impl Worker {
+    /// [`Worker::test`], and where that found no counterexample, the further rounds `more` asks
+    /// for, up to the first that finds one: the answer is then that round's, with its number.
+    /// Whatever else a round comes to (an error, a statement that ran into its limit, nothing)
+    /// is dropped, and the answer is the fixed schedule's, caveat and count of trials and all: a
+    /// round counts toward nothing.
+    ///
+    /// The rounds are fixed by `cfg` and their number, so `--further N` runs again what a
+    /// budget ran, but for a statement that ran into its limit on one run and not on the other.
+    /// The DuckDB engine runs none: it has no limit to hold a statement of a large table to.
+    fn test_more(
+        &mut self,
+        a: &str,
+        b: &str,
+        ddl: &str,
+        cfg: Config,
+        sort: &[Option<sqleq::SortKeys>; 2],
+        more: More,
+    ) -> (Verdict, Option<String>, usize, bool, Option<Round>) {
+        let begun = more.begun.unwrap_or_else(Instant::now);
+        let (v, caveat, trials, engine_refused, mut cost) = self.test(a, b, ddl, cfg, sort);
+        #[cfg(feature = "duckdb")]
+        if matches!(self, Worker::Duck) {
+            return (v, caveat, trials, engine_refused, None);
+        }
+        if !more.asked() || !v.found_none() {
+            return (v, caveat, trials, engine_refused, None);
+        }
+        let until = more.budget.map(|budget| begun + budget);
+        // The rounds in a row that came to no verdict on the pair. As many as there are sizes
+        // says that no size runs, and that the next would not either.
+        let mut failed = 0usize;
+        for r in 1.. {
+            if self.lost() || more.rounds.is_some_and(|n| r > n) || failed >= sqleq::fuzz::pair::ROUNDS.len() {
+                break;
+            }
+            if until.is_some_and(|t| !begins(t.saturating_duration_since(Instant::now()), cost)) {
+                break;
+            }
+            let round = cfg.round(r, until.map(|t| trials_until(t, cost)));
+            let (found, rests_on, _, _, took) = self.test(a, b, ddl, round, sort);
+            cost = cost.longest(took);
+            if matches!(found, Verdict::NotEquivalent(_) | Verdict::NotEquivalentOrder(_)) {
+                return (found, rests_on, trials, false, Some((r, round)));
+            }
+            failed = if found.found_none() { 0 } else { failed + 1 };
+        }
+        (v, caveat, trials, engine_refused, None)
+    }
+}
+
+/// The `further:` line of a report, and the `further` field of a `csv` run's record: which
+/// round found the counterexample, and the size and number of trials it ran at.
+fn further_line((r, round): &Round) -> String {
+    format!("round {r} ({} rows, {} trials)", round.nrows, round.trials)
 }
 
 /// Where `csv` mode writes when no `out.json` is given: beside the corpus, as `<corpus>.fuzz.json`.
@@ -461,7 +650,7 @@ fn default_out(corpus_path: &str) -> String {
         .into_owned()
 }
 
-fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: bool) -> Result<(), String> {
+fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: bool, more: More) -> Result<(), String> {
     let corpus_path = args.first().ok_or("csv mode needs <corpus.csv>")?;
     let names_path = args.get(1).ok_or("csv mode needs <names.txt>")?;
     let out_path = args
@@ -487,8 +676,9 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
     let work = Arc::new(work);
 
     // name -> (verdict label, Some((ok trials, last error)) when only some trials ran, wall ms,
-    // what the verdict rests on beyond the DDL, what the frontend finds about the pair's order)
-    type Row = (String, Option<(usize, String)>, u128, Option<String>, Option<sqleq::Order>);
+    // what the verdict rests on beyond the DDL, what the frontend finds about the pair's order,
+    // the further round that found the counterexample)
+    type Row = (String, Option<(usize, String)>, u128, Option<String>, Option<sqleq::Order>, Option<String>);
     let results: Arc<Mutex<BTreeMap<String, Row>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let next = Arc::new(AtomicUsize::new(0));
     // The workers that stopped for want of a server to run on ([`Worker::lost`]).
@@ -512,11 +702,12 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
             }
             let (name, row) = &work[idx];
             let started = std::time::Instant::now();
-            let (label, partial, caveat, trials, order) = match row.and_then(|r| corpus.get(r).map(|pair| (r, pair))) {
+            let (label, partial, caveat, trials, order, round) = match row.and_then(|r| corpus.get(r).map(|pair| (r, pair))) {
                 Some((r, (a, b, ddl))) => {
                     let found = orderings_of(&Text::Row(r, a, b, ddl), &engine, ordered);
                     let sort = found.as_ref().map_or(&UNSORTED, |found| &found.sorted);
-                    let (v, caveat, trials, _) = worker.test(a, b, ddl, cfg, sort);
+                    // A row's budget is counted from the row's own start.
+                    let (v, caveat, trials, _, round) = worker.test_more(a, b, ddl, cfg, sort, more);
                     if worker.lost() {
                         // Not a verdict on the pair, and none of the rows this worker would
                         // have drawn next would get one: they are left out, and the run fails.
@@ -526,9 +717,9 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
                     }
                     let p = v.partial().map(|(ok, e)| (ok, e.to_string()));
                     let order = order_of(&v, &found);
-                    (v.label_ordered(order), p, caveat, trials, order)
+                    (v.label_ordered(order), p, caveat, trials, order, round.as_ref().map(further_line))
                 }
-                None => ("NO-ROW".to_string(), None, None, cfg.total_trials(), None),
+                None => ("NO-ROW".to_string(), None, None, cfg.total_trials(), None, None),
             };
             let ms = started.elapsed().as_millis();
             match &partial {
@@ -540,7 +731,7 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
             results
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(name.clone(), (label, partial, ms, caveat, order));
+                .insert(name.clone(), (label, partial, ms, caveat, order, round));
         });
         handles.push(spawned.map_err(|e| format!("cannot start a worker: {e}"))?);
     }
@@ -554,7 +745,7 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
     let map = results.lock().unwrap_or_else(|e| e.into_inner());
     let json: serde_json::Map<String, serde_json::Value> = map
         .iter()
-        .map(|(k, (label, partial, ms, caveat, order))| {
+        .map(|(k, (label, partial, ms, caveat, order, round))| {
             let mut o = serde_json::Map::new();
             o.insert("verdict".to_string(), serde_json::json!(label));
             o.insert("ms".to_string(), serde_json::json!(ms));
@@ -571,6 +762,11 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
             if let Some((ok, err)) = partial {
                 o.insert("ok_trials".to_string(), serde_json::json!(ok));
                 o.insert("trial_error".to_string(), serde_json::json!(err));
+            }
+            // The further round a counterexample is from, where no trial of the fixed schedule
+            // found one (`--budget`, `--further`).
+            if let Some(round) = round {
+                o.insert("further".to_string(), serde_json::json!(round));
             }
             (k.clone(), serde_json::Value::Object(o))
         })
@@ -599,7 +795,7 @@ fn run_csv(args: &[String], cfg: Config, jobs: usize, engine: &str, ordered: boo
     Ok(())
 }
 
-fn run_row(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result<(), String> {
+fn run_row(args: &[String], cfg: Config, engine: &str, ordered: bool, more: More) -> Result<(), String> {
     let corpus_path = args.first().ok_or("row mode needs <corpus.csv>")?;
     let idx: usize = args
         .get(1)
@@ -610,7 +806,7 @@ fn run_row(args: &[String], cfg: Config, engine: &str, ordered: bool) -> Result<
     let (a, b, ddl) = corpus
         .get(idx)
         .ok_or(format!("row {idx} out of range (len {})", corpus.len()))?;
-    test_one(a, b, ddl, cfg, engine, &Text::Row(idx, a, b, ddl), ordered)
+    test_one(a, b, ddl, cfg, engine, &Text::Row(idx, a, b, ddl), ordered, more)
 }
 
 /// Why `file` mode tested no pair: what the file and the command line say of its dialect do not
@@ -650,7 +846,14 @@ fn engine_of_file(src: &str, path: &Path, engine: &str, flag: Option<&str>) -> R
     Ok(if dialect == default { engine } else { sqleq::check::axes::fuzz::engine(dialect) }.to_string())
 }
 
-fn run_file(args: &[String], cfg: Config, engine: &str, flag: Option<&str>, ordered: bool) -> Result<(), FileError> {
+fn run_file(
+    args: &[String],
+    cfg: Config,
+    engine: &str,
+    flag: Option<&str>,
+    ordered: bool,
+    more: More,
+) -> Result<(), FileError> {
     let path = args.first().ok_or("file mode needs <pair.sql>")?;
     let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let engine = engine_of_file(&src, Path::new(path), engine, flag).map_err(FileError::Dialect)?;
@@ -689,7 +892,7 @@ fn run_file(args: &[String], cfg: Config, engine: &str, flag: Option<&str>, orde
     }
     let ddl = ddl_parts.join(";\n");
     // The frontend reads the file as it is written, `declare` lines and all.
-    Ok(test_one(&queries[0], &queries[1], &ddl, cfg, engine, &Text::File(&src), ordered)?)
+    Ok(test_one(&queries[0], &queries[1], &ddl, cfg, engine, &Text::File(&src), ordered, more)?)
 }
 
 /// Whether a line of a pair file is one of the frontend's `declare ... function` lines.
@@ -699,23 +902,46 @@ fn declares_a_function(line: &str) -> bool {
 }
 
 /// Test one pair on `engine` and print its report. `text` is the pair as the frontend reads it,
-/// for what it finds about the order of the two lists ([`orderings_of`]).
-fn test_one(a: &str, b: &str, ddl: &str, cfg: Config, engine: &str, text: &Text, ordered: bool) -> Result<(), String> {
+/// for what it finds about the order of the two lists ([`orderings_of`]); `more` is what is run
+/// past the fixed schedule ([`More`]).
+#[allow(clippy::too_many_arguments)]
+fn test_one(
+    a: &str,
+    b: &str,
+    ddl: &str,
+    cfg: Config,
+    engine: &str,
+    text: &Text,
+    ordered: bool,
+    more: More,
+) -> Result<(), String> {
     let runner = Runner::start(engine, 1)?;
     let found = orderings_of(text, engine, ordered);
     let sort = found.as_ref().map_or(&UNSORTED, |found| &found.sorted);
-    let (v, caveat, _, engine_refused) = runner.worker(0)?.test(a, b, ddl, cfg, sort);
+    let (v, caveat, _, engine_refused, round) = runner.worker(0)?.test_more(a, b, ddl, cfg, sort, more);
     // A function the file declares is not made here, which is no fault of the query that calls it.
     let declares = matches!(text, Text::File(src) if src.lines().any(declares_a_function));
     let engine_refused = engine_refused && !declares;
-    report(&v, &runner.engine(), caveat.as_deref(), engine_refused, order_of(&v, &found));
+    report(&v, &runner.engine(), caveat.as_deref(), engine_refused, order_of(&v, &found), round.as_ref());
     Ok(())
 }
 
-fn report(v: &Verdict, engine: &str, caveat: Option<&str>, engine_refused: bool, order: Option<sqleq::Order>) {
+fn report(
+    v: &Verdict,
+    engine: &str,
+    caveat: Option<&str>,
+    engine_refused: bool,
+    order: Option<sqleq::Order>,
+    round: Option<&Round>,
+) {
     println!("{}", v.label_ordered(order));
     if let Verdict::NotEquivalent(ce) | Verdict::NotEquivalentGather(ce) | Verdict::NotEquivalentOrder(ce) = v {
         println!("counterexample: {ce}");
+    }
+    // The counterexample is a further round's, and no trial of the fixed schedule found one:
+    // `--further` with the round's number runs it again.
+    if let Some(round) = round {
+        println!("further: {}", further_line(round));
     }
     // The same fact `csv` mode records as `ok_trials` / `trial_error`: the label is the finding,
     // and this says how thin the coverage behind it was. A line of its own, so a reader of the
@@ -751,8 +977,57 @@ fn report(v: &Verdict, engine: &str, caveat: Option<&str>, engine_refused: bool,
 
 #[cfg(test)]
 mod tests {
-    use super::{default_out, guarded, written_for, ENGINES, ENGINES_LISTED};
+    use super::{begins, default_out, guarded, millis, trials_until, written_for, Cost, ENGINES, ENGINES_LISTED, ROUND_LEAST};
     use sqleq::fuzz::Verdict;
+    use std::time::{Duration, Instant};
+
+    fn cost(up: u64, down: u64) -> Cost {
+        Cost { up: Duration::from_millis(up), down: Duration::from_millis(down) }
+    }
+
+    /// A further round is begun only with more left of the budget than twice what the pair's
+    /// schema costs to put in place and away (#609): a round begun with less ran past the budget.
+    #[test]
+    fn a_round_is_begun_only_where_the_time_left_is_twice_what_the_schema_costs() {
+        let ms = Duration::from_millis;
+        // A schema that costs next to nothing: the least a round is begun with decides, as it did.
+        assert!(begins(ROUND_LEAST + ms(1), cost(10, 0)));
+        assert!(!begins(ROUND_LEAST, cost(10, 0)));
+        assert!(begins(ROUND_LEAST + ms(1), Cost::default()));
+        assert!(!begins(Duration::ZERO, Cost::default()));
+        // One that takes 1.2 s to put in place and 1.8 s to put away: three seconds left would
+        // all go on the schema, and six are as much for the trials as for it.
+        assert!(!begins(ms(3_000), cost(1_200, 1_800)));
+        assert!(!begins(ms(6_000), cost(1_200, 1_800)));
+        assert!(begins(ms(6_001), cost(1_200, 1_800)));
+        // A cost too long to double is one no budget covers.
+        assert!(!begins(Duration::from_secs(86_400), Cost { up: Duration::MAX, down: Duration::MAX }));
+    }
+
+    /// A round's trials are over before the budget's end by what putting the schema away takes.
+    #[test]
+    fn a_rounds_trials_end_in_time_for_the_schema_to_be_put_away() {
+        let end = Instant::now() + Duration::from_secs(8);
+        assert_eq!(trials_until(end, cost(1_200, 1_800)), end - Duration::from_millis(1_800));
+        assert_eq!(trials_until(end, cost(1_200, 0)), end);
+        assert_eq!(trials_until(end, Cost::default()), end);
+        // A time to put away longer than the clock has run is no time before the end.
+        assert_eq!(trials_until(end, Cost { up: Duration::ZERO, down: Duration::MAX }), end);
+    }
+
+    #[test]
+    fn a_schemas_cost_is_what_its_engine_measured_at_the_longest() {
+        assert_eq!(millis(2_500.0), Duration::from_millis(2_500));
+        assert_eq!(millis(0.0), Duration::ZERO);
+        // A pair that ended before its schema was in place has none, and no measurement is one.
+        assert_eq!(millis(-1.0), Duration::ZERO);
+        assert_eq!(millis(f64::NAN), Duration::ZERO);
+        assert_eq!(millis(f64::INFINITY), Duration::ZERO);
+        let timing = sqleq::fuzz::pg::Timing { ddl_ms: 1_200.0, down_ms: 1_800.0, ..Default::default() };
+        assert_eq!(Cost::of(&timing), cost(1_200, 1_800));
+        assert_eq!(cost(1_200, 300).longest(cost(900, 1_800)), cost(1_200, 1_800));
+        assert_eq!(cost(1_200, 1_800).both(), Duration::from_millis(3_000));
+    }
 
     /// A panic inside one pair's test is that pair's `ERROR` verdict. It used to unwind through the
     /// `csv` worker that drew the row, and every row that worker would have run next went missing.
