@@ -1069,6 +1069,25 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-solver` makes each Z3 check in a Z3 context of its own** (#599). The rungs made the
+  checks of one pair one after another in one context, and a check changes the context it runs
+  in: the terms it made and released leave their numbers to the terms made next, and Z3's search
+  follows those numbers. A check that runs into its time limit stops wherever the clock finds
+  it, after a different amount of work on every run, so the checks after it were other searches
+  on other runs. On a `MIN` or a `MAX` pushed through a `UNION ALL` over a nine-column table the
+  set solver's check runs to its 3 s every time, and one check of the bag rung after it was
+  answered in 0.4 s on some runs and was still open at its limit on the others: five such pairs
+  were proved on 4 runs of 50. Z3 alone shows the same. One of those later checks, run alone,
+  has the same counters on every run; in one process after a check the clock has cut it is
+  answered on 4 runs of 10; after a check cut at a fixed amount of work instead, it has one
+  answer on 10 of 10. Now Z3 copies a check's claims into a new context, on a new thread, and
+  only the answer comes back (`setsolver::check`), so what a check does is decided by its claims
+  alone, and each of those pairs has one answer on every run. The time limits are what they
+  were. Which answer is another matter: four of the five are proved now and one is not, and the
+  pair of the entry below, which that change alone proved on every run, is not proved either.
+  Their checks are answered at once or not at all depending on how Z3 numbers the terms, which
+  is #605.
+
 - **`sqleq-solver` asks Z3 the same thing in the same way on every run** (#599). The encoder kept
   its Z3 terms in hash maps, whose order changes from one process to the next, and Z3 followed
   that order twice. The facts that keep constants of different values apart were numbered, and
@@ -1078,9 +1097,8 @@ the command line, the IR or the library's API.
   limits another time is another answer: a `MIN` pushed through a `UNION ALL` over a nine-column
   table was proved in about 4 s on some runs and ran out of the last rung's time on others, same
   binary and same file. The terms are now kept, given and released in the order the encoder made
-  them. What this does not reach: on some questions Z3's own time depends on where its memory
-  lies, which the system moves on every run, so a pair whose proof is within a second of a limit
-  can still be proved on one run and not on the next.
+  them. What this does not reach is the entry above: the checks of one pair were still made one
+  after another in one Z3 context.
 
 - **`sqleq-fuzz`'s SQLite engine has SQLite's mathematical functions** (#600). The crate that
   compiles SQLite into `sqleq-fuzz` leaves them out unless the build asks, so a pair that calls
