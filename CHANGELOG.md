@@ -9,6 +9,86 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **An `UPDATE … FROM` may return columns of its `FROM` list.**
+  `UPDATE t SET a = u.x FROM u WHERE u.k = t.c RETURNING t.id, u.s` was refused (a `RETURNING`
+  item that may read the `FROM` list). Such a statement is now read over its join, under the
+  assumption goal an `UPDATE … FROM` whose `SET` reads the list already has (no row of the
+  target matches twice), and its list is the pair's `returning` goal: the query over the
+  matches of the join, with each assigned column written as the value stored. Two lists of one
+  text are still read, each over its own statement's join. Refused, each by name: a bare `*`
+  or `u.*`, a whole row, a subquery, a system column. A `DELETE … USING` whose list reads the
+  `USING` list stays refused. See "An `UPDATE … FROM` whose `RETURNING` reads the `FROM` list"
+  in `docs/SOUNDNESS.md`.
+- **A statement that writes several tables is compared, table by table.** A pair such as
+  `WITH gone AS (DELETE FROM p … RETURNING id) DELETE FROM c WHERE pid IN (SELECT id FROM gone)`
+  against another spelling of it was refused (a second statement that writes). Each statement
+  of such a statement, a binding or the statement itself, reads the tables as they were and the
+  rows the bindings before it return, so the pair is now a goal `rows:<table>` for each table
+  the two write and `result` where both return rows. The goals are matched by the table,
+  whichever statement of a side writes it and in whatever order. A bare
+  `UPDATE … RETURNING` or `DELETE … RETURNING` is compared with the query over a binding that
+  is that statement. Refused, each by name: one table written twice, two written tables of
+  which one is not shown by the DDL to keep its rows in a heap of its own (a partitioned
+  table, one another inherits from, a view), two written tables each at an end of a foreign
+  key with an action (`CASCADE`, `SET NULL`, `SET DEFAULT`, on delete or on update), an
+  `INSERT` in a binding or as the statement, two statements that do not write the same
+  tables, and one that returns rows beside one that returns none. `sqleq-fuzz` on PostgreSQL
+  now compares a query one of whose bindings writes with a statement that writes and returns
+  rows. PostgreSQL only. See "Several statements that write" in `docs/SOUNDNESS.md`.
+- **A query under a `WITH` binding that writes is compared.** A pair of statements such as
+  `WITH w AS (UPDATE t SET … WHERE … RETURNING …) SELECT … FROM w JOIN u …` was refused whole
+  (`WITH clause that is not inlined`). Postgres runs such a binding once and to the end, and
+  every scan in the statement reads the rows as they were before it, so the pair is now
+  two goals: `rows`, what the two bindings leave, compared as two `UPDATE`s or two `DELETE`s
+  are, and `result`, the two queries with each binding read as the rows it returns (the rows a
+  `DELETE` removes, as they were; the rows an `UPDATE` matched, as it leaves them). The pair's
+  final `ORDER BY` is the queries'. Read so far: one binding that writes on each side, an
+  `UPDATE` or a `DELETE` whose `FROM` or `USING` only filters, under a statement that is a
+  query. Refused, each by name: an `INSERT` in a binding, a second binding that writes, a
+  statement under the `WITH` that writes itself, a binding on one side only, a binding whose
+  target or whose relations are called as a binding of the same `WITH` in a way a query would
+  read otherwise, and whatever in such a statement tells that the binding has run other than
+  the rows it returns: a row-locking clause, which skips the rows the statement itself wrote, a
+  read of `xmax`, `cmin` or `cmax`, which the write stamps on a row the statement still reads,
+  and a call of `pg_current_xact_id_if_assigned()` or `txid_current_if_assigned()`.
+  `sqleq-fuzz` on PostgreSQL now observes such a statement by its rows and by the tables it
+  leaves, where it had compared the rows alone, and answers `not-comparable` where it reads one
+  of those three columns. PostgreSQL only. See "A `WITH` binding that writes" in
+  `docs/SOUNDNESS.md`.
+- **`ctid` is read as the place of a row: a `tid`, never NULL, and the key of a table whose
+  scans read one heap.** A pair that named `ctid` got a nullable column of an opaque type whose
+  `=` was not known to be identity, and no key. So nothing tied two scans of one table through
+  it, and the usual way to delete or update a bounded set of rows was never proved against the
+  statement it stands for: `DELETE FROM t WHERE ctid IN (SELECT ctid FROM t WHERE p)` against
+  `DELETE FROM t WHERE p`, the same with `USING` or `EXISTS`, a join of a table to itself on
+  `ctid`. And `ctid::text` was refused, as a cast that might tell two equal values apart. On a
+  table the DDL creates, `ctid` is now a `tid`, a type whose `=` is identity, and `NOT NULL`;
+  where the DDL shows the table neither partitioned nor inherited from, it is a key as well. A
+  partitioned table's scan reads one heap for each partition, and two rows of two partitions
+  may share a `ctid`, so there it is no key, nor on a table another inherits from (a pair of
+  each kind, not equivalent on PostgreSQL 17 and 18, is pinned). Under a catalog inferred from
+  the queries alone it is as opaque as before. An `UPDATE` that reaches its rows the same way
+  is read and not yet proved. `sqleq-fuzz` gives a `tid` parameter a `tid` (`(0,1)`), where it
+  gave it a digit and reported an error. See "`ctid` is the place of a row, and the key of one
+  heap" in `docs/SOUNDNESS.md`.
+- **An `UPDATE … FROM` whose `SET` reads its `FROM` list is compared, under an assumption the
+  plan states.** Such a pair was refused (`SET value that may read the FROM list`): when several
+  rows of the list match a row of the target, Postgres takes the new values from an unspecified
+  one of them. The statement is now read over its target left-joined to the list, where a row
+  that matched takes its values from the row beside it, and that reading is the statement
+  exactly where no row of the target matches twice. So each side read this way adds a goal to
+  the pair, `determinacy-a` or `determinacy-b`, with the new role `assumption`: its two queries
+  are the target's rows once for each match and once for having one, and they are equal exactly
+  where the statement is determinate. A pair is proved only where its claims and its
+  assumptions are; `UPDATE t SET a = u.x FROM u WHERE u.k = t.c` is, against the same statement
+  written another way, where `u.k` is a key. An unproved assumption decides nothing: `sqleq-cvc5`
+  answers the assumptions first and reports a model as a candidate while one of them stands
+  unproved. Plans carry `"role": "assumption"` on such a goal, and a reader refuses a role it
+  does not know. Still refused: a `RETURNING` item that may read the list, a statement of this
+  kind that uses `q_m` or `q_match` (the names of the frontend's match marker) itself, a pair of
+  this kind whose two `WITH` clauses are not the same, and a MySQL or SQLite pair of such
+  statements, as before. See "An `UPDATE … FROM` whose `SET` reads
+  the `FROM` list" in `docs/SOUNDNESS.md`.
 - **Two `RETURNING` lists that differ are compared as the queries they are.** A pair of
   `UPDATE`s or of `DELETE`s whose `RETURNING` lists were not one list was refused (`RETURNING
   that differs between the two queries`), whatever the lists were: `RETURNING *` against the
@@ -997,6 +1077,166 @@ the command line, the IR or the library's API.
   a `left_out` of its own, as each of its tables does, and `cvc5` answers `no-proof` and
   `cvc5-bounded` `unknown`, with the reason in the note. This holds of pairs that are not equivalent
   too. No proof changes. In the library, `ir::Input` has the list as its `left_out`.
+
+- **`sqleq-fuzz`: a table its own constraints kept empty now holds rows** (#603). Every row
+  was drawn column by column, from a small domain or from a value the pair names. A table with
+  a `NOT NULL` column under `CHECK (state IN ('on', 'off'))` or `CHECK (level >= 10)` took none
+  of those rows, and a table that must name a row of another by a key of several columns
+  hardly one, so on PostgreSQL and MySQL the pair was compared with that table empty on every
+  trial: `SELECT id FROM gadget` against `SELECT id FROM gadget WHERE level > 10` was
+  `NO-COUNTEREXAMPLE`, with the caveat `no generated row of gadget was accepted`. Where the
+  schema has a `CHECK` that holds a column against constants, or a foreign key, a last
+  `--trials / 4` trials, from a stream of their own after every other block, now draw by them:
+  a held column takes the values its `CHECK` accepts (`level >= 10` gives 10 to 13, a list
+  gives the list, `yr > 1701 AND yr < 2100` gives both ends) and the pair's own literals as far
+  as the `CHECK` leaves room, and a foreign key takes all its columns from one row the engine
+  accepted into the table it references, the tables loaded one by one. The engine still
+  decides which rows are valid: nothing evaluates a `CHECK`, and what is read off one only says
+  where to draw. These trials count toward nothing, as the row and the extended trials do not,
+  so a pair can only gain a counterexample, every earlier trial draws exactly what it drew, and
+  a pair whose schema has no such `CHECK` and no foreign key runs the trials it ran. The caveat
+  is no longer said of a table these trials got a row into. On the PostgreSQL, MySQL and SQLite
+  engines (on SQLite the foreign keys are what is new: it read a `CHECK`'s constants already);
+  the DuckDB engine enforces neither constraint and runs none. See "Rows the schema's
+  constraints let in" in `docs/fuzz.md`.
+- **`sqleq-solver` asks Z3 the same thing in the same way on every run** (#599). The encoder kept
+  its Z3 terms in hash maps, whose order changes from one process to the next, and Z3 followed
+  that order twice. The facts that keep constants of different values apart were numbered, and
+  given, in it. And the terms of one question were released in it: Z3 gives a new term the
+  number of the one released last, so the next question, the same text letter for letter, was
+  built of terms numbered another way and took another time to answer. Under the rungs' time
+  limits another time is another answer: a `MIN` pushed through a `UNION ALL` over a nine-column
+  table was proved in about 4 s on some runs and ran out of the last rung's time on others, same
+  binary and same file. The terms are now kept, given and released in the order the encoder made
+  them. What this does not reach: on some questions Z3's own time depends on where its memory
+  lies, which the system moves on every run, so a pair whose proof is within a second of a limit
+  can still be proved on one run and not on the next.
+
+- **`sqleq-fuzz`'s SQLite engine has SQLite's mathematical functions** (#600). The crate that
+  compiles SQLite into `sqleq-fuzz` leaves them out unless the build asks, so a pair that calls
+  `CEIL`, `FLOOR`, `SQRT`, `POW`, `LN` or any other of them was an `error`
+  (`no such function: CEIL`), where the SQLite shell, Python's module and the distributions'
+  packages run it. The build now asks (`LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_MATH_FUNCTIONS"` in
+  `.cargo/config.toml`), and a side may call them (`MATH_FUNCS` in `src/fuzz/lite.rs`):
+  `SELECT id, CEIL(pay) FROM emp` against `SELECT id, FLOOR(pay) FROM emp` over a float column
+  is a `counterexample`. The engine refuses to run on a SQLite compiled without them, as it
+  refuses another version, so a build made outside the repository, or with a `LIBSQLITE3_FLAGS`
+  of its own, says what it lacks and does not answer for another SQLite. They are SQLite's,
+  with SQLite's answers, and two pins say where those part from PostgreSQL's: `CEIL` of an
+  integer is that integer, so `CEIL(pay) / 2` divides integers, and `SQRT` of a negative number
+  is NULL. The frontend still refuses them in the SQLite dialect (#515).
+
+- **A function the DDL creates is read by its declaration** (#591). A call of a function the
+  frontend does not know is read as a function of its arguments, and so was a call of one the
+  pair's own DDL creates otherwise. Beside `CREATE FUNCTION r() … AS 'SELECT random()'`, which
+  is volatile unless it says `IMMUTABLE` or `STABLE`, both provers proved `SELECT r() = r() FROM
+  t` against `SELECT true FROM t`; under a volatile `f` that sums the table, cvc5 proved
+  `UPDATE t SET a = (SELECT f())` against `UPDATE t SET a = f()`, which leave 30, 30 and 30, 50
+  over two rows on PostgreSQL 17 and 18; and beside a function that `RETURNS SETOF`, or an
+  aggregate of the DDL's, both proved `SELECT count(*) FROM (SELECT g() FROM t) AS s` against
+  `SELECT count(*) FROM t`. A pair is now refused when a statement of it calls a function its
+  DDL creates volatile, as returning a set (`RETURNS SETOF`, `RETURNS TABLE`), or as an
+  aggregate; one it alters, other than in its owner; and one it creates in a statement the
+  frontend's parser does not read. The call is found by the last part of its name, anywhere in
+  the statement, a `RETURNING` list the two statements share included. A function created
+  `IMMUTABLE` or `STABLE` that returns one value is read as before, and so is a function no
+  statement of the DDL creates. `sqleq-fuzz` answers `NONDET-SKIP` of a pair that calls a
+  function of a DDL one of whose functions calls `random()`, a sequence or a moving clock,
+  where it reported a counterexample between a query and itself under `WHERE true`. The library
+  has `sqleq::beside_ddl`, for the reflexive check beside a DDL of its own. See "A function the
+  DDL creates is read by its declaration" in `docs/SOUNDNESS.md`.
+- **A parameter beside two Postgres types the plan types alike is refused** (#584). Postgres
+  types an untyped `$N` at its first use, statement by statement, and converts between a `real`
+  and a `double precision`, and between a `date`, a `timestamp` and a `timestamptz`, by itself.
+  So `SELECT id FROM t WHERE r < $1 AND f < $1`, over a `real` `r` and a `double precision`
+  `f`, runs with `$1` a `real`, and with its conjuncts the other way round with `$1` a
+  `double precision`; `0.1` is not the same number as the two, and the first returns a row with
+  `f = 0.1` that the second does not. The plan has one opaque class for the two floats, types a
+  parameter as one of `date` and `timestamp` for the whole pair, and under an inferring catalog
+  gives the result of a cast to a float no class at all, so sqleq-solver and cvc5 proved that
+  pair and five more: `d < $1 AND ts < $1`, `ts < $1 AND tz < $1`, `r < $1 AND r * 2 < $1`
+  (`r * 2` is a `double precision`), `a::double precision < $1 AND b::real < $1` and
+  `a::double precision < $1 AND b / $1 > 1`, each against its conjuncts the other way round.
+  PostgreSQL 17 and 18 tell each apart. The frontend now reads, for each inferred parameter,
+  the type of every value beside it as Postgres has it, from the declared type of a column,
+  the target of a cast, and what Postgres computes float arithmetic with, and refuses one that
+  meets two floats of two widths or a float and another number, two of `date`, `timestamp` and
+  `timestamptz`, or a value whose type nothing names beside any of these. `x = ANY($1)` counts
+  as a comparison with `x`. A parameter the query casts is not asked, since every use of it
+  must state the cast's type already: `ts::date = $1` against
+  `ts >= $1::date AND ts < $1::date + 1` lowers as before. Neither are two types Postgres does
+  not convert between, a `timestamp` and an `interval` or a `date` and an integer, where a
+  statement that typed the parameter the other way would not run. A cast to or from a date or
+  a time that the query wrote is now marked as the other written casts are, until the plan is
+  emitted. See "Two Postgres types can be one type to the plan, or none" in
+  `docs/SOUNDNESS.md`.
+
+- **A parameter the two statements type differently is not divided, nor read by a function**
+  (#583). Postgres types an untyped `$N` at its first use, statement by statement, and the plan
+  types it once for the pair. `SELECT a FROM t WHERE n < $1 AND $1 / 2 > a`, over a `numeric`
+  `n`, makes `$1` a `numeric`; with the two conjuncts the other way round the division comes
+  first, `$1` is an integer, and `3 / 2` is `1`. sqleq-solver and cvc5 proved the two
+  equivalent, and PostgreSQL 17 and 18 tell them apart on `t = {(1, 1, 0.5)}` with `$1 = 3`.
+  The same held of a select list against a derived table, of `sqrt($1)` (a `double precision`
+  in one statement and a `numeric` in the other, whose roots differ in the last digit), and of
+  a parameter that is a float in one statement and a `numeric` in the other, which a sum
+  (`0.2 + 0.1`) and a comparison with a long literal read two ways. The frontend now finds the
+  classes of number an inferred parameter may be typed as, from its own type and the operands
+  beside it, and for one of two classes refuses a division with no operand that is no integer
+  whatever the parameter is, a function over its value other than `abs`, `mod`, `round`,
+  `ceil`, `floor`, `trunc` and `sign`, and any parameter that is a float in one statement and
+  not in the other. An inferred integer or `numeric` parameter that is an argument of a
+  function as it stands is refused too, since an untyped argument is a `double precision`
+  there (`sqrt($1) > 0 AND a < $1` was proved against `a <= $1 - 1`), except where Postgres has
+  one candidate and it reads an integer (`left(s, $1)`). A cast the query wrote types the
+  parameter beside it whichever use comes first, so `a::numeric / $1` beside `n < $1` still
+  lowers, and `b / $1` beside `a::numeric < $1` does not: the lowering marks such a cast for
+  this check and takes the mark off before the plan is emitted. Sums, products and comparisons
+  of a parameter typed as an integer in one statement and a `numeric` in the other are the
+  same number in both, and lower as before. Two Postgres types the plan types alike beside one
+  parameter are the entry above (#584). See "The plan has one type for a parameter, and
+  Postgres one for each statement" in `docs/SOUNDNESS.md`.
+
+- **A parameter is typed where Postgres first meets it, whether or not anything reads that
+  use** (#582). Two kinds of text are analysed by Postgres and were not typed by the frontend.
+  A `WITH` binding nothing reads and the `ORDER BY` of a subquery that takes no row slice are
+  dropped before the pair is typed: in
+  `WITH c AS (SELECT id FROM t WHERE n < $1) SELECT a FROM t WHERE a < $1` the binding makes
+  `$1` a `numeric`, the plan typed it as an integer, and cvc5 proved the query against the
+  same with `a <= $1 - 1`, which `t = {(1, 2, 0)}` and `$1 = 2.5` tell apart; and
+  `WITH c AS (…n < $1…) SELECT $1 / 2 FROM t` against `SELECT $1 / 2 FROM t` was settled as
+  one query written twice, where the two return `1.5` and `1`. A `RETURNING` list or an
+  `ON CONFLICT` clause that is the same text on both sides is not lowered either: in
+  `RETURNING n < $1, $1 / 2` the list makes `$1` a `numeric`, unless an earlier part of one
+  statement made it an integer, and both provers proved an `UPDATE`, a `DELETE` and an
+  `INSERT` whose two sides return `1` and `1.5`. The frontend now refuses a parameter named in
+  a dropped part of a statement and in another part of it, and a parameter of a shared
+  `RETURNING` list or `ON CONFLICT` clause that either statement names anywhere else. A
+  parameter named only in such a part lowers as before, and so does one in the statement's own
+  `ORDER BY`, `LIMIT` or `OFFSET`, which Postgres reads last. The cost is a `DELETE` or an
+  `UPDATE` whose shared list names a parameter of its `WHERE`. See "A parameter is typed where
+  Postgres first meets it" in `docs/SOUNDNESS.md`.
+
+- **A `RETURNING` list that reads a system column its own statement sets is refused** (#576). A
+  list the two sides share is not read: the returned rows are taken to be a function of the rows
+  the statement adds, matches or removes, which are compared. `ctid`, `xmin`, `cmin`, `xmax` and
+  `cmax` of a row an `INSERT` or an `UPDATE` writes are no such function. `ctid` is where the
+  new version landed, which follows the order the rows were written in, and the rest are the
+  transaction and the command that wrote it. So sqleq-solver and cvc5 proved
+  `INSERT INTO t VALUES (1, 10), (2, 20) RETURNING id, ctid` against the same over
+  `(2, 20), (1, 10)`, and `UPDATE t SET a = 0 RETURNING id, ctid` against the same `UPDATE`
+  joined to an ordered subquery of `t`, which PostgreSQL 17 and 18 tell apart on a table of two
+  and of three rows. A `DELETE` stamps `xmax`, `cmin` and `cmax` on the row it removes before
+  its `RETURNING` reads it. The frontend now refuses a `RETURNING` that names one of the five
+  in an `INSERT` or an `UPDATE`, or one of those three in a `DELETE`, anywhere in the list.
+  `ctid` and `xmin` of a deleted row, `tableoid`, and every system column in a `WHERE` or a
+  query are read as before. `sqleq-fuzz` answers `not-comparable` for the same lists, where it
+  reported a counterexample for any pair, a statement against itself included: its two sides
+  run as two commands of one transaction, the second after the first was rolled back. See "A
+  system column the statement itself sets is no value of a row" in `docs/SOUNDNESS.md`; the
+  pairs are `tests/pairs/refusals/*_returning_ctid_in_two_orders`,
+  `refusals/update_returning_xmin`, `refusals/delete_returning_xmax` and
+  `dml/delete_returning_ctid_and_xmin`.
 
 - **A parameter under `IS [NOT] DISTINCT FROM` takes its partner's type** (#566). Postgres
   resolves `IS DISTINCT FROM` through `=`, so an untyped `$1` under it is typed where it meets

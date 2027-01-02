@@ -217,6 +217,86 @@ pub fn unsupported(sql: &str) -> Option<String> {
     }
 }
 
+/// What a statement does to a function a query can call ([`function`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunctionDdl {
+    /// `CREATE [OR REPLACE] FUNCTION`.
+    Create,
+    /// `CREATE [OR REPLACE] AGGREGATE`.
+    CreateAggregate,
+    /// `ALTER FUNCTION`, `ALTER ROUTINE` or `ALTER AGGREGATE`.
+    Alter,
+}
+
+/// What `sql`, the text of a DDL statement, does to a function a query can call, and the last
+/// part of the function's name as written; `None` for a statement of another kind, and for an
+/// `ALTER … OWNER TO`, which changes nothing a call reads. The name is `None` where it is not
+/// readable: there is a function, and nothing says which.
+///
+/// Read off the statement's first words, as [`read`] reads, so that it answers for a statement
+/// the parser rejected and for one it parsed into a node nobody looks into. Text that does not
+/// tokenize is cut at its blanks, and the name is what stands before the first `(`.
+pub fn function(sql: &str) -> Option<(FunctionDdl, Option<String>)> {
+    let kind = |create: bool, word: &str| match (create, word) {
+        (true, "FUNCTION") => Some(FunctionDdl::Create),
+        (true, "AGGREGATE") => Some(FunctionDdl::CreateAggregate),
+        (false, "FUNCTION" | "ROUTINE" | "AGGREGATE") => Some(FunctionDdl::Alter),
+        _ => None,
+    };
+    let toks: Vec<Token> = match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() {
+        Ok(t) => t.into_iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect(),
+        Err(_) => {
+            let words: Vec<&str> = sql.split_whitespace().collect();
+            let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+            let (create, at) = match upper.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                ["CREATE", "OR", "REPLACE", ..] => (true, 3),
+                ["CREATE", ..] => (true, 1),
+                ["ALTER", ..] => (false, 1),
+                _ => return None,
+            };
+            let kind = kind(create, upper.get(at)?)?;
+            let name = words
+                .get(at + 1)
+                .and_then(|w| w.split('(').next())
+                .and_then(|w| w.rsplit('.').next())
+                .map(|w| w.trim_matches('"').to_string())
+                .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$'));
+            return Some((kind, name));
+        }
+    };
+    let mut r = Reader { toks: &toks, i: 0 };
+    let create = if r.words(&["CREATE"]) {
+        r.skip(&["OR", "REPLACE"]);
+        true
+    } else if r.words(&["ALTER"]) {
+        false
+    } else {
+        return None;
+    };
+    let Some(Token::Word(w)) = r.toks.get(r.i) else { return None };
+    let kind = kind(create, &w.value.to_ascii_uppercase()).filter(|_| w.quote_style.is_none())?;
+    r.i += 1;
+    let name = r.name().and_then(|n| n.0.last().and_then(|p| p.as_ident()).map(|id| id.value.clone()));
+    // `ALTER FUNCTION f(integer) OWNER TO role`, which a dump writes after every function it
+    // creates, changes nothing a call reads. Any other `ALTER` may.
+    if kind == FunctionDdl::Alter && name.is_some() {
+        let mut depth = 0i32;
+        while let Some(t) = r.toks.get(r.i) {
+            match t {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ if depth == 0 => break,
+                _ => {}
+            }
+            r.i += 1;
+        }
+        if r.words(&["OWNER", "TO"]) {
+            return None;
+        }
+    }
+    Some((kind, name))
+}
+
 /// The loss a statement whose words are not readable may have caused, by the kind its text starts
 /// with.
 fn any_of_kind(sql: &str) -> Vec<Rejection> {
@@ -772,5 +852,35 @@ mod tests {
         assert_eq!(read("CREATE TEMP TABLE 'oops' (a int"), [Rejection::AnyTable]);
         assert_eq!(read("CREATE FUNCTION f() RETURNS int AS $$ unterminated"), []);
         assert_eq!(read("GRANT SELECT ON t TO u"), []);
+    }
+
+    #[test]
+    fn a_statement_about_a_function_is_read_by_its_words() {
+        use FunctionDdl::*;
+        let named = |k, n: &str| Some((k, Some(n.to_string())));
+        assert_eq!(function("CREATE FUNCTION f(integer) RETURNS integer COST 5 AS 'SELECT 1'"), named(Create, "f"));
+        let quoted = "create or replace function Public.\"Mixed\"() returns int as 'x'";
+        assert_eq!(function(quoted), named(Create, "Mixed"));
+        let aggregate = "/* c */ CREATE -- c\n AGGREGATE s.total (integer) (SFUNC = int4pl)";
+        assert_eq!(function(aggregate), named(CreateAggregate, "total"));
+        assert_eq!(function("ALTER FUNCTION f(integer) VOLATILE"), named(Alter, "f"));
+        assert_eq!(function("ALTER ROUTINE f STRICT"), named(Alter, "f"));
+        assert_eq!(function("ALTER AGGREGATE total(integer) SET SCHEMA s"), named(Alter, "total"));
+        // What a dump writes after each function it creates.
+        assert_eq!(function("ALTER FUNCTION public.f(integer, text) OWNER TO postgres"), None);
+        assert_eq!(function("ALTER FUNCTION f OWNER TO postgres"), None);
+        // Not statements about a function a query calls.
+        for sql in ["CREATE PROCEDURE f() LANGUAGE sql AS 'SELECT 1'", "CREATE TABLE function (a int)", "SELECT 1"] {
+            assert_eq!(function(sql), None, "{sql}");
+        }
+        // `"function"` is a name, not the keyword.
+        assert_eq!(function("CREATE \"function\" f()"), None);
+        // A name that is not readable is said to be one.
+        assert_eq!(function("CREATE FUNCTION (integer) RETURNS integer"), Some((Create, None)));
+        // Text that does not tokenize is cut at its blanks.
+        assert_eq!(function("CREATE FUNCTION s.f(integer) RETURNS int AS $$ unterminated"), named(Create, "f"));
+        assert_eq!(function("CREATE OR REPLACE FUNCTION f() RETURNS int AS $$ unterminated"), named(Create, "f"));
+        assert_eq!(function("ALTER FUNCTION f() OWNER TO 'unterminated"), named(Alter, "f"));
+        assert_eq!(function("CREATE FUNCTION ( RETURNS int AS $$ unterminated"), Some((Create, None)));
     }
 }

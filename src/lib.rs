@@ -117,7 +117,7 @@ pub mod solver;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub mod internals {
-    pub use crate::catalog::{enforced_per_statement, obj_name, Catalog, SYSTEM_COLUMNS};
+    pub use crate::catalog::{enforced_per_statement, obj_name, Catalog, UnreadFunction, SYSTEM_COLUMNS};
     pub use crate::infer::{declares, nid};
     pub use crate::normalize::system_relation;
 
@@ -161,7 +161,7 @@ pub use dialect::{ByDialect, Dialect};
 pub use error::{FrontendError, Result};
 pub use gather::{gathering, Gathering};
 pub use order::{rows_alone, Order, Orderings, RowsAlone, SortKeys, Unordered};
-pub use lower::{is_set_returning, is_volatile, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
+pub use lower::{is_set_returning, is_volatile, FunctionScope, SET_RETURNING_FUNCTIONS, VOLATILE_FUNCTIONS};
 
 /// The dialect every parse in this crate goes through, named once because the choice is load-bearing
 /// rather than a default.
@@ -305,11 +305,34 @@ fn lower_inner(
         .iter()
         .enumerate()
         .map(|(k, name)| {
+            // The rows a statement returns beside what it writes are a goal whose two queries are
+            // the statements' own, final `ORDER BY` and all. Its plan states the rows alone, as
+            // the block of the pair's plan does that it is the same question as: a sort key no
+            // returned column holds is a column of neither.
+            let _alone = (name == dml::GOAL_RESULT).then(order::rows_alone);
             let (mut plan, declared, _) = lower_pair(src, ddl_catalog.clone(), source, dml::Select::Goal(k))?;
             attach_constraints(&mut plan, &declared, source);
-            Ok(json!({ "name": name, "role": "claim", "plan": plan }))
+            Ok(json!({ "name": name, "role": dml::role(name), "plan": plan }))
         })
         .collect();
+    // A pair whose statements return rows beside what they write (`dml::GOAL_RESULT`): the order
+    // those rows come in is the finding of that goal's plan. The plan of the whole pair ends in
+    // no `ORDER BY`, and says nothing of it. So here the goals must lower, and what that one
+    // found is the pair's finding. No plan of the pair holds a key as a column (above), so an
+    // order that would take one to compare is one that was not compared.
+    if goals.iter().any(|name| name == dml::GOAL_RESULT) {
+        let plans = plans?;
+        let found = plans.iter().find(|g| g["name"] == dml::GOAL_RESULT).and_then(|g| order::Orderings::of_plan(&g["plan"]));
+        if let Some(mut found) = found {
+            if found.order == order::Order::Keys {
+                found.order = order::Order::Unordered(order::Unordered::NotCompared);
+                found.added = 0;
+            }
+            input["order"] = found.to_json();
+        }
+        input["goals"] = json!(plans);
+        return Ok(input);
+    }
     if let (false, Ok(plans)) = (goals.is_empty(), plans) {
         input["goals"] = json!(plans);
     }
@@ -324,7 +347,7 @@ fn lower_pair(
     ddl_catalog: Option<catalog::Catalog>,
     source: CatalogSource,
     which: dml::Select,
-) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
+) -> Result<(Value, catalog::Catalog, Vec<String>)> {
     // In the SQLite dialect a slice is read only where no tie can change the rows it keeps, which
     // the audit of the plan asks of every slice the plan holds (`sqlite::check_plan`). A slice the
     // two queries end in alike is dropped from both before they are lowered, and the plan holds
@@ -345,7 +368,7 @@ fn lower_pair_once(
     ddl_catalog: Option<catalog::Catalog>,
     source: CatalogSource,
     which: dml::Select,
-) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
+) -> Result<(Value, catalog::Catalog, Vec<String>)> {
     // A pair whose two halves want a row value and an array at one `$N` is refused, and, for a
     // caller that asked ([`gathering`]), lowered under the gather rule where the rule binds it:
     // the plan is of the pair the rule makes of it, and says so ([`ir::binding`]). Where it does
@@ -379,7 +402,10 @@ fn lower_pair_under(
     source: CatalogSource,
     which: dml::Select,
     gathered: bool,
-) -> Result<(Value, catalog::Catalog, Vec<&'static str>)> {
+) -> Result<(Value, catalog::Catalog, Vec<String>)> {
+    // The functions the pair's DDL creates that are no function of their arguments are named
+    // while the pair is read, and no longer (`parse_input`, where the catalog is).
+    let _functions = lower::function_scope();
     // 1-2. Split out the `declare ... function` DSL lines, parse, build the declared catalog, reduce
     //      the DML, collect the two queries.
     let (fns, declared, queries, seen, stores, unread, order, goals) =
@@ -889,6 +915,8 @@ fn pipeline(
     // The parameters whose type inference gave, which [`param_types`] checks against Postgres's: not
     // one the pair casts wherever it appears, which Postgres types by that cast.
     let mut inferred_params = BTreeSet::new();
+    // What the cast rewrite knows of the pair's types that the plan does not say.
+    let mut written_casts = param_types::Casts::default();
     // Held rather than raised: `params` explains why this one refusal is reported last.
     let mut misaligned = None;
     // Every stage below rewrites `queries` in place, and the counterfactual at the bottom has to start
@@ -928,6 +956,10 @@ fn pipeline(
         }
         casts::substitute_params(&mut queries, &mut inf)?;
         let mut synth = casts::declarations(&queries, &mut inf, &rw)?;
+        written_casts = param_types::Casts {
+            targets: rw.qcasts.iter().map(|q| (q.name.to_uppercase(), q.target.clone())).collect(),
+            over: rw.cast_params.iter().map(|n| format!("QP{n}")).collect(),
+        };
         inferred_params = inf
             .params
             .keys()
@@ -961,7 +993,7 @@ fn pipeline(
         let narrowed = collation::narrow(catalog, &queries);
         normalize::strip_locks_on_equal_subqueries(&mut queries, narrowed.as_ref().unwrap_or(catalog), &decls);
     }
-    match emit(catalog, &decls, &queries, stores, order, &inferred_params) {
+    match emit(catalog, &decls, &queries, stores, order, &inferred_params, &written_casts) {
         Ok(input) => Ok((input, misaligned)),
         // The pair does not lower. A refusal this misalignment could have manufactured yields to it; a
         // refusal it could not have is what the row reports. See `params::root_cause_lowered`.
@@ -982,6 +1014,7 @@ fn emit(
     stores: &[dml::Stores; 2],
     order: &order::Aside,
     inferred_params: &BTreeSet<String>,
+    written_casts: &param_types::Casts,
 ) -> Result<Value> {
     // The collations of tables neither query names cannot reach the pair; see `collation::narrow`.
     let narrowed = collation::narrow(catalog, queries);
@@ -1027,6 +1060,15 @@ fn emit(
     // a plan passes before it is one.
     let plan = |q0: Value, q1: Value, types: [Vec<String>; 2]| -> Result<Value> {
         let mut input = json!({ "schemas": schemas, "queries": [q0, q1], "help": ["", ""] });
+        // An inferred parameter narrower than the type Postgres gives it at its first use. With no
+        // exception for one plan: the order Postgres types a parameter in is the statement's, so two
+        // queries that lower to one plan can still type it two ways.
+        param_types::refuse_narrowed(&input, inferred_params)?;
+        // An inferred parameter under an operation that computes another value for another of the
+        // types Postgres may have given it: a division, a function. As above, for one plan too.
+        param_types::refuse_order_read(&input, inferred_params, written_casts)?;
+        // The marks the second check read, off before anything compares or spells a term.
+        types::forget_written(&mut input);
         // Whether the two queries are one plan that Postgres runs alike, which lets the three checks below
         // pass a read they would otherwise refuse: one plan computes one thing however `=` or a collation
         // is read. Not where the lowering dropped a subquery's `ORDER BY`, on either side. Postgres hands
@@ -1038,10 +1080,6 @@ fn emit(
         // the claim `reflexive` makes, resting on the same normalizations.
         let one_plan = input["queries"][0] == input["queries"][1]
             && (queries[0] == queries[1] || !queries.iter().any(lower::drops_subquery_order));
-        // An inferred parameter narrower than the type Postgres gives it at its first use. With no
-        // exception for one plan: the order Postgres types a parameter in is the statement's, so two
-        // queries that lower to one plan can still type it two ways.
-        param_types::refuse_narrowed(&input, inferred_params)?;
         // A column under a collation that may make `=` not identity, and, where a column the pair reads
         // declares a collation, an operation that reads one its symbol does not name. Before the check
         // below, which also sees the first, for the message.
@@ -1162,7 +1200,7 @@ type ParsedInput = (
     [dml::Stores; 2],
     Option<FrontendError>,
     order::Aside,
-    Vec<&'static str>,
+    Vec<String>,
 );
 
 /// The head of [`parse_input`]: the `declare ... function` DSL lines split off, the rest parsed.
@@ -1753,6 +1791,20 @@ pub fn reflexive(src: &str) -> bool {
     reflexive_with(src, Rewrites::ALL)
 }
 
+/// Until the value returned is dropped, a pair this thread reads is read beside the functions the
+/// raw DDL `ddl` creates (`catalog::UnreadFunction`): a call of one it creates volatile is a
+/// volatile call. For [`reflexive`] and its kin, which take the pair and no DDL, where the DDL
+/// is a text of its own (`--ddl`, a corpus row): a pair that reads a `WITH` binding twice and the
+/// pair with the binding written out twice are one tree to them unless the binding calls a
+/// volatile function, and only the DDL says that a function it creates is one. A pair file's own
+/// DDL needs no such scope: a pair file with a `CREATE FUNCTION` is not compared at all.
+#[must_use = "the functions the DDL creates are names like any other again when this is dropped"]
+pub fn beside_ddl(ddl: &str) -> FunctionScope {
+    let scope = lower::function_scope();
+    lower::declare_unread(&pgddl::unread_functions(ddl));
+    scope
+}
+
 /// What `sqleq-frontend <input.sql>` writes to stderr when it refuses a pair that [`reflexive`]
 /// nonetheless settles: the single-file counterpart of the corpus report's `reflexive` status. It is
 /// a line of its own, written *before* the refusal, so the refusal stays the last line -- the one a
@@ -1951,6 +2003,10 @@ fn normalized(
             _ => None,
         })
         .collect();
+    // As in `parse_input`: where each query writes its parameters, before a rewrite below can drop
+    // a use of one. Two queries that are one tree already are one statement, whatever is dropped.
+    let written: Vec<params::Uses> = queries.iter().map(params::Uses::of).collect();
+    let one_statement = queries[0] == queries[1];
     if rewrites.has(Rewrites::INLINE_CTES) {
         // Declined rather than compared without the inlining: a `WITH` left in place would meet
         // `strip_schema` below, which can turn a qualified table into a reference to the binding.
@@ -1993,6 +2049,11 @@ fn normalized(
         if rewrites.has(Rewrites::CANONICAL_ALIASES) {
             normalize::canonical_aliases(queries);
         }
+    }
+    // SOUNDNESS GUARD (#582), as in `parse_input`: a parameter one of the two names in a part
+    // dropped above and in a part that is compared may have another type in it than in the other.
+    if !one_statement && params::check_dropped(&written, &queries).is_err() {
+        return None;
     }
     let kept = kept.and_then(|kept| <[sqlparser::ast::Query; 2]>::try_from(kept).ok());
     let mut it = queries.into_iter().map(|q| sqlparser::ast::Statement::Query(Box::new(q)));
@@ -2194,6 +2255,13 @@ fn parse_input(
         catalog::check_pair_file_beside_ddl(&statements, schema)?;
     }
     let mut catalog = ddl_catalog.unwrap_or_else(|| catalog::scan_ddl(&statements));
+    // From here on a call of a function the DDL creates volatile, returning a set or as an
+    // aggregate is a call of one, to every pass that asks ([`lower::is_volatile`]) and to the
+    // lowering, which refuses it (#591). Until the pair is read ([`lower::function_scope`]).
+    lower::declare_unread(&catalog.unread_functions);
+    // And of the pair's own statements it is asked here, of every part of them: a part the two
+    // share by its text, a `RETURNING` list or an `ON CONFLICT` clause, is never lowered.
+    lower::refuse_unread_calls(&statements)?;
     // First of the catalog's own refusals: a DDL that drops, renames or moves what it declared is
     // not read, so nothing else the catalog says of it is asked.
     catalog.check_supported()?;
@@ -2224,6 +2292,10 @@ fn parse_input(
     // below, as it was when the call was found there.
     let listed_call = statements.iter().flat_map(dml::listed).find_map(lower::set_returning_call_of);
     let dml::Reduced { stores, goals } = dml::reduce(&catalog, &mut statements, which)?;
+    // A statement that writes and returns rows, beside a query one of whose bindings writes, is
+    // the query its `RETURNING` is (`dml`, "Several statements that write"): the pair returns
+    // rows, in the order of its two queries, and a statement's own rows come in none.
+    let returns_rows = returns_rows || goals.iter().any(|name| name == dml::GOAL_RESULT);
     // Then the normalizations, which are rewrites of a correct tree rather than repairs of a
     // wrong one — so each carries its equivalence argument and that argument's guards.
     //
@@ -2283,6 +2355,10 @@ fn parse_input(
     if arrays {
         unnest::rows(&mut catalog, &mut queries)?;
     }
+    // Where each query writes its parameters, read before the rewrites below can drop a use of
+    // one: an untyped parameter has the type its first use gives it, read or not
+    // (`params::check_dropped`).
+    let written: Vec<params::Uses> = queries.iter().map(params::Uses::of).collect();
     // Before `strip_schema`, which would otherwise turn `part_16.c` into something a CTE named `c`
     // captures.
     normalize::inline_ctes(&mut queries);
@@ -2334,5 +2410,8 @@ fn parse_input(
     if dialect::current().pick(ByDialect { postgres: true, mysql: false, sqlite: false }) {
         catalog::add_system_columns(&mut catalog, &queries);
     }
+    // A parameter named in a part the rewrites above dropped, or the lowering will, and in a part
+    // that is read. Raised with `unread`, after it: once the pair has otherwise lowered.
+    let unread = unread.or_else(|| params::check_dropped(&written, &queries).err());
     Ok((fns, catalog, queries, seen, stores, unread, order, goals))
 }

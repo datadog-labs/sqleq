@@ -18,7 +18,7 @@ use crate::collation::Collation;
 use crate::error::{schema, unsupported, Result};
 use crate::infer::Ty;
 use crate::rejected_ddl::Rejection;
-use crate::types::{opaque_identity, IDENTITY_OPAQUE};
+use crate::types::{opaque_identity, with_declared, IDENTITY_OPAQUE};
 
 /// Columns Postgres puts on every table and no DDL ever declares.
 ///
@@ -171,6 +171,51 @@ pub struct Table {
     pub references: Vec<Reference>,
     /// What the DDL says of the table's rows, kept here or not ([`Stated`]).
     pub stated: Stated,
+    /// What the DDL shows of the `ctid` of the table's rows ([`Ctid`]).
+    pub ctid: Ctid,
+}
+
+/// What the DDL shows of `ctid`, the place Postgres keeps a row of a table at: a block of the
+/// table's heap and a place in the block. Read where a pair names the column
+/// ([`add_system_columns`]), and by nothing else.
+///
+/// Direction matters for soundness, as for [`Table::nullable`]: each variant says more than the
+/// one before it, and saying more than Postgres holds licenses a proof. So it is
+/// [`Ctid::Unknown`] wherever no `CREATE TABLE` with the table's columns was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ctid {
+    /// Nothing. The relation may be a view, which has no such system column and may have a
+    /// column of that name and of any type; or it holds the rows of an array, which have none.
+    #[default]
+    Unknown,
+    /// The DDL creates the table with the columns it lists, so its `ctid` is the system column:
+    /// a `tid`, whose `=` is identity ([`opaque_identity`]), and never NULL. No user column can
+    /// take the name (`column name "ctid" conflicts with a system column name`).
+    ///
+    /// Two rows of one scan may still share a `ctid`: a scan of a partitioned table reads each
+    /// partition's heap, and one of a table another inherits from reads that table's heap too,
+    /// and a place in one heap is a place in the other. Checked on Postgres 17 and 18:
+    ///
+    /// ```sql
+    /// CREATE TABLE p (id int, a int) PARTITION BY LIST (a);
+    /// CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+    /// CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+    /// INSERT INTO p VALUES (10, 1), (20, 2);            -- both rows at (0,1)
+    /// DELETE FROM p WHERE a = 1;                                          -- deletes one row
+    /// DELETE FROM p WHERE ctid IN (SELECT ctid FROM p WHERE a = 1);       -- deletes both
+    /// ```
+    Tid,
+    /// And a scan of the table reads one heap: the DDL shows it neither partitioned nor a table
+    /// another inherits from, by the reading that keeps a table its declared keys
+    /// (`Building::finish`). A visible row has one place in its heap and no two share one, so
+    /// `ctid` is a key of the table, as a `PRIMARY KEY` is.
+    ///
+    /// What makes it one a prover may read is that every scan of a statement reads the rows as
+    /// they were before it: the subqueries of a `DELETE` or an `UPDATE`, a `WITH` binding and
+    /// the `FROM` list all see the row the statement is about at the place it had. The one read
+    /// that sees the row after it is written is `RETURNING`, and `dml::stamped` refuses a
+    /// `ctid` there.
+    Key,
 }
 
 /// What a `UNIQUE NULLS NOT DISTINCT` holds a table to beyond the plain `UNIQUE` it is read as.
@@ -224,6 +269,12 @@ pub struct Stated {
     /// Whether the table is partitioned: each of its rows is one of a partition, and it holds none
     /// of its own, so `ONLY` of it reads no row (`read_inheritance_markers` in the crate root).
     pub partitioned: bool,
+    /// Whether a foreign key with an action may tie the table's rows to another table's: the
+    /// table, or one that holds rows of it, is at either end of a `FOREIGN KEY` that says
+    /// `CASCADE`, `SET NULL` or `SET DEFAULT`, `ON DELETE` or `ON UPDATE` ([`Elsewhere`]). A write
+    /// to the referenced table then writes the referring one's rows. Read where one statement
+    /// writes two tables (`dml`, "Several statements that write").
+    pub acted: bool,
 }
 
 /// A `FOREIGN KEY`: a row of the table whose `cols` are all non-NULL has, in the table at index
@@ -330,6 +381,108 @@ pub struct Catalog {
     /// as a table's is. Empty for a catalog built without DDL to read, and for a DDL that sets a
     /// search path anywhere.
     pub also: Vec<Vec<String>>,
+    /// The functions the DDL creates or alters that no call of is read as a function of its
+    /// arguments ([`UnreadFunction`]). Empty for a catalog built without DDL to read.
+    pub unread_functions: Vec<UnreadFunction>,
+}
+
+/// A function the DDL creates or alters that a call of is not read as a function of its
+/// arguments, which is how a call of any function the frontend does not know is read.
+///
+/// PostgreSQL reads a function by its declaration, and the DDL holds it. A `CREATE FUNCTION` that
+/// says neither `IMMUTABLE` nor `STABLE` creates a volatile function: two calls of it with the
+/// same arguments need not agree, and in a statement that writes it sees the rows written so
+/// far. One that `RETURNS SETOF` or `RETURNS TABLE` returns a row for each value, in a select
+/// list too. An aggregate returns one value for many rows. A plan that reads any of them as a
+/// function of its arguments states another query (#591):
+///
+/// ```sql
+/// CREATE FUNCTION r() RETURNS double precision LANGUAGE sql AS 'SELECT random()';
+/// SELECT r() = r() FROM t;      -- false, of almost every row
+/// SELECT true FROM t;
+/// ```
+///
+/// So a call of one is refused, by its name. The name is the last part of the function's, kept
+/// as written and compared without the case and without the schema or the arguments
+/// (`lower::declared_unread`): one `f` among overloaded ones that is such a function makes every
+/// `f` one. That can only refuse more.
+///
+/// A function is on the list when a statement of the DDL, one a `ROLLBACK` undid included,
+///
+/// * creates it and does not say `IMMUTABLE` or `STABLE`, or says that it returns a set;
+/// * creates it as an aggregate;
+/// * alters it, which may change either;
+/// * creates it and is not read by the frontend's parser, so that nothing says which it is.
+///
+/// A function the DDL creates `IMMUTABLE` or `STABLE`, returning one value, is a function of its
+/// arguments within a statement, and is read as one: PostgreSQL itself takes the declaration at
+/// its word. A function no statement of the DDL creates stays a name like any other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadFunction {
+    /// The last part of the function's name, as the DDL writes it.
+    pub name: String,
+    /// What the DDL does to it, as the refusal of a call says it: `creates as an aggregate`.
+    pub why: &'static str,
+}
+
+/// The functions `ddl` creates or alters that no call of is read as a function of its arguments
+/// ([`UnreadFunction`]), and whether it has such a statement whose function's name is not
+/// readable: then no call can be told from a call of it.
+fn unread_functions(ddl: &[Ddl]) -> (Vec<UnreadFunction>, bool) {
+    use crate::rejected_ddl::FunctionDdl;
+    use sqlparser::ast::{DataType, FunctionBehavior, FunctionReturnType};
+    const VOLATILE: &str = "creates as a volatile function (it says neither IMMUTABLE nor STABLE)";
+    const SET: &str = "creates as a function that returns a set of rows";
+    // A statement read by its words: the function it names, or `Err` where the name is not readable.
+    let by_text = |sql: &str, parsed: bool| {
+        let (kind, name) = crate::rejected_ddl::function(sql)?;
+        let why = match kind {
+            FunctionDdl::Create if parsed => "creates in a statement that is not looked into",
+            FunctionDdl::Create => "creates in a statement the frontend's parser does not read",
+            FunctionDdl::CreateAggregate => "creates as an aggregate",
+            FunctionDdl::Alter => "alters",
+        };
+        Some(name.map(|name| UnreadFunction { name, why }).ok_or(()))
+    };
+    let (mut found, mut unnamed) = (Vec::new(), false);
+    for d in ddl {
+        let read = match d {
+            Ddl::Parsed(Statement::CreateFunction(f)) => {
+                let set = matches!(
+                    &f.return_type,
+                    Some(FunctionReturnType::SetOf(_) | FunctionReturnType::DataType(DataType::Table(_)))
+                );
+                let fixed = matches!(f.behavior, Some(FunctionBehavior::Immutable | FunctionBehavior::Stable));
+                let why = match (set, fixed) {
+                    (true, _) => SET,
+                    (false, false) => VOLATILE,
+                    (false, true) => continue,
+                };
+                let name = f.name.0.last().and_then(|p| p.as_ident());
+                Some(name.map(|id| UnreadFunction { name: id.value.clone(), why }).ok_or(()))
+            }
+            // What a DDL is mostly made of, and a pair file's own two statements: none of them
+            // is a statement about a function, and their text is not rendered to ask.
+            Ddl::Parsed(
+                Statement::CreateTable(_)
+                | Statement::CreateIndex(_)
+                | Statement::CreateView(_)
+                | Statement::AlterTable(_)
+                | Statement::Query(_)
+                | Statement::Insert(_)
+                | Statement::Update { .. }
+                | Statement::Delete(_),
+            ) => None,
+            Ddl::Parsed(other) => by_text(&other.to_string(), true),
+            Ddl::Rejected(sql) => by_text(sql, false),
+        };
+        match read {
+            Some(Ok(function)) => found.push(function),
+            Some(Err(())) => unnamed = true,
+            None => {}
+        }
+    }
+    (found, unnamed)
 }
 
 /// A function declared by the `declare ... function` DSL: its return type, and whether it is an
@@ -386,6 +539,8 @@ impl Catalog {
             return Err(format!("not the table of {text}"));
         }
         table.stated.other.push((untied.to_string(), 0));
+        // No heap holds an array's rows: Postgres finds no `ctid` on a function's.
+        table.ctid = Ctid::Unknown;
         self.tables.push(table);
         Ok(columns)
     }
@@ -1300,13 +1455,24 @@ pub(crate) fn in_effect(ddl: &[Ddl]) -> (Vec<usize>, bool) {
 pub fn build(ddl: &[Ddl]) -> Catalog {
     // Asked of every statement, one a `ROLLBACK` undid included: the reader does not say which
     // of them Postgres ran before it refuses the DDL for one.
-    if let Some(why) = ddl.iter().find_map(unsupported_ddl) {
+    // The functions the DDL creates, of every statement too: a function a `ROLLBACK` undid is
+    // one no query calls, and naming it costs nothing.
+    let (unread_functions, unnamed_function) = unread_functions(ddl);
+    let unsupported = ddl.iter().find_map(unsupported_ddl).or_else(|| {
+        unnamed_function.then(|| {
+            "a statement that creates or alters a function whose name is not readable: any function a query calls \
+             may be the one, and what it returns is not known"
+                .to_string()
+        })
+    });
+    if let Some(why) = unsupported {
         return Catalog {
             tables: Vec::new(),
             unread: Vec::new(),
             row_types: Default::default(),
             unsupported: Some(why),
             also: Vec::new(),
+            unread_functions,
         };
     }
     // A transaction statement, or one the parser rejected, is not one the reader follows whole.
@@ -1376,7 +1542,7 @@ pub fn build(ddl: &[Ddl]) -> Catalog {
     }
     // Refused for what a statement met (`Builder::if_not_exists`).
     let unsupported = b.unsupported.take();
-    let mut catalog = Catalog { unsupported, ..b.finish() };
+    let mut catalog = Catalog { unsupported, unread_functions, ..b.finish() };
     Elsewhere::of(ddl).mark(&mut catalog.tables);
     catalog
 }
@@ -1411,6 +1577,14 @@ struct Elsewhere {
     keys: Vec<(String, Vec<String>)>,
     /// A statement says such an action where [`Elsewhere::of`] did not find a key.
     keys_unseen: bool,
+    /// The last names, folded, of the tables at either end of a key with an action of either
+    /// kind, `ON DELETE` or `ON UPDATE` ([`Stated::acted`]).
+    acting: Vec<String>,
+    /// How many such actions the keys read so far state, for the count below.
+    actions: usize,
+    /// A statement says an action of either kind where [`Elsewhere::of`] did not find a key, or
+    /// a key names a table this cannot read: any two tables may be tied.
+    acting_unseen: bool,
     /// Each pair of tables of which one holds rows of the other, by their last names: a table
     /// and one that inherits from it, a partitioned table and a partition. A key that references
     /// a table is followed from every table these pairs tie to it ([`Elsewhere::relatives`]),
@@ -1442,17 +1616,21 @@ impl Elsewhere {
                     let words = crate::rejected_ddl::words(sql);
                     let says = |phrase: &str| words.as_ref().is_none_or(|w| w.contains(phrase));
                     found.keys_unseen |= says("ON UPDATE CASCADE") || says("ON UPDATE SET");
+                    found.acting_unseen |= says("ON UPDATE CASCADE")
+                        || says("ON UPDATE SET")
+                        || says("ON DELETE CASCADE")
+                        || says("ON DELETE SET");
                     found.key_expression |= says("PARTITION BY");
                     found.family_unseen |= says("PARTITION OF") || says("ATTACH PARTITION") || says("INHERIT");
                     found.read(crate::rejected_ddl::read(sql));
                     continue;
                 }
             };
-            let before = found.keys.len();
-            let column = |c: &ColumnDef, found: &mut Elsewhere| {
+            let (before, acted) = (found.keys.len(), found.actions);
+            let column = |from: &ObjectName, c: &ColumnDef, found: &mut Elsewhere| {
                 for o in &c.options {
                     if let ColumnOption::ForeignKey(f) = &o.option {
-                        found.key(f);
+                        found.key(from, f);
                     }
                 }
             };
@@ -1460,10 +1638,10 @@ impl Elsewhere {
             // below for one the walk did not reach.
             let text = match st {
                 Statement::CreateTable(ct) => {
-                    ct.columns.iter().for_each(|c| column(c, &mut found));
+                    ct.columns.iter().for_each(|c| column(&ct.name, c, &mut found));
                     for con in &ct.constraints {
                         if let TableConstraint::ForeignKey(f) = con {
-                            found.key(f);
+                            found.key(&ct.name, f);
                         }
                     }
                     if let Some(key) = &ct.partition_by {
@@ -1479,9 +1657,11 @@ impl Elsewhere {
                     for op in &at.operations {
                         match op {
                             AlterTableOperation::AddConstraint { constraint: TableConstraint::ForeignKey(f), .. } => {
-                                found.key(f)
+                                found.key(&at.name, f)
                             }
-                            AlterTableOperation::AddColumn { column_def, .. } => column(column_def, &mut found),
+                            AlterTableOperation::AddColumn { column_def, .. } => {
+                                column(&at.name, column_def, &mut found)
+                            }
                             AlterTableOperation::Inherit { parent } => found.related(&at.name, parent),
                             AlterTableOperation::AttachPartitionOf { partition, .. } => {
                                 found.related(&at.name, partition)
@@ -1510,14 +1690,26 @@ impl Elsewhere {
             if let Some(text) = text {
                 let said = text.matches("ON UPDATE CASCADE").count() + text.matches("ON UPDATE SET ").count();
                 found.keys_unseen |= said > found.keys.len() - before;
+                let deleted = text.matches("ON DELETE CASCADE").count() + text.matches("ON DELETE SET ").count();
+                found.acting_unseen |= said + deleted > found.actions - acted;
             }
         }
         found
     }
 
-    fn key(&mut self, f: &ForeignKeyConstraint) {
+    /// Read one key of the table `from`.
+    fn key(&mut self, from: &ObjectName, f: &ForeignKeyConstraint) {
         use ReferentialAction::{Cascade, SetDefault, SetNull};
-        if !matches!(f.on_update, Some(Cascade | SetNull | SetDefault)) {
+        let acts = |a: &Option<ReferentialAction>| matches!(a, Some(Cascade | SetNull | SetDefault));
+        let actions = usize::from(acts(&f.on_delete)) + usize::from(acts(&f.on_update));
+        if actions > 0 {
+            self.actions += actions;
+            match (last_name(from), last_name(&f.foreign_table)) {
+                (Some(from), Some(to)) => self.acting.extend([from, to]),
+                _ => self.acting_unseen = true,
+            }
+        }
+        if !acts(&f.on_update) {
             return;
         }
         let cols = f.referred_columns.iter().map(crate::dml::fold_ident).collect();
@@ -1606,6 +1798,9 @@ impl Elsewhere {
             followed.sort_unstable();
             followed.dedup();
             t.stated.followed = followed;
+            t.stated.acted = self.acting_unseen
+                || relatives.iter().any(|r| self.acting.contains(r))
+                || (self.family_unseen && !self.acting.is_empty());
             t.stated.routed = self.key_expression && name.is_some_and(|n| self.partitioned.contains(n));
             // `relatives` starts with the table itself, which the reader has marked.
             let on_a_relative = relatives.iter().skip(1).any(|r| self.triggered.contains(r))
@@ -2172,6 +2367,7 @@ impl Builder {
                 checks: Vec::new(),
                 references: Vec::new(),
                 stated: Stated::default(),
+                ctid: Ctid::Unknown,
             },
             not_null: Vec::new(),
             defaults: Vec::new(),
@@ -2636,7 +2832,7 @@ impl Builder {
         // A search path set anywhere in the DDL, after the statement that named the table too,
         // leaves no reading of where a bare name lands.
         let also = if self.search_path { Vec::new() } else { self.also };
-        Catalog { tables, unread, row_types: self.rows, unsupported: None, also }
+        Catalog { tables, unread, row_types: self.rows, unsupported: None, also, unread_functions: Vec::new() }
     }
 }
 
@@ -2883,6 +3079,8 @@ impl Building {
             .find(|k| k.primary && k.enforced && !inherited)
             .map(|k| k.cols.clone())
             .unwrap_or_default();
+        // One heap, where the table keeps its declared keys and is not its partitions' rows.
+        table.ctid = if inherited || partitioned { Ctid::Tid } else { Ctid::Key };
         table
     }
 }
@@ -3326,9 +3524,17 @@ fn input_reads_the_string_alone(ty: &str) -> bool {
 ///
 /// Every choice below takes the conservative direction, for the reason [`crate::infer`]'s
 /// `build_inferred` states: nullability and keys both *shrink* the space of instances the prover
-/// quantifies over, so inventing either could turn a non-equivalence into a proof. `ctid` really is
-/// unique within a table and really is non-null; we assert neither, and give it the opaque sort
-/// that supports equality and nothing else. That costs completeness and cannot cost soundness.
+/// quantifies over, so inventing either could turn a non-equivalence into a proof. A system column
+/// is nullable, no key, and of the opaque sort that supports equality and nothing else, which costs
+/// completeness and cannot cost soundness.
+///
+/// `ctid` is more than that where the DDL shows it ([`Ctid`]). On a table the DDL creates it is a
+/// `tid` and never NULL, so `ctid::text` is a function of it and `ctid IN (...)` is never unknown
+/// for want of a value. On one whose scans read one heap it is a key as well: `DELETE FROM t
+/// WHERE ctid IN (SELECT ctid FROM t WHERE p)` deletes the rows `DELETE FROM t WHERE p` does,
+/// and a join of the table to itself on `ctid` is the table. The other five are left as they
+/// were: `xmin` and its kin are a transaction's and a command's numbers, of which the plan says
+/// nothing, and `tableoid` names an object.
 pub fn add_system_columns(cat: &mut Catalog, queries: &[Query]) {
     let mut named = [false; SYSTEM_COLUMNS.len()];
     for q in queries {
@@ -3355,11 +3561,17 @@ pub fn add_system_columns(cat: &mut Catalog, queries: &[Query]) {
             if !named[i] || t.cols.iter().any(|(c, _)| c == s) {
                 continue;
             }
-            t.cols.push((s.to_string(), Ty::Opaque.sql().to_string()));
+            // The place of a row of a table the DDL creates, and the key of one heap's rows.
+            let tid = *s == "ctid" && t.ctid != Ctid::Unknown;
+            if tid && t.ctid == Ctid::Key {
+                t.keys.push(vec![t.cols.len()]);
+            }
+            let ty = if tid { with_declared(IDENTITY_OPAQUE.to_string(), "tid") } else { Ty::Opaque.sql().to_string() };
+            t.cols.push((s.to_string(), ty));
             t.declared_types.push(String::new());
             t.limits.push(None);
-            t.nullable.push(true);
-            t.opaque_identity.push(false);
+            t.nullable.push(!tid);
+            t.opaque_identity.push(tid);
             // A system column is never written, so no `INSERT` can omit it; the value is the
             // conservative one either way.
             t.row_determined.push(false);

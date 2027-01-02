@@ -104,6 +104,10 @@ pub const HSTORES: [&str; 3] = ["", "a=>1", "a=>1,b=>2"];
 /// The transaction-id domain, the integers' `0`, `1` and `2` written as `xid` and `xid8` read them.
 pub const XIDS: [&str; 3] = ["0", "1", "2"];
 
+/// The `tid` domain: the first three places of a table's first block, where the first rows a
+/// table is given lie, so that `ctid = $1` finds a row of a table that holds any.
+pub const TIDS: [&str; 3] = ["(0,1)", "(0,2)", "(0,3)"];
+
 /// The date domain.
 pub const DATES: [&str; 3] = ["2020-01-01", "2020-01-02", "2020-01-03"];
 
@@ -350,6 +354,7 @@ fn first_text(vt: VType) -> &'static str {
         VType::MacAddr8 => MACADDR8S[0],
         VType::Hstore => HSTORES[0],
         VType::Xid => XIDS[0],
+        VType::Tid => TIDS[0],
     }
 }
 
@@ -394,6 +399,7 @@ pub fn randval(vt: VType, nullable: bool, rng: &mut StdRng) -> Val {
         VType::MacAddr8 => Val::Str((*MACADDR8S.choose(rng).unwrap()).to_string()),
         VType::Hstore => Val::Str((*HSTORES.choose(rng).unwrap()).to_string()),
         VType::Xid => Val::Str((*XIDS.choose(rng).unwrap()).to_string()),
+        VType::Tid => Val::Str((*TIDS.choose(rng).unwrap()).to_string()),
     }
 }
 

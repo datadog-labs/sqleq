@@ -25,7 +25,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use sqlparser::ast::{SetExpr, Statement};
+use sqlparser::ast::{Query, SetExpr, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::fuzz::gen::{lit, Val};
@@ -93,6 +93,12 @@ const NONDET_PREFIXES: &[&str] = &["uuid_generate", "txid_current", "pg_current_
 re!(
     NONDET,
     r"(?i)\b(random\w*|setseed|array_shuffle|array_sample|gen_random_\w+|gen_salt|pgp_\w+_encrypt\w*|uuid\w*|nextval|currval|setval|lastval|clock_timestamp|timeofday|current_query|txid_current\w*|pg_current_\w+)\s*\("
+);
+// A statement that creates a function, and the function's name wherever such a statement starts.
+re!(CREATE_FUNCTION, r"(?i)^\s*create\s+(?:or\s+replace\s+)?function\b");
+re!(
+    CREATE_FUNCTION_ANYWHERE,
+    r#"(?i)\bcreate\s+(?:or\s+replace\s+)?function\s+((?:"[^"]+"|[\w$]+)(?:\s*\.\s*(?:"[^"]+"|[\w$]+))*)"#
 );
 // Time sources evaluated at runtime. now()/etc. take parens; current_timestamp/localtimestamp are
 // bare keywords (a `()`-anchored pattern silently misses them).
@@ -241,6 +247,54 @@ pub fn has_hard_nondet(a: &str, b: &str) -> bool {
             _ => false,
         }),
         None => NONDET.is_match(sql),
+    })
+}
+
+/// Whether the pair calls a function the DDL creates, in a DDL one of whose functions calls a
+/// truly nondeterministic function: such a pair can't be tested either, and is NONDET-SKIP as a
+/// pair that calls `random()` itself is.
+///
+/// ```sql
+/// CREATE FUNCTION r() RETURNS double precision LANGUAGE sql AS 'SELECT random()';
+/// SELECT r() FROM t;              -- run twice, two lists
+/// SELECT r() FROM t WHERE true;
+/// ```
+///
+/// A function is created by a statement of the DDL that starts `CREATE [OR REPLACE] FUNCTION`, and
+/// is called where the last part of its name, in any case, is followed by `(`. Which of the DDL's
+/// functions the nondeterministic call is in is not followed: one function of a DDL calls another,
+/// so every function of a DDL that has such a call is taken to make it. That can only skip a pair
+/// it need not. The call is looked for in the text of the statements that create a function,
+/// their bodies included, which are string literals to the tokenizer; a DDL the tokenizer rejects
+/// is searched whole.
+///
+/// A function the DDL creates that calls no such function is run like any other: a volatile
+/// function that reads the table a statement writes gives the same rows on every run, and a pair
+/// it tells apart is refuted.
+pub fn calls_nondet_function_of(a: &str, b: &str, ddl: &str) -> bool {
+    let creates: Vec<&str> = match crate::fuzz::lex::split_statements(ddl) {
+        Ok(statements) => statements.into_iter().filter(|st| CREATE_FUNCTION.is_match(st)).collect(),
+        Err(_) if CREATE_FUNCTION_ANYWHERE.is_match(ddl) => vec![ddl],
+        Err(_) => Vec::new(),
+    };
+    if !creates.iter().any(|st| NONDET.is_match(st)) {
+        return false;
+    }
+    let names: HashSet<String> = creates
+        .iter()
+        .flat_map(|st| CREATE_FUNCTION_ANYWHERE.captures_iter(st))
+        .filter_map(|c| c[1].rsplit('.').next().map(|n| n.trim().trim_matches('"').to_lowercase()))
+        .collect();
+    [a, b].iter().any(|sql| match significant(sql) {
+        Some(toks) => toks.windows(2).any(|w| match (&w[0].token, &w[1].token) {
+            (Token::Word(word), Token::LParen) => names.contains(&word.value.to_lowercase()),
+            _ => false,
+        }),
+        // Text the tokenizer rejects: the name anywhere before a `(`.
+        None => {
+            let sql = sql.to_lowercase();
+            names.iter().any(|n| sql.match_indices(n.as_str()).any(|(i, _)| sql[i + n.len()..].trim_start().starts_with('(')))
+        }
     })
 }
 
@@ -785,6 +839,67 @@ fn stmt_returns(stmt: &Statement) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// Whether this statement is a query one of whose `WITH` bindings writes:
+/// `WITH w AS (UPDATE t SET .. RETURNING ..) SELECT .. FROM w`.
+///
+/// Such a statement has the two results a mutation with a `RETURNING` has, the rows it returns and
+/// the tables it leaves, and they are as independent: Postgres runs the binding once and to the
+/// end whether the query reads all of it, some of it or none. Observed by its rows alone, two
+/// statements whose bindings store different values and whose queries do not show them would be
+/// handed a `no-counterexample` that never looked at the tables.
+///
+/// Read from the AST, as [`has_returning`] is, behind the same kind of cheap gate. A statement
+/// that does not parse answers `false`, and is observed as the query its leading keyword says.
+pub fn binding_writes(stmt: &str) -> bool {
+    fn writes(q: &Query) -> bool {
+        let bound = |w: &sqlparser::ast::With| {
+            w.cte_tables.iter().any(|c| {
+                matches!(
+                    &*c.query.body,
+                    SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+                )
+            })
+        };
+        // A statement in parentheses is a query whose body is the statement.
+        q.with.as_ref().is_some_and(bound) || matches!(&*q.body, SetExpr::Query(inner) if writes(inner))
+    }
+    if !MUTATES.is_match(stmt) {
+        return false;
+    }
+    match crate::parse::sql(&PostgreSqlDialect {}, stmt).as_deref() {
+        Ok([Statement::Query(q)]) => writes(q),
+        _ => false,
+    }
+}
+
+/// Why the rows this statement returns cannot be compared between the two sides, if they cannot:
+/// its `RETURNING`, or that of a statement under its `WITH`, reads a system column the statement
+/// itself sets on the row (`ctid`, `xmin`, `cmin`, `xmax` or `cmax` of a row version an `INSERT` or
+/// an `UPDATE` writes; the last three of a row a `DELETE` removes).
+///
+/// Such a column holds where the version landed and which transaction and command wrote it. The
+/// two sides run one after the other in one transaction, each rolled back behind a savepoint: they
+/// are two commands, the second under a subtransaction of its own, and what the first wrote still
+/// takes up its place in the table. So the columns differ between the two runs of any pair, of one
+/// statement against itself too, and a difference in them says nothing about the pair. The
+/// frontend refuses the same lists (`dml`, "A row version's own columns").
+///
+/// So does a query under a `WITH` binding that writes, wherever it names `xmax`, `cmin` or `cmax`:
+/// the binding stamps them on the rows it writes, which the query still reads (`dml`, "A binding
+/// that writes").
+///
+/// Read from the AST, as [`has_returning`] is, and `None` where the statement does not parse.
+pub fn returns_row_version(stmt: &str) -> Option<String> {
+    // A binding that writes need return nothing for the query around it to read what it wrote.
+    if !RETURNING_WORD.is_match(stmt) && !MUTATES.is_match(stmt) {
+        return None;
+    }
+    match crate::parse::sql(&PostgreSqlDialect {}, stmt) {
+        Ok(stmts) => stmts.iter().find_map(crate::dml::version_returned),
+        Err(_) => None,
     }
 }
 

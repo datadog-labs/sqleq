@@ -397,6 +397,112 @@ fn the_rows_are_ones_the_ddl_allows() {
     );
 }
 
+/// Sittings of a course, each in a venue, and who is enrolled in one: a `CHECK` list and a `CHECK`
+/// range on columns of a key, and two foreign keys of several columns, each column `NOT NULL`
+/// as SQLite does not make a key's. A row of `sitting` is drawn now and then, since the literals
+/// of a `CHECK` are among a column's values; one of `enrol`, which must name it by four columns,
+/// is not.
+const TERMS: &str = "\
+CREATE TABLE venue (hall TEXT NOT NULL, room TEXT NOT NULL, seats INTEGER, PRIMARY KEY (hall, room));
+CREATE TABLE sitting (
+  course TEXT NOT NULL, part TEXT NOT NULL,
+  term TEXT NOT NULL CHECK (term IN ('Fall', 'Winter', 'Spring', 'Summer')),
+  yr INTEGER NOT NULL CHECK (yr > 1701 AND yr < 2100),
+  hall TEXT, room TEXT,
+  PRIMARY KEY (course, part, term, yr),
+  FOREIGN KEY (hall, room) REFERENCES venue (hall, room)
+);
+CREATE TABLE enrol (
+  who TEXT NOT NULL, course TEXT NOT NULL, part TEXT NOT NULL, term TEXT NOT NULL, yr INTEGER NOT NULL,
+  mark TEXT,
+  PRIMARY KEY (who, course, part, term, yr),
+  FOREIGN KEY (course, part, term, yr) REFERENCES sitting (course, part, term, yr)
+)";
+
+/// A table whose every row a `CHECK` holds to values outside the small domains.
+const GADGET: &str = "CREATE TABLE gadget (id INTEGER PRIMARY KEY, \
+    state TEXT NOT NULL CHECK (state IN ('on', 'off')), level INTEGER NOT NULL CHECK (level >= 10))";
+
+/// Issue #603. A table whose rows must name a row of another by a key of several columns was
+/// empty on every trial, and the pair was compared over no rows of it. The constraint trials
+/// draw a column by what its `CHECK` accepts and fill a foreign key from a row of the table it
+/// references, so the table holds rows; SQLite still decides which.
+#[test]
+fn a_table_its_constraints_kept_empty_holds_rows() {
+    let lite = Lite::open();
+    let o = lite.outcome("SELECT who FROM enrol", "SELECT who FROM enrol WHERE mark IS NOT NULL", TERMS);
+    assert_eq!(o.timing.constraint_trials, CFG.trials / 4);
+    assert_eq!(o.timing.caveat(), None);
+    match o.verdict {
+        // The instance holds the rows each row names, down to the venue.
+        Verdict::NotEquivalent(w) => {
+            assert!(w.contains("enrol=[(") && w.contains("sitting=[(") && w.contains("venue=[("), "{w}")
+        }
+        v => panic!("{}", v.label()),
+    }
+    for (a, b, ddl, holds) in [
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE level > 10", GADGET, ",10)"),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE state = 'on'", GADGET, "'off'"),
+        ("SELECT who FROM enrol", "SELECT who FROM enrol WHERE yr > 1702", TERMS, ",1702,"),
+        ("SELECT who FROM enrol", "SELECT who FROM enrol WHERE yr < 2099", TERMS, ",2099,"),
+        // A value the pair itself names, inside the range.
+        ("SELECT who FROM enrol", "SELECT who FROM enrol WHERE yr <> 2009", TERMS, ",2009,"),
+        // A key that may be NULL is NULL in some rows and names a row in others.
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE hall IS NULL", TERMS, "sitting=[("),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE hall IS NOT NULL", TERMS, "NULL"),
+    ] {
+        let w = lite.witness(a, b, ddl);
+        assert!(w.contains(holds), "{w}\n  A: {a}\n  B: {b}");
+    }
+    // What the constraints make equivalent is not refuted, and now on tables that hold rows, so
+    // nothing is said of an empty one.
+    for (a, b, ddl) in [
+        (
+            "SELECT who FROM enrol",
+            "SELECT e.who FROM enrol e JOIN sitting s \
+             ON e.course = s.course AND e.part = s.part AND e.term = s.term AND e.yr = s.yr",
+            TERMS,
+        ),
+        (
+            "SELECT s.course FROM sitting s JOIN venue v ON s.hall = v.hall AND s.room = v.room",
+            "SELECT course FROM sitting WHERE hall IS NOT NULL AND room IS NOT NULL",
+            TERMS,
+        ),
+        (
+            "SELECT course FROM sitting",
+            "SELECT course FROM sitting WHERE term IN ('Fall', 'Winter', 'Spring', 'Summer')",
+            TERMS,
+        ),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE yr >= 1702 AND yr <= 2099", TERMS),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE state = 'on' OR state = 'off'", GADGET),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE level > 9", GADGET),
+        ("SELECT id FROM gadget", "SELECT DISTINCT id FROM gadget", GADGET),
+        ("SELECT hall, room FROM venue", "SELECT DISTINCT hall, room FROM venue", TERMS),
+    ] {
+        let o = lite.outcome(a, b, ddl);
+        assert_eq!(o.verdict.label(), SAME, "\n  A: {a}\n  B: {b}");
+        assert_eq!(o.timing.caveat(), None, "\n  A: {a}\n  B: {b}");
+        assert_eq!(o.timing.constraint_trials, CFG.trials / 4, "\n  A: {a}\n  B: {b}");
+    }
+    // A schema with no `CHECK` to draw by and no foreign key is given none of these trials, so
+    // its pair runs the trials it ran.
+    for ddl in [NUMBERS, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, CHECK (a <= b))"] {
+        let o = lite.outcome("SELECT id FROM t", "SELECT id FROM t WHERE 1 = 1", ddl);
+        assert_eq!(o.verdict.label(), SAME, "{ddl}");
+        assert_eq!(o.timing.constraint_trials, 0, "{ddl}");
+    }
+    // A foreign key alone is reason for them, and a `CHECK` that holds a column alone.
+    for ddl in [
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p (id))",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a < 0))",
+    ] {
+        let o = lite.outcome("SELECT id FROM t", "SELECT id FROM t WHERE 1 = 1", ddl);
+        assert_eq!(o.verdict.label(), SAME, "{ddl}");
+        assert_eq!(o.timing.constraint_trials, CFG.trials / 4, "{ddl}");
+    }
+}
+
 /// SQLite gives no way to hold the clock, so a side that reads it is not compared, however it
 /// spells the reading; nor is one that reads the machine's time zone. A date function of a
 /// column and of strings is run.
@@ -676,11 +782,9 @@ fn what_sqlite_rejects_is_an_error() {
     assert_eq!(raised.verdict.label(), "ERROR:datatype mismatch");
     assert!(!raised.timing.engine_refused);
     // Nor is the error of a function that this build lacks and another SQLite may have.
-    for a in ["SELECT sqrt(a) FROM t", "SELECT a FROM t WHERE a REGEXP '^1'"] {
-        let missing = lite.outcome(a, taken, NUMBERS);
-        assert!(missing.verdict.label().starts_with("ERROR:no such function: "), "{}", missing.verdict.label());
-        assert!(!missing.timing.engine_refused, "{a}");
-    }
+    let missing = lite.outcome("SELECT a FROM t WHERE a REGEXP '^1'", taken, NUMBERS);
+    assert!(missing.verdict.label().starts_with("ERROR:no such function: "), "{}", missing.verdict.label());
+    assert!(!missing.timing.engine_refused);
     // A wrong call of a function it has is a refusal.
     assert!(lite.outcome("SELECT abs(a, 1) FROM t", taken, NUMBERS).timing.engine_refused);
     // A sum past 64 bits raises an error, on the rows that reach it and on no others: the
@@ -693,6 +797,35 @@ fn what_sqlite_rejects_is_an_error() {
     assert!(ok > 0 && (why.contains("integer overflow") || why.contains("another order")), "{ok} {why}");
     let o = lite.outcome("SELECT a + 9223372036854775807 FROM t WHERE a < 0", "SELECT a FROM t WHERE 1 = 0", NUMBERS);
     assert_eq!(o.verdict.label(), DIFFER, "{:?}", o.verdict.partial());
+}
+
+/// SQLite's mathematical functions are this build's, as they are the SQLite shell's, and a side
+/// may call them (#600): a pair that does is run, and is not an error of a function that is
+/// missing.
+#[test]
+fn the_mathematical_functions_are_called() {
+    let lite = Lite::open();
+    // The pair of #600: a float with a fraction tells the two apart.
+    lite.expect("SELECT id, CEIL(f) FROM t", "SELECT id, FLOOR(f) FROM t", FLOATS, DIFFER);
+    lite.expect("SELECT id, CEIL(f) FROM t", "SELECT id, -FLOOR(-f) FROM t", FLOATS, SAME);
+    // Of an integer each is that integer, where PostgreSQL's is a float: the quotient is the
+    // integers'.
+    lite.expect("SELECT id, CEIL(a) / 2 FROM t", "SELECT id, a / 2 FROM t", NUMBERS, SAME);
+    lite.expect("SELECT id, CEIL(a) / 2 FROM t", "SELECT id, CAST(a AS REAL) / 2 FROM t", NUMBERS, DIFFER);
+    // A negative number has no root, which is NULL to SQLite and no error.
+    let floats = "CREATE TABLE t (id INTEGER PRIMARY KEY, f REAL)";
+    lite.expect("SELECT id FROM t WHERE SQRT(f) IS NULL", "SELECT id FROM t WHERE f IS NULL OR f < 0", floats, SAME);
+    lite.expect("SELECT id FROM t WHERE SQRT(f) IS NULL", "SELECT id FROM t WHERE f IS NULL", floats, DIFFER);
+    // Each of them, by the name a query writes: the rows are compared, whatever they hold.
+    for name in lite::MATH_FUNCS {
+        let call = match *name {
+            "pi" => "PI()".to_string(),
+            "atan2" | "mod" | "pow" | "power" => format!("{}(f, 2)", name.to_uppercase()),
+            _ => format!("{}(f)", name.to_uppercase()),
+        };
+        lite.expect(&format!("SELECT id, {call} FROM t"), &format!("SELECT {call}, id FROM t"), floats, DIFFER);
+        lite.expect(&format!("SELECT id, {call} FROM t"), &format!("SELECT id, {call} + 0 FROM t"), floats, SAME);
+    }
 }
 
 /// The keywords of the SQLite this build compiles, by its own count and its own names.

@@ -733,7 +733,9 @@ pub fn normalize_type_name(t: &str) -> String {
 /// * `bytea`; `uuid`, whose input is case-insensitive and whose braces and hyphens are optional,
 ///   and whose output is canonical; `money`, a count of cents (`'1.5'` and `'1.50'` both print
 ///   `$1.50`); `name`; `oid`, an unsigned number whose output is its decimal digits (`'01'::oid`
-///   and `' 1'::oid` both print `1`);
+///   and `' 1'::oid` both print `1`); `tid`, a block number and a place in the block, which `=`
+///   compares as the two numbers they are (`'(00,01)'` and `'(0, 1)'` both print `(0,1)`; on
+///   Postgres 18 too), the type of every table's `ctid` ([`crate::catalog::Ctid`]);
 /// * the discrete ranges `int4range`, `int8range` and `daterange`, which are canonicalized
 ///   (`int4range(1, 2, '[]')` is `[1,3)`);
 /// * an array of any type with an identity `=`, the integers, strings, `boolean`, `date`, `time`,
@@ -758,7 +760,7 @@ pub fn opaque_identity(name: &str) -> bool {
     let elem = elem.strip_suffix(" ARRAY").unwrap_or(elem).trim();
     let array = elem.len() < canon.trim().len();
     let base = elem.split('(').next().unwrap_or(elem).trim();
-    let named = matches!(base, "BYTEA" | "UUID" | "MONEY" | "NAME" | "INT4RANGE" | "INT8RANGE" | "DATERANGE");
+    let named = matches!(base, "BYTEA" | "UUID" | "MONEY" | "NAME" | "TID" | "INT4RANGE" | "INT8RANGE" | "DATERANGE");
     if named || matches!(scalar_class(elem), Some(Scalar::Binary | Scalar::Oid)) {
         return true;
     }
@@ -786,6 +788,12 @@ fn raw_ty_of(v: &Value) -> &str {
 /// one sort to the provers, so the declared type is the only thing that keeps a literal read as a
 /// `uuid` apart from the same literal read as a `name`.
 const DECLARED: char = '@';
+
+/// The declared type an opaque value's type carries ([`DECLARED`]), as Postgres folds it: that of
+/// the column it is, or that a coercion gave it.
+pub fn declared_of(v: &Value) -> Option<&str> {
+    raw_ty_of(v).split_once(DECLARED).map(|(_, declared)| declared)
+}
 
 /// `t` without the declared type an opaque column's type carries ([`DECLARED`]).
 pub fn untag(t: &str) -> &str {
@@ -972,6 +980,8 @@ fn opaque_cast_name(like: &Value) -> String {
     }
     let mut shape = like.clone();
     columns_to_types(&mut shape);
+    // A cast the query wrote is the value the unwritten one is, and the name is read by a prover.
+    forget_written(&mut shape);
     escaped_cast_name(&shape)
 }
 
@@ -1352,6 +1362,48 @@ fn cast_qualifier(spelled: &str) -> Option<String> {
     })
 }
 
+/// The key a conversion the query wrote carries until the plan is emitted ([`written`]).
+pub const WRITTEN: &str = "written";
+
+/// Mark `cast`, a conversion to a `numeric` or to an opaque type, or one to or from a date or a
+/// time, as one the query wrote: the plan has a conversion of its own of each kind, and a
+/// parameter beside it takes its type from which of the two it is.
+///
+/// The plan spells `a::numeric / 2.0` and `a / 2.0` as one term, a `CAST` of `a` under the
+/// division, and to a prover they are one. They are not one to the typing of a parameter beside
+/// them: `a::numeric / $1` makes an untyped `$1` a `numeric`, and `a / $1` an integer, whose
+/// division truncates. [`crate::param_types::refuse_order_read`] reads the mark for that, and
+/// [`forget_written`] takes it off before the plan is emitted, and wherever a term is read as
+/// text: the name of a coercion spelled from the value beside it ([`opaque_cast_name`]) and the
+/// plans a lock clause is compared by. A conversion with no mark is read as one the query did not
+/// write, which is the reading that refuses more.
+///
+/// Until then a marked cast is not equal to the unmarked one, so `SELECT a::numeric / 2.0 ...
+/// GROUP BY a / 2.0`, which Postgres accepts as one expression, is refused as ungrouped.
+fn written(mut cast: Value) -> Value {
+    let ty = ty_of(&cast);
+    // Only where the pair can have a parameter, which the mark is read beside: the other dialects
+    // read none, and they match the casts they read by shape.
+    let postgres = matches!(crate::dialect::current(), crate::Dialect::Postgres);
+    let conversion = cast.get("operator").and_then(Value::as_str).is_some_and(|op| op.starts_with("q_conv_"));
+    if postgres && (ty == "REAL" || is_opaque(&ty) || conversion) {
+        cast[WRITTEN] = json!(true);
+    }
+    cast
+}
+
+/// Take every [`WRITTEN`] mark off `v`.
+pub fn forget_written(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.remove(WRITTEN);
+            m.values_mut().for_each(forget_written);
+        }
+        Value::Array(a) => a.iter_mut().for_each(forget_written),
+        _ => {}
+    }
+}
+
 /// Lower an explicit `CAST(v AS dt)`.
 ///
 /// A cast that touches no temporal type lowers to a `CAST` node as it always has. One that does is a
@@ -1367,15 +1419,15 @@ pub fn lower_cast(v: Value, dt: &DataType) -> Value {
     let from = ty_of(&v);
     if !is_temporal(&target) && !is_temporal(&from) {
         if let Some(name) = named_cast(dt, &target) {
-            return json!({ "operator": name, "operand": [v], "type": target });
+            return written(json!({ "operator": name, "operand": [v], "type": target }));
         }
-        return cast_node(v, &target);
+        return written(cast_node(v, &target));
     }
     let qualifier = cast_qualifier(&cast_target_spelling(&format!("{dt}")).to_uppercase());
     if from == target && qualifier.is_none() {
         return v;
     }
-    convert_qualified(v, &target, qualifier.as_deref())
+    written(convert_qualified(v, &target, qualifier.as_deref()))
 }
 
 /// The function a non-temporal cast lowers to where a bare `CAST` would say too little, named after

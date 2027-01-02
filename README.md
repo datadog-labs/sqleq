@@ -78,8 +78,12 @@ it needs:
 its MySQL engine, which runs pairs as MySQL 8.4 reads them, on a server `SQLEQ_MYSQL_URL` names
 ([docs/fuzz.md](docs/fuzz.md#the-mysql-engine)). `--features sqlite` adds its SQLite engine, which
 runs pairs as SQLite 3.55.0 reads them, on the SQLite it compiles in
-([docs/fuzz.md](docs/fuzz.md#the-sqlite-engine)); that feature needs Rust 1.89. The Lean and
-cvc5 axes build from a checkout only (see [Building](#building)).
+([docs/fuzz.md](docs/fuzz.md#the-sqlite-engine)); that feature needs Rust 1.89, and
+`LIBSQLITE3_FLAGS=-DSQLITE_ENABLE_MATH_FUNCTIONS` in the environment of the `cargo install`:
+that is how the SQLite it compiles gets SQLite's mathematical functions (`CEIL`, `SQRT`, ...)
+outside a checkout, where `.cargo/config.toml` sets it, and the engine refuses to run on a
+SQLite without them. The Lean and cvc5 axes build from a checkout only (see
+[Building](#building)).
 
 **As a library dependency**, `default-features = false` builds neither Z3 nor `sqleq-fuzz`'s
 dependencies. With the `solver` feature, a crate that depends on `sqleq` compiles Z3 unoptimised in

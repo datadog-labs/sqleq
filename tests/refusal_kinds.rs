@@ -181,6 +181,15 @@ const ACCEPTED: &[Row] = &[
     row(Unsupported, r#"SELECT SUBSTRING(CAST("a" AS TEXT) FROM '1') FROM "t""#,
         r#"SELECT SUBSTRING(CAST("a" AS TEXT) FROM 1) FROM "t""#, "SUBSTRING with a position or length of type VARCHAR",
         "prepares: the match of the pattern '1'"),
+    // A system column the statement itself sets on the row `RETURNING` reads (#576): where the row
+    // version landed and what wrote it, which no row that is compared holds.
+    row(Unsupported, r#"UPDATE "t" SET "a" = 1 RETURNING "ctid", "t".*"#,
+        r#"UPDATE "t" SET "a" = 2 - 1 RETURNING "ctid", "t".*"#, "UPDATE ... RETURNING that reads ctid", "prepares"),
+    row(Unsupported, r#"INSERT INTO "t" ("a") VALUES (1) RETURNING "a", "xmin""#,
+        r#"INSERT INTO "t" ("a") VALUES (2 - 1) RETURNING "a", "xmin""#, "INSERT ... RETURNING that reads xmin",
+        "prepares"),
+    row(Unsupported, r#"DELETE FROM "t" RETURNING "a", "xmax""#, r#"DELETE FROM "t" WHERE true RETURNING "a", "xmax""#,
+        "DELETE ... RETURNING that reads xmax", "prepares"),
 ];
 
 /// Tie-breaks: the input shown fails in Postgres, but the same refusal meets valid input too.
@@ -275,12 +284,23 @@ fn the_valid_neighbours_still_lower() {
             r#"SELECT "a" FROM "t" UNION SELECT "a" FROM "t" ORDER BY 1 LIMIT 5"#,
         ),
         (r#"SELECT DISTINCT "a" FROM "t" ORDER BY "a" LIMIT 5"#, r#"SELECT DISTINCT "a" FROM "t" ORDER BY 1 LIMIT 5"#),
-        // `RETURNING` names that do resolve: a system column, a wildcard, an alias, an expression, and
-        // a subquery's own scope.
-        (r#"UPDATE "t" SET "a" = 1 RETURNING "ctid", "t".*"#, r#"UPDATE "t" SET "a" = 2 - 1 RETURNING "ctid", "t".*"#),
+        // `RETURNING` names that do resolve: a system column the statement does not set, a wildcard, an
+        // alias, an expression, and a subquery's own scope.
+        (
+            r#"UPDATE "t" SET "a" = 1 RETURNING "tableoid", "t".*"#,
+            r#"UPDATE "t" SET "a" = 2 - 1 RETURNING "tableoid", "t".*"#,
+        ),
         (r#"DELETE FROM "t" AS "x" RETURNING "x"."a" + 1 AS "n", *"#, r#"DELETE FROM "t" AS "x" WHERE true RETURNING "x"."a" + 1 AS "n", *"#),
         (r#"DELETE FROM "t" RETURNING (SELECT max("c") FROM "u")"#, r#"DELETE FROM "t" WHERE true RETURNING (SELECT max("c") FROM "u")"#),
-        (r#"INSERT INTO "t" ("a") VALUES (1) RETURNING "a", "ctid""#, r#"INSERT INTO "t" ("a") VALUES (2 - 1) RETURNING "a", "ctid""#),
+        (
+            r#"INSERT INTO "t" ("a") VALUES (1) RETURNING "a", "tableoid""#,
+            r#"INSERT INTO "t" ("a") VALUES (2 - 1) RETURNING "a", "tableoid""#,
+        ),
+        // The two system columns a `DELETE` leaves as the table held them.
+        (
+            r#"DELETE FROM "t" RETURNING "a", "ctid", "xmin""#,
+            r#"DELETE FROM "t" WHERE true RETURNING "a", "ctid", "xmin""#,
+        ),
         (r#"UPDATE "t" SET "a" = 1 RETURNING make_interval(secs => "b")"#,
             r#"UPDATE "t" SET "a" = 2 - 1 RETURNING make_interval(secs => "b")"#),
     ] {

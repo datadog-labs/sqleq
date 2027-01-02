@@ -13,8 +13,8 @@ use sqleq::fuzz::gen::{
     array_element_type, cast_target, clocks, CastTarget, DATES, INTERVALS, TIMESTAMPS,
 };
 use sqleq::fuzz::patterns::{
-    array_params, clock_reads, freeze_time, misalignment, param_cast_shapes, param_casts,
-    param_cols, reads_clock_in_body,
+    array_params, calls_nondet_function_of, clock_reads, freeze_time, misalignment,
+    param_cast_shapes, param_casts, param_cols, reads_clock_in_body,
 };
 use sqleq::fuzz::schema::{parse_schema, parse_schema_stats, VType};
 use sqleq::fuzz::typing::{param_needs, Need};
@@ -152,6 +152,39 @@ fn nondet_function_is_skipped() {
         label("SELECT random() FROM t", "SELECT a FROM t", ddl),
         "NONDET-SKIP"
     );
+}
+
+/// #591: a pair that calls a function of a DDL one of whose functions draws a random value
+/// can't be tested either.
+#[test]
+fn a_function_of_a_ddl_that_draws_a_random_value_is_skipped() {
+    let table = "CREATE TABLE t (a INTEGER);";
+    let r = "CREATE FUNCTION r() RETURNS double precision LANGUAGE sql AS 'SELECT random()';";
+    let ddl = format!("{table}\n{r}");
+    let (a, b) = ("SELECT r() FROM t", "SELECT r() FROM t WHERE true");
+    assert!(calls_nondet_function_of(a, b, &ddl));
+    assert_eq!(label(a, b, &ddl), "NONDET-SKIP");
+    // By any spelling of the call and of the statement that creates it.
+    assert!(calls_nondet_function_of("SELECT public.R () FROM t", "SELECT 1", &ddl));
+    let replaced = ddl.replace("FUNCTION r()", "OR REPLACE FUNCTION public.r()");
+    assert!(calls_nondet_function_of("SELECT 1", "SELECT \"r\"() FROM t", &replaced));
+    // A body in dollar quotes, over a sequence.
+    let seq = "CREATE FUNCTION n() RETURNS bigint LANGUAGE sql AS $$ SELECT nextval('s') $$;";
+    assert!(calls_nondet_function_of("SELECT n()", "SELECT 1", &format!("{table}\n{seq}")));
+    // Another function of the same DDL is taken to call it.
+    let w = "CREATE FUNCTION w() RETURNS double precision LANGUAGE sql AS 'SELECT r()';";
+    let both = format!("{ddl}\n{w}");
+    assert!(calls_nondet_function_of("SELECT w() FROM t", "SELECT 1 FROM t", &both));
+    // Not a call of it: a column, a string, another function.
+    for q in ["SELECT r FROM t", "SELECT 'r()' FROM t", "SELECT abs(a) FROM t"] {
+        assert!(!calls_nondet_function_of(q, q, &ddl), "{q}");
+    }
+    // A DDL whose functions draw nothing, a default that draws beside them or not.
+    let f = "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT sum(a) FROM t';";
+    let drawn = "CREATE TABLE u (id uuid DEFAULT gen_random_uuid());";
+    for ddl in [format!("{table}\n{f}"), format!("{table}\n{drawn}\n{f}")] {
+        assert!(!calls_nondet_function_of("SELECT f()", "SELECT f()", &ddl), "{ddl}");
+    }
 }
 
 #[test]

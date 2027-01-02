@@ -38,6 +38,13 @@ fn refused_on(ddl: &str, q: &str, src: CatalogSource, needle: &str) {
     }
 }
 
+/// The names of the goals the plan of `q` against itself lists, none where it lists no goal.
+fn goal_names(ddl: &str, q: &str, src: CatalogSource) -> Vec<String> {
+    let plan = lower_on(ddl, q, q, src);
+    let goals = plan["goals"].as_array().cloned().unwrap_or_default();
+    goals.iter().map(|g| g["name"].as_str().unwrap_or_default().to_string()).collect()
+}
+
 /// Every `operator` in the first query, in tree order.
 fn operators(ddl: &str, q: &str, src: CatalogSource) -> Vec<String> {
     fn walk(v: &Value, out: &mut Vec<String>) {
@@ -208,9 +215,12 @@ fn a_join_update_that_only_filters_lowers_like_its_semi_join() {
             "UPDATE t SET a = a + 1 WHERE EXISTS (SELECT 1 FROM u WHERE t.id = u.uid) RETURNING *",
             src
         ));
-        // When several `u` rows match, the value would come from an unspecified one.
-        refused_on(V, "UPDATE t SET a = u.ua FROM u WHERE t.id = u.uid", src, "SET value");
-        refused_on(V, "UPDATE t SET a = ua FROM u WHERE t.id = u.uid", src, "SET value");
+        // When several `u` rows match, the value would come from an unspecified one. So a `SET`
+        // that may read `u` is lowered over the join, under the assumption that none does, which
+        // is a goal of the plan for each side.
+        for q in ["UPDATE t SET a = u.ua FROM u WHERE t.id = u.uid", "UPDATE t SET a = ua FROM u WHERE t.id = u.uid"] {
+            assert_eq!(goal_names(V, q, src), ["rows", "determinacy-a", "determinacy-b"], "{q}");
+        }
         refused_on(V, "UPDATE t SET a = 0 FROM u WHERE t.id = u.uid RETURNING *", src, "RETURNING item");
         refused_on(V, "UPDATE t SET a = 0 FROM u AS t WHERE t.uid = 1", src, "named like the target");
     }
@@ -231,7 +241,9 @@ fn a_join_delete_or_update_reads_through_a_parenthesized_join() {
             "UPDATE t SET a = a + 1 WHERE EXISTS (SELECT 1 FROM u JOIN u AS w ON u.uid = w.ua WHERE t.id = w.uid)",
             src
         ));
-        // A table inside the parentheses is as much a FROM relation as one outside them.
-        refused_on(V, "UPDATE t SET a = w.ua FROM (u JOIN u AS w ON u.uid = w.ua) WHERE t.id = u.uid", src, "SET value");
+        // A table inside the parentheses is as much a FROM relation as one outside them: a `SET`
+        // that reads it is lowered over the join, as it is for a table outside them.
+        let q = "UPDATE t SET a = w.ua FROM (u JOIN u AS w ON u.uid = w.ua) WHERE t.id = u.uid";
+        assert_eq!(goal_names(V, q, src), ["rows", "determinacy-a", "determinacy-b"]);
     }
 }

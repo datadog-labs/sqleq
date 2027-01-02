@@ -36,7 +36,7 @@ fn an_opaque_column_whose_equality_is_identity_is_listed() {
     let names = [
         "BYTEA", "INTEGER[]", "BIGINT[]", "TEXT[]", "VARCHAR(8)[]", "BOOLEAN[]", "DATE[]", "TIMESTAMP[]", "BYTEA[]",
         "INT ARRAY", "uuid", "money", "name", "int4range", "int8range", "daterange", "uuid[]", "timestamptz[]",
-        "int4range[]", "oid", "oid[]",
+        "int4range[]", "oid", "oid[]", "tid", "tid[]",
     ];
     for (ty, raw) in names.iter().flat_map(|t| [(*t, false), (*t, true)]) {
         let (types, flags) = schema_of(ty, raw);
@@ -75,7 +75,8 @@ fn the_flags_are_parallel_to_the_columns_system_columns_included() {
         let v: Value = lower_with(&src, mode).unwrap();
         let s = &v["schemas"][0];
         assert_eq!(s["types"].as_array().unwrap().len(), 5);
-        assert_eq!(s["opaque_identity"], serde_json::json!([false, true, false, true, false]));
+        // The last is `ctid`: a `tid` on a table the DDL creates, whose `=` is identity.
+        assert_eq!(s["opaque_identity"], serde_json::json!([false, true, false, true, true]));
     }
     // Inferred from the queries alone, nothing is known to be identity.
     let v: Value = lower_with(&src, CatalogSource::Inferred).unwrap();

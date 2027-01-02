@@ -36,7 +36,9 @@ For a query pair `(A, B)` under a schema, it repeatedly:
    the two results are not shown to come in one order, finding none is said as
    `NO-COUNTEREXAMPLE-UNORDERED`
    ([The order of the rows](#the-order-of-the-rows)). `SELECT` compares the result set; `UPDATE`/`DELETE`/`INSERT` compares final table state,
-   and the returned rows as well when both sides carry `RETURNING`. A pair with no one observable
+   and the returned rows as well when both sides carry `RETURNING`. A query one of whose `WITH`
+   bindings writes (`WITH w AS (UPDATE … RETURNING …) SELECT …`) compares both, its rows and the
+   final table state, on the PostgreSQL engine. A pair with no one observable
    to compare — a query against a mutation, `RETURNING` on one side only, or an `EXPLAIN` — is
    reported `NOT-COMPARABLE` instead of run, and so is a pair the engine cannot evaluate faithfully
    (see [Engines](#engines) and the rules below).
@@ -228,7 +230,9 @@ It is the `mysql` feature, off by default. `sqleq-check` runs it on a pair writt
   and the values MySQL treats as no ordinary one: a negative number and a fraction, the empty
   string, an upper-case letter and a trailing space, the strings `'1'`, `'01'` and `'1.0'`, a
   letter of two bytes (`LENGTH` is not `CHAR_LENGTH`), the last date and timestamp a type holds,
-  a negative `TIME`.
+  a negative `TIME`. Where the schema has a `CHECK` that holds a column against constants, or a
+  foreign key, a last `--trials / 4` trials draw by them
+  ([Rows the schema's constraints let in](#rows-the-schemas-constraints-let-in)).
 - **The clock is an input**, as on Postgres: `SET timestamp` holds `NOW()`, `CURDATE()`,
   `UNIX_TIMESTAMP()` and every other reading of the statement's start to one of three instants in
   turn (1970, 2020-01-02 12:00:00 among the generated values, 2037). `SYSDATE()` reads the real
@@ -306,9 +310,14 @@ runs far more of SQLite than the frontend reads: it needs no plan.
 - **The engine is compiled in.** SQLite's own source, at 3.55.0, is built with the crate (the
   `rusqlite` crate's `bundled` source) and linked into `sqleq-fuzz`. There is no server to start
   or to name, nothing is downloaded, and the engine is the same on every machine; a build that
-  links another SQLite is refused. Each pair runs in a database of its own, in memory, that is
-  gone with the pair. The feature needs Rust 1.89, one release above the crate's own floor: that
-  is `rusqlite`'s.
+  links another SQLite is refused. It is compiled with SQLite's mathematical functions
+  (`SQLITE_ENABLE_MATH_FUNCTIONS`), as the SQLite shell and the distributions' packages are.
+  The crate leaves them out unless the build asks, and `.cargo/config.toml` asks, through
+  `LIBSQLITE3_FLAGS`: a build made outside the repository, or with a `LIBSQLITE3_FLAGS` of its
+  own in the environment, has to carry `-DSQLITE_ENABLE_MATH_FUNCTIONS` itself, and the engine
+  refuses to run on a SQLite compiled without it. Each pair runs in a database of its own, in
+  memory, that is gone with the pair. The feature needs Rust 1.89, one release above the
+  crate's own floor: that is `rusqlite`'s.
 - **The settings are pinned.** Every setting a statement's meaning rests on is set on each
   connection to the value SQLite ships with (`SETTINGS` and `PRAGMAS` in `src/fuzz/lite.rs`):
   a double-quoted string is read, `LIKE` ignores the case of ASCII letters, a `CHECK` is
@@ -343,15 +352,21 @@ runs far more of SQLite than the frontend reads: it needs no plan.
   `_rowid_`) where no column of every table declares that name: it is the order the rows were
   stored in. So there are no mutations, no parameters and no views on this engine.
 - **Only a function known to be one of its arguments is called**: the scalar and window
-  functions of `KNOWN_FUNCS` in `src/fuzz/lite.rs`, the aggregates `AVG`, `COUNT`,
-  `GROUP_CONCAT`, `MAX`, `MIN`, `STRING_AGG`, `SUM` and `TOTAL`, and the date and time functions.
+  functions of `KNOWN_FUNCS` in `src/fuzz/lite.rs`, the mathematical ones of `MATH_FUNCS`
+  (`CEIL`, `FLOOR`, `TRUNC`, `SQRT`, `POW`, `MOD`, `EXP`, `LN`, `LOG`, `PI` and the trigonometric
+  and hyperbolic ones), the aggregates `AVG`, `COUNT`, `GROUP_CONCAT`, `MAX`, `MIN`,
+  `STRING_AGG`, `SUM` and `TOTAL`, and the date and time functions. The mathematical ones are
+  SQLite's own, with SQLite's answers: `CEIL` of an integer is that integer and no float, and
+  `SQRT` of a negative number is NULL and no error. `EXP`, `LN`, `POW` and the trigonometric
+  ones are the C library's, both sides of a pair run on the one library, and two floats that
+  agree to one part in a thousand million are one value.
   A test lists every function this SQLite has and fails on one that is neither on a list nor
   left out by name, so a new SQLite cannot add one unseen. `random()` and `randomblob()` are
   `NONDET-SKIP`. `changes()`, `sqlite_version()` and the others that read the connection or the
   library are `NOT-COMPARABLE`, and so are the JSON, full-text and R-tree functions, which no
-  pair has been checked against. This build of SQLite has no mathematical functions (`sqrt`,
-  `pow`, `ceil`), so a side that calls one is an `ERROR`, SQLite's own, with no `engine refused: …`
-  line, since a SQLite built with them takes it.
+  pair has been checked against. A side that calls a function this SQLite does not have (`REGEXP`,
+  which an application registers, or one an extension brings) is an `ERROR`, SQLite's own, with
+  no `engine refused: …` line, since the application's SQLite may take it.
 - **The clock is not read.** SQLite gives no way to hold it. A side that reads it
   (`CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `date('now')`, a date function with no
   time value, which means now, and one whose time value is `'subsec'` or `'subsecond'`, which
@@ -396,7 +411,11 @@ runs far more of SQLite than the frontend reads: it needs no plan.
   each block on a stream of random numbers of its own. Of SQLite's own: the two ends of the
   64-bit integers, where `+` turns into a float; a float that is no integer; strings that
   differ by the case of an ASCII letter or a trailing space, and the strings `'1'`, `'01'` and
-  `'1.0'`; a leap day, the last date, and a date with and without a time.
+  `'1.0'`; a leap day, the last date, and a date with and without a time. Where the schema has
+  a `CHECK` that holds a column against constants, or a foreign key, a last `--trials / 4`
+  trials draw by them alone: a held column from the values its `CHECK` accepts in every cell,
+  and a foreign key from a row of the table it references
+  ([Rows the schema's constraints let in](#rows-the-schemas-constraints-let-in)).
 - **Rows are compared under SQLite's own equality.** SQLite has no `EXCEPT ALL`, so the two
   bags are compared by the engine, by SQLite's rule for `=`: the integer `1` and the float
   `1.0` are one value, a string is never a number (`'1'` is not `1`), and two NULLs are the
@@ -599,6 +618,15 @@ deterministic, on either engine. The rules:
   real one, so a pair that reads the clock is withheld when one does, and so is one whose stored
   default still reads the real clock. The DuckDB engine freezes the clock at 2020-06-01 12:00:00
   UTC.
+- **A function of the DDL that draws a random value.** A pair that calls `random()`, a sequence
+  or a moving clock is `NONDET-SKIP`: run twice, one statement returns two lists. So is a pair
+  that calls a function the DDL creates, in a DDL one of whose `CREATE FUNCTION` statements
+  calls such a function in its text, its body included. Which of the DDL's functions makes the
+  call is not followed (one calls another), so every function of such a DDL is taken to; that
+  can only skip a pair it need not. Before, `SELECT r() FROM t` and the same query under
+  `WHERE true` were a counterexample, `r` being a function over `random()`. A function of the
+  DDL that calls none of them is run like any other: a volatile function that reads the table
+  its statement writes returns the same rows on every run, and a pair it tells apart is refuted.
 - **`LIMIT`/`OFFSET` over an unordered set.** The clauses are read off the parse, so `LIMIT (1)`,
   `FETCH FIRST ROW ONLY` and `LIMIT ($1)` count. A count that is a bare `$N` and nothing else is
   bound so that it cuts nothing: a `LIMIT` large, an `OFFSET` to 0 — except in half the
@@ -983,8 +1011,8 @@ application's own database:
 - any error, in a pair with a stood-in type;
 - beside a `$n`, any error but a syntax error or a missing column, table or schema.
 
-On SQLite a missing function is left out too: the application's SQLite may be compiled with it
-(`sqrt`), or the application may register it (`REGEXP`).
+On SQLite a missing function is left out too: the application may register it (`REGEXP`), or
+load an extension that has it.
 
 `csv` mode takes each name in `names.txt` to the corpus row its digits number (`pairNNNN` is row
 `NNNN`), prints a `name: LABEL Tms` line per row as it finishes (with `(ok=K/N)` after the label when
@@ -1156,8 +1184,85 @@ row trial has run out of time; nor where no trial before them ran both statement
 pair's verdict is the error those raised. A pair with no such column or parameter runs exactly the
 trials it ran without. The DuckDB engine draws none.
 
-The last block of all gives a parameter the one binding no domain holds, NULL:
-[A parameter may be NULL](#a-parameter-may-be-null).
+Two more blocks bind a parameter as no domain does: to NULL
+([A parameter may be NULL](#a-parameter-may-be-null)) and to a pattern
+([A `LIKE` parameter may be a pattern](#a-like-parameter-may-be-a-pattern)). The last block of all
+draws the rows themselves another way:
+[Rows the schema's constraints let in](#rows-the-schemas-constraints-let-in).
+
+### Rows the schema's constraints let in
+
+Every draw above is of one column on its own, from a small domain or from a value the pair
+names. Two kinds of table take no such row, or hardly one:
+
+- **A table a `CHECK` holds to other values**: a `NOT NULL` column under
+  `state IN ('on', 'off')` or `level >= 10` takes none of `'a'`, `'b'`, `'c'` or `0`, `1`, `2`.
+- **A table whose rows must name a row of another by several columns**: each column of the
+  foreign key is drawn on its own, so all of them seldom agree with one row of the table it
+  references.
+
+Such a table was empty on every trial. The run said so (`caveat: no generated row of gadget was
+accepted`), and a pair that differs only on a row of it had no counterexample (#603):
+
+```sql
+CREATE TABLE gadget (
+  id int PRIMARY KEY,
+  state varchar(8) NOT NULL CHECK (state IN ('on', 'off')),
+  level int NOT NULL CHECK (level >= 10)
+);
+SELECT id FROM gadget;
+SELECT id FROM gadget WHERE level > 10;
+```
+
+Where the schema has a `CHECK` that holds a column against constants, or a foreign key, the
+Postgres, the MySQL and the SQLite engines run a last `--trials / 4` trials, the constraint
+trials, from a stream of their own after every other block:
+
+- **A column a `CHECK` holds takes the values the `CHECK` accepts**, in every cell that is not
+  NULL. A `CHECK` is read off the DDL as a conjunction of comparisons of a column with a
+  literal, of `BETWEEN`s and of `IN` lists, and each says on which side of its constants the
+  rows are:
+  - `c >= 10` gives `10` to `13`, `c > 10` gives `11` to `14`, `c <= 10` gives `10` down to `7`
+    and `c < 10` gives `9` down to `6`;
+  - two ends give what both accept: `yr > 1701 AND yr < 2100` gives `1702` to `1705` and `2096`
+    to `2099`;
+  - `c IN ('on', 'off')` and `c = 5` give the list, and nothing else;
+  - a constant anywhere else in a `CHECK` (`c <> 7`, under an `OR`, a `NOT` or a function) gives
+    itself and its two neighbours, since which side the rows are on is not read;
+  - a date is stepped by the day, a timestamp by whole days, and a string is taken as it is. A
+    boolean, a JSON and an array column take nothing.
+
+  The pair's own literals for the column stay among its values as far as the `CHECK` leaves
+  room: inside the range, and none beside a list. So `yr = 2009` is still met by a row. A
+  column that may be NULL is NULL in one cell in five.
+- **A foreign key is filled from a row of the table it references.** The tables are drawn and
+  loaded one by one, a referenced table first, and a row's foreign key takes all its columns
+  from one row the engine has accepted into that table. Two keys over one column agree where a
+  row lets them. A key that may be NULL is left NULL one time in five. A key to the table itself
+  takes a row drawn before it.
+- **Every other column is drawn as in a literal trial**: from the pair's literals for it in
+  about half its cells, and from its small domain otherwise. On the Postgres engine a column of
+  a type with no ordinary domain (an enum, a range) takes its extended values.
+- **The engine still decides which rows are valid.** Nothing here evaluates a `CHECK`: what is
+  read off one only says where to draw, and a row the engine rejects is left out, as in every
+  other trial. A `CHECK` read wrongly costs rows, never a false counterexample.
+
+These trials count toward nothing, as the row and the extended trials do not: none is among the
+trials that ran, in the pair's verdict or in the trials and rows the run reports, so a pair can
+only gain a counterexample. One in which a statement raises is skipped and not reported
+(`100 / (level - 10)` raises on the row `level = 10`, which says nothing of the pair), and one in
+which a statement does not finish in time ends them. They are not run where no trial before them
+ran both statements, nor once an earlier block has run out of time; on the Postgres engine not
+under the gather rule, nor for a pair whose parameters do not line up. One thing they change
+beside a counterexample: the `no generated row of … was accepted` caveat is no longer said of a
+table these trials got a row into, since the pair was then not compared over an empty one.
+
+Every trial before them draws exactly what it drew, and a pair whose schema has no such `CHECK`
+and no foreign key runs exactly the trials it ran without. What is not read: a `CHECK` that
+compares two columns (`a <= b`) or an expression of one (`length(s) > 3`), the `CHECK` of a
+Postgres domain, and anything a trigger enforces. On the MySQL engine a `REFERENCES` written on
+a column is no foreign key, as it is none to MySQL. The DuckDB engine enforces neither
+constraint, and runs none of these trials.
 
 ## Validation
 

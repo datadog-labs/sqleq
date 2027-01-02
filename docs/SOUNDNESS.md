@@ -142,7 +142,8 @@ therefore **refuses** (returns an error) any construct it cannot lower faithfull
 functions (but for the one `RANK()` shape described below), `HAVING` it can't express, correlated columns it can't resolve,
 `LIKE ... ESCAPE`, set-returning functions (they expand one row into many, so modelling the call as
 a scalar understates cardinality; one shape is read, described below, and `unnest` of closed arrays as an item of a select list, [below](#the-rows-of-an-array-unnest-in-a-from)), `LATERAL` (but for the one form described below), `TABLESAMPLE`/`WITH ORDINALITY` (but for `unnest` of closed arrays in a `FROM`, [below](#the-rows-of-an-array-unnest-in-a-from)), `FETCH ... WITH
-TIES`, a `WITH` it cannot inline (`RECURSIVE`, or one with a data-modifying binding, at any level),
+TIES`, a `WITH` it cannot inline (`RECURSIVE`, or one with a data-modifying binding in a shape
+other than the one read below),
 etc. — rather than emitting best-effort IR. It never panics or exits on bad input: a statement whose
 expressions or set operations nest more than 1,024 levels deep, which the parser builds with a loop
 from a long chain such as `a + a + … + a`, is refused before any pass recurses on it.
@@ -344,6 +345,59 @@ transaction (`PREPARE TRANSACTION`), a `ROLLBACK TO` a savepoint the transaction
 a rolled-back transaction that holds a query or a data-modifying statement, which in a pair file may
 be the pair itself, run against what the `ROLLBACK` then undid. `sqleq-fuzz` does not run a DDL
 that holds a transaction statement: it answers `error`.
+
+### `ctid` is the place of a row, and the key of one heap
+
+Postgres puts six system columns on every table, and no DDL declares them. A pair that names one
+gets it as a column past the declared ones, which `*` does not return
+(`catalog::add_system_columns`). Five of them are nullable, no key, and of the opaque type whose
+`=` is not known to be identity. That says less than Postgres holds, which costs proofs and
+nothing else. `ctid` is read as what it is, as far as the DDL shows it (`catalog::Ctid`):
+
+- **On a table the DDL creates, a `tid` that is never NULL.** A `tid` is a block of the table's
+  heap and a place in the block, and its `=` compares the two numbers: two that are equal print
+  alike (`'(00,01)'` and `'(0, 1)'` are both `(0,1)`), so `ctid::text` is a function of the
+  value, and it is read where it was refused. No user column can take the name. A relation no
+  `CREATE TABLE` declares may be a view, which has no such column of the system's and may have
+  one of that name of any type, so under a catalog inferred from the queries alone `ctid` is as
+  opaque as it was.
+- **On a table whose scans read one heap, a key.** A row a statement can see has one place in
+  its heap, and no two rows share one. So `ctid` tells the rows of such a table apart as a
+  `PRIMARY KEY` does: `DELETE FROM t WHERE ctid IN (SELECT ctid FROM t WHERE p)` deletes the
+  rows `DELETE FROM t WHERE p` does, and `t JOIN t AS s ON t.ctid = s.ctid` is `t`. A scan of a
+  partitioned table reads each partition's heap, and a scan of a table another inherits from
+  reads that table's heap too, and a place in one heap is a place in the other. With one row in
+  each of two partitions, both at `(0,1)`, the `DELETE … WHERE ctid IN (…)` above deletes both
+  where `p` holds of one, on PostgreSQL 17 and 18. So `ctid` is a key only where the reading of
+  the DDL keeps a table its declared keys and the table is not partitioned. The flag that takes
+  a `PRIMARY KEY` from a table another inherits from takes this key with it, whichever
+  statement showed the inheritance, a rejected one included.
+
+A data-modifying statement may rest on the key because every scan in it reads the rows as they
+were before it. The subqueries of a `DELETE` or an `UPDATE`, a `WITH` binding and the `FROM`
+list all see the row the statement is about at the place it had: an `UPDATE` joined on `ctid`
+to a binding over its own table updates the rows the binding selected, each once, on both
+servers. The one read that sees a row after it is written is `RETURNING`, and there an `INSERT`
+or an `UPDATE` that names `ctid` is refused (#576, under "Shapes that look like something
+simpler"). A `WITH` binding that is itself an `UPDATE` or a `DELETE` hands its `RETURNING` on
+to the rest of the statement, and that refusal is the binding's too: the list of such a binding
+is refused where it names a system column, whether or not the query around it reads the list
+(`tests/pairs/refusals/writing_binding_update_returning_ctid.sql`, where the place an `UPDATE`
+returns is the place of no row the query can still see). A pair with an `INSERT` in a binding
+is not read at all.
+
+The pairs are `tests/pairs/constraints/ctid_*` (the key, and the two kinds of table that have
+none), `tests/pairs/dml/delete_by_ctid_*` (the `DELETE`, and the same over a partitioned table
+and through another table's `ctid`, each with rows that tell the two sides apart),
+`tests/pairs/casts/ctid_cast_to_text_under_a_moved_filter.sql` and
+`tests/pairs/params/ctid_compared_with_a_parameter.sql`. cvc5 reads the same key and answers
+neither the join of a table to itself nor the `DELETE` in a minute, over `ctid` or over a
+declared key, so those two carry no cvc5 pin.
+
+The other five are left as they were. `xmin`, `xmax`, `cmin` and `cmax` are numbers of a
+transaction and of a command, of which a plan says nothing: two rows written by one statement
+share all four, so none is a key (`tests/pairs/constraints/xmin_is_no_key.sql`). `tableoid`
+names an object. MySQL and SQLite have no such columns, and none is added in their dialects.
 
 ### `CHECK` and `FOREIGN KEY` constraints
 
@@ -898,6 +952,124 @@ what it is or refused:
   `'…'::jsonb`, which parses it. The cast is a function named after its target, one for each
   literal, as it is over a column. A cast of `NULL` stays a `CAST`: it is a NULL whatever the
   target.
+- **The plan has one type for a parameter, and Postgres one for each statement.** The two
+  statements of a pair can meet `$N` first at two different uses, and so type it two ways:
+  `n < $1 AND $1 / 2 > a`, over a `numeric` `n`, makes `$1` a `numeric`, and the same two
+  conjuncts the other way round an integer, whose `/` truncates. On `t = {(1, 1, 0.5)}` with
+  `$1 = 3` the first returns a row and the second none. The plan typed `$1` once for the pair,
+  as a `numeric`, and divided numerics in both, so both provers proved the pair (#583). A
+  parameter whose type inference gave is therefore asked what numbers it meets, over both
+  queries: its own type, which some use gave it, and the type of each operand beside it in a
+  comparison, arithmetic, `IN`, `BETWEEN`, `CASE` or `coalesce` and its kin. Any of those uses
+  may come first in one statement. One that meets two classes of number is typed by the order
+  of its uses, and then (`param_types::refuse_order_read`):
+  - *A division is refused* unless one of its operands is of another type than an integer
+    whatever the parameter is: a `numeric` column or literal, or arithmetic over one. A value
+    is an integer wherever the parameter is one through arithmetic, `CASE`, `coalesce` and its
+    kin, `abs`, `sum`, `max` and `min`, so `($1 + 1) / 2` is refused too. `$1 * 2`, `$1 + 1`
+    and `$1 % 2` are the same number for an integer and the `numeric` equal to it, and lower.
+  - *A function over its value is refused*, unless it gives the same number for an integer and
+    the equal `numeric` (`abs`, `mod`, `round`, `ceil`, `floor`, `trunc`, `sign`). Postgres has
+    `sqrt` for a `double precision` and for a `numeric`, and `sqrt(2)` is `1.4142135623730951`
+    as one and `1.414213562373095` as the other, which `=` tells apart.
+  - *A float and another class is refused outright.* `0.2 + 0.1` is `0.30000000000000004` as a
+    float and `0.3` as a `numeric`, and a float compares a `numeric` literal as the float
+    nearest to it: `f < $1 AND $1 + 0.1 > g` and `f < $1 AND $1 > 0.1000000000000000001`, each
+    against its conjuncts the other way round, were proved and are not equivalent. Nothing
+    reads the two alike, so there is no operation to single out.
+
+  Whatever its other uses, an inferred integer or `numeric` parameter that is an argument of a
+  function as it stands is refused as well: an untyped argument of a function with several
+  candidates for numbers is a `double precision` (`sqrt($1)`, `abs($1)`, `round($1)`), so
+  where that use comes first the parameter is no integer, and `a < $1` is not `a <= $1 - 1`.
+  The exception is a position where Postgres has one candidate and it reads an integer
+  (`left(s, $1)`, `substr(s, $1, $2)`, `repeat`, `lpad`, `rpad`, `chr`, `split_part`,
+  `array_length` and its kin).
+
+  One thing the plan does not say is needed for this. It spells `a::numeric / $1` and
+  `a / $1` alike, a conversion of `a` under a `numeric` division, which is what makes
+  `a::numeric / 2.0` and `a / 2.0` one term. Beside a parameter they are two things: the cast
+  makes `$1` a `numeric` wherever it comes, and the bare column an integer. So the lowering
+  marks a cast the query wrote (`types::WRITTEN`), the check reads a marked cast at the type it
+  names and every other conversion as the operand under it, and the mark is taken off before
+  the plan is emitted: no plan carries it. It is off as well wherever the lowering reads a term
+  as text, the name of a coercion spelled from the value beside it and the two plans a lock
+  clause is compared by, and it is set in the Postgres dialect only, the one that reads a
+  parameter. A conversion that lost its mark is read as the plan's own, which finds more
+  classes and refuses more. Until the mark is off, a marked cast is not equal to the unmarked
+  one, so `SELECT a::numeric / 2.0 … GROUP BY a / 2.0`, which Postgres accepts as one
+  expression, is refused as ungrouped.
+
+  Not refused: a parameter that every use types alike (`a::numeric / $1` beside `n < $1`), and
+  one typed two ways that nothing but comparisons, sums and products read. The pairs are
+  `tests/pairs/params/parameter_divided_*`, `parameter_*_function*`, `float_parameter_*` and
+  `parameter_multiplied_in_two_orders`.
+
+  **Two Postgres types can be one type to the plan, or none** (#584). The classes above are the
+  plan's. A `real` and a `double precision` are one opaque class of float; a parameter is a
+  `date` or a `timestamp` for the whole pair and converted where it meets the other; and under
+  an inferring catalog a cast to a float is a function whose result has no class. Postgres
+  converts between the two types of each such pair by itself, so both statements run, and each
+  reads the parameter as the type it met first: `r < $1 AND f < $1` over a `real` and a
+  `double precision` column makes `$1` a `real`, to which `0.1` is above the `0.1` the other
+  order compares `f` with; `d < $1 AND ts < $1` makes it a `date`, which drops the time of day
+  of `'2024-01-02 12:00'`; `ts < $1 AND tz < $1` a `timestamp`, which drops the offset of
+  `'12:00+05'`. Each was proved against its conjuncts the other way round. So the same check
+  asks each inferred parameter what types it meets as finely as the frontend can tell what
+  Postgres has there: the declared type of a column, the target of a cast (the cast rewrite
+  hands over the targets of the casts it made functions, and `date(x)` is one), and for
+  arithmetic over floats what Postgres computes with, a `real` over two of them and a
+  `double precision` over anything else. A parameter that meets two floats of two widths or a
+  float and another number, two of `date`, `timestamp` and `timestamptz`, or a value whose type
+  nothing names beside any of these or beside another such value, is refused. `x = ANY($1)` is
+  read as a comparison with `x`: the array is of its type.
+
+  Not refused: two types of two families, a `timestamp` and an `interval` in
+  `ts >= $1 AND ts < $1 + interval '1 day'`, or a `date` and an integer. Postgres converts
+  between none of them, so the statement that typed `$1` as the one fails where it meets the
+  other, and in the statements that run the order of the uses is one. Nor a parameter the query
+  casts: `casts::rewrite_casts` refuses a cast over a parameter unless every use of it states
+  the cast's type, so in `ts >= $1::date AND ts < $1::date + 1` against `ts::date = $1` the
+  parameter is a `date` in both. A parameter stored in two columns of two types, in a `VALUES`
+  row or a `SET` list, is no such pair either, whatever the frontend makes of it: Postgres
+  refuses to prepare the statement ("inconsistent types deduced for parameter"). The cost is an
+  `UPDATE` that stores a parameter in a column of one of these types and compares it with a
+  column of another: Postgres reads the `WHERE` first in both statements, and the check does
+  not follow the order. The pairs are
+  `tests/pairs/params/parameter_beside_*`, `parameter_divided_beside_a_cast_to_a_float`,
+  `array_parameter_beside_*`, `date_of_a_timestamp_against_its_day`,
+  `cast_parameter_beside_a_timestamp_and_a_date` and `cast_to_a_date_beside_a_date`.
+- **A parameter is typed where Postgres first meets it, whether or not anything reads that
+  use.** Two kinds of text are analysed by Postgres and not lowered, and each can hold a
+  parameter's first use (#582):
+  - *A part that changes no row.* A `WITH` binding nothing reads and the `ORDER BY` of a
+    subquery that takes no row slice are dropped before the pair is typed. In
+    `WITH c AS (SELECT id FROM t WHERE n < $1) SELECT a FROM t WHERE a < $1` the binding comes
+    first and `$1` is a `numeric`; the plan typed it from `a < $1`, as an integer, to which
+    `a < $1` is `a <= $1 - 1`, and `t = {(1, 2, 0)}` with `$1 = 2.5` tells those apart. A
+    parameter named in such a part of a statement and in another part of the same statement
+    is refused (`params::check_dropped`), by the place of each `$N` in the text, so a part the
+    normalizations moved or copied is still the part it was. The statement's own `ORDER BY`,
+    `LIMIT` and `OFFSET` are not such a part: Postgres reads them after everything else. The
+    same test stands in front of the pair that is settled as one query written twice: with the
+    binding gone, `WITH c AS (…n < $1…) SELECT $1 / 2 FROM t` and `SELECT $1 / 2 FROM t` are
+    one tree, and return `1.5` and `1`. A statement against itself is typed one way and is
+    still settled.
+  - *A part the two statements share.* A `RETURNING` list or an `ON CONFLICT` clause that is
+    the same text on both sides is not compared as values, on the argument that it is one
+    function of the rows the statement writes. It is one function only if its parameters have
+    one type: in `RETURNING n < $1, $1 / 2` the comparison makes `$1` a `numeric`, unless
+    something before the list made it an integer, and then the list returns `1` where it
+    returned `1.5`. So a parameter such a part names is named nowhere else in either statement
+    (`dml::shared_text`). A use that both statements read before the list does not help:
+    `WHERE n < $1 AND $1 > 0` and `WHERE $1 > 0 AND n < $1` type `$1` two ways for the list
+    after them. Two lists that differ are lowered and compared as values, and typed with the
+    rest.
+
+  A parameter named only in a dropped part, or only in a shared one, has whatever type that
+  part gives it in both statements, and lowers. The pairs are
+  `tests/pairs/params/parameter_typed_by_*`, `binding_nothing_reads_against_no_binding`,
+  `*_shared_returning_*` and `*_shared_conflict_*`.
 - **A second cast to the type a cast just gave is no cast.** In Postgres, `CAST(CAST(e AS T) AS T)`
   is `CAST(e AS T)`: the outer cast is handed a value of its own type, and a typmod's coercion and a
   domain's checks are idempotent. So it is removed before anything reads the tree
@@ -919,7 +1091,9 @@ what it is or refused:
   the statement: in `n + 0 = $1 AND $1 > 0`, over a `numeric` `n`, `$1` is a `numeric`. Type
   inference ranks its evidence by confidence instead, and reads no type off an expression, an
   aggregate or a subquery, so the type it gives a parameter can differ. A wider one (`numeric`
-  where Postgres says integer) quantifies over more values. A narrower one is unfaithful: an
+  where Postgres says integer) quantifies over more values, which is harmless where every
+  operation reads the parameter as the number it is (the next entry is about those that do
+  not). A narrower one is unfaithful: an
   integer `$1` makes `$1 > 0 AND $1 < 1` empty. So a parameter inference typed as an integer and
   that meets a `numeric` or float value in a comparison, arithmetic, `CASE` or `coalesce` and its
   kin is refused, whatever its other uses say, unless the pair casts it wherever it appears.
@@ -1020,8 +1194,10 @@ what it is or refused:
   functions those are is read off Postgres's catalog (`SET_RETURNING_FUNCTIONS`): every function
   `pg_catalog` marks as returning a set, 83 names in PostgreSQL 17, the ones of the extensions it
   ships, and Spark's. A call of one in an expression is refused wherever it stands, whether or not
-  the lowering reads that expression, but for the shape of the next point. A set-returning function
-  a user defines is a name like any other, as a volatile one is.
+  the lowering reads that expression, but for the shape of the next point. A function the pair's
+  DDL creates as returning a set is refused by its declaration ("A function the DDL creates is
+  read by its declaration", below); one that no DDL creates is a name like any other, as a
+  volatile one is.
 - **Where only the set of a function's rows is asked, the rows are read as one array.** `x IN
   (SELECT f(A))`, `x = ANY (SELECT f(A))`, `x NOT IN (SELECT f(A))` and `x <> ALL (SELECT f(A))`
   ask which values `f(A)` returns and not how many times, so there the call is not a scalar's
@@ -1123,8 +1299,75 @@ what it is or refused:
 - **A volatile function is not a function.** `random()`, `nextval`, `clock_timestamp()` and every
   other function Postgres declares volatile, in its core or in `pgcrypto` and `uuid-ossp`
   (`sqleq::VOLATILE_FUNCTIONS`), can give two calls with equal arguments two values, so a
-  call to one is refused rather than read as an uninterpreted function. A volatile function a user
-  defines is a name like any other.
+  call to one is refused rather than read as an uninterpreted function. So is a call of a function
+  the pair's own DDL creates volatile (the next point). A volatile function that no DDL creates
+  is a name like any other.
+- **A function the DDL creates is read by its declaration.** A call of a function the frontend
+  does not know is read as a function of its arguments: one value for equal arguments, one row
+  for each row. PostgreSQL reads the function by its declaration, and where the pair comes with
+  its DDL the declaration is there to read. It was not, and both provers proved each of these
+  pairs (#591):
+
+  ```sql
+  CREATE TABLE t (id bigint PRIMARY KEY, a integer, b integer);
+  CREATE FUNCTION r() RETURNS double precision LANGUAGE sql AS 'SELECT random()';
+  SELECT r() = r() FROM t;                         -- false, of almost every row
+  SELECT true FROM t;
+
+  CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT sum(a) FROM t';
+  UPDATE t SET a = (SELECT f());                   -- {(1, 10), (2, 20)}: 30 and 30
+  UPDATE t SET a = f();                            -- 30 and 50
+
+  CREATE FUNCTION g() RETURNS SETOF integer LANGUAGE sql IMMUTABLE AS 'SELECT 1 UNION ALL SELECT 2';
+  SELECT count(*) FROM (SELECT g() FROM t) AS s;   -- two rows for each row of t
+  SELECT count(*) FROM t;
+  ```
+
+  A function created without `IMMUTABLE` or `STABLE` is volatile: two calls need not agree, and
+  in a statement that writes it sees the rows the statement has written so far, where the
+  subquery of the first `UPDATE` is run once, before any. One that `RETURNS SETOF` or `RETURNS
+  TABLE` returns a row for each value, in a select list too. An aggregate (`CREATE AGGREGATE`)
+  returns one row for many. So a pair is refused when a statement of it calls, anywhere, a
+  function that a statement of its DDL
+
+  - creates without saying `IMMUTABLE` or `STABLE`, or as returning a set;
+  - creates as an aggregate;
+  - alters, other than to change its owner (which every dump does);
+  - creates in a statement the frontend's parser does not read, so that nothing says which of
+    these it is.
+
+  The call is found by the last part of its name, without the case, the schema or the
+  arguments, so one volatile `f` among overloaded ones makes every `f` one; that can only refuse
+  more. It is looked for in the whole statement, and not only where an expression is lowered: a
+  `RETURNING` list the two statements spell alike is never lowered, and a volatile function there
+  returns of each row what the rows written before it make it, which depends on an order no goal
+  compares. A function a `ROLLBACK` in the DDL undid counts. A DDL with such a statement whose
+  function's name cannot be read is not read at all. The check that two sides are one query
+  after normalization takes no DDL; beside a DDL of its own (`--ddl`, a corpus row) it is told
+  the DDL's functions, so that a binding read twice is not its inlined form where the binding
+  calls one.
+
+  A function created `IMMUTABLE` or `STABLE` that returns one value is read as a function of its
+  arguments, as before. That is what PostgreSQL promises of it within one statement: a stable
+  function reads the rows as they were when its statement began, like every scan of the
+  statement, so `UPDATE t SET a = f()` under the `f` above declared `STABLE` leaves 30 in both
+  rows (17.11 and 18.7). Its body is not read, and a function declared so that is not so is the
+  schema's error, which PostgreSQL does not catch either. **A function no statement of the DDL
+  creates is still a name like any other**, and so is every function where the catalog is
+  inferred from the queries alone and the input has no DDL: the assumption stands where there
+  is no declaration to read.
+
+  `sqleq-fuzz` runs a pair that calls such a function, and a volatile function that only reads
+  tables gives it the same rows on every run. It answers `NONDET-SKIP` where the pair calls a
+  function of a DDL one of whose functions calls a truly nondeterministic one (`random()`, a
+  sequence, a moving clock), as it does of a pair that calls that function itself; before, it
+  reported a counterexample between `SELECT r() FROM t` and the same query under `WHERE true`.
+
+  Pinned by `tests/pairs/refusals/function_the_ddl_creates_volatile_in_a_set.sql`,
+  `…_volatile_called_twice.sql`, `…_returning_setof.sql`, `…_returning_table.sql` and
+  `tests/pairs/refusals/aggregate_the_ddl_creates.sql`, each not equivalent on PostgreSQL 17 and
+  18, and by `tests/pairs/calls/function_the_ddl_creates_stable_in_an_update.sql`, which must
+  still prove.
 - **An aggregate is not a per-row function.** Every built-in Postgres aggregate is modelled or
   refused: modelled as the prover's own (`count`, `sum`, `avg`, `min`, `max`) or as an uninterpreted
   function of the bag of its inputs (`bool_or`, `bit_or`, `var_pop` over an exact type, `regr_count`,
@@ -1139,11 +1382,107 @@ what it is or refused:
   SQL/JSON `ON NULL` and `RETURNING` clauses, an `ORDER BY` or `WHERE` inside the parentheses and
   `IGNORE NULLS` are refused, and so are `DISTINCT`, `FILTER` and `*` on a call that is not a known
   aggregate. `SELECT … INTO`, which creates a table, is refused too.
+- **A system column the statement itself sets is no value of a row (#576).** A returned row is
+  read as a function of rows that are compared: the rows an `INSERT` adds, the rows an `UPDATE`
+  matched with their new values, the rows a `DELETE` removes. On that argument a list the two
+  sides share is not read at all. Five of the six system columns of a Postgres table are no such
+  function where the statement sets them. On a row an `INSERT` or an `UPDATE` writes, `ctid` is
+  where the new version landed, which follows the order the statement wrote its rows in, and
+  `xmin`, `cmin`, `xmax` and `cmax` are the transaction and the command that wrote it.
+  `INSERT INTO t VALUES (1, 10), (2, 20) RETURNING id, ctid` and the same over
+  `(2, 20), (1, 10)` store one table and return two bags, on PostgreSQL 17 and 18, and
+  sqleq-solver and cvc5 proved the pair; they proved an `UPDATE` against the same `UPDATE`
+  joined to an ordered subquery of its table, which writes the new versions in another order.
+  A `DELETE` returns the row it removes: `ctid` and `xmin` as the table held them, and `xmax`,
+  `cmin` and `cmax` as the `DELETE` stamped them on its way. So a `RETURNING` list that names
+  one of the five in an `INSERT` or an `UPDATE`, or one of the last three in a `DELETE`, is
+  refused, on one side or on both. It is refused at any depth: inside a subquery the name may
+  be the subquery's own scan, a row as the table holds it, and telling the two apart is scoping
+  the check does not do. `tableoid` stays readable, and so do all six in a `WHERE` and in a
+  query, where the row is one the table holds. For the transaction and command ids the refusal
+  is the cautious answer: two statements at one place in one transaction would return the same
+  ones, and the claim is about a database of rows, which hold neither. `sqleq-fuzz` answers
+  `not-comparable` for the same lists. It runs the two sides one after the other in one
+  transaction, each as a command of its own behind a savepoint, so these columns differ between
+  its two runs of any pair, of one statement against itself too, and it had reported a
+  counterexample for each. The pairs are `tests/pairs/refusals/*_returning_ctid_in_two_orders`,
+  `refusals/update_returning_xmin`, `refusals/delete_returning_xmax` and
+  `dml/delete_returning_ctid_and_xmin`.
 - **A join-delete or join-update is a semi-join only when nothing it assigns or returns reads the
   join.** `DELETE FROM t USING u WHERE p` deletes the rows `EXISTS (SELECT 1 FROM u WHERE p)` keeps,
   but when several `u` rows match, a `SET` or `RETURNING` reading `u` takes an unspecified one of
-  them. Those are refused, and so is a bare `RETURNING *`, which reaches `u`'s columns. Reading `u`
-  includes naming it: `RETURNING u` is its whole row, and so is `row_to_json(u)`.
+  them. A `RETURNING` that reads `u` is refused, and so is a bare `RETURNING *`, which reaches `u`'s
+  columns. Reading `u` includes naming it: `RETURNING u` is its whole row, and so is
+  `row_to_json(u)`. A `SET` that reads `u` is not a semi-join and is read as the entry below says.
+- **An `UPDATE … FROM` whose `SET` reads the `FROM` list is its join only where no row matches
+  twice, and the plan says so.** `UPDATE t SET c = u.x FROM u WHERE p` is read over `t` left-joined
+  to `u` on `p`: a row of `t` that matches no row of `u` keeps its values, and one that matches a
+  row takes them from it (`src/dml.rs`, "An `UPDATE … FROM` that reads its `FROM` list"). A row
+  that matches several rows of `u` is in that join once for each, where Postgres updates it once,
+  from one of them that it does not specify. On such a database the join is not the statement,
+  and the database is still inside the claim. Five things keep the reading honest.
+  - *The assumption is a goal of the pair.* Each side read this way adds a goal,
+    `determinacy-a` or `determinacy-b`, whose two queries are that side's own: the target's rows
+    once for each match (`FROM t, u WHERE p`) against once for having one (`FROM t WHERE EXISTS
+    (…)`). The two are equal on a database exactly where no row of the target matches twice
+    there, so a proof of the goal says the join is the statement on every database. The pair is
+    proved only where every such goal is, beside its claims.
+  - *Its role is written out.* The goal's `role` is `assumption`, where a claim's is `claim`
+    (`ir::Role`). A database that tells an assumption's two queries apart is one the other goals'
+    plans do not state the pair on, and no database on which the two statements differ. So
+    `sqleq-cvc5` never calls a model of such a goal exact, and neither a model of a claim found
+    while an assumption stands unproved: it answers the assumptions first. A reader that does
+    not know a role refuses the plan.
+  - *A matched row is known by a marker, not by the predicate.* The joined side carries a constant
+    column of the frontend's own (`q_m.q_match`), which is `NULL` exactly beside a row that
+    matched nothing. `p` cannot say that: over an empty `u`, `u.k = t.k OR t.a = 1` matches no
+    row and is true of the `NULL`s beside a row whose `a` is 1. A statement that uses one of the
+    marker's two names itself is refused, since the marker is one more relation in the scope its
+    own names are read in.
+  - *One `WITH` for both statements.* An assumption is about one statement, and its two queries
+    stand one on each side of the pair, where a statement's `WITH` goes with the query in its
+    place. A block about one statement would then read its names under the other's bindings, so
+    a pair read this way is refused unless its two `WITH` clauses are the same, or neither
+    statement has one.
+  - *Strict.* Two statements that would take their values from the same one of several rows, or
+    whose values do not depend on which it is, are not proved. Which row Postgres takes is not
+    specified, and nothing here says two statements are given the same one.
+
+  A side whose `FROM` only filters is the semi-join it was and adds no goal. A `RETURNING` item
+  that may read the `FROM` list is the next entry; on a `DELETE`, one that may read the `USING`
+  list is still refused. The pairs are `tests/pairs/dml/update_from_*`.
+- **An `UPDATE … FROM` whose `RETURNING` reads the `FROM` list returns a row for every match,
+  where no row matches twice.** `UPDATE t SET c = e FROM u WHERE p RETURNING t.id, u.x` returns,
+  for each row it updates, the row of `u` it took beside the target's row as the statement
+  leaves it. Such a statement is read over its join whatever its `SET` reads, with the
+  assumption goal of the entry above, and its list is the pair's second goal, the query
+  `SELECT … FROM t CROSS JOIN u WHERE p` (`src/dml.rs`, "A list that reads `F`"). It rests on
+  this, the same on 17.11 and 18.7:
+  - *One row for each row updated, from one match.* A row of `t` that matches two rows of a
+    keyless `w` is returned once, with `w.x = 5` under one order of `w`'s rows and `6` under
+    another. So the query, which has a row for every match, is the statement only under the
+    assumption, and a `SET` that reads nothing of the list does not lift it.
+  - *Always a goal of its own.* A list the two sides share is elsewhere never read, the rows it
+    is applied to being compared in its place. Two lists of one text over two joins return two
+    things, so a list that reads the `FROM` list is read on both sides whatever its text.
+  - *The row as it is left.* A column of the target in the list is the value stored: after
+    `SET a = a + 1`, `RETURNING a, u.s` returns the new `a`, and after `SET a = 2.5` over an
+    `integer` column, `3`. So each assigned column is written as the cast of its assigned value
+    to the column's declared type, and the names inside that value are the row's as it was.
+  - *Whose name it is.* A column under the target's qualifier, and a bare name the target
+    declares: Postgres refuses a bare name two relations have (`column reference "x" is
+    ambiguous`), so in a statement that runs such a name is the target's alone, and a bare name
+    is a column before it is a relation's row. Every other name is left for the lowering to
+    find in the list or refuse.
+
+  Refused, by name: a wildcard other than the target's own (a bare `*` holds the list's columns
+  after the target's, and which columns a relation of the list has is known only for a table
+  that no binding of an enclosing `WITH` hides); an item that reads a whole row, the target's or
+  a list relation's (#535); a subquery; a system column. The two statements still need one
+  `WITH`, and the reading is as strict as the entry above: a list whose value does not depend
+  on which row matched (`RETURNING w.k` under `WHERE w.k = t.c`) is not proved without a key.
+  The pairs are `tests/pairs/dml/update_from_*returning*` and
+  `tests/pairs/refusals/update_from_returning_*`.
 - **A row assignment is the assignments of its fields.** `UPDATE t SET (a, b) = (x, y)` is
   `SET a = x, b = y`: each column takes the field at its place, and every field is read off the
   row as it was before the statement, as every value of a list of assignments is, so
@@ -1163,8 +1502,9 @@ what it is or refused:
   union does. Each goal is lowered from the pair again, through every refusal and rewrite the
   union passes, and a pair with a goal that does not lower has no list. A reader that knows the
   field reads the list in full or refuses the plan (`goals:…`): a goal it skipped would be a
-  question nobody asked. And a goal's role is written out (`claim`), so that a later goal that
-  states an assumption cannot be read as a part of the claim by a build that does not know it.
+  question nobody asked. And a goal's role is written out (`claim`, or `assumption` for what the
+  claims' plans take for granted, as in the entry above), and a role a build does not know is a
+  plan it refuses, so that no goal is read as something it is not.
 - **Two `RETURNING` lists that differ are two queries.** A list the two sides share is never
   read: the rows it is applied to are compared in its place (the entry above). Where the two lists
   are not one projection, each is read as the query it is over the rows its statement returns
@@ -1200,6 +1540,158 @@ what it is or refused:
   the defaults and the generated values of the columns it leaves out. A list on one side only is
   refused as before. The pairs are `tests/pairs/dml/*_returning_*` whose lists differ, with the
   refusals in `tests/pairs/refusals/returning_*`.
+- **A `WITH` binding that writes is the rows it returns, and the pair is two goals.**
+  `WITH w AS (UPDATE t SET … WHERE p RETURNING L) SELECT … FROM w …` leaves a table and returns
+  the rows of its own query. A pair of such statements is compared on both: the goal `rows` is
+  what the two bindings leave, as two `UPDATE`s or two `DELETE`s with no list are compared, and
+  the goal `result` is the two queries, each with its binding read as the rows it returns
+  (`src/dml.rs`, "A binding that writes"). That reading rests on how Postgres runs such a
+  statement, the same on 17.11 and 18.7:
+  - *Every scan reads the rows as they were.* The binding's subqueries and the query around it
+    see no row the binding wrote: `SELECT … FROM t` beside a binding that updates `t` returns the
+    rows as they were, and only the binding's `RETURNING` shows them as they are left.
+  - *The binding runs once, to the end.* A query that never names it, names it twice, or stops
+    after one row leaves the same table, and two mentions of it are the same rows. So the rows
+    it leaves are a goal whatever the query reads, and a binding with no `RETURNING` still has
+    one.
+  - *The rows it returns are a query.* A `DELETE` returns from the rows it deletes, as they
+    were, and an `UPDATE` from the rows it matched, as it leaves them, which is the reading of
+    the entry above with everything that entry refuses: a subquery or a system column in the
+    list, the target's whole row, an `UPDATE` of a table with a generated column. What is stored
+    is what is read: after `SET i = 2.5` the query around the binding reads `3`.
+
+  These are refused, the first because the binding's statement is written as a query where it
+  was a statement, and the second because the rows are not all a statement can read.
+  - *A name that changes hands.* A binding is in scope after its own definition, so inside
+    `WITH t AS (DELETE FROM t RETURNING *)` the `t` is the table, and so is the name of a later
+    binding. And the target of a statement that writes is a table whatever is bound before it:
+    in `WITH t AS (SELECT …), w AS (UPDATE t SET … WHERE id IN (SELECT id FROM t))` the first
+    `t` is the table and the second the binding. As a query, each would be read as the binding.
+    So a binding is refused whose target is called as any binding of its `WITH`, or whose
+    statement names a relation called as it is or as a later binding.
+  - *What sees the write.* The rows are as they were; what the write leaves on them and on the
+    transaction is not, and when the binding runs is the executor's choice: once the query is
+    done, if the query never reads it, and earlier where something does. Over
+    `t = {(1, 10, 1), (2, 20, 2)}`, with `(SELECT count(*) FROM w) >= 0` in the `WHERE` to run
+    the binding first, on both servers:
+
+    ```sql
+    WITH w AS (UPDATE t SET a = a WHERE b = 1 RETURNING id)
+    SELECT t.id FROM t WHERE (SELECT count(*) FROM w) >= 0 AND t.xmax <> 0;            -- 1
+    WITH w AS (UPDATE t SET a = a WHERE b = 2 RETURNING id)
+    SELECT t.id FROM t WHERE (SELECT count(*) FROM w) >= 0 AND t.xmax <> 0;            -- 2
+    WITH w AS (UPDATE t SET a = a WHERE b = 1 RETURNING id)
+    SELECT txid_current_if_assigned() IS NULL FROM (SELECT count(*) FROM w) AS s;      -- false
+    WITH w AS (UPDATE t SET a = a WHERE false RETURNING id)
+    SELECT txid_current_if_assigned() IS NULL FROM (SELECT count(*) FROM w) AS s;      -- true
+    ```
+
+    Each pair leaves one table and returns, read as stored data, the same rows. So a statement
+    with a binding that writes is refused where anything in it, any query and any binding, names
+    `xmax`, `cmin` or `cmax` (the write stamps all three on the row version it replaces or
+    deletes, which the statement still reads), calls `pg_current_xact_id_if_assigned()` or
+    `txid_current_if_assigned()` (NULL until the transaction writes), or carries a row lock: see
+    [the section on locks](#a-row-lock-is-part-of-the-query-and-its-place-is-part-of-the-lock).
+    `xmin`, `ctid` and `tableoid` of that version are as they were. A function Postgres declares
+    volatile is refused in any statement, and a system relation such as `pg_locks` or
+    `pg_stat_activity`, which shows the transaction's id once it writes, is no table of a
+    pair's. What is left is the assumption made of every name the frontend does not know: a
+    function or a view a user defines is a function of its arguments and a table of its rows.
+    One that reads a table by itself can see the write, here as in an `UPDATE`, where
+    `SET a = (SELECT f())` and `SET a = f()` store two things under a volatile `f` that sums the
+    column. `sqleq-fuzz` answers `not-comparable` where such a statement reads one of the three
+    columns: they hold the id of the transaction that ran it.
+  - *An `INSERT` in a binding*, and an `UPDATE … FROM` whose `SET` reads its `FROM` list, whose
+    assumption goals are not carried to this shape.
+  - *Two statements that do not write the same tables*, a binding on one side only among them,
+    and two statements of two kinds on one table: the two sides have no table goal in common.
+    More than one statement that writes is the next entry.
+
+  A parameter is typed by the whole statement, and the binding comes first in it: Postgres reads
+  the binding's `WHERE`, then its list, read or not, then its `SET`, and the query around the
+  binding after all three. So the list of a binding nothing reads changes no row and can still
+  hold a parameter's first use: beside `RETURNING v < $1` over a `numeric` column the `SET`
+  divides `$1 / 2` as a `numeric`, beside `RETURNING v` as an integer, and at `$1 = 3` the two
+  store two values. No rule is added for it. The tests of the entry on a parameter typed where
+  Postgres first meets it (#582) are made on the statement as it is written, binding and query
+  together, so a parameter named in a list nothing reads and in a part that is kept is refused
+  (`tests/pairs/dml/writing_binding_list_nothing_reads_that_types_a_parameter.sql`), and a
+  parameter a list that is read narrows is refused as it is anywhere else.
+- **Several statements that write are a goal for each table they write.** A statement may
+  write more than one table, by several bindings and by itself under them:
+
+  ```sql
+  WITH gone AS (DELETE FROM p WHERE g = $1 RETURNING id),
+       kids AS (DELETE FROM c WHERE pid IN (SELECT id FROM gone) RETURNING id)
+  DELETE FROM d WHERE cid IN (SELECT id FROM kids);
+  ```
+
+  Each of them is read by itself, as the one binding of the entry above is, and a pair of such
+  statements is a list of goals: `rows:<table>` for each table the two write, which is the
+  goal of the two statements on that table as a pair of their own, and `result` where the two
+  return rows (`src/dml.rs`, "Several statements that write"). It rests on this, the same on
+  17.11 and 18.7:
+  - *Each reads the tables as they were, and the rows the bindings before it return.* Two
+    bindings on two tables each read the other's table as it was, whichever is written first,
+    and one that nothing names runs all the same.
+  - *The statement itself is one more of them.* It stands after every binding and can name
+    each. Its `RETURNING` is the rows the statement returns, as a query's rows are: so
+    `UPDATE … RETURNING L` and `WITH w AS (UPDATE … RETURNING L) SELECT … FROM w` are compared,
+    and return the same rows and leave the same table. The statement's own rows come in no
+    order, so a query that sorts them is an `ORDER BY` on one side only, and the pair is
+    `-unordered` as two queries would be
+    (`tests/pairs/dml/writing_statement_update_against_an_ordered_query_over_its_binding.sql`).
+  - *The goals are matched by the table.* The two statements must write the same tables, each
+    by statements of one kind, and both return rows or neither does. Which of a side's
+    statements is a binding, and in what order they are written, is not compared:
+    `WITH w AS (DELETE FROM t …) DELETE FROM u …` and
+    `WITH w AS (DELETE FROM u …) DELETE FROM t …` leave the same two tables.
+
+  That each statement's write is all the whole statement does to its table holds where no two
+  of them reach one row. So a statement is refused where they may:
+  - *One table written twice.* Over `t = {(1, 5, 1)}`,
+    `WITH w AS (DELETE FROM t WHERE id = 1) UPDATE t SET a = 9 WHERE id = 1` leaves `(1, 9, 1)`
+    and `WITH w AS (UPDATE t SET a = 9 WHERE id = 1) DELETE FROM t WHERE id = 1` leaves no row;
+    of two bindings that update one row, the one the executor runs first writes it and the other
+    returns nothing. Read each by itself, the two statements of that pair delete the same rows
+    and update the same rows.
+  - *Two tables that may hold one row.* A partitioned table holds its partitions' rows, a
+    table those of the ones that inherit from it, a view a table's. Over a table `u` partitioned
+    by list, its partition `u9` and the row `(1, 9)`,
+    `WITH w AS (DELETE FROM u9 WHERE k = 1) UPDATE u SET k = 5 WHERE k = 1` leaves `(5, 9)` and
+    the same two statements the other way round leave no row. So where a statement writes more
+    than one table, each must be one the DDL creates and shows neither partitioned nor
+    inherited from: the tables whose `ctid` is a key (see "`ctid` is the place of a row").
+  - *A foreign key that acts.* `ON DELETE CASCADE` deletes the rows of another table, `SET NULL`
+    and `SET DEFAULT` write them, and the three `ON UPDATE` do the same. Under
+    `ON DELETE SET NULL`, a binding that updates a row of the referring table returns it with
+    the key the statement then sets to NULL. So a statement is refused where two of the tables
+    it writes are each at an end of such a key, whatever tables the keys tie: one write may
+    reach the other's rows, or both a third table's. The keys are read off the whole DDL by
+    their words (in a statement the parser rejects, the words alone, which then count for every
+    table), by last names, and through the tables that hold one another's rows. A key that only
+    refuses (`NO ACTION`, `RESTRICT`) writes nothing, and a statement it stops is outside the
+    claim.
+  - *A trigger or a rule* on a table it writes, as for one statement.
+  - *An `INSERT`*, in a binding or as the statement itself, and a `MERGE`.
+
+  One statement that writes is asked none of the first three beyond what a bare statement is:
+  what a key's action then does is a function of the one write. `sqleq-fuzz` runs such a pair
+  as it runs any that writes, observing the rows returned and every table the pair names, and
+  now compares a query one of whose bindings writes with a statement that writes and returns
+  rows, where it answered `not-comparable` (two kinds). The pairs are
+  `tests/pairs/dml/writing_statement_*` and `tests/pairs/dml/writing_bindings_*` (those that
+  must prove, and near misses each with rows that tell the two sides apart on both servers) and
+  `tests/pairs/refusals/writing_statement*` and `writing_binding_under_an_insert` (the
+  refusals, three of them with such rows).
+
+  The order of the pair's rows is the order of the two queries, read off the `result` goal's
+  plan; a sort key no returned column holds is not compared for such a pair, which is then
+  `-unordered`. `sqleq-fuzz` observes each side as it does a mutation with a `RETURNING`: by the
+  rows it returns and by every table it leaves, so a difference in what the bindings store is a
+  counterexample whether or not the queries show it. The pairs are
+  `tests/pairs/dml/writing_binding_*`, with the refusals in
+  `tests/pairs/refusals/writing_binding_*`.
 - **A quoted name keeps its case.** A name is folded as Postgres folds it: an unquoted one to lower
   case (ASCII only, as under a multibyte server encoding), a quoted one not at all. So a column
   declared `"A"` is not read by `A`, a table alias `"X"` is not `x`, a `WITH "T"` binding is not a
@@ -1942,6 +2434,24 @@ PostgreSQL 17 tells them apart under its default `READ COMMITTED`:
 So the pair is refused, and `tests/pairs/locking/lock_moved_into_a_cte.sql` pins it. Accepting it
 would mean a proof no longer speaks of what a query does beside other transactions, which is what
 a lock clause is written for.
+
+**Beside a `WITH` binding that writes, a lock does something on a quiet database too.** A clause
+skips a row its own statement has written by the time the clause reaches the row, and when a
+binding that writes is run is the executor's choice: once the query around it is done, if the
+query never reads it, and earlier if something does. Over `t = {(1, 10, 1)}`, on PostgreSQL 17.11
+and 18.7:
+
+```sql
+WITH w AS (UPDATE t SET a = a + 1 WHERE b = 1 RETURNING id)
+SELECT t.id FROM t WHERE t.b = 1 FOR UPDATE;                                   -- 1
+WITH w AS (UPDATE t SET a = a + 1 WHERE b = 1 RETURNING id)
+SELECT t.id FROM t WHERE t.b = 1 AND (SELECT count(*) FROM w) >= 0 FOR UPDATE; -- no row
+```
+
+The two carry one clause in one place, and with it set aside they are one query to every prover,
+since the added condition is true of every row. So a statement with a binding that writes is
+refused with a lock clause anywhere in it, a subquery or another binding included
+(`tests/pairs/locking/lock_beside_a_binding_that_writes.sql`).
 
 ## The parameter assumption: `$N` on one side is `$N` on the other
 

@@ -4,8 +4,8 @@
 // Copyright 2026-Present Datadog, Inc.
 
 //! `sqleq-cvc5` answers a plan that lists its pair's goals goal by goal: the pair is proved where
-//! every goal is, a model of one goal is the pair's, and a list it does not read in full leaves
-//! the pair unanswered.
+//! every goal is, a model of one goal is the pair's unless an assumption stands in the way, and a
+//! list it does not read in full leaves the pair unanswered.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -103,11 +103,12 @@ fn a_list_that_is_not_read_in_full_leaves_the_pair_unanswered() {
         job
     };
     let first = whole["ir"]["goals"][0].clone();
-    let mut assumed = whole["ir"]["goals"][1].clone();
-    assumed["role"] = json!("assumption");
+    // A role this build does not know: what the goal is to the pair is not for it to guess.
+    let mut hinted = whole["ir"]["goals"][1].clone();
+    hinted["role"] = json!("hint");
     let jobs = [
         with("empty", json!([])),
-        with("assumption", json!([first, assumed])),
+        with("role", json!([first, hinted])),
         with("no-plan", json!([{"name": "rows", "role": "claim"}])),
         // And the run goes on: the next job is answered.
         whole.clone(),
@@ -119,9 +120,69 @@ fn a_list_that_is_not_read_in_full_leaves_the_pair_unanswered() {
         .collect();
     assert_eq!(
         read,
-        [("empty", "NOTRANS", true), ("assumption", "NOTRANS", true), ("no-plan", "NOTRANS", true), ("same", "EQ", false)],
+        [("empty", "NOTRANS", true), ("role", "NOTRANS", true), ("no-plan", "NOTRANS", true), ("same", "EQ", false)],
         "{rows:?}"
     );
+}
+
+/// `job`, with goal `k` stating an assumption.
+fn assume(name: &str, pair: &str, k: usize) -> Value {
+    let mut job = job(name, pair);
+    job["ir"]["goals"][k]["role"] = json!("assumption");
+    job
+}
+
+/// A database that tells an assumption's two queries apart is one the claims' plans do not state
+/// the pair on, and no database on which the pair's statements differ: never an exact model.
+#[test]
+fn a_model_of_an_assumption_is_a_candidate() {
+    let rows = run("assumed-model", &[assume("guarded", GUARDED, 1)], &[]);
+    assert_eq!(said(&rows[0]), ("NEQ", Some("returning")), "{rows:?}");
+    assert_eq!(rows[0]["model_exact"], json!(false), "{rows:?}");
+    assert!(rows[0]["model_inexact"].as_str().is_some_and(|w| w.contains("of the assumption returning")), "{rows:?}");
+}
+
+/// The assumptions are asked first, wherever the list has them: a claim's model is one of the
+/// pair only on a database where every assumption holds.
+#[test]
+fn an_assumption_is_answered_before_the_claims() {
+    // Two goals with a model each, the claim listed first. The row is the assumption's.
+    let mut both = job("both", GUARDED);
+    let mut assumed = both["ir"]["goals"][1].clone();
+    assumed["name"] = json!("assumed");
+    assumed["role"] = json!("assumption");
+    let claim = both["ir"]["goals"][1].clone();
+    both["ir"]["goals"] = json!([claim, assumed]);
+    // An assumption that is proved, listed after a claim with a model: the model is the pair's.
+    let rows = run("assumed-first", &[both, assume("proved", GUARDED, 0)], &[]);
+    assert_eq!(said(&rows[0]), ("NEQ", Some("assumed")), "{rows:?}");
+    assert_eq!(rows[0]["model_exact"], json!(false), "{rows:?}");
+    assert_eq!(said(&rows[1]), ("NEQ", Some("returning")), "{rows:?}");
+    assert_eq!(rows[1]["model_exact"], json!(true), "{rows:?}");
+}
+
+/// A bounded search proves nothing, an assumption included, so a model of a claim found under
+/// one is a candidate.
+#[test]
+fn a_bounded_model_under_an_assumption_is_a_candidate() {
+    let rows = run("assumed-bounded", &[assume("guarded", GUARDED, 0)], &["--bound=2"]);
+    assert_eq!(said(&rows[0]), ("NEQ", Some("returning")), "{rows:?}");
+    assert_eq!(rows[0]["model_exact"], json!(false), "{rows:?}");
+    assert!(rows[0]["model_inexact"].as_str().is_some_and(|w| w.contains("under the assumption rows")), "{rows:?}");
+}
+
+/// The plan of an `UPDATE … FROM` whose `SET` reads its `FROM` list: proved where the joined
+/// table has a key, and where it has none the assumption has a model, which is a candidate.
+#[test]
+fn a_join_update_is_proved_only_where_its_assumption_is() {
+    let pair = "UPDATE t SET a = u.x FROM u WHERE u.k = t.b;
+                UPDATE t SET a = u.x FROM u WHERE t.b = u.k;";
+    let keyed = job("keyed", &format!("CREATE TABLE u (k INT PRIMARY KEY, x INT);\n{pair}"));
+    let keyless = job("keyless", &format!("CREATE TABLE u (k INT, x INT);\n{pair}"));
+    let rows = run("join-update", &[keyed, keyless], &[]);
+    assert_eq!(said(&rows[0]), ("EQ", None), "{rows:?}");
+    assert_eq!(said(&rows[1]), ("NEQ", Some("determinacy-a")), "{rows:?}");
+    assert_eq!(rows[1]["model_exact"], json!(false), "{rows:?}");
 }
 
 /// Under `--bound`, no model within the bound is said of the pair where it holds of every goal,

@@ -548,9 +548,53 @@ fn reject_qualified_builtin_agg(full: &str, bare: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `name`, a function's unqualified name in any case, is on [`VOLATILE_FUNCTIONS`].
+/// Whether a call of `name`, a function's unqualified name in any case, is one PostgreSQL may not
+/// evaluate alike each time: a function on [`VOLATILE_FUNCTIONS`], or one the DDL of the pair this
+/// thread is reading creates and does not show to be a function of its arguments (a volatile one,
+/// one that returns a set, an aggregate; see [`crate::beside_ddl`]).
 pub fn is_volatile(name: &str) -> bool {
-    VOLATILE_FUNCTIONS.iter().any(|v| v.eq_ignore_ascii_case(name))
+    VOLATILE_FUNCTIONS.iter().any(|v| v.eq_ignore_ascii_case(name)) || declared_unread(name).is_some()
+}
+
+thread_local! {
+    /// The functions the DDL of the pair this thread is reading creates or alters, each with what
+    /// the DDL does to it, that no call of is read as a function of its arguments
+    /// (`catalog::UnreadFunction`). Empty outside a [`FunctionScope`].
+    static UNREAD_FUNCTIONS: std::cell::RefCell<Vec<(String, &'static str)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What [`crate::beside_ddl`] returns: when it is dropped, the functions the DDL creates are
+/// names like any other again. Inside the crate, what `function_scope` returns, which ends what
+/// `declare_unread` named since.
+pub struct FunctionScope(usize);
+
+impl Drop for FunctionScope {
+    fn drop(&mut self) {
+        UNREAD_FUNCTIONS.with(|f| f.borrow_mut().truncate(self.0));
+    }
+}
+
+/// Until the value returned is dropped, the functions [`declare_unread`] names stay named: a pair
+/// is read beside the functions its own DDL creates, and the next pair beside its own. Scopes
+/// nest, an inner one adding to what the outer one holds.
+#[must_use = "the functions the DDL creates are names like any other again when this is dropped"]
+pub fn function_scope() -> FunctionScope {
+    FunctionScope(UNREAD_FUNCTIONS.with(|f| f.borrow().len()))
+}
+
+/// Name, for the [`function_scope`] this thread is in, the functions a DDL creates that no call of
+/// is read as a function of its arguments (`catalog::Catalog::unread_functions`).
+pub fn declare_unread(functions: &[crate::catalog::UnreadFunction]) {
+    UNREAD_FUNCTIONS.with(|f| f.borrow_mut().extend(functions.iter().map(|u| (u.name.clone(), u.why))));
+}
+
+/// What the DDL of the pair this thread is reading does to the function `name`, an unqualified
+/// name in any case, if it is one [`declare_unread`] named: `creates as a volatile function`,
+/// say. Matched as [`is_volatile`] matches, without the schema and without the case, which can
+/// only refuse more: `public.f` and `"F"` are `f` to it.
+pub fn declared_unread(name: &str) -> Option<&'static str> {
+    UNREAD_FUNCTIONS.with(|f| f.borrow().iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, why)| *why))
 }
 
 /// Whether `name`, a function's unqualified name in any case, is on [`SET_RETURNING_FUNCTIONS`].
@@ -748,9 +792,65 @@ pub(crate) fn reserved_identifier(sql: &str) -> Result<Option<String>> {
     }))
 }
 
+/// The refusal of a call of `name`, a function the DDL creates or alters ([`declared_unread`]),
+/// `why` being what the DDL does to it.
+pub(crate) fn unread_call(name: &str, why: &str) -> crate::error::FrontendError {
+    unsupported(format!(
+        "a call of {name}, which the DDL {why}: a function the DDL creates is read as a function of its \
+         arguments only where it is created IMMUTABLE or STABLE and returns one value"
+    ))
+}
+
+/// SOUNDNESS GUARD (#591): refuse a pair one of whose statements calls a function the DDL creates
+/// or alters that is not read as a function of its arguments ([`declared_unread`]), anywhere in
+/// it, in an expression or as a table function.
+///
+/// The lowering refuses such a call where it lowers one ([`reject_nondeterministic`]), and not
+/// every part of a statement is lowered: a `RETURNING` list the two statements spell alike is
+/// read as a function of the rows returned, and the list itself dropped. A volatile function there
+/// sees the rows its statement has written so far, so what it returns of a row depends on the
+/// order the rows are written in, which no goal compares. Asked of the statements that read or
+/// write rows, the pair's two: a `CREATE VIEW` of the DDL that calls one is refused where a
+/// query reads the view.
+pub(crate) fn refuse_unread_calls(statements: &[sqlparser::ast::Statement]) -> Result<()> {
+    use sqlparser::ast::Statement;
+    for st in statements {
+        if !matches!(
+            st,
+            Statement::Query(_)
+                | Statement::Insert(_)
+                | Statement::Update { .. }
+                | Statement::Delete(_)
+                | Statement::Merge { .. }
+        ) {
+            continue;
+        }
+        let unread = std::cell::RefCell::new(None);
+        crate::calls(st, &|name: &str| {
+            let why = declared_unread(name);
+            if let Some(why) = why {
+                unread.borrow_mut().get_or_insert((name.to_string(), why));
+            }
+            why.is_some()
+        });
+        if let Some((name, why)) = unread.into_inner() {
+            return Err(unread_call(&name, why));
+        }
+    }
+    Ok(())
+}
+
 /// SOUNDNESS GUARD: see [`VOLATILE_FUNCTIONS`]. Matched on the *bare* name, because
 /// `pg_catalog.random` is still `random` and widening a refusal can only ever cost completeness.
+///
+/// And a function the pair's own DDL creates without showing it to be a function of its arguments
+/// ([`declared_unread`]): a volatile one, one that returns a set, an aggregate. Every other
+/// function nothing here knows is read as a function of its arguments, so one that is not has to
+/// be refused where its declaration says so (#591).
 fn reject_nondeterministic(full: &str, bare: &str) -> Result<()> {
+    if let Some(why) = declared_unread(bare) {
+        return Err(unread_call(full, why));
+    }
     if is_volatile(bare) {
         return Err(unsupported(format!("non-deterministic function {full}")));
     }
@@ -2000,7 +2100,7 @@ fn takes_row_slice(q: &Query) -> bool {
 /// lowers (an `ORDER BY` key of a query that takes no slice), which can only count more. `q`'s own
 /// `ORDER BY` is not counted.
 pub(crate) fn drops_subquery_order(q: &Query) -> bool {
-    use sqlparser::ast::{OrderByKind, Visit, Visitor};
+    use sqlparser::ast::{Visit, Visitor};
 
     /// Skips the query the walk starts at, which is the first one it meets.
     struct Find {
@@ -2013,19 +2113,24 @@ pub(crate) fn drops_subquery_order(q: &Query) -> bool {
             if std::mem::replace(&mut self.root, false) {
                 return ControlFlow::Continue(());
             }
-            let ordered = q
-                .order_by
-                .as_ref()
-                .is_some_and(|o| !matches!(&o.kind, OrderByKind::Expressions(keys) if keys.is_empty()));
-            let distinct_on =
-                matches!(q.body.as_ref(), SetExpr::Select(s) if matches!(s.distinct, Some(Distinct::On(_))));
-            if ordered && !takes_row_slice(q) && !distinct_on {
+            if order_unread(q) {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         }
     }
     q.visit(&mut Find { root: true }).is_break()
+}
+
+/// Whether `q`, a query inside another, has an `ORDER BY` the lowering drops unread: its own level
+/// takes no row slice, and no `DISTINCT ON` of that level reads the order ([`apply_pagination`]).
+pub(crate) fn order_unread(q: &Query) -> bool {
+    use sqlparser::ast::OrderByKind;
+
+    let ordered =
+        q.order_by.as_ref().is_some_and(|o| !matches!(&o.kind, OrderByKind::Expressions(keys) if keys.is_empty()));
+    let distinct_on = matches!(q.body.as_ref(), SetExpr::Select(s) if matches!(s.distinct, Some(Distinct::On(_))));
+    ordered && !takes_row_slice(q) && !distinct_on
 }
 
 /// A `LIMIT`/`OFFSET` count, lowered as an ordinary expression against an empty scope.

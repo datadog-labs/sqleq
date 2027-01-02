@@ -443,6 +443,117 @@ fn the_rows_are_ones_the_ddl_allows() {
     assert!(got.starts_with("ERROR:ddl: "), "{got}");
 }
 
+/// Sittings of a course, each in a venue, and who is enrolled in one: a `CHECK` list and a `CHECK`
+/// range on columns of a key, and two foreign keys of several columns. No row drawn column by
+/// column from the small domains is one `sitting` takes, and so none is one `enrol` takes.
+const TERMS: &str = "\
+CREATE TABLE venue (hall varchar(12), room varchar(6), seats numeric(4,0), PRIMARY KEY (hall, room));
+CREATE TABLE sitting (
+  course varchar(8), part varchar(8),
+  term varchar(6) CHECK (term IN ('Fall', 'Winter', 'Spring', 'Summer')),
+  yr numeric(4,0) CHECK (yr > 1701 AND yr < 2100),
+  hall varchar(12), room varchar(6),
+  PRIMARY KEY (course, part, term, yr),
+  FOREIGN KEY (hall, room) REFERENCES venue (hall, room)
+);
+CREATE TABLE enrol (
+  who varchar(5), course varchar(8), part varchar(8), term varchar(6), yr numeric(4,0), mark varchar(2),
+  PRIMARY KEY (who, course, part, term, yr),
+  FOREIGN KEY (course, part, term, yr) REFERENCES sitting (course, part, term, yr)
+)";
+
+/// A table whose every row a `CHECK` holds to values outside the small domains.
+const GADGET: &str = "CREATE TABLE gadget (id int PRIMARY KEY, \
+    state varchar(8) NOT NULL CHECK (state IN ('on', 'off')), level int NOT NULL CHECK (level >= 10))";
+
+/// Issue #603. Such a table was empty on every trial, and the pair was compared over no rows of
+/// it. The constraint trials draw a column by what its `CHECK` accepts and fill a foreign key
+/// from a row of the table it references, so the table holds rows; MySQL still decides which.
+#[test]
+fn a_table_its_constraints_kept_empty_holds_rows() {
+    let Some(mut my) = My::open() else { return };
+    let o = my.outcome("SELECT who FROM enrol", "SELECT who FROM enrol WHERE mark IS NOT NULL", TERMS);
+    assert_eq!(o.timing.constraint_trials, CFG.trials / 4);
+    assert_eq!(o.timing.caveat(), None);
+    match o.verdict {
+        // The instance holds the rows each row names, down to the venue.
+        Verdict::NotEquivalent(w) => {
+            assert!(w.contains("enrol=[(") && w.contains("sitting=[(") && w.contains("venue=[("), "{w}")
+        }
+        v => panic!("{}", v.label()),
+    }
+    for (a, b, ddl, holds) in [
+        // The column's values are the ones its `CHECK` accepts, at the bound and past it.
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE level > 10", GADGET, ",10)"),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE level < 10", GADGET, "gadget=[("),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE state = 'on'", GADGET, "'off'"),
+        // Both ends of a range, and a value the pair itself names inside it.
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE yr > 1702", TERMS, ",1702,"),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE yr < 2099", TERMS, ",2099,"),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE yr <> 2009", TERMS, ",2009,"),
+        // A key that may be NULL is NULL in some rows and names a row in others.
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE hall IS NULL", TERMS, "sitting=[("),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE hall IS NOT NULL", TERMS, "NULL"),
+    ] {
+        match my.outcome(a, b, ddl).verdict {
+            Verdict::NotEquivalent(w) => assert!(w.contains(holds), "{w}\n  A: {a}\n  B: {b}"),
+            v => panic!("{}\n  A: {a}\n  B: {b}", v.label()),
+        }
+    }
+    // What the constraints make equivalent is not refuted, and now on tables that hold rows, so
+    // nothing is said of an empty one.
+    for (a, b, ddl) in [
+        (
+            "SELECT who FROM enrol",
+            "SELECT e.who FROM enrol e JOIN sitting s \
+             ON e.course = s.course AND e.part = s.part AND e.term = s.term AND e.yr = s.yr",
+            TERMS,
+        ),
+        (
+            "SELECT s.course FROM sitting s JOIN venue v ON s.hall = v.hall AND s.room = v.room",
+            "SELECT course FROM sitting WHERE hall IS NOT NULL AND room IS NOT NULL",
+            TERMS,
+        ),
+        (
+            "SELECT course FROM sitting",
+            "SELECT course FROM sitting WHERE term IN ('Fall', 'Winter', 'Spring', 'Summer')",
+            TERMS,
+        ),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE yr >= 1702 AND yr <= 2099", TERMS),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE state = 'on' OR state = 'off'", GADGET),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE level > 9", GADGET),
+        ("SELECT id FROM gadget", "SELECT DISTINCT id FROM gadget", GADGET),
+        ("SELECT hall, room FROM venue", "SELECT DISTINCT hall, room FROM venue", TERMS),
+    ] {
+        let o = my.outcome(a, b, ddl);
+        assert_eq!(o.verdict.label(), "NO-COUNTEREXAMPLE", "\n  A: {a}\n  B: {b}");
+        assert_eq!(o.timing.caveat(), None, "\n  A: {a}\n  B: {b}");
+        assert_eq!(o.timing.constraint_trials, CFG.trials / 4, "\n  A: {a}\n  B: {b}");
+    }
+    // A schema with no `CHECK` to draw by and no foreign key is given none of these trials, so
+    // its pair runs the trials it ran. A `REFERENCES` on a column is no foreign key to MySQL.
+    for ddl in [
+        NUMBERS,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, CHECK (a <= b))",
+        "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE t (id INT PRIMARY KEY, a INT REFERENCES p (id))",
+    ] {
+        let o = my.outcome("SELECT id FROM t", "SELECT id FROM t WHERE 1 = 1", ddl);
+        assert_eq!(o.verdict.label(), "NO-COUNTEREXAMPLE", "{ddl}");
+        assert_eq!(o.timing.constraint_trials, 0, "{ddl}");
+    }
+    // A foreign key alone is reason for them, and a `CHECK` that holds a column alone.
+    for ddl in [
+        "CREATE TABLE p (id INT PRIMARY KEY); \
+         CREATE TABLE t (id INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES p (id))",
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT CHECK (a < 0))",
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT); ALTER TABLE t ADD CONSTRAINT low CHECK (a < 0)",
+    ] {
+        let o = my.outcome("SELECT id FROM t", "SELECT id FROM t WHERE 1 = 1", ddl);
+        assert_eq!(o.verdict.label(), "NO-COUNTEREXAMPLE", "{ddl}");
+        assert_eq!(o.timing.constraint_trials, CFG.trials / 4, "{ddl}");
+    }
+}
+
 const DATES: &str = "CREATE TABLE t (id INT PRIMARY KEY, d DATE NOT NULL, ts DATETIME NOT NULL)";
 
 #[test]

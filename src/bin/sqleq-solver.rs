@@ -34,7 +34,10 @@
 //! list as a problem of its own, in order: `EQ` where every goal is (`literal: true` where each is
 //! by tier 0 or the prover says so), and otherwise the first other answer, with `goal` naming the
 //! goal it is about. The plan's own two queries state the same pair and are not read then. A list
-//! this build cannot read in full is `NOTRANS` (`goals:…`).
+//! this build cannot read in full is `NOTRANS` (`goals:…`). A goal that states an assumption
+//! ([`ir::Role::Assumption`]) is proved or not as any other is, and the pair is proved only with
+//! it; an answer other than `EQ` about one says the plans of the other goals may not state the
+//! pair, and nothing against the pair itself, as no `NEQ` of this prover does.
 
 use std::io::{BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};

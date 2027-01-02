@@ -14,6 +14,6 @@
 -- witness: t = {(1), (2)}: A groups by the declared function, which is 0 for every row, and returns
 --   2; B returns 1, 1 and 2
 create table t (a integer);
-create function "rollup"(integer) returns integer language sql as $$ select 0 $$;
+create function "rollup"(integer) returns integer language sql immutable as $$ select 0 $$;
 SELECT count(*) AS n FROM t GROUP BY "rollup"(a);
 SELECT count(*) AS n FROM t GROUP BY ROLLUP(a);

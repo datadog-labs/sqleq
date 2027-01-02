@@ -194,7 +194,12 @@ as a problem of its own: cvc5 often runs out of time on one table split in two b
 less often on a half of it. The row is `EQ` where every goal is `unsat`. A model of one goal is a model of the plan,
 so the first one found is the row's, and the row's `goal` names the goal it is of; a goal that
 got no answer does not stop the ones after it from being asked. The goals share the row's time,
-each given an even part of what is left when it starts. On the bounded axis `BOUNDED` and its
+each given an even part of what is left when it starts. A goal whose `role` is `assumption`
+states what the other goals' plans take for granted (an `UPDATE … FROM` read over its join
+matches no row twice), and is asked before them. A model of such a goal is a database the plans
+do not state the pair on, and a model of a claim found while an assumption is unproved may be
+one too: neither is `model_exact`, and `model_inexact` names the assumption. Under `--bound`
+nothing is proved, so every model of a plan with an assumption is a candidate. On the bounded axis `BOUNDED` and its
 `bound` say what holds of every goal. A list the binary does not read in full is `NOTRANS`
 (`goals:…`), and `--smt2` writes one file a goal, `<name>.<goal>.smt2`.
 
@@ -687,7 +692,8 @@ reason when it is not), and the harness claims a `model` only then. A model unde
 symbols is a candidate, kept in the `no-proof` note as
 `candidate model, under uninterpreted symbols: ...`, for a person or for `sqleq-fuzz`. Where the
 plan also lacks a constraint the model's rows may break, or says it lacks something of the
-statements, the note names that instead.
+statements, the note names that instead. A model found while an assumption is not proved is a
+candidate too, and its note names the assumption and none of these.
 
 A date literal is not one: the frontend spells `'2019-07-27'` read as a `DATE` as the conversion
 `q_conv_varchar_date` of its text, and when that text is a literal in the ISO form `Y-M-D`, which

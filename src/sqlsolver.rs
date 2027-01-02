@@ -174,9 +174,18 @@ fn ddl_from_ir(input: &Value) -> (String, bool) {
             checks: Vec::new(),
             references: Vec::new(),
             stated: Default::default(),
+            // Like `row_determined`: nothing reads it here.
+            ctid: Default::default(),
         });
     }
-    emit_mysql(&Catalog { tables, unread: Vec::new(), row_types: Default::default(), unsupported: None, also: Vec::new() })
+    emit_mysql(&Catalog {
+        tables,
+        unread: Vec::new(),
+        row_types: Default::default(),
+        unsupported: None,
+        also: Vec::new(),
+        unread_functions: Vec::new(),
+    })
 }
 
 /// Print a catalog as MySQL-dialect DDL, plus whether two tables shared a bare name.

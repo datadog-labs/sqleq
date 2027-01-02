@@ -260,6 +260,8 @@ fn main() -> ExitCode {
             // The corpus mode gives such a row a status of its own; a single pair says it here,
             // ahead of the refusal, so the refusal is still the line a caller classifies. Only of a
             // pair in Postgres: the question is asked of the text as Postgres reads it.
+            // Beside the functions a DDL of its own creates: a pair file's are in the pair file.
+            let _functions = ddl.as_deref().map(sqleq::beside_ddl);
             if dialect.pick(ByDialect { postgres: true, mysql: false, sqlite: false }) && sqleq::reflexive(&src) {
                 eprintln!("{}", sqleq::REFLEXIVE_NOTE);
                 // And where the two sides are one query but for an `ORDER BY` each ends in, which
