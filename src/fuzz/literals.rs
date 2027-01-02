@@ -113,6 +113,13 @@ pub fn harvest_wide_parsed<'a>(stmts: impl IntoIterator<Item = &'a Statement>) -
     h.0
 }
 
+/// [`harvest_wide`] of one expression: a `CHECK`, or a part of one ([`crate::fuzz::constraints`]).
+pub(crate) fn harvest_wide_expr(e: &Expr) -> BTreeMap<String, Vec<Side>> {
+    let mut h = Wide(BTreeMap::new());
+    let _ = e.visit(&mut h);
+    h.0
+}
+
 struct Wide(BTreeMap<String, Vec<Side>>);
 
 impl Wide {
@@ -207,7 +214,7 @@ fn is_comparison(op: &BinaryOperator) -> bool {
 }
 
 /// The bare lower-cased name of a column reference, looking through parentheses and casts.
-fn column(e: &Expr) -> Option<String> {
+pub(crate) fn column(e: &Expr) -> Option<String> {
     match e {
         Expr::Identifier(id) => Some(id.value.to_lowercase()),
         Expr::CompoundIdentifier(parts) => parts.last().map(|id| id.value.to_lowercase()),
@@ -300,7 +307,8 @@ fn is_arithmetic(op: &BinaryOperator) -> bool {
     )
 }
 
-fn literal(e: &Expr) -> Option<Lit> {
+/// A literal as [`Lit`] reads it, looking through parentheses, casts and a minus sign.
+pub(crate) fn literal(e: &Expr) -> Option<Lit> {
     match e {
         Expr::Value(v) => match &v.value {
             Value::Number(n, _) => Some(Lit::Number(n.clone())),
@@ -368,7 +376,7 @@ pub fn values(vt: VType, ty: &str, lits: &[Lit]) -> Vec<Val> {
 }
 
 /// Days since 1970-01-01 of a `YYYY-MM-DD` date (the proleptic Gregorian calendar Postgres uses).
-fn days(s: &str) -> Option<i64> {
+pub(crate) fn days(s: &str) -> Option<i64> {
     let mut parts = s.splitn(3, '-');
     let y: i64 = parts.next()?.parse().ok()?;
     let m: i64 = parts.next()?.parse().ok()?;
@@ -385,7 +393,7 @@ fn days(s: &str) -> Option<i64> {
 }
 
 /// The `YYYY-MM-DD` date `z` days after 1970-01-01.
-fn date(z: i64) -> String {
+pub(crate) fn date(z: i64) -> String {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

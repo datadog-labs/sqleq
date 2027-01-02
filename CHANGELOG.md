@@ -1069,6 +1069,27 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-fuzz`: a table its own constraints kept empty now holds rows** (#603). Every row
+  was drawn column by column, from a small domain or from a value the pair names. A table with
+  a `NOT NULL` column under `CHECK (state IN ('on', 'off'))` or `CHECK (level >= 10)` took none
+  of those rows, and a table that must name a row of another by a key of several columns
+  hardly one, so on PostgreSQL and MySQL the pair was compared with that table empty on every
+  trial: `SELECT id FROM gadget` against `SELECT id FROM gadget WHERE level > 10` was
+  `NO-COUNTEREXAMPLE`, with the caveat `no generated row of gadget was accepted`. Where the
+  schema has a `CHECK` that holds a column against constants, or a foreign key, a last
+  `--trials / 4` trials, from a stream of their own after every other block, now draw by them:
+  a held column takes the values its `CHECK` accepts (`level >= 10` gives 10 to 13, a list
+  gives the list, `yr > 1701 AND yr < 2100` gives both ends) and the pair's own literals as far
+  as the `CHECK` leaves room, and a foreign key takes all its columns from one row the engine
+  accepted into the table it references, the tables loaded one by one. The engine still
+  decides which rows are valid: nothing evaluates a `CHECK`, and what is read off one only says
+  where to draw. These trials count toward nothing, as the row and the extended trials do not,
+  so a pair can only gain a counterexample, every earlier trial draws exactly what it drew, and
+  a pair whose schema has no such `CHECK` and no foreign key runs the trials it ran. The caveat
+  is no longer said of a table these trials got a row into. On the PostgreSQL, MySQL and SQLite
+  engines (on SQLite the foreign keys are what is new: it read a `CHECK`'s constants already);
+  the DuckDB engine enforces neither constraint and runs none. See "Rows the schema's
+  constraints let in" in `docs/fuzz.md`.
 - **`sqleq-solver` asks Z3 the same thing in the same way on every run** (#599). The encoder kept
   its Z3 terms in hash maps, whose order changes from one process to the next, and Z3 followed
   that order twice. The facts that keep constants of different values apart were numbered, and

@@ -1038,12 +1038,19 @@ fn a_table_with_a_time_column_holds_rows() {
 
 #[test]
 fn a_table_no_drawn_row_of_was_accepted_is_said_so() {
-    let ddl = r#"create table "e" ("id" INTEGER PRIMARY KEY, "v" INTEGER NOT NULL CHECK ("v" > 100))"#;
+    // A `CHECK` no value passes, so not one the constraint trials find a row for either.
+    let ddl = r#"create table "e" ("id" INTEGER PRIMARY KEY, "v" INTEGER NOT NULL CHECK ("v" > 100 AND "v" < 50))"#;
     if let Some((label, _, caveat)) = full(
         r#"SELECT "id" FROM "e" WHERE "v" < 5"#,
         r#"SELECT "id" FROM "e" WHERE "v" <= 5"#,
         ddl,
     ) {
+        assert_eq!(label, "NO-COUNTEREXAMPLE");
+        assert_eq!(caveat.as_deref(), Some("no generated row of e was accepted"));
+    }
+    // Nor for a `CHECK` that names no constant to draw by.
+    let ddl = r#"create table "e" ("id" INTEGER PRIMARY KEY, "v" INTEGER NOT NULL, "w" INTEGER NOT NULL, CHECK ("v" > "w" AND "w" > "v"))"#;
+    if let Some((label, _, caveat)) = full(r#"SELECT "id" FROM "e""#, r#"SELECT "id" FROM "e" WHERE "v" > 0"#, ddl) {
         assert_eq!(label, "NO-COUNTEREXAMPLE");
         assert_eq!(caveat.as_deref(), Some("no generated row of e was accepted"));
     }
@@ -2204,4 +2211,160 @@ fn the_pattern_trials_come_after_every_other_and_count_toward_nothing() {
     );
     let given = o.timing.trials + o.timing.row_trials + o.timing.extended_trials + o.timing.null_trials;
     assert_eq!(o.timing.trial_ms.len(), given + o.timing.pattern_trials);
+}
+
+// -- Rows the schema's own constraints let in (issue #603) ---------------------------------------
+
+/// Sittings of a course, each in a venue, and who is enrolled in one: a `CHECK` list and a `CHECK`
+/// range on columns of a key, and two foreign keys of several columns. No row drawn column by
+/// column from the small domains is one `sitting` takes, and so none is one `enrol` takes.
+const TERMS: &str = "\
+CREATE TABLE venue (hall varchar(12), room varchar(6), seats numeric(4,0), PRIMARY KEY (hall, room));
+CREATE TABLE sitting (
+  course varchar(8), part varchar(8),
+  term varchar(6) CHECK (term IN ('Fall', 'Winter', 'Spring', 'Summer')),
+  yr numeric(4,0) CHECK (yr > 1701 AND yr < 2100),
+  hall varchar(12), room varchar(6),
+  PRIMARY KEY (course, part, term, yr),
+  FOREIGN KEY (hall, room) REFERENCES venue (hall, room)
+);
+CREATE TABLE enrol (
+  who varchar(5), course varchar(8), part varchar(8), term varchar(6), yr numeric(4,0), mark varchar(2),
+  PRIMARY KEY (who, course, part, term, yr),
+  FOREIGN KEY (course, part, term, yr) REFERENCES sitting (course, part, term, yr)
+)";
+
+/// A table whose every row a `CHECK` holds to values outside the small domains.
+const GADGET: &str = "CREATE TABLE gadget (id int PRIMARY KEY, \
+    state varchar(8) NOT NULL CHECK (state IN ('on', 'off')), level int NOT NULL CHECK (level >= 10))";
+
+/// Such a table was empty on every trial, and the pair was compared over no rows of it. The
+/// constraint trials draw a column by what its `CHECK` accepts and fill a foreign key from a row
+/// of the table it references, so the table holds rows and a pair that differs on them is refuted.
+#[test]
+fn a_table_its_constraints_kept_empty_holds_rows() {
+    let Some(o) = outcome("SELECT who FROM enrol", "SELECT who FROM enrol WHERE mark IS NOT NULL", TERMS) else {
+        return;
+    };
+    assert_eq!(o.timing.constraint_trials, CFG.trials / 4);
+    assert_eq!(o.timing.caveat(), None);
+    match o.verdict {
+        // The instance holds the rows each row names, down to the venue.
+        Verdict::NotEquivalent(w) => {
+            assert!(w.contains("enrol=[(") && w.contains("sitting=[(") && w.contains("venue=[("), "{w}")
+        }
+        v => panic!("{}", v.label()),
+    }
+    for (a, b, ddl, holds) in [
+        // The column's values are the ones its `CHECK` accepts, at the bound and past it.
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE level > 10", GADGET, "'10'"),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE level < 10", GADGET, "gadget=[("),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE state = 'on'", GADGET, "'off'"),
+        // Both ends of a range, and a value the pair itself names inside it.
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE yr > 1702", TERMS, "'1702"),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE yr < 2099", TERMS, "'2099"),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE yr <> 2009", TERMS, "'2009"),
+        // A key that may be NULL is NULL in some rows and names a row in others.
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE hall IS NULL", TERMS, "sitting=[("),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE hall IS NOT NULL", TERMS, "NULL"),
+    ] {
+        match outcome(a, b, ddl).map(|o| o.verdict) {
+            Some(Verdict::NotEquivalent(w)) => assert!(w.contains(holds), "{w}\n  A: {a}\n  B: {b}"),
+            Some(v) => panic!("{}\n  A: {a}\n  B: {b}", v.label()),
+            None => return,
+        }
+    }
+}
+
+/// Postgres still decides which rows are valid: what the constraints make equivalent is not
+/// refuted, and now on tables that hold rows, so nothing is said of an empty one.
+#[test]
+fn the_constraint_trials_refute_nothing_the_constraints_make_equivalent() {
+    for (a, b, ddl) in [
+        // The foreign keys: every row names a row that is there, by all the key's columns.
+        (
+            "SELECT who FROM enrol",
+            "SELECT e.who FROM enrol e JOIN sitting s \
+             ON e.course = s.course AND e.part = s.part AND e.term = s.term AND e.yr = s.yr",
+            TERMS,
+        ),
+        (
+            "SELECT s.course FROM sitting s JOIN venue v ON s.hall = v.hall AND s.room = v.room",
+            "SELECT course FROM sitting WHERE hall IS NOT NULL AND room IS NOT NULL",
+            TERMS,
+        ),
+        // The `CHECK`s: the list, and the range as a `numeric(4,0)` holds it.
+        (
+            "SELECT course FROM sitting",
+            "SELECT course FROM sitting WHERE term IN ('Fall', 'Winter', 'Spring', 'Summer')",
+            TERMS,
+        ),
+        ("SELECT course FROM sitting", "SELECT course FROM sitting WHERE yr >= 1702 AND yr <= 2099", TERMS),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE state = 'on' OR state = 'off'", GADGET),
+        ("SELECT id FROM gadget", "SELECT id FROM gadget WHERE level > 9", GADGET),
+        // The key of each table still binds it.
+        ("SELECT id FROM gadget", "SELECT DISTINCT id FROM gadget", GADGET),
+        ("SELECT course, part, term, yr FROM sitting", "SELECT DISTINCT course, part, term, yr FROM sitting", TERMS),
+    ] {
+        let Some(o) = outcome(a, b, ddl) else { return };
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}\n  A: {a}\n  B: {b}", o.verdict);
+        assert!(o.verdict.partial().is_none(), "{:?}", o.verdict.partial());
+        assert_eq!(o.timing.caveat(), None, "\n  A: {a}\n  B: {b}");
+        // Every constraint trial ran, after the trials the pair was given before there were any.
+        assert_eq!(o.timing.constraint_trials, CFG.trials / 4, "\n  A: {a}\n  B: {b}");
+        let given = o.timing.trials + o.timing.row_trials + o.timing.extended_trials + o.timing.null_trials;
+        let given = given + o.timing.pattern_trials + o.timing.constraint_trials;
+        assert_eq!(o.timing.trial_ms.len(), given, "\n  A: {a}\n  B: {b}");
+    }
+}
+
+/// A constraint trial is one more trial after every other, from a stream of its own, and counts
+/// toward nothing: what one raises is not reported, and a schema with no `CHECK` to draw by and
+/// no foreign key is given none, so its pair runs the trials it ran.
+#[test]
+fn the_constraint_trials_come_after_every_other_and_count_toward_nothing() {
+    // Both sides divide by zero on a row at the bound, which only a constraint trial holds.
+    if let Some(o) = outcome(
+        "SELECT 100 / (level - 10) FROM gadget",
+        "SELECT 100 / (level - 10) FROM gadget WHERE state <> 'x'",
+        GADGET,
+    ) {
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}", o.verdict);
+        assert!(o.verdict.partial().is_none(), "{:?}", o.verdict.partial());
+        assert_eq!(o.timing.constraint_trials, CFG.trials / 4);
+        assert_eq!(o.timing.caveat(), None);
+    }
+    for ddl in [
+        T,
+        // A `CHECK` that compares two columns names no constant.
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, CHECK (a <= b))",
+        // A `CHECK` on a boolean has no value to draw beside the two it has.
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a BOOLEAN CHECK (a = true))",
+        // A table another references is loaded for the pair that reads the other, and not the
+        // other for the pair that reads this one: its rows are held to nothing.
+        "CREATE TABLE t (id INTEGER PRIMARY KEY); CREATE TABLE c (id INTEGER PRIMARY KEY, t INTEGER REFERENCES t (id))",
+    ] {
+        let Some(o) = outcome("SELECT id FROM t", "SELECT id FROM t WHERE true", ddl) else { return };
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}", o.verdict);
+        assert_eq!(o.timing.constraint_trials, 0, "{ddl}");
+    }
+    // A foreign key alone is reason for them, and a `CHECK` that holds a column alone.
+    for ddl in [
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE t (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p (id))",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (a < 0))",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER); ALTER TABLE t ADD CONSTRAINT low CHECK (a < 0)",
+    ] {
+        let Some(o) = outcome("SELECT id FROM t", "SELECT id FROM t WHERE true", ddl) else { return };
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{:?}", o.verdict);
+        assert_eq!(o.timing.constraint_trials, CFG.trials / 4, "{ddl}");
+    }
+    // Not under the gather rule, whose trials are its own.
+    let ddl = "CREATE TABLE t (id INTEGER, a INTEGER NOT NULL CHECK (a >= 10))";
+    if let Some(o) = outcome(
+        "INSERT INTO t (id, a) VALUES ($1, $2), ($3, $4)",
+        "INSERT INTO t (id, a) SELECT * FROM unnest($1::int4[], $2::int4[])",
+        ddl,
+    ) {
+        assert_eq!(o.timing.constraint_trials, 0, "{:?}", o.verdict);
+    }
 }
