@@ -1087,6 +1087,14 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **`sqleq-fuzz --budget`: a round is begun only where the time left covers the pair's
+  set-up** (#609). A further round was begun whenever more than 150 ms of the budget were left,
+  and it begins with the pair's set-up over again: its schema in a database of its own. Nothing
+  holds that to the budget, so on a schema of many tables and a server busy with other pairs
+  (21 tables and 22 pairs at once on one MySQL server: three seconds) a pair ran past its
+  budget by up to its set-up, and `sqleq-check --fuzz-budget 8 -t 10` cut at 10 s a pair that
+  the fixed trials alone answer. A round is now begun only with more left than twice the
+  pair's set-up, as its engine timed it on the pair itself, the longest so far.
 - **`sqleq-fuzz`: a table its own constraints kept empty now holds rows** (#603). Every row
   was drawn column by column, from a small domain or from a value the pair names. A table with
   a `NOT NULL` column under `CHECK (state IN ('on', 'off'))` or `CHECK (level >= 10)` took none

@@ -415,10 +415,12 @@ impl Worker {
     }
 
     /// The pair's verdict, what it rests on beyond the DDL as written ([`pg::Timing::caveat`]), how
-    /// many trials it was given ([`pg::Timing::trials`]), and whether its error is the engine's
-    /// refusal of a statement ([`pg::Timing::engine_refused`]). `sort` is the returned columns each
-    /// query sorts by, for the two lists to be compared by ([`orderings_of`]); the DuckDB engine
-    /// compares the rows alone.
+    /// many trials it was given ([`pg::Timing::trials`]), whether its error is the engine's
+    /// refusal of a statement ([`pg::Timing::engine_refused`]), and how long its set-up took
+    /// ([`pg::Timing::ddl_ms`]: the schema in a database of its own, and on the MySQL engine the
+    /// database of the run before dropped), which is what a further round pays before its first
+    /// trial ([`begins`]). `sort` is the returned columns each query sorts by, for the two lists
+    /// to be compared by ([`orderings_of`]); the DuckDB engine compares the rows alone.
     fn test(
         &mut self,
         a: &str,
@@ -426,44 +428,48 @@ impl Worker {
         ddl: &str,
         cfg: Config,
         sort: &[Option<sqleq::SortKeys>; 2],
-    ) -> (Verdict, Option<String>, usize, bool) {
+    ) -> (Verdict, Option<String>, usize, bool, Duration) {
         match self {
             #[cfg(feature = "duckdb")]
-            Worker::Duck => (guarded_test(a, b, ddl, cfg), None, cfg.total_trials(), false),
+            Worker::Duck => (guarded_test(a, b, ddl, cfg), None, cfg.total_trials(), false, Duration::ZERO),
             Worker::Pg(client) => {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let mut engine_refused = false;
+                let mut setup = Duration::ZERO;
                 let v = guarded(|| {
                     let o = pg::test_pair_pg_sorted(client, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     engine_refused = o.timing.engine_refused;
+                    setup = set_up(o.timing.ddl_ms);
                     o.verdict
                 });
                 if v.label().starts_with("ERROR:panic") {
                     // A panic can leave the pair's transaction open.
                     let _ = client.batch_execute("ROLLBACK");
                 }
-                (v, caveat, trials, engine_refused)
+                (v, caveat, trials, engine_refused, setup)
             }
             #[cfg(feature = "mysql")]
             Worker::My(session) => {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let mut engine_refused = false;
+                let mut setup = Duration::ZERO;
                 let v = guarded(|| {
                     let o = my::test_pair_mysql_sorted(session, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     engine_refused = o.timing.engine_refused;
+                    setup = set_up(o.timing.ddl_ms);
                     o.verdict
                 });
                 if v.label().starts_with("ERROR:panic") {
                     // A panic can leave the pair's transaction open and its database in place.
                     session.recover();
                 }
-                (v, caveat, trials, engine_refused)
+                (v, caveat, trials, engine_refused, setup)
             }
             // A pair's database is its own and is gone with the pair, a panic or none.
             #[cfg(feature = "sqlite")]
@@ -471,14 +477,16 @@ impl Worker {
                 let mut caveat = None;
                 let mut trials = cfg.total_trials();
                 let mut engine_refused = false;
+                let mut setup = Duration::ZERO;
                 let v = guarded(|| {
                     let o = lite::test_pair_sqlite_sorted(session, a, b, ddl, cfg, sort);
                     caveat = o.timing.caveat();
                     trials = trials.max(o.timing.trials);
                     engine_refused = o.timing.engine_refused;
+                    setup = set_up(o.timing.ddl_ms);
                     o.verdict
                 });
-                (v, caveat, trials, engine_refused)
+                (v, caveat, trials, engine_refused, setup)
             }
         }
     }
@@ -491,6 +499,29 @@ const MOST_BUDGET: f64 = 86_400.0;
 /// The least time a further round is begun with: less would go on the pair's DDL alone.
 const ROUND_LEAST: Duration = Duration::from_millis(150);
 
+/// A pair's set-up time as a `Duration`, from the milliseconds its engine measured
+/// ([`pg::Timing::ddl_ms`]); none where the pair ended before its schema was in place.
+fn set_up(ddl_ms: f64) -> Duration {
+    if ddl_ms.is_finite() && ddl_ms > 0.0 {
+        Duration::from_secs_f64(ddl_ms / 1000.0)
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Whether a further round is begun with `left` of the budget to go, on a pair whose set-up has
+/// taken `setup` at the longest so far.
+///
+/// A round begins with the pair's set-up over again, and nothing holds that to the budget: the
+/// round's statement limit is for its `SELECT`s. On a schema of many tables and a server busy
+/// with other pairs the set-up takes seconds, and a round begun with less than that left ran
+/// past the budget on its set-up alone, without a trial (#609). So a round is begun only with
+/// more than twice the set-up left, which leaves its trials at least as long as its set-up,
+/// and never with [`ROUND_LEAST`] or less.
+fn begins(left: Duration, setup: Duration) -> bool {
+    left > ROUND_LEAST.max(setup.saturating_mul(2))
+}
+
 /// What `--budget` and `--further` ask for once the fixed schedule has found no counterexample:
 /// further rounds ([`sqleq::fuzz::Further`]), each a run of the engine's own schedule at another
 /// size and seed ([`Config::round`]). With neither, none is run, and a pair is answered as it
@@ -499,7 +530,8 @@ const ROUND_LEAST: Duration = Duration::from_millis(150);
 struct More {
     /// `--further N`: this many rounds and no more.
     rounds: Option<usize>,
-    /// `--budget SECONDS`: no round is begun, and none goes on, once the pair has had this long.
+    /// `--budget SECONDS`: no round goes on once the pair has had this long, and none is begun
+    /// that what is left of it does not cover ([`begins`]).
     budget: Option<Duration>,
     /// When the pair was begun, where that is before its fixed schedule was: the start of the
     /// process, which `file` and `row` mode count a budget from, since that is what their
@@ -541,7 +573,7 @@ impl Worker {
         more: More,
     ) -> (Verdict, Option<String>, usize, bool, Option<Round>) {
         let begun = more.begun.unwrap_or_else(Instant::now);
-        let (v, caveat, trials, engine_refused) = self.test(a, b, ddl, cfg, sort);
+        let (v, caveat, trials, engine_refused, mut setup) = self.test(a, b, ddl, cfg, sort);
         #[cfg(feature = "duckdb")]
         if matches!(self, Worker::Duck) {
             return (v, caveat, trials, engine_refused, None);
@@ -557,11 +589,14 @@ impl Worker {
             if self.lost() || more.rounds.is_some_and(|n| r > n) || failed >= sqleq::fuzz::pair::ROUNDS.len() {
                 break;
             }
-            if until.is_some_and(|t| Instant::now() + ROUND_LEAST >= t) {
+            if until.is_some_and(|t| !begins(t.saturating_duration_since(Instant::now()), setup)) {
                 break;
             }
             let round = cfg.round(r, until);
-            let (found, rests_on, _, _) = self.test(a, b, ddl, round, sort);
+            let (found, rests_on, _, _, took) = self.test(a, b, ddl, round, sort);
+            // The longest so far: a server that has grown busier since the fixed schedule shows
+            // in the round's own set-up.
+            setup = setup.max(took);
             if matches!(found, Verdict::NotEquivalent(_) | Verdict::NotEquivalentOrder(_)) {
                 return (found, rests_on, trials, false, Some((r, round)));
             }
@@ -913,8 +948,38 @@ fn report(
 
 #[cfg(test)]
 mod tests {
-    use super::{default_out, guarded, written_for, ENGINES, ENGINES_LISTED};
+    use super::{begins, default_out, guarded, set_up, written_for, ENGINES, ENGINES_LISTED, ROUND_LEAST};
     use sqleq::fuzz::Verdict;
+    use std::time::Duration;
+
+    /// A further round is begun only with more left of the budget than twice the pair's set-up
+    /// (#609): a round begun with less ran past the budget on its set-up alone.
+    #[test]
+    fn a_round_is_begun_only_where_the_time_left_covers_the_set_up_twice() {
+        let ms = Duration::from_millis;
+        // A pair whose set-up is quick: the least a round is begun with decides, as it did.
+        assert!(begins(ROUND_LEAST + ms(1), ms(10)));
+        assert!(!begins(ROUND_LEAST, ms(10)));
+        assert!(begins(ROUND_LEAST + ms(1), Duration::ZERO));
+        assert!(!begins(Duration::ZERO, Duration::ZERO));
+        // A pair whose set-up takes three seconds: two seconds left would all go on the set-up,
+        // and six are as much for the trials as for the set-up.
+        assert!(!begins(ms(2_000), ms(3_000)));
+        assert!(!begins(ms(6_000), ms(3_000)));
+        assert!(begins(ms(6_001), ms(3_000)));
+        // A set-up too long to double is one no budget covers.
+        assert!(!begins(Duration::from_secs(86_400), Duration::MAX));
+    }
+
+    #[test]
+    fn a_pairs_set_up_is_the_time_its_engine_measured() {
+        assert_eq!(set_up(2_500.0), Duration::from_millis(2_500));
+        assert_eq!(set_up(0.0), Duration::ZERO);
+        // A pair that ended before its schema was in place has none, and no measurement is one.
+        assert_eq!(set_up(-1.0), Duration::ZERO);
+        assert_eq!(set_up(f64::NAN), Duration::ZERO);
+        assert_eq!(set_up(f64::INFINITY), Duration::ZERO);
+    }
 
     /// A panic inside one pair's test is that pair's `ERROR` verdict. It used to unwind through the
     /// `csv` worker that drew the row, and every row that worker would have run next went missing.
