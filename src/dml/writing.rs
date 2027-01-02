@@ -752,7 +752,7 @@ pub(super) fn reduce(cat: &Catalog, statements: &mut [Statement], which: Select)
             for p in &parts {
                 columns.extend((0..p.n).map(|k| p.stores[at].columns.get(k).cloned().flatten()));
             }
-            Stores { columns, insert: false }
+            Stores { columns, insert: false, conflict: parts.iter().any(|p| p.stores[at].conflict) }
         }),
         Select::Goal(k) => match parts.get(k) {
             Some(part) => part.stores.clone(),

@@ -213,9 +213,10 @@ pub fn words(axis: &str) -> &'static [&'static str] {
         // `model`: cvc5 found a database on which its encodings of the two queries differ. A
         // refutation under the plan's own reading ([`IR`]), not under `index`: the encoding reads
         // the IR's types its own way, so the database may be one the DDL forbids. One whose rows
-        // may break a constraint the plan says it lacks is no `model` but a candidate, under
-        // `no-proof` (#462). An equivalent pair may still be pinned `model`; a pair proved over
-        // the same plan may not, which is an alarm.
+        // may break a constraint the plan says it lacks (#462), or of a plan that says it lacks
+        // something of the statements, is no `model` but a candidate, under `no-proof`. An
+        // equivalent pair may still be pinned `model`; a pair proved over the same plan may not,
+        // which is an alarm.
         // The pins are bags answers: `--expect pinned` refuses `--cvc5-semantics sets`, whose
         // `proved-sets` and `model-sets` are about an approximation and so are no pin's words.
         // `-gather`: a proof of a plan lowered under the gather rule ([`PROVED_GATHER_WORDS`]).

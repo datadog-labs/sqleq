@@ -1510,6 +1510,35 @@ fn a_model_over_a_table_no_number_of_rows_escapes_is_a_candidate_when_the_table_
 }
 
 #[test]
+fn a_model_of_a_plan_that_lacks_something_of_the_statements_is_a_candidate() {
+    // Two lists of rows under one `ON CONFLICT` clause. No table is read, so no table can say it.
+    let rows = |n: &str| json!({ "values": { "schema": ["INTEGER"], "content": [[lit(n, "INTEGER")]] } });
+    let what = "what ON CONFLICT does with the rows";
+    let plan = |left_out: Value| {
+        let mut plan = json!({ "schemas": [], "queries": [rows("7"), rows("8")] });
+        if !left_out.is_null() {
+            plan["left_out"] = left_out;
+        }
+        Input::parse(&plan).expect("well-formed")
+    };
+    let exact = |left_out: Value| match solo(|| check(&plan(left_out), &opts(Semantics::Bags))) {
+        Ok(Outcome::Different { model, exact }) => (exact, model.left_out.clone()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(exact(Value::Null), (true, vec![]));
+    assert_eq!(exact(json!([what])), (false, vec![what.to_string()]));
+    // One that does not read is one all the same.
+    assert!(!exact(json!([{ "what": what }])).0);
+    assert!(!exact(json!(what)).0);
+    for (left_out, want) in [(Value::Null, true), (json!([what]), false)] {
+        match solo(|| check_bounded(&plan(left_out), &Options { bound: Some(1), ..opts(Semantics::Bags) })) {
+            Ok(Bounded::Different { exact, .. }) => assert_eq!(exact, want),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
 fn a_constraint_the_plan_carries_and_nothing_reads_is_one_it_lacks() {
     // The IR reader passes over an entry it cannot read, and the encoder a CHECK it cannot encode:
     // each widens the databases, and each is a constraint a model's rows may break (#462).

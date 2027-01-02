@@ -1087,6 +1087,14 @@ the command line, the IR or the library's API.
 
 ### Fixed
 
+- **A cvc5 model of two `INSERT`s under `ON CONFLICT` is a candidate** (#560). Such a pair is compared
+  by its rows in order, which is more than the pair asks: a row the clause drops may differ and leave
+  the same table. `sqleq-cvc5` called a model of the two lists exact all the same, so `VALUES (1, 5),
+  (1, 7)` against `VALUES (1, 5), (1, 8)` under `ON CONFLICT (k) DO NOTHING`, which leave one table,
+  answered `model`. The plan of such a pair now lists what it does not carry of the statements in
+  a `left_out` of its own, as each of its tables does, and `cvc5` answers `no-proof` and
+  `cvc5-bounded` `unknown`, with the reason in the note. This holds of pairs that are not equivalent
+  too. No proof changes. In the library, `ir::Input` has the list as its `left_out`.
 - **`sqleq-fuzz --budget`: a pair is through by its budget where its schema is slow to put in
   place and away** (#609). A further round was begun whenever more than 150 ms of the budget
   were left. A round puts the pair's schema in place over again, in a database of its own, and

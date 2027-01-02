@@ -21,11 +21,11 @@
 //! alarm, and a model alone decides no verdict.
 //!
 //! The **cvc5-bounded** axis asks the same driver under `--bound=N` (`--cvc5-bounded`): every
-//! table holds at most `k` rows, for `k` from 0 to `N`, and the first `sat` is its `model`, a
-//! database that small -- under the encoding's readings, like the cvc5 axis's model, and so the same
-//! refutation of the plan. `unsat` up to `N` is `no-model`, which is no proof: a pair may differ
-//! only on a bigger database. It is a model finder beside the prover, as sqleq-fuzz is beside
-//! sqleq-solver, but over bags of symbolic rows rather than executed trials.
+//! table holds at most `k` rows, for `k` from 0 to `N`, and the first `sat`, if exact, is its
+//! `model`, a database that small -- under the encoding's readings, like the cvc5 axis's model,
+//! and so the same refutation of the plan. `unsat` up to `N` is `no-model`, which is no proof: a
+//! pair may differ only on a bigger database. It is a model finder beside the prover, as sqleq-fuzz
+//! is beside sqleq-solver, but over bags of symbolic rows rather than executed trials.
 //!
 //! The driver is cheap to start and ends a row itself a moment after its time limit, so the axis
 //! runs one process per case, in parallel like sqleq-fuzz, with the case's deadline as the
@@ -59,8 +59,8 @@ pub const PROVED_GATHER: &str = "proved-gather";
 pub const PROVED_LITERAL_GATHER: &str = "proved-literal-gather";
 /// cvc5 found a database on which its encodings of the two queries differ.
 pub const MODEL: &str = "model";
-/// `unknown`, or a pair whose two queries return rows of different sorts, which the encoding
-/// cannot compare.
+/// `unknown`, a model that is only a candidate, or a pair whose two queries return rows of
+/// different sorts, which the encoding cannot compare.
 pub const NO_PROOF: &str = "no-proof";
 /// The plan was not encoded: a construct with no faithful term, or no plan at all.
 pub const UNSUPPORTED: &str = "unsupported";
@@ -117,8 +117,9 @@ fn gathered(bucket: &'static str) -> &'static str {
 /// apart. Not a proof.
 pub const NO_MODEL: &str = "no-model";
 /// cvc5-bounded: `unknown` before the bound was reached, a candidate model -- one under
-/// uninterpreted symbols, of a plan that lacks a constraint its rows may break, or of a plan with
-/// an assumption nothing proved -- or rows the encoding cannot compare.
+/// uninterpreted symbols, of a plan that lacks a constraint its rows may break or says it lacks
+/// something of the statements, or of a plan with an assumption nothing proved -- or rows the
+/// encoding cannot compare.
 pub const UNKNOWN: &str = "unknown";
 /// The most rows a table holds under cvc5-bounded unless `--cvc5-bound` says otherwise. Under
 /// `--expect pinned` a pair's `cvc5-bound:` line says it instead: a `no-model` is only true of one
@@ -155,13 +156,15 @@ fn candidate(why: &Option<String>, rows: &Option<String>) -> String {
 }
 
 /// The driver's raw verdicts, bucketed. `NEQ` is a `model` only with an exact model: one found
-/// with no uninterpreted symbol in the problem, so that it is a database and nothing more, and one
-/// whose rows break no constraint the plan says it lacks (#462). A model under an uninterpreted
-/// function also fixes that function's values, which the real one may not take; a model of a table
-/// whose `CHECK` did not reach the plan may hold a row the engine refuses. Each is a candidate
-/// rather than a claim; and an `NEQ` with no model says the two queries' rows have different
-/// sorts, which the IR's guard types can make of two queries that agree on every database. All
-/// are `no-proof`, with the reason in the note.
+/// with no uninterpreted symbol in the problem, so that it is a database and nothing more, one
+/// whose rows break no constraint the plan says it lacks (#462), and one of a plan that names
+/// nothing it lacks of the statements. A model under an uninterpreted function also fixes that
+/// function's values, which the real one may not take; a model of a table whose `CHECK` did not
+/// reach the plan may hold a row the engine refuses; two `INSERT`s under `ON CONFLICT` may leave one
+/// table from the two lists of rows a model tells apart. Each is a candidate rather than a claim; and an `NEQ`
+/// with no model says the two queries' rows have different sorts, which the IR's guard types can
+/// make of two queries that agree on every database. All are `no-proof`, with the reason in the
+/// note.
 fn bucket_of(rec: &Value) -> &'static str {
     let exact = rec.get("model_exact").is_none_or(crate::check::util::truthy);
     match rec.get("verdict").and_then(Value::as_str).unwrap_or("") {

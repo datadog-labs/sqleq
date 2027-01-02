@@ -411,7 +411,7 @@ fn lower_pair_under(
     let (fns, declared, queries, seen, stores, unread, order, goals) =
         parse_input(src, ddl_catalog, source.seeds_declared(), which, gathered)?;
     // 3-5. Infer, apply what inference concluded, and lower.
-    let (input, misaligned) = pipeline(queries, &fns, &declared, &stores, &order, source, Align::Check(&seen))?;
+    let (mut input, misaligned) = pipeline(queries, &fns, &declared, &stores, &order, source, Align::Check(&seen))?;
     // 6. The pair lowers, and the plan may not hold everything the queries compute: a call or an
     //    `ORDER BY` key that changes the rows, in a place the lowering does not read (see
     //    `parse_input`). Raised here, so that a pair refused for something else keeps its reason.
@@ -423,6 +423,11 @@ fn lower_pair_under(
     //    means. Raised here so the reason counts only rows nothing else refused.
     if let Some(e) = misaligned {
         return Err(e);
+    }
+    // 8. Under `ON CONFLICT` the plan asks more than the pair does, and says so: a database that tells
+    //    its two queries apart may not tell the statements apart ([`ir::Input::left_out`]).
+    if let Some(what) = stores.iter().find_map(dml::Stores::left_out) {
+        input["left_out"] = json!([what]);
     }
     Ok((input, declared, goals))
 }

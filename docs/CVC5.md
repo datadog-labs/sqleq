@@ -23,7 +23,8 @@ apart: a `model` contradicts a proof over the same plan -- that is an alarm, and
 this axis adds -- and decides no portfolio verdict on its own. It is claimed only of an **exact**
 model. One found under an uninterpreted function also fixes that function's values, which the real
 one may not take ([below](#uninterpreted-symbols)). One that holds rows of a table whose
-constraints did not all reach the plan may be a database the DDL forbids
+constraints did not all reach the plan may be a database the DDL forbids, and one of a plan that
+says it lacks something of the two statements may be a database on which they do the same
 ([below](#constraints-the-plan-lacks)). Each is reported as a candidate under `no-proof`, with
 the reason.
 
@@ -177,7 +178,7 @@ What the proof rests on, so that it can be weighed:
 
 Not a proof: `proved-sets` (the set approximation claims nothing about the pair), and anything
 the bounded search says ([below](#the-cvc5-bounded-axis-small-databases)). A `model` decides nothing alone either: it
-refutes the plan, which lacks the constraints the frontend does not carry, not the pair.
+refutes the plan, which lacks what the frontend does not carry, not the pair.
 
 The binary speaks `sqleq-solver`'s contract -- `sqleq-cvc5 <jobs.jsonl> <results.jsonl>
 [--timeout-ms=N]` -- with `--semantics`, `--opt`, `--smt2=DIR` (each problem as SMT-LIB, for the
@@ -209,8 +210,8 @@ nothing is proved, so every model of a plan with an assumption is a candidate. O
 | `proved` | `EQ` | `unsat`: no database the encoding admits distinguishes the two queries. |
 | `proved-literal` | `EQ`, `literal` | The two IR trees were identical (tier 0); never a proof. |
 | `proved-unordered`, `proved-literal-unordered` | the same two | The same two, of a pair in which a query ends in an `ORDER BY` the frontend does not show the same on both sides (the plan's `order`): the encoding has no final ordering, so the claim is of the rows ([check.md](check.md#the-order-of-the-rows)). |
-| `model` | `NEQ` with an exact model | `sat`: a database on which the two encodings differ, with no uninterpreted symbol in the problem and no constraint the plan lacks that its rows may break. Refutes the plan (the suite's `ir` binding): an alarm against a proof over the same plan; no verdict on its own. Where the plan carries the pair's sort keys as columns (the frontend's finding `keys`, [SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)), the two queries may differ on it in a key alone, and the note says so. |
-| `no-proof` | `UNKNOWN`; `NEQ` with a model that is not exact; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, or one whose rows may break a constraint the plan lacks (`tests/pairs/constraints/expression_unique_index.sql`, equivalent through a unique index the plan does not carry, is one), kept in the note as a candidate with the reason; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER); or a column of a date, a time or a timestamp on one side against one of another type on the other, which share the sort `Int` but which Postgres never compares (below). |
+| `model` | `NEQ` with an exact model | `sat`: a database on which the two encodings differ, with no uninterpreted symbol in the problem, no constraint the plan lacks that its rows may break, and nothing of the statements that the plan says it lacks. Refutes the plan (the suite's `ir` binding): an alarm against a proof over the same plan; no verdict on its own. Where the plan carries the pair's sort keys as columns (the frontend's finding `keys`, [SOUNDNESS.md](SOUNDNESS.md#and-the-order-they-come-in)), the two queries may differ on it in a key alone, and the note says so. |
+| `no-proof` | `UNKNOWN`; `NEQ` with a model that is not exact; `NEQ` with no model | cvc5 gave up; or found a model that also interprets an unknown function, or one whose rows may break a constraint the plan lacks (`tests/pairs/constraints/expression_unique_index.sql`, equivalent through a unique index the plan does not carry, is one), or one of a plan that says it lacks something of the statements (`tests/pairs/dml/insert_on_conflict_do_nothing_literal_row_that_always_collides.sql`), kept in the note as a candidate with the reason; or the two queries return rows of different sorts, which the IR's guard types can make of two queries that agree everywhere (`SUM` over integers is REAL to the frontend, a `CASE` over booleans and `NULL` INTEGER); or a column of a date, a time or a timestamp on one side against one of another type on the other, which share the sort `Int` but which Postgres never compares (below). |
 | `unsupported` | `NOTRANS`, `NOIR` | The plan was not encoded: the reason, in `sqleq-solver`'s spelling where it is the IR reader's (`correlated`, `unsupported-sort`, `aggregate:ARRAY_AGG`), else `unsupported:<what>`. |
 | `timeout` | `HANG`, or anything but a claim cut off at the cap | |
 | `error` | `ERROR`, or the driver died | A cvc5 call failed, or cvc5 aborted: a model that failed its own check ends the process, which is recorded here rather than as a `model`. |
@@ -270,7 +271,7 @@ sqleq-check --portfolio --axes sqleq-solver,cvc5,cvc5-bounded,fuzz --cvc5-bound 
 |---|---|---|
 | `model` | `NEQ` with an exact model | As the cvc5 axis's `model`, with at most `N` rows in each table the queries read: the same refutation of the plan, an alarm against a proof over it. |
 | `no-model` | `BOUNDED` | No database of at most `N` rows in each table the queries read, and the rows above in the tables a reference reaches, tells the two encodings apart. **Not a proof**: a pair may differ only on more rows. |
-| `unknown` | `UNKNOWN`; `NEQ` with a model that is not exact, or with no model | cvc5 gave up on some size (the note says up to which size every database was `unsat`), or a candidate model (under uninterpreted symbols, or of a plan that lacks a constraint its rows may break), or rows the encoding cannot compare. |
+| `unknown` | `UNKNOWN`; `NEQ` with a model that is not exact, or with no model | cvc5 gave up on some size (the note says up to which size every database was `unsat`), or a candidate model (under uninterpreted symbols, or of a plan that lacks a constraint its rows may break or says it lacks something of the statements), or rows the encoding cannot compare. |
 | `proved-literal` | `EQ`, `literal` | The two plans are one. |
 | `proved-literal-unordered` | `EQ`, `literal` | The two plans are one, and the two queries are not shown to return their rows in one order (as the cvc5 axis's). |
 
@@ -411,9 +412,9 @@ a constraint dropped anywhere between the DDL and the plan is on it. The driver 
 passes over itself: an entry of the plan it cannot read, a `CHECK` the encoding refuses. A model
 that holds that many rows of such a table is not exact: the driver answers `model_exact: false`
 and says which constraint in `model_inexact`, and the harness files it as a candidate
-(`candidate model, the plan lacks t: CHECK (...): ...`), under `no-proof` or `unknown`. A model
-of two tables one of which lacks a `CHECK` is still a `model` when that table is empty in it, and
-a table that lacks only a uniqueness may hold one row.
+(`candidate model, the plan lacks t: CHECK (...): ...`), under `no-proof` or `unknown`. A `CHECK`
+that one of two tables lacks makes no candidate of a model in which that table is empty, nor does
+a uniqueness a table lacks where it holds one row.
 
 One entry has no such number. A table the plan declares for the rows of `unnest` over parameters
 ([SOUNDNESS.md](SOUNDNESS.md#the-rows-of-an-array-unnest-in-a-from)) is not held to the arrays
@@ -421,7 +422,17 @@ those parameters are given, so its entry says 0 rows: a model of a plan that rea
 candidate whatever the table holds, an empty one included, since nothing says the parameter's
 array is empty where the table is.
 
-No proof reads `left_out`: a constraint left out only widens the databases a proof is about.
+A plan can say that it lacks something of the two statements too, in a `left_out` of its own beside
+its `queries`. The frontend writes one for an `ON CONFLICT` clause. Two `INSERT`s under one such
+clause are compared by their rows in order
+([SOUNDNESS.md](SOUNDNESS.md#shapes-that-look-like-something-simpler)), and the plan does not say
+what the clause does with a row: the second of two rows with one key may be
+dropped, whatever else it holds. Two lists of rows that differ may then leave one table, so every
+model of such a plan is a candidate.
+
+No proof reads `left_out`: a constraint left out only widens the databases a proof is about, and
+a plan with a `left_out` of its own asks more than the pair does, so a proof of it is a proof of the
+pair.
 A `model` is a database of the pair as far as the frontend read its DDL, and whether it refutes
 the pair is still for an engine to say.
 
@@ -651,9 +662,9 @@ and each of those holds of `NaN` and the infinities as it does of a number above
 every other number in the database. `unsat` there is the proof.
 
 Where that question is not proved, the driver asks the reals' own, within what is left of the
-time: a database of numbers is a database, its sums are sums of reals, and a model of it is a
-`model` as it was. `unsat` of the reals' question is `no-proof`, with the note `the queries
-agree where every number summed is finite, and the proof rests on the arithmetic of the sum,
+time: a database of numbers is a database, its sums are sums of reals, and a model of it is
+exact or a candidate as any other. `unsat` of the reals' question is `no-proof`, with the note `the
+queries agree where every number summed is finite, and the proof rests on the arithmetic of the sum,
 ...` and what cvc5 said to the first question.
 
 A problem with no such sum is asked once, as before, and a sum of integers is no such sum: it
@@ -663,8 +674,8 @@ is no proof either way. What this costs is the proofs that need the arithmetic o
 proved, the time of the first question, which cvc5 does not always answer within its limit: such
 a pair can be a `timeout` where it was `no-proof`.
 
-These are the readings under which `proved` is a proof. They, and the constraints the plan lacks,
-are why a `sat` is a `model` and not a `counterexample`: it is a database under them, and
+These are the readings under which `proved` is a proof. They, and what the plan lacks,
+are why a `sat` is at most a `model`, never a `counterexample`: it is a database under them, and
 `sqleq-fuzz`, which runs the pair on Postgres under its real DDL, remains the thing that confirms
 one. Over the pinned pairs, the databases cvc5 finds for pairs equivalent in Postgres through a
 unique index the frontend does not carry (`tests/pairs/constraints/`) violate that index, and are
@@ -679,7 +690,10 @@ a model Postgres would not: cvc5 picks the function's values, and the model may 
 driver therefore reports whether the model is exact (`model_exact`, and `model_inexact` for the
 reason when it is not), and the harness claims a `model` only then. A model under uninterpreted
 symbols is a candidate, kept in the `no-proof` note as
-`candidate model, under uninterpreted symbols: ...`, for a person or for `sqleq-fuzz`.
+`candidate model, under uninterpreted symbols: ...`, for a person or for `sqleq-fuzz`. Where the
+plan also lacks a constraint the model's rows may break, or says it lacks something of the
+statements, the note names that instead. A model found while an assumption is not proved is a
+candidate too, and its note names the assumption and none of these.
 
 A date literal is not one: the frontend spells `'2019-07-27'` read as a `DATE` as the conversion
 `q_conv_varchar_date` of its text, and when that text is a literal in the ISO form `Y-M-D`, which
@@ -691,8 +705,8 @@ every `DateStyle` reads alike, the encoding writes the day it names, counted fro
 (nullable.some 18078)
 ```
 
-So `d >= '2019-07-01'` and `d > '2019-06-30'` are proved equivalent, and a model of a pair that
-differs on a date is a database, not a candidate. A literal of that form that names no day is one
+So `d >= '2019-07-01'` and `d > '2019-06-30'` are proved equivalent, and a date literal does not by
+itself make a model a candidate. A literal of that form that names no day is one
 Postgres refuses, so the query does not run, and the pair is `unsupported`: `'0000-01-01'` (there is
 no year 0), `'2019-02-29'`, `'2019-13-01'`.
 

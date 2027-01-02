@@ -652,7 +652,7 @@ pub fn print_cvc5(c: Color, cases: &[Case], stats: &cvc5::Stats, driver: &str) {
              against its own assertions: a refutation of the plan, not of\n        the pair -- the plan lacks the constraints \
              the frontend does not carry, and\n        reads the IR's types its own way (docs/CVC5.md). It contradicts a proof \
              over\n        the same plan, and decides nothing on its own; sqleq-fuzz remains the\n        disprover. `no-proof` \
-             is `unknown`, or two queries whose rows the encoding\n        cannot compare."
+             is `unknown`, a candidate model, or two queries whose rows the\n        encoding cannot compare."
         )
     );
     let gathered = [cvc5::PROVED_GATHER, cvc5::PROVED_LITERAL_GATHER];

@@ -2102,6 +2102,7 @@ fn update_pair(
             }))
             .collect(),
         insert: false,
+        conflict: false,
     };
     let stored = [stores(&sets_a, pred_a), stores(&sets_b, pred_b)];
     let nothing_stored = || [Stores::default(), Stores::default()];
@@ -3448,7 +3449,7 @@ fn insert_pair(
             (numbered(qa)?, numbered(qb)?)
         }
     };
-    let stored = Stores { columns, insert: true };
+    let stored = Stores { columns, insert: true, conflict };
     Ok((qa, qb, [stored.clone(), stored]))
 }
 
@@ -3654,12 +3655,21 @@ pub struct Stores {
     /// Whether the query is an `INSERT`'s own source, as the statement wrote it, and not the
     /// blocks an `UPDATE` was reduced to.
     insert: bool,
+    /// Whether the statement has an `ON CONFLICT` clause, which does more with a row than store it.
+    conflict: bool,
 }
 
 impl Stores {
     /// Whether the query is a reduced `INSERT` or `UPDATE`: some output of it is stored.
     pub(crate) fn stores_any(&self) -> bool {
         self.columns.iter().any(Option::is_some)
+    }
+
+    /// What the statement does with the query's rows that the plan does not carry, in words that
+    /// follow "the plan lacks". Two lists of rows that differ may still leave one table where a row
+    /// is dropped or updates another ([`insert_pair`]).
+    pub(crate) fn left_out(&self) -> Option<&'static str> {
+        self.conflict.then_some("what ON CONFLICT does with the rows, so two lists that differ may leave one table")
     }
 
     /// Note each stored column the statement's `RETURNING` reads again ([`Reread`]), where
