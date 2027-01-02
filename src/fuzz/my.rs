@@ -117,7 +117,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 use crate::fuzz::constraints::{self, Fk, Pool};
-use crate::fuzz::gen::{randval, Val};
+use crate::fuzz::gen::{beyond, randval, Val};
 use crate::fuzz::lex::{is_literal_token, lex_as_mysql, split_statements_mysql, Tok};
 use crate::fuzz::limits::{self, Choice, Equality, Family};
 use crate::fuzz::literals;
@@ -2541,6 +2541,21 @@ fn fresh(model: &Table, kept: &[Vec<Val>], row: &[Val]) -> bool {
     })
 }
 
+/// A value past the small domain for column `j` of `t`, and another each time
+/// ([`crate::fuzz::gen::beyond`], counted by `past`): what a further round gives a row that
+/// repeats an earlier one on a key ([`Table::widen`]). `None` for a column MySQL computes and
+/// for an `enum`, which holds its labels alone.
+fn past_domain(t: &Loaded, j: usize, past: &mut usize) -> Option<Val> {
+    let (c, m) = (&t.cols[j], &t.model.cols[j]);
+    if c.generated || !c.labels.is_empty() {
+        return None;
+    }
+    // An `AUTO_INCREMENT` column's 0 is written as 3 ([`lit`]), the first value past the domain.
+    let v = beyond(m.vt, *past + usize::from(c.auto_increment))?;
+    *past += 1;
+    Some(v)
+}
+
 fn insert_sql(t: &Loaded, rows: &[&Vec<Val>]) -> Option<String> {
     let cols: Vec<usize> = (0..t.cols.len()).filter(|&j| !t.cols[j].generated).collect();
     if rows.is_empty() || cols.is_empty() {
@@ -2602,7 +2617,7 @@ fn load_referring(
     tables: &[Loaded],
     pools: &[Vec<Pool<Val>>],
     fks: &[Vec<Fk>],
-    size: usize,
+    cfg: Config,
     rng: &mut StdRng,
     until: Instant,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
@@ -2611,8 +2626,9 @@ fn load_referring(
     let over = |s: &Session| s.lost() || Instant::now() >= until;
     for (ti, t) in tables.iter().enumerate() {
         let nullable: Vec<bool> = t.model.cols.iter().map(|m| !m.notnull).collect();
-        let mut rows: Vec<Vec<Val>> = Vec::with_capacity(size);
-        for _ in 0..size {
+        let mut rows: Vec<Vec<Val>> = Vec::with_capacity(cfg.nrows);
+        let mut past = 0usize;
+        for _ in 0..cfg.nrows {
             let mut row: Vec<Val> = t
                 .cols
                 .iter()
@@ -2625,6 +2641,9 @@ fn load_referring(
                 })
                 .collect();
             constraints::refer(&mut row, &fks[ti], ti, &kept, &rows, &nullable, &Val::Null, rng);
+            if cfg.further.is_some() {
+                t.model.widen(&rows, &mut row, &Val::Null, rng, |j| past_domain(t, j, &mut past));
+            }
             if fresh(&t.model, &rows, &row) {
                 rows.push(row);
             }
@@ -2954,6 +2973,13 @@ fn attempt(s: &mut Session, a: &str, b: &str, ddl: &str, cfg: Config, sort: &[Op
     let verdict = run_pair(s, a, b, ddl, cfg, sort, &mut timing);
     if !s.lost() {
         s.close_database();
+        // What a further round gave a `SELECT` is not the next pair's.
+        if cfg.further.is_some() {
+            let pinned = PINNED.iter().find(|(name, _)| *name == "max_execution_time");
+            if let Some((name, value)) = pinned {
+                let _ = s.exec(&format!("SET SESSION {name} = {value}"));
+            }
+        }
     }
     timing.round_trips = s.trips;
     Outcome { verdict, timing }
@@ -3145,7 +3171,9 @@ fn run_pair(
 
     // Whether the sides are as prepared above, and not yet run.
     let mut sides_fresh = true;
+    // A further round is over at its own time, where that is sooner ([`crate::fuzz::Further`]).
     let until = Instant::now() + PAIR_BUDGET;
+    let until = cfg.further.and_then(|f| f.until).map_or(until, |t| t.min(until));
     let out_of_time =
         || format!("the pair's trials were not through in {} s: the rest were not run", PAIR_BUDGET.as_secs());
 
@@ -3178,7 +3206,14 @@ fn run_pair(
         let t_trial = Instant::now();
         // By the trial's number, not the generator, so every value drawn is the one it would be.
         let (instant, clock) = CLOCKS[i % CLOCKS.len()];
-        if let Err(e) = s.exec(&format!("SET timestamp = {instant}; START TRANSACTION")) {
+        // A further round gives a `SELECT` less time than the session does, and no more than is
+        // left of the round. The session's own limit is put back when the pair is through
+        // ([`attempt`]).
+        let limit = cfg
+            .statement_limit()
+            .map(|limit| format!("SET max_execution_time = {}; ", limit.as_millis().max(1)))
+            .unwrap_or_default();
+        if let Err(e) = s.exec(&format!("{limit}SET timestamp = {instant}; START TRANSACTION")) {
             if constraint {
                 break;
             }
@@ -3203,7 +3238,7 @@ fn run_pair(
             None
         };
         let loaded = if constraint {
-            load_referring(s, &tables, &constraint_pools, &fks, cfg.nrows, rng, until)
+            load_referring(s, &tables, &constraint_pools, &fks, cfg, rng, until)
         } else {
             let rowdata: Vec<Vec<Vec<Val>>> = tables
                 .iter()
@@ -3211,8 +3246,9 @@ fn run_pair(
                 .map(|(ti, t)| {
                     let size = if small { small_size(rng, cfg.nrows) } else { cfg.nrows };
                     let mut rows: Vec<Vec<Val>> = Vec::with_capacity(size);
+                    let mut past = 0usize;
                     for _ in 0..size {
-                        let row: Vec<Val> = t
+                        let mut row: Vec<Val> = t
                             .cols
                             .iter()
                             .zip(&t.model.cols)
@@ -3224,6 +3260,9 @@ fn run_pair(
                                 _ => draw(c, m, rng),
                             })
                             .collect();
+                        if cfg.further.is_some() {
+                            t.model.widen(&rows, &mut row, &Val::Null, rng, |j| past_domain(t, j, &mut past));
+                        }
                         if fresh(&t.model, &rows, &row) {
                             rows.push(row);
                         }
@@ -3963,6 +4002,27 @@ mod tests {
         assert_eq!(e.msg, "Table 'nowhere' doesn't exist");
         s.close_database();
         assert!(s.current.is_none() && s.prepared.is_empty());
+    }
+
+    /// A further round gives a `SELECT` a second ([`crate::fuzz::Further`]), in the session. The
+    /// pair after it is given what every pair is: the session's own limit is back.
+    #[test]
+    fn a_further_round_leaves_the_sessions_limit_as_it_was() {
+        let Some(mut s) = live() else { return };
+        let limit = |s: &mut Session| s.texts("SELECT @@SESSION.max_execution_time").unwrap().remove(0).remove(0);
+        let own = limit(&mut s);
+        assert_eq!(own.as_deref(), Some("10000"));
+        let ddl = "CREATE TABLE staff (id INT PRIMARY KEY, boss INT, pay INT NOT NULL)";
+        let (a, b) = ("SELECT boss FROM staff WHERE pay > 0", "SELECT boss FROM staff WHERE NOT pay <= 0");
+        let round = Config::default().round(1, None);
+        let o = test_pair_mysql(&mut s, a, b, ddl, round);
+        assert!(matches!(o.verdict, Verdict::NoCounterexample), "{}", o.verdict.label());
+        assert_eq!(limit(&mut s), own);
+        // And after one that was over before its first trial.
+        let over = Config::default().round(1, Some(Instant::now()));
+        let o = test_pair_mysql(&mut s, a, b, ddl, over);
+        assert!(o.timing.trial_ms.is_empty(), "{} trials ran", o.timing.trial_ms.len());
+        assert_eq!(limit(&mut s), own);
     }
 
     /// Every setting the module says a session has, it has, whatever the server's own are.

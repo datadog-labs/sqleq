@@ -39,12 +39,55 @@ use {
 /// rows, `EXISTS`, a scalar subquery or an outer join tells two queries apart, and a full-size
 /// instance never has one. The full-size trials draw exactly what they drew before the small ones
 /// existed, so adding them can only add refutations.
+///
+/// `further` is `None` for the trials above, the ones a verdict rests on, and `Some` for a further
+/// round ([`Further`]), a run that counts toward nothing and is kept only where it finds a
+/// counterexample.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub trials: usize,
     pub nrows: usize,
     pub seed: u64,
+    pub further: Option<Further>,
 }
+
+/// What a further round runs under: the trials past a pair's fixed schedule, which `sqleq-fuzz
+/// --budget` and `--further` ask for once that schedule has found nothing.
+///
+/// A round is a run of an engine's own schedule at another size and seed ([`Config::round`]), with
+/// three things of its own:
+///
+/// * no trial is begun after `until`, and a statement is given at most half of what is left to
+///   it, so that the round is over by then;
+/// * a statement is given `statement` and no longer, where a trial of the fixed schedule gives it
+///   ten seconds: a table eight or sixteen times the usual size is where a join of four of them
+///   stops being a matter of milliseconds, and one statement that ran into its limit ends the
+///   round;
+/// * a row that repeats an earlier row on a key takes a value of its own there
+///   ([`crate::fuzz::schema::Table::widen`]), so that a table with a one-column key holds as many
+///   rows as the round draws and not the three its small domain has.
+#[derive(Clone, Copy, Debug)]
+pub struct Further {
+    /// When the round is over, whatever it has run; `None` for a round that runs all its trials.
+    pub until: Option<std::time::Instant>,
+    /// How long one statement may run.
+    pub statement: std::time::Duration,
+}
+
+/// How long one statement of a further round may run ([`Further::statement`]).
+pub const FURTHER_STATEMENT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The rounds past the fixed schedule, as `(rows, trials)`: round `r`, counting from 1, is
+/// `ROUNDS[(r - 1) % ROUNDS.len()]` with a seed of its own ([`Config::round`]). Every size is
+/// past the fixed schedule's five rows, up to sixteen times it, since a `HAVING count(*) >= 5` or
+/// a `LIMIT 10` is told apart only on a table that large. Measured on pairs known to differ, a
+/// round at the fixed schedule's own size found the least, where the fixed schedule had already
+/// looked, and the sizes past it about as much as one another. A round of larger tables has
+/// fewer trials, so that each takes about as long.
+pub const ROUNDS: [(usize, usize); 4] = [(12, 40), (40, 16), (24, 24), (80, 8)];
+
+/// Sets the seeds of the further rounds apart from the fixed schedule's and from one another's.
+const FURTHER_STREAM: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Seeds the small-instance trials' stream, apart from the full-size trials' own.
 pub(crate) const SMALL_STREAM: u64 = 0x5eed_0fe3_177a_b100;
@@ -67,6 +110,35 @@ impl Config {
     pub fn total_trials(&self) -> usize {
         self.trials + self.trials / 4
     }
+
+    /// Further round `r` of a pair run at `self`, counting from 1: its size and its number of
+    /// trials from [`ROUNDS`], scaled by what `--rows` and `--trials` are to their defaults, and a
+    /// seed no other round and no fixed schedule of a nearby seed has. Fixed by `self` and `r`
+    /// alone, so that round `r` draws today what it drew when it found a counterexample.
+    pub fn round(&self, r: usize, until: Option<std::time::Instant>) -> Config {
+        let (rows, trials) = ROUNDS[(r.max(1) - 1) % ROUNDS.len()];
+        let default = Config::default();
+        Config {
+            trials: (trials * self.trials).div_ceil(default.trials).max(4),
+            nrows: (rows * self.nrows).div_ceil(default.nrows),
+            seed: self.seed ^ FURTHER_STREAM.wrapping_mul(r as u64),
+            further: Some(Further { until, statement: FURTHER_STATEMENT }),
+        }
+    }
+
+    /// Whether the run is over before its next trial: a further round past its time.
+    pub(crate) fn over(&self) -> bool {
+        self.further.and_then(|f| f.until).is_some_and(|t| std::time::Instant::now() >= t)
+    }
+
+    /// How long a statement begun now may run, where that is not the engine's usual limit: in a
+    /// further round, [`Further::statement`], and no more than half of what is left of the round,
+    /// so that a trial's two statements are through by its end.
+    pub(crate) fn statement_limit(&self) -> Option<std::time::Duration> {
+        let f = self.further?;
+        let left = f.until.map(|t| t.saturating_duration_since(std::time::Instant::now()) / 2);
+        Some(left.map_or(f.statement, |left| left.min(f.statement)).max(std::time::Duration::from_millis(10)))
+    }
 }
 
 impl Default for Config {
@@ -75,6 +147,7 @@ impl Default for Config {
             trials: 120,
             nrows: 5,
             seed: 0,
+            further: None,
         }
     }
 }
@@ -811,6 +884,74 @@ fn unfaithful(finals: &[String], forms: &Forms, schema: &Schema, queries: bool) 
     None
 }
 
+#[cfg(test)]
+mod rounds {
+    use std::time::{Duration, Instant};
+
+    use super::{Config, FURTHER_STATEMENT, ROUNDS};
+
+    /// The fixed schedule is under no limit of a round's: nothing about it changed.
+    #[test]
+    fn the_fixed_schedule_runs_under_no_rounds_limits() {
+        let cfg = Config::default();
+        assert!(cfg.further.is_none());
+        assert!(!cfg.over());
+        assert_eq!(cfg.statement_limit(), None);
+    }
+
+    /// Round `r` is fixed by the pair's own settings and `r`: the size and the trials of its
+    /// turn, and a seed no other round has, nor the fixed schedule.
+    #[test]
+    fn a_round_is_fixed_by_its_number() {
+        let cfg = Config::default();
+        let mut seeds = vec![cfg.seed];
+        for r in 1..=3 * ROUNDS.len() {
+            let round = cfg.round(r, None);
+            let (rows, trials) = ROUNDS[(r - 1) % ROUNDS.len()];
+            assert_eq!((round.nrows, round.trials), (rows, trials), "round {r}");
+            assert!(!seeds.contains(&round.seed), "round {r} repeats a seed");
+            seeds.push(round.seed);
+            // The same again, whenever it is asked for and whatever time it is given.
+            let again = cfg.round(r, Some(Instant::now()));
+            assert_eq!((again.nrows, again.trials, again.seed), (round.nrows, round.trials, round.seed));
+            assert_eq!(round.further.map(|f| (f.until, f.statement)), Some((None, FURTHER_STATEMENT)));
+        }
+        // Another seed of the pair's gives other rounds.
+        let other = Config { seed: 7, ..cfg };
+        assert_ne!(other.round(1, None).seed, cfg.round(1, None).seed);
+        assert!(!seeds.contains(&other.round(1, None).seed));
+    }
+
+    /// `--rows` and `--trials` scale a round as they scale the fixed schedule.
+    #[test]
+    fn a_round_scales_with_the_pairs_rows_and_trials() {
+        let double = Config { trials: 240, nrows: 10, ..Config::default() };
+        for r in 1..=ROUNDS.len() {
+            let (rows, trials) = ROUNDS[r - 1];
+            let round = double.round(r, None);
+            assert_eq!((round.nrows, round.trials), (2 * rows, 2 * trials), "round {r}");
+        }
+        // And never down to no trial at all.
+        let few = Config { trials: 1, nrows: 1, ..Config::default() };
+        assert!((1..=ROUNDS.len()).all(|r| few.round(r, None).trials >= 4 && few.round(r, None).nrows >= 1));
+    }
+
+    /// A round past its time is over, and one with time left gives a statement no more than
+    /// half of it, and no more than a round's own limit.
+    #[test]
+    fn a_round_is_over_at_its_time() {
+        let cfg = Config::default();
+        assert!(cfg.round(1, Some(Instant::now())).over());
+        let ahead = cfg.round(1, Some(Instant::now() + Duration::from_secs(3600)));
+        assert!(!ahead.over());
+        assert_eq!(ahead.statement_limit(), Some(FURTHER_STATEMENT));
+        let near = cfg.round(1, Some(Instant::now() + Duration::from_millis(400)));
+        let limit = near.statement_limit().expect("a round has a limit");
+        assert!(limit <= Duration::from_millis(200) && limit >= Duration::from_millis(10), "{limit:?}");
+        assert_eq!(cfg.round(1, None).statement_limit(), Some(FURTHER_STATEMENT));
+    }
+}
+
 #[cfg(all(test, feature = "duckdb"))]
 mod tests {
     use super::{test_pair, Config, Verdict};
@@ -819,6 +960,7 @@ mod tests {
         trials: 4,
         nrows: 5,
         seed: 0,
+        further: None,
     };
 
     /// A query on one side and a mutation on the other are compared by table state, an observable

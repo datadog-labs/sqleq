@@ -13,6 +13,7 @@ const CFG: Config = Config {
     trials: 120,
     nrows: 5,
     seed: 0,
+    further: None,
 };
 
 fn label(a: &str, b: &str, ddl: &str) -> String {

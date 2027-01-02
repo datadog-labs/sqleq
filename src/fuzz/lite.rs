@@ -134,7 +134,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
 use crate::fuzz::constraints::{self, Fk, Pool};
-use crate::fuzz::gen::{randval, Val};
+use crate::fuzz::gen::{beyond, randval, Val};
 use crate::fuzz::lex::{lex_as_sqlite, split_statements_sqlite, Tok};
 use crate::fuzz::limits::{self, Choice, Equality};
 use crate::fuzz::literals;
@@ -672,10 +672,13 @@ struct Db {
     deadline: Arc<Mutex<Option<Instant>>>,
     /// The statements of the pair run so far.
     runs: usize,
+    /// What the pair is run at: a further round gives a statement less than [`STATEMENT_WAIT`]
+    /// ([`Config::statement_limit`]).
+    cfg: Config,
 }
 
 impl Db {
-    fn open(s: &Session) -> Result<Db, String> {
+    fn open(s: &Session, cfg: Config) -> Result<Db, String> {
         let mut conn = connect()?;
         hold_the_clock(&conn, &s.aside).map_err(|e| format!("cannot open SQLite: {e}"))?;
         let gate = Arc::new(Mutex::new(Gate { mode: Mode::Own, tables: BTreeSet::new(), denied: None }));
@@ -698,7 +701,7 @@ impl Db {
             Some(move || until.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() >= t)),
         )
         .map_err(|e| format!("cannot open SQLite: {e}"))?;
-        Ok(Db { conn, gate, deadline, runs: 0 })
+        Ok(Db { conn, gate, deadline, runs: 0, cfg })
     }
 
     fn gate(&self) -> std::sync::MutexGuard<'_, Gate> {
@@ -713,7 +716,8 @@ impl Db {
             gate.mode = mode;
             gate.denied = None;
         }
-        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + STATEMENT_WAIT);
+        let wait = self.cfg.statement_limit().unwrap_or(STATEMENT_WAIT);
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + wait);
         let out = f(&self.conn);
         *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let denied = {
@@ -1996,6 +2000,15 @@ fn draw(kind: Kind, model: &Column, rng: &mut StdRng) -> Stored {
     stored(randval(kind.vt(), !model.notnull, rng))
 }
 
+/// A value past the small domain for column `j` of `t`, and another each time
+/// ([`crate::fuzz::gen::beyond`], counted by `past`): what a further round gives a row that
+/// repeats an earlier one on a key ([`Table::widen`]).
+fn past_domain(t: &Loaded, j: usize, past: &mut usize) -> Option<Stored> {
+    let v = beyond(t.cols[j].kind.vt(), *past)?;
+    *past += 1;
+    Some(stored(v))
+}
+
 /// The values a column of `kind` takes from the literals the pair holds it against (`lits`) and
 /// the patterns it matches it with (`likes`). `parts` are those of `lits` that only an
 /// expression of the column is held against (`substr(c, 1, 4) = '2014'`), and not the column.
@@ -2246,14 +2259,15 @@ fn load_referring(
     tables: &[Loaded],
     pools: &[Vec<Pool<Stored>>],
     fks: &[Vec<Fk>],
-    size: usize,
+    cfg: Config,
     rng: &mut StdRng,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut kept: Vec<Vec<Vec<Stored>>> = vec![Vec::new(); tables.len()];
     for (ti, t) in tables.iter().enumerate() {
         let nullable: Vec<bool> = t.model.cols.iter().map(|m| !m.notnull).collect();
-        let mut rows: Vec<Vec<Stored>> = Vec::with_capacity(size);
-        for _ in 0..size {
+        let mut rows: Vec<Vec<Stored>> = Vec::with_capacity(cfg.nrows);
+        let mut past = 0usize;
+        for _ in 0..cfg.nrows {
             let mut row: Vec<Stored> = t
                 .cols
                 .iter()
@@ -2264,6 +2278,9 @@ fn load_referring(
                 })
                 .collect();
             constraints::refer(&mut row, &fks[ti], ti, &kept, &rows, &nullable, &Stored::Null, rng);
+            if cfg.further.is_some() {
+                t.model.widen(&rows, &mut row, &Stored::Null, rng, |j| past_domain(t, j, &mut past));
+            }
             rows.push(row);
         }
         let columns: Vec<String> = t.cols.iter().map(|c| qi(&c.name)).collect();
@@ -2289,7 +2306,7 @@ fn load_referring(
         let taken = taken.ok()?;
         kept[ti] = rows.into_iter().zip(taken).filter(|(_, took)| *took).map(|(row, _)| row).collect();
     }
-    Some((vec![size; tables.len()], kept.iter().map(Vec::len).collect()))
+    Some((vec![cfg.nrows; tables.len()], kept.iter().map(Vec::len).collect()))
 }
 
 /// What [`constraints::Room::takes`] measures a value of a column of `kind` by.
@@ -2689,7 +2706,7 @@ fn run_pair(
 
     // --- the schema, as written, in a database of its own ---
     let started = Instant::now();
-    let mut db = match Db::open(s) {
+    let mut db = match Db::open(s, cfg) {
         Ok(db) => db,
         Err(e) => return Verdict::Error(e),
     };
@@ -2901,7 +2918,9 @@ fn run_loaded(
     // The first instance on which the two sides returned the same rows as two lists, where the
     // caller says how each is sorted (`sort`).
     let mut unordered: Option<String> = None;
+    // A further round is over at its own time, where that is sooner ([`crate::fuzz::Further`]).
     let until = Instant::now() + PAIR_BUDGET;
+    let until = cfg.further.and_then(|f| f.until).map_or(until, |t| t.min(until));
 
     for i in 0..timing.trials + constraint_trials {
         let literal = (ordinary..ordinary + literal_trials).contains(&i);
@@ -2964,21 +2983,27 @@ fn run_loaded(
                 .enumerate()
                 .map(|(ti, t)| {
                     let size = if small { small_size(rng, cfg.nrows) } else { cfg.nrows };
-                    (0..size)
-                        .map(|_| {
-                            t.cols
-                                .iter()
-                                .zip(&t.model.cols)
-                                .enumerate()
-                                .map(|(j, (c, m))| match pools.map(|p| &p[ti][j]) {
-                                    Some(pool) if !pool.is_empty() && rng.random_bool(share) => {
-                                        pool.choose(rng).cloned().unwrap_or(Stored::Null)
-                                    }
-                                    _ => draw(c.kind, m, rng),
-                                })
-                                .collect()
-                        })
-                        .collect()
+                    let mut rows: Vec<Vec<Stored>> = Vec::with_capacity(size);
+                    let mut past = 0usize;
+                    for _ in 0..size {
+                        let mut row: Vec<Stored> = t
+                            .cols
+                            .iter()
+                            .zip(&t.model.cols)
+                            .enumerate()
+                            .map(|(j, (c, m))| match pools.map(|p| &p[ti][j]) {
+                                Some(pool) if !pool.is_empty() && rng.random_bool(share) => {
+                                    pool.choose(rng).cloned().unwrap_or(Stored::Null)
+                                }
+                                _ => draw(c.kind, m, rng),
+                            })
+                            .collect();
+                        if cfg.further.is_some() {
+                            t.model.widen(&rows, &mut row, &Stored::Null, rng, |j| past_domain(t, j, &mut past));
+                        }
+                        rows.push(row);
+                    }
+                    rows
                 })
                 .collect()
         };
@@ -2989,7 +3014,7 @@ fn run_loaded(
             return Verdict::Error(e.msg);
         }
         let loaded = if constraint {
-            match load_referring(db, tables, &constraint_pools, &fks, cfg.nrows, rng) {
+            match load_referring(db, tables, &constraint_pools, &fks, cfg, rng) {
                 // The rows are among each table's own, though not among the ones the verdict
                 // rests on: a table these trials got a row into was not empty on every instance
                 // the pair was run on ([`Timing::caveat`]).
@@ -3125,7 +3150,7 @@ mod tests {
 
     /// The pair's database with `ddl` run, and its tables.
     fn database(s: &Session, ddl: &str) -> (Db, Vec<Loaded>) {
-        let mut db = Db::open(s).expect("a database");
+        let mut db = Db::open(s, Config::default()).expect("a database");
         for st in read_ddl(ddl).unwrap_or_else(|v| panic!("{}", v.label())) {
             db.held(Mode::Ddl, |conn| conn.execute(&st, [])).unwrap_or_else(|e| panic!("{st}: {}", e.msg));
         }

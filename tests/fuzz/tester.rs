@@ -25,6 +25,7 @@ fn cfg() -> Config {
         trials: 60,
         nrows: 5,
         seed: 0,
+        further: None,
     }
 }
 

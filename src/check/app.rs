@@ -92,6 +92,30 @@ pub fn setup(args: &Args) -> Result<Env, String> {
             args.fuzz_seed
         ));
     }
+    // And its budget: a pin is the answer of the fixed trials, which are the same on every
+    // machine. What a budget adds depends on how fast the machine is.
+    if let Some(budget) = args.fuzz_budget {
+        if !axes.contains(&"fuzz") {
+            return Err("error: --fuzz-budget is sqleq-fuzz's, and the fuzz axis is not among --axes".into());
+        }
+        if pinned {
+            return Err("error: --expect pinned checks the fuzz axis on its fixed trials, which its pins were \
+                        blessed on; run --fuzz-budget with --expect report-only"
+                .into());
+        }
+        if args.portfolio {
+            return Err("error: --fuzz-budget is for a run of the fuzz axis on its own; under --portfolio the \
+                        fuzz holds up the verdict, and is given its fixed trials alone"
+                .into());
+        }
+        if !(budget.is_finite() && budget > 0.0 && budget < args.timeout) {
+            return Err(format!(
+                "error: --fuzz-budget takes a number of seconds above 0 and below --timeout ({} s), which \
+                 ends sqleq-fuzz with no answer at all",
+                args.timeout
+            ));
+        }
+    }
     // And the order: a pin is an answer under `--order compare`, where a proof of a pair whose two
     // orders are not shown the same is pinned `-unordered`.
     if pinned && args.order == crate::check::cli::Order::Ignore {
@@ -812,7 +836,9 @@ pub fn main(args: Args) -> i32 {
                 stream.emit(x);
             }
         };
-        fuzz_stats = Some(fuzz::run_fuzz(&mut cases, fz, args.jobs, args.timeout, args.fuzz_seed, ordered, &done));
+        let budget = args.fuzz_budget;
+        fuzz_stats =
+            Some(fuzz::run_fuzz(&mut cases, fz, args.jobs, args.timeout, args.fuzz_seed, budget, ordered, &done));
     }
 
     // The Lean axis, likewise apart from both: it reads the pair files itself.
@@ -911,7 +937,7 @@ pub fn main(args: Args) -> i32 {
             report::print_cvc5_bounded(c, &cases, st, &describe(d, true));
         }
         if let Some(st) = &fuzz_stats {
-            report::print_fuzz(c, &cases, st, args.fuzz_seed);
+            report::print_fuzz(c, &cases, st, args.fuzz_seed, args.fuzz_budget);
         }
         if let Some(st) = &lean_stats {
             report::print_lean(c, &cases, st);
@@ -941,7 +967,10 @@ pub fn main(args: Args) -> i32 {
         fuzz: env.fuzz.as_ref().map(|b| FuzzMeta {
             stats: fuzz_stats.clone().unwrap_or_default(),
             bin: b.clone(),
-            args: fuzz::run_args(args.fuzz_seed, cases.iter().filter(|x| x.has_pair()).map(|x| x.dialect), ordered),
+            args: fuzz::run_args(args.fuzz_seed, cases.iter().filter(|x| x.has_pair()).map(|x| x.dialect), ordered)
+                .into_iter()
+                .chain(fuzz::more_args(args.fuzz_budget))
+                .collect(),
         }),
         cvc5: env.cvc5.as_ref().map(|d| Cvc5Meta {
             stats: cvc5_stats.clone().unwrap_or_default(),

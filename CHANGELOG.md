@@ -9,6 +9,24 @@ the command line, the IR or the library's API.
 
 ### Added
 
+- **`sqleq-fuzz --budget SECONDS` and `--further N`: further rounds past the fixed trials (#604).**
+  The fixed trials are over in about a second, draw tables of five rows, and hold a table with a
+  one-column key to three, since a key is drawn from three values. A pair that differs only on
+  a larger table (`HAVING count(*) >= 5`, the rows past a `LIMIT`), or on an instance a few
+  more trials would reach, had no counterexample. With a budget, a pair the fixed trials found
+  nothing for is run on further rounds until it has had that long: each round is the engine's
+  whole schedule at another size (12, 40, 24 and 80 rows a table, in turn) and a seed of its
+  own, with a repeated key given a value of its own so that the table holds the rows drawn,
+  and a statement given one second. A round counts toward nothing: it changes the answer only
+  by a counterexample, which the report then names (`further: round 2 (40 rows, 16 trials)`),
+  and `--further 2` runs it again on any machine. Off by default, so a pair is answered as
+  before without it, and the DuckDB engine runs no round.
+  `sqleq-check --fuzz-budget SECONDS` passes a budget on and records it and the round
+  (`f_raw.budget_s`, `f_raw.further`); it is refused with `--expect pinned`, whose pins are
+  answers of the fixed trials, and with `--portfolio`. The suite harness's `sqleq_fuzz` row
+  takes its budget from the run's new setting `FUZZ_BUDGET` (8 of a limit of 10 seconds in
+  `run.toml`; `"0"` for the fixed trials alone). See "Further rounds, up to a time limit" in
+  `docs/fuzz.md`.
 - **An `UPDATE … FROM` may return columns of its `FROM` list.**
   `UPDATE t SET a = u.x FROM u WHERE u.k = t.c RETURNING t.id, u.s` was refused (a `RETURNING`
   item that may read the `FROM` list). Such a statement is now read over its join, under the

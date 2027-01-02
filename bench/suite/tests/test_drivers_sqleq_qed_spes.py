@@ -73,6 +73,15 @@ class Sqleq(unittest.TestCase):
         # the fuzzer reads the pair itself
         self.assertEqual(sqleq.answer_of("fuzz", {**refused, "f_verdict": "counterexample", "f_ms": 200, "f_note": "t=[('1')]"})[0], "NEQ")
 
+    def test_a_counterexample_of_a_further_round_says_which(self):
+        found = {"f_verdict": "counterexample", "f_ms": 4200, "f_note": "t=[('1')]",
+                 "f_raw": {"label": "NOT-EQUIVALENT", "budget_s": 8.0, "further": "round 3 (24 rows, 24 trials)"}}
+        verdict, seconds, more = sqleq.answer_of("fuzz", found)
+        self.assertEqual((verdict, seconds, more["further"]), ("NEQ", 4.2, "round 3 (24 rows, 24 trials)"))
+        # and one of the fixed trials says nothing of a round, with a budget or without
+        for raw in ({"label": "NOT-EQUIVALENT", "budget_s": 8.0}, {"label": "NOT-EQUIVALENT"}, None):
+            self.assertNotIn("further", sqleq.answer_of("fuzz", {**found, "f_raw": raw})[2])
+
     def test_the_seconds_are_the_lowering_and_the_axiss_own(self):
         self.assertEqual(sqleq.answer_of("sqleq-solver", lowered(s_bucket="proved", s_ms=500))[:2], ("EQ", 0.75))
         self.assertEqual(sqleq.answer_of("cvc5", lowered(c_bucket="proved", c_ms=1000))[:2], ("EQ", 1.25))
@@ -206,15 +215,23 @@ class Sqleq(unittest.TestCase):
         self.assertEqual(sqleq.order_instance("t=[('1')]"), "t=[('1')]")
 
     def test_sqleq_check_is_asked_as_run_sqleq_sh_asks_it(self):
-        env = {"SQLEQ_BIN": "/b", "CVC5_BOUND": "40"}
+        env = {"SQLEQ_BIN": "/b", "CVC5_BOUND": "40", "FUZZ_BUDGET": "8"}
         head = ["/b/sqleq-check", "--expect", "report-only", "--no-retry", "-q", "-t"]
         self.assertEqual(sqleq.command("sqleq-solver", env), head + ["10", "-j", "1", "--axes", "frontend,sqleq-solver", "--bin-dir", "/b",
                                                                     "--sqleq-solver-bin", "/b/sqleq-solver", "--sqleq-solver-jobs", "1"])
         self.assertEqual(sqleq.command("cvc5", env)[5:], ["-t", "10.5", "-j", "1", "--axes", "frontend,cvc5", "--bin-dir", "/b", "--cvc5-bin", "/b/sqleq-cvc5"])
         self.assertEqual(sqleq.command("cvc5-bounded", env)[-2:], ["--cvc5-bound", "40"])
-        self.assertEqual(sqleq.command("fuzz", env)[5:], ["-t", "10", "-j", "1", "--axes", "fuzz", "--bin-dir", "/b"])
+        fuzz = ["-t", "10", "-j", "1", "--axes", "fuzz", "--bin-dir", "/b"]
+        self.assertEqual(sqleq.command("fuzz", env)[5:], fuzz + ["--fuzz-budget", "8"])
+        self.assertEqual(sqleq.command("fuzz", {**env, "FUZZ_BUDGET": "7.5"})[-2:], ["--fuzz-budget", "7.5"])
+        self.assertEqual(sqleq.command("fuzz", {**env, "FUZZ_BUDGET": "0"})[5:], fuzz)   # its fixed trials alone
         with self.assertRaises(KeyError):
             sqleq.command("cvc5-bounded", {**env, "CVC5_BOUND": ""})   # a bound nobody said is no bound
+        with self.assertRaises(KeyError):
+            sqleq.command("fuzz", {**env, "FUZZ_BUDGET": ""})           # nor a budget
+        for over in ("10", "12", "-1", "nan"):   # sqleq-check ends the fuzzer at T with no answer at all
+            with self.assertRaises(ValueError):
+                sqleq.command("fuzz", {**env, "FUZZ_BUDGET": over})
 
     def test_cvc5s_own_limit_is_the_limit_of_the_run(self):
         def own(budget):   # src/check/axes/cvc5.rs, budget

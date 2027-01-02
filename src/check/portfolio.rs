@@ -348,7 +348,8 @@ pub fn run_case(item: &Item, ctx: &Ctx) -> Case {
                     None => fuzz::Pair::File(path),
                 };
                 let r = if remaining > 0.0 {
-                    fuzz::fuzz_one(bin, pair, remaining, seed, dialect, ctx.ordered)
+                    // The fixed trials alone: the fuzz holds up the verdict here.
+                    fuzz::fuzz_one(bin, pair, remaining, seed, None, dialect, ctx.ordered)
                 } else {
                     fuzz::Answer { word: "timeout".into(), note: String::new(), ms: 0, raw: None }
                 };

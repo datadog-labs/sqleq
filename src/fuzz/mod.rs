@@ -69,6 +69,6 @@ pub mod rewrite;
 pub mod schema;
 pub mod typing;
 
-pub use pair::{Config, Verdict};
+pub use pair::{Config, Further, Verdict};
 #[cfg(feature = "duckdb")]
 pub use pair::test_pair;

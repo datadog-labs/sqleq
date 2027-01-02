@@ -163,6 +163,7 @@ sqleq-check --keep ./work rewrites/
 | `--frontend PATH` | The `sqleq-frontend` binary ([lookup order](#requirements)). |
 | `--fuzz-bin PATH` | The `sqleq-fuzz` binary ([lookup order](#requirements)). |
 | `--fuzz-seed N` | The seed `sqleq-fuzz` draws its instances from (default 0). Another seed tries other instances, so it can refute a pair seed 0 finds no counterexample for. Refused with `--expect pinned`: the pins are answers at seed 0. |
+| `--fuzz-budget SECONDS` | Let `sqleq-fuzz` go on where its fixed trials find no counterexample, with further rounds of larger and of other tables, until a pair has had this long (its `--budget`; see [fuzz.md](fuzz.md#further-rounds-up-to-a-time-limit)). A round changes an answer only by a counterexample, and the answer then names the round (`f_raw.further`). Below `--timeout`, which still ends `sqleq-fuzz` with no answer. Refused with `--expect pinned`, whose pins are answers of the fixed trials, and with `--portfolio`, where the fuzz holds up the verdict. |
 | `--bin-dir DIR` | Take sqleq-frontend, sqleq-fuzz, sqleq-solver, sqleq-cvc5 and sqleq-lean out of DIR, unless a flag names one. |
 | `--json FILE` / `--csv FILE` | Write structured results (each backend's whole answer per case in JSON). |
 | `--keep DIR` | Keep intermediates instead of using temp dirs: each case's in `DIR/<name>`, with every `/` in the name as `__`. That directory is emptied when the case starts, so a re-run never reads the answers a previous run left there. |
@@ -644,8 +645,10 @@ What a long run needs:
 - **The raw records**, in the JSON and JSONL only (the CSV has the bucketed columns). Each case
   keeps every backend's own record beside the bucket: `f_raw` (the fuzz label, `ok_trials` /
   `trial_error` when only some trials compared both sides, `caveat` when sqleq-fuzz printed
-  one, as it does when every trial compared the pair over an empty table, and `engine_refused` when
-  the `error` is the engine's refusal of one of the two statements), `s_raw` (the solver's
+  one, as it does when every trial compared the pair over an empty table, `engine_refused` when
+  the `error` is the engine's refusal of one of the two statements, and, in a run with
+  `--fuzz-budget`, `budget_s` and the `further` round a counterexample is from, where it is
+  from one), `s_raw` (the solver's
   row) and `l_raw` (the Lean record).
 
 `--expect pinned` does not combine with `--corpus`: a pin lives in a pair file's header.
@@ -673,7 +676,9 @@ Two things a pin depends on, though neither is particular to this policy:
 * **The fuzz axis.** `fuzz` runs `sqleq-fuzz file` on each pair with its trial budget passed
   explicitly (`--trials 120 --rows 5 --seed 0`), so a change to the tool's defaults cannot move a
   pin. `--fuzz-seed` changes the seed and nothing else, and a pinned run takes no seed but 0:
-  what another seed finds is a fact about the pair, and not what its pin records. It reads the
+  what another seed finds is a fact about the pair, and not what its pin records. Nor does a
+  pinned run take a `--fuzz-budget`: how many further rounds fit in a budget depends on the
+  machine, and a pin is the answer of the fixed trials, which do not. It reads the
   pair itself, so `--axes fuzz` alone needs no frontend. It answers a pair of the
   gather rule's shape under that rule, as `counterexample-gather` or `no-counterexample-gather`,
   and those are the answers a `binding: gather` pin judges against its truth.
