@@ -139,15 +139,60 @@ pub(crate) fn value_class(c: &UConst) -> Option<ValueClass> {
 /// [`Encoder::with_value_sums`] names them.
 pub type ValueSums = HashMap<UTerm, (String, Vec<UTerm>)>;
 
+/// A map that keeps its values in the order they were put in: they are walked in that order and
+/// dropped in it. The encoder's solver terms live in these and never in a `HashMap`, whose order
+/// changes from one process to the next, because the solver follows both orders:
+///
+/// * the order it is **given** facts in, and the numbers in them ([`Encoder::background`]);
+/// * the order its terms are **released** in. Z3 gives a new term the number of the term released
+///   last, so the order one encoder's terms go in decides the numbers the next encoder's terms
+///   get, and Z3 orders its work by those numbers. The next query then reads the same, letter for
+///   letter, and takes another time to answer.
+///
+/// Under a time limit another time is another answer: one pair was proved on some runs and ran
+/// out of time on others (#599).
+struct InOrder<K, V> {
+    index: HashMap<K, usize>,
+    values: Vec<V>,
+}
+
+impl<K: Eq + std::hash::Hash, V> InOrder<K, V> {
+    fn new() -> Self {
+        InOrder { index: HashMap::new(), values: Vec::new() }
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.index.get(key).map(|at| &self.values[*at])
+    }
+
+    /// The value under `key`, made and put last if there is none yet.
+    fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &V {
+        let at = match self.index.get(&key) {
+            Some(at) => *at,
+            None => {
+                self.values.push(make());
+                self.index.insert(key, self.values.len() - 1);
+                self.values.len() - 1
+            }
+        };
+        &self.values[at]
+    }
+
+    /// The values, in the order they were put in.
+    fn values(&self) -> &[V] {
+        &self.values
+    }
+}
+
 pub struct Encoder {
     val: Sort,
     /// One `Val` constant per value (`UConst` is its own identity, see [`UConst::same_value`]), with
     /// its value class.
-    consts: HashMap<UConst, (Dynamic, Option<ValueClass>)>,
+    consts: InOrder<UConst, (Dynamic, Option<ValueClass>)>,
     /// The `Val` constants standing for each base var's columns. The output var is shared by both
     /// sides; every other var belongs to one side.
-    vars: HashMap<(Option<Side>, u32), Vec<Dynamic>>,
-    funcs: HashMap<String, FuncDecl>,
+    vars: InOrder<(Option<Side>, u32), Vec<Dynamic>>,
+    funcs: InOrder<String, FuncDecl>,
     interpret: bool,
     /// Whether a selection's guard may be a sum of 0/1 terms ([`Encoder::with_sum_guards`]), and
     /// whether one was read.
@@ -174,9 +219,9 @@ impl Encoder {
     pub fn new() -> Self {
         Encoder {
             val: Sort::uninterpreted(Symbol::String("Val".into())),
-            consts: HashMap::new(),
-            vars: HashMap::new(),
-            funcs: HashMap::new(),
+            consts: InOrder::new(),
+            vars: InOrder::new(),
+            funcs: InOrder::new(),
             interpret: false,
             sum_guards: false,
             read_sum_guard: false,
@@ -228,6 +273,9 @@ impl Encoder {
     /// integer `i` per class: congruence then keeps every two classes apart, and leaves the members
     /// of one class free. With values interpreted, also that each integer a multiplicity was used as
     /// is that integer's constant.
+    ///
+    /// The classes are numbered, and the facts given, in the order the constants were first read
+    /// (`InOrder`), so one term is one query on every run.
     pub fn background(&mut self) -> Vec<Bool> {
         let mut facts = self.order_facts();
         if self.interpret {
@@ -239,8 +287,9 @@ impl Encoder {
                 facts.push(image.eq(&k));
             }
         }
+        let read = self.consts.values();
         let mut index: HashMap<&ValueClass, i64> = HashMap::new();
-        for (_, class) in self.consts.values() {
+        for (_, class) in read {
             if let Some(c) = class {
                 let next = index.len() as i64;
                 index.entry(c).or_insert(next);
@@ -251,16 +300,14 @@ impl Encoder {
         }
         let class_of = FuncDecl::new("value-class", &[&self.val], &Sort::int());
         facts.extend(
-            self.consts
-                .values()
-                .filter_map(|(k, class)| Some(class_of.apply(&[k]).as_int()?.eq(Int::from_i64(index[class.as_ref()?])))),
+            read.iter().filter_map(|(k, class)| Some(class_of.apply(&[k]).as_int()?.eq(Int::from_i64(index[class.as_ref()?])))),
         );
         facts
     }
 
     /// Applies the function `name` (declared on first use with this signature) to `args`.
     fn apply(&mut self, name: String, domain: &[&Sort], range: &Sort, args: &[&dyn Ast]) -> Dynamic {
-        self.funcs.entry(name.clone()).or_insert_with(|| FuncDecl::new(name, domain, range)).apply(args)
+        self.funcs.get_or_insert_with(name.clone(), || FuncDecl::new(name, domain, range)).apply(args)
     }
 
     fn key(side: Side, id: u32) -> (Option<Side>, u32) {
@@ -277,14 +324,13 @@ impl Encoder {
             return Some(cols.clone());
         }
         let width = *widths.get(&id)?;
-        let cols: Vec<Dynamic> = (0..width).map(|_| Dynamic::fresh_const("c", &self.val)).collect();
-        self.vars.insert(key, cols.clone());
-        Some(cols)
+        let val = &self.val;
+        Some(self.vars.get_or_insert_with(key, || (0..width).map(|_| Dynamic::fresh_const("c", val)).collect()).clone())
     }
 
     pub(crate) fn constant(&mut self, c: &UConst) -> Dynamic {
         let val = &self.val;
-        self.consts.entry(c.clone()).or_insert_with(|| (Dynamic::fresh_const("k", val), value_class(c))).0.clone()
+        self.consts.get_or_insert_with(c.clone(), || (Dynamic::fresh_const("k", val), value_class(c))).0.clone()
     }
 
     fn table(&mut self, name: &str, var: &UVar, side: Side, widths: &HashMap<u32, usize>) -> Option<Int> {
@@ -600,5 +646,73 @@ mod tests {
         let mut enc = Encoder::new();
         assert_ne!(enc.constant(&two), enc.constant(&two_dec));
         assert_eq!(enc.constant(&two), enc.constant(&UConst::Int(2)));
+    }
+
+    #[test]
+    fn the_value_classes_are_numbered_the_same_way_every_time() {
+        // Every `HashMap` of a process has its own order, so an encoder that numbered the classes
+        // in its map's order gave the solver another query from one encoder to the next, and one
+        // pair was proved on some runs and ran out of time on others (#599).
+        let consts = [
+            UConst::Null,
+            UConst::Int(0),
+            UConst::Int(1),
+            UConst::Str("a".into()),
+            UConst::decimal("1.0").unwrap(),
+            UConst::Int(7),
+            UConst::Str("b".into()),
+        ];
+        // The facts with each constant's own name replaced by its place in `consts`.
+        let facts = || -> Vec<String> {
+            let mut enc = Encoder::new();
+            let names: Vec<String> = consts.iter().map(|c| enc.constant(c).to_string()).collect();
+            let place = |name: &str| names.iter().position(|n| n == name).map_or_else(|| name.to_string(), |i| format!("#{i}"));
+            let text = |fact: &Bool| -> String {
+                let spaced = fact.to_string().replace('(', " ( ").replace(')', " ) ");
+                spaced.split_whitespace().map(place).collect::<Vec<_>>().join(" ")
+            };
+            enc.background().iter().map(text).collect()
+        };
+        let first = facts();
+        // `1` and `1.0` are one class, so six classes for seven constants, in the order read.
+        assert_eq!(
+            first,
+            [0, 1, 2, 3, 2, 4, 5].iter().enumerate().map(|(k, class)| format!("( = ( value-class #{k} ) {class} )")).collect::<Vec<_>>()
+        );
+        for _ in 0..64 {
+            assert_eq!(facts(), first);
+        }
+    }
+
+    #[test]
+    fn values_kept_in_order_are_walked_and_dropped_in_the_order_they_were_put_in() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // A value that writes its name down when it is dropped, as a solver term gives its number
+        // back when it is released.
+        struct Named(u32, Rc<RefCell<Vec<u32>>>);
+        impl Drop for Named {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+        // Keys no `HashMap` keeps in this order for long: 64 maps, each with an order of its own.
+        let keys: Vec<u32> = (0..40).map(|k| (k * 37 + 11) % 101).collect();
+        for _ in 0..64 {
+            let dropped = Rc::new(RefCell::new(Vec::new()));
+            let mut kept = InOrder::new();
+            for k in &keys {
+                kept.get_or_insert_with(*k, || Named(*k, dropped.clone()));
+            }
+            // A key asked for again is the value it had, and is not put in a second time.
+            assert_eq!(kept.get_or_insert_with(keys[3], || Named(1_000, dropped.clone())).0, keys[3]);
+            assert_eq!(kept.get(&keys[7]).map(|v| v.0), Some(keys[7]));
+            assert!(kept.get(&1_000).is_none());
+            assert_eq!(kept.values().iter().map(|v| v.0).collect::<Vec<_>>(), keys);
+            drop(kept);
+            // Nothing was made for the key already there, so these are all the values there were.
+            assert_eq!(*dropped.borrow(), keys);
+        }
     }
 }
