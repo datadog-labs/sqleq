@@ -51,7 +51,7 @@ use z3::ast::{Bool, Int};
 use z3::SatResult;
 
 use crate::solver::normalize::is_zero_one;
-use crate::solver::setsolver::{solver, TIMEOUT_MS};
+use crate::solver::setsolver::{check, TIMEOUT_MS};
 use crate::solver::smt::{free_columns, Encoder, Facts, Side, ValueSums};
 use crate::solver::translate::OUT_VAR_ID;
 use crate::solver::uterm::{PredKind, UConst, UTerm, UVar};
@@ -586,13 +586,10 @@ impl Congruence<'_> {
         if left == 0 {
             return None;
         }
-        let solver = solver(left)?;
-        for fact in enc.background() {
-            solver.assert(&fact);
-        }
-        solver.assert(&context);
-        solver.assert(Bool::and(&claim).not());
-        let proved = solver.check() == SatResult::Unsat;
+        let mut asked = enc.background();
+        asked.push(context);
+        asked.push(Bool::and(&claim).not());
+        let proved = check(&asked, left) == SatResult::Unsat;
         Some(if proved { Asked::Proved } else { Asked::Open { read_sum_guard: enc.read_sum_guard() } })
     }
 }
