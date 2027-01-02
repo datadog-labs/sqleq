@@ -43,6 +43,7 @@ use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
 use regex::Regex;
 
+use crate::fuzz::constraints::{self, Fk, Pool};
 use crate::fuzz::forms::{table_forms, RowData};
 use crate::fuzz::gather::{self, Gather};
 use crate::fuzz::gen::{
@@ -68,6 +69,8 @@ const ROW_STREAM: u64 = 0x20b0_c0de_5eed_0c0c;
 const EXTENDED_STREAM: u64 = 0xe87e_4ded_5eed_0e0e;
 /// The stream of the trials that bind a parameter to NULL, apart from every other as well.
 const NULL_STREAM: u64 = 0x0b1a_4c0d_5eed_0d0d;
+/// The stream of the trials that draw by the schema's constraints, apart from every other too.
+const CONSTRAINT_STREAM: u64 = 0xc0a5_7a1e_5eed_0101;
 
 /// The block of trials a trial is in. Each block after the ordinary one is appended to the ones
 /// before it and draws from a stream of its own, so adding one changes no earlier trial.
@@ -82,10 +85,11 @@ enum Block {
     Extended,
     Null,
     Pattern,
+    Constraint,
 }
 
 /// The block of trial `i`, given how many trials each block before the last has. Whatever is past
-/// them is a pattern trial.
+/// them is a constraint trial.
 #[allow(clippy::too_many_arguments)]
 fn trial_block(
     i: usize,
@@ -96,6 +100,7 @@ fn trial_block(
     row: usize,
     extended: usize,
     null: usize,
+    pattern: usize,
 ) -> Block {
     if i < ordinary {
         Block::Ordinary
@@ -111,8 +116,10 @@ fn trial_block(
         Block::Extended
     } else if i < ordinary + literal + special + wide + row + extended + null {
         Block::Null
-    } else {
+    } else if i < ordinary + literal + special + wide + row + extended + null + pattern {
         Block::Pattern
+    } else {
+        Block::Constraint
     }
 }
 use crate::fuzz::patterns as pat;
@@ -652,6 +659,11 @@ pub struct Timing {
     /// `LIKE` on a text column. Apart from `trials` as the row trials are, and for the same
     /// reason.
     pub pattern_trials: usize,
+    /// The constraint trials the pair was given after those, where its schema has a `CHECK`
+    /// that holds a column against constants, or a foreign key
+    /// ([`crate::fuzz::constraints`]). Apart from `trials` as the row trials are, and for the
+    /// same reason.
+    pub constraint_trials: usize,
     pub rows_tried: usize,
     pub rows_kept: usize,
     /// Per table: the rows drawn for it over every trial, and the ones Postgres accepted.
@@ -1211,6 +1223,45 @@ fn parents_first(oids: &[i64], refs: &[(i64, i64)]) -> Vec<usize> {
         out.push(left.remove(ready.unwrap_or(0)));
     }
     out
+}
+
+/// A FOREIGN KEY as the catalog holds it: the referencing table and the referenced one by oid,
+/// and the lower-cased names of the columns of each, in step.
+type KeyColumns = (i64, i64, Vec<String>, Vec<String>);
+
+/// Every FOREIGN KEY declared on one of the tables `oids`, column by column. Read from the
+/// catalog, as [`references`] reads the tables.
+fn reference_columns(db: &mut Db, oids: &[i64]) -> Result<Vec<KeyColumns>, String> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.trips += 1;
+    let rows = db
+        .c
+        .query(
+            "SELECT c.conrelid::int8, c.confrelid::int8, \
+                    ARRAY(SELECT lower(a.attname::text) \
+                            FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) \
+                            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
+                           ORDER BY k.ord)::text[], \
+                    ARRAY(SELECT lower(a.attname::text) \
+                            FROM unnest(c.confkey) WITH ORDINALITY AS k(attnum, ord) \
+                            JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum \
+                           ORDER BY k.ord)::text[] \
+             FROM pg_constraint c \
+             WHERE c.contype = 'f' AND c.conparentid = 0 \
+               AND c.conrelid = ANY (ARRAY(SELECT r::oid FROM unnest($1::int8[]) AS r)) \
+             ORDER BY c.conrelid, c.oid",
+            &[&oids],
+        )
+        .map_err(|e| msg(&e))?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect())
+}
+
+/// The bare lower-cased name of a relation as `regclass` writes it (`s."T"` is `t`), which is
+/// how [`constraints::checks`] names the table a `CHECK` is on.
+fn bare_relation(reg: &str) -> String {
+    reg.rsplit('.').next().unwrap_or(reg).trim_matches('"').to_lowercase()
 }
 
 /// What the catalog holds of one type at one typmod, as far as the extended values of a column go
@@ -2551,7 +2602,34 @@ fn run_pair(
         targets.push((key, tg));
     }
     // The order rows are inserted in: a referenced table before the ones that reference it.
-    let insert_order = parents_first(&targets.iter().map(|(_, tg)| tg.oid).collect::<Vec<_>>(), &refs);
+    let all_oids: Vec<i64> = targets.iter().map(|(_, tg)| tg.oid).collect();
+    let insert_order = parents_first(&all_oids, &refs);
+    // Each table's foreign keys by the place of their tables and columns here, for the
+    // constraint trials below (`constraints::refer`). A pair with no foreign key asks nothing.
+    let key_columns = if refs.is_empty() {
+        Vec::new()
+    } else {
+        match reference_columns(db, &all_oids) {
+            Ok(k) => k,
+            Err(e) => return Verdict::Error(e),
+        }
+    };
+    let fks: Vec<Vec<Fk>> = targets
+        .iter()
+        .map(|(k, tg)| {
+            let place = |key: &String, name: &String| tables[key].cols.iter().position(|c| c.name == *name);
+            key_columns
+                .iter()
+                .filter(|(child, ..)| *child == tg.oid)
+                .filter_map(|(_, parent, cols, to)| {
+                    let parent = targets.iter().position(|(_, p)| p.oid == *parent)?;
+                    let cols: Option<Vec<usize>> = cols.iter().map(|c| place(k, c)).collect();
+                    let to: Option<Vec<usize>> = to.iter().map(|c| place(&targets[parent].0, c)).collect();
+                    Some(Fk { cols: cols?, parent, to: to? })
+                })
+                .collect()
+        })
+        .collect();
     // The analyses run again on what a scan of each of the queries' tables reads, since an order
     // they found total on the DDL as read need not be total on the rows loaded.
     let mut scan: Schema = schema.clone();
@@ -3156,11 +3234,60 @@ fn run_pair(
         HashSet::new()
     };
     let pattern_trials = if pattern_params.is_empty() { 0 } else { cfg.trials / 4 };
+
+    // The rows the schema's own constraints let in (#603). Every draw above is of a small
+    // domain or of a value the pair names, column by column. So a table takes no drawn row
+    // where a `CHECK` holds a `NOT NULL` column to other values (`state IN ('on', 'off')`,
+    // `level >= 10`), and seldom one where its rows must name a row of another table by a key
+    // of several columns; the pair is then compared with that table empty on every trial.
+    // Where the schema has a `CHECK` that holds a column against constants, or a foreign key,
+    // a last `--trials / 4` trials, after every other and from a stream of their own, draw for
+    // it (`constraints`):
+    //
+    // - a column so held takes the values its `CHECK` accepts, and the pair's literals for it as
+    //   far as the `CHECK` leaves room, in every cell that is not NULL;
+    // - a column of a type with no ordinary domain takes its extended values, as in an
+    //   extended trial, and any other column is drawn as in a literal trial;
+    // - the tables are drawn and loaded one by one, a referenced table first, and a foreign key
+    //   is filled from a row Postgres accepted into the table it references, all its columns
+    //   together.
+    //
+    // Postgres still decides which rows are valid. These trials count toward nothing, as the
+    // pattern trials do not, so a pair can only gain a counterexample; and by the same rule,
+    // not under the gather rule nor for a pair whose parameters do not line up.
+    let mut constraint_pools: Vec<Vec<Pool<Val>>> = Vec::new();
+    if gathered.is_none() && misaligned.is_none() {
+        let held_to = constraints::checks(&constraints::read_postgres(ddl));
+        for (t, tg) in &targets {
+            let checked = held_to.get(&bare_relation(&tg.reg));
+            let literals = wide_pools.get(t).or_else(|| literal_pools.get(t));
+            let pools = tables[t]
+                .cols
+                .iter()
+                .enumerate()
+                .map(|(j, c)| {
+                    let (Some(ty), false) = (tg.col_types.get(j).cloned().flatten(), c.array) else {
+                        return Pool::default();
+                    };
+                    let held = checked.and_then(|h| h.get(&c.name)).map_or(&[][..], Vec::as_slice);
+                    let room = constraints::room(c.vt, held);
+                    let takes = |v: &Val| room.takes(constraints::measure(c.vt, v));
+                    let own = literals.map_or(&[][..], |p| p[j].as_slice());
+                    Pool::new(!held.is_empty(), constraints::values(c.vt, &ty, held), own, takes)
+                })
+                .collect();
+            constraint_pools.push(pools);
+        }
+    }
+    let constrained = fks.iter().any(|f| !f.is_empty()) || constraint_pools.iter().flatten().any(|p| p.held);
+    let constraint_trials =
+        if constrained && gathered.is_none() && misaligned.is_none() { cfg.trials / 4 } else { 0 };
     timing.trials = cfg.total_trials() + literal_trials + special_trials + wide_trials;
     timing.row_trials = row_trials;
     timing.extended_trials = extended_trials;
     timing.null_trials = null_trials;
     timing.pattern_trials = pattern_trials;
+    timing.constraint_trials = constraint_trials;
 
     let mut full_rng = StdRng::seed_from_u64(cfg.seed);
     let mut small_rng = StdRng::seed_from_u64(cfg.seed ^ SMALL_STREAM);
@@ -3171,9 +3298,11 @@ fn run_pair(
     let mut extended_rng = StdRng::seed_from_u64(cfg.seed ^ EXTENDED_STREAM);
     let mut null_rng = StdRng::seed_from_u64(cfg.seed ^ NULL_STREAM);
     let mut pattern_rng = StdRng::seed_from_u64(cfg.seed ^ PATTERN_STREAM);
+    let mut constraint_rng = StdRng::seed_from_u64(cfg.seed ^ CONSTRAINT_STREAM);
     // Set once a special trial has run into the statement timeout: the rest of them are skipped.
-    // And the same for the row trials, for the extended trials, for the NULL trials and for the
-    // pattern trials.
+    // And the same for the row trials, for the extended trials, for the NULL trials, for the
+    // pattern trials and for the constraint trials.
+    let mut constraint_over = false;
     let mut special_over = false;
     let mut row_over = false;
     let mut extended_over = false;
@@ -3197,7 +3326,8 @@ fn run_pair(
     // What the trials before the row, the extended, the NULL and the pattern trials found, which
     // those leave as it is.
     let mut before_rows: Option<(Option<String>, usize)> = None;
-    for i in 0..timing.trials + row_trials + extended_trials + null_trials + pattern_trials {
+    let given = timing.trials + row_trials + extended_trials + null_trials + pattern_trials + constraint_trials;
+    for i in 0..given {
         let block = trial_block(
             i,
             cfg.total_trials(),
@@ -3207,16 +3337,18 @@ fn run_pair(
             row_trials,
             extended_trials,
             null_trials,
+            pattern_trials,
         );
         let (literal, special, wide, row) =
             (block == Block::Literal, block == Block::Special, block == Block::Wide, block == Block::Row);
         let extended = block == Block::Extended;
         let null = block == Block::Null;
         let pattern = block == Block::Pattern;
-        // A row trial, an extended trial, a NULL trial and a pattern trial count toward nothing
-        // the verdict rests on: none is one of the trials that ran, and what one raises is not
-        // reported.
-        let uncounted = row || extended || null || pattern;
+        let constraint = block == Block::Constraint;
+        // A row trial, an extended trial, a NULL trial, a pattern trial and a constraint trial
+        // count toward nothing the verdict rests on: none is one of the trials that ran, and
+        // what one raises is not reported.
+        let uncounted = row || extended || null || pattern || constraint;
         if (special && special_over) || (row && row_over) {
             continue;
         }
@@ -3234,6 +3366,11 @@ fn run_pair(
         }
         // And the pattern trials.
         if pattern && (special_over || row_over || extended_over || null_over || pattern_over || ok_trials == 0) {
+            continue;
+        }
+        // And the constraint trials.
+        let any_over = special_over || row_over || extended_over || null_over || pattern_over || constraint_over;
+        if constraint && (any_over || ok_trials == 0) {
             continue;
         }
         if uncounted && before_rows.is_none() {
@@ -3264,7 +3401,9 @@ fn run_pair(
             .chain(zone.map(|z| format!("TimeZone: {z}")))
             .collect();
         let small = block == Block::Ordinary && i % 5 == 4 && i / 5 < small_trials;
-        let rng: &mut StdRng = if pattern {
+        let rng: &mut StdRng = if constraint {
+            &mut constraint_rng
+        } else if pattern {
             &mut pattern_rng
         } else if null {
             &mut null_rng
@@ -3284,7 +3423,8 @@ fn run_pair(
             &mut full_rng
         };
         let mut rowdata: RowData = RowData::new();
-        for t in &loaded {
+        // A constraint trial draws each table as it loads it, below.
+        for t in loaded.iter().filter(|_| !constraint) {
             let table = &tables[t];
             let size = if small {
                 small_size(rng, cfg.nrows)
@@ -3324,6 +3464,71 @@ fn run_pair(
                 }
             }
             rowdata.insert(t.clone(), rows);
+        }
+        // A constraint trial: the tables in the order they are inserted in, each drawn and then
+        // loaded, so that a row's foreign keys are filled from rows Postgres has accepted into
+        // the tables they reference. A table's rows go in as one statement, and row by row
+        // where Postgres rejects that. The rows it kept are the trial's rows: the parameters
+        // are drawn toward what they hold, as toward the rows drawn in any other trial.
+        if constraint {
+            let mut taken: Vec<Vec<Vec<Val>>> = vec![Vec::new(); targets.len()];
+            for &ti in &insert_order {
+                let (t, tg) = &targets[ti];
+                let table = &tables[t];
+                let nullable: Vec<bool> = table.cols.iter().map(|c| !c.notnull).collect();
+                let own_values = extended_pools.get(t);
+                let mut rows: Vec<Vec<Val>> = Vec::with_capacity(cfg.nrows);
+                for _ in 0..cfg.nrows {
+                    let mut row: Vec<Val> = table
+                        .cols
+                        .iter()
+                        .enumerate()
+                        .map(|(j, c)| {
+                            let drawn = constraint_pools[ti][j].cell(!c.notnull, &Val::Null, rng);
+                            drawn.unwrap_or_else(|| match own_values.map(|cols| &cols[j]) {
+                                Some(values) if values.only => randval_extended(c, &values.pool, true, rng),
+                                _ => randval_col(c, rng),
+                            })
+                        })
+                        .collect();
+                    constraints::refer(&mut row, &fks[ti], ti, &taken, &rows, &nullable, &Val::Null, rng);
+                    if table.admits(&rows, &row) {
+                        rows.push(row);
+                    }
+                }
+                let drawn = rows.len();
+                let batched = match insert_sql(tg, &rows.iter().collect::<Vec<_>>()) {
+                    None => true,
+                    Some(sql) => db.exec(&format!("SAVEPOINT ins; {sql}; RELEASE SAVEPOINT ins")).is_ok(),
+                };
+                if batched {
+                    taken[ti] = rows;
+                } else {
+                    if let Err(e) = db.exec("ROLLBACK TO SAVEPOINT ins") {
+                        return Verdict::Error(e);
+                    }
+                    for row in rows {
+                        let Some(sql) = insert_sql(tg, &[&row]) else { continue };
+                        match db.exec(&format!("SAVEPOINT r; {sql}; RELEASE SAVEPOINT r")) {
+                            Ok(()) => taken[ti].push(row),
+                            Err(_) => {
+                                if let Err(e) = db.exec("ROLLBACK TO SAVEPOINT r") {
+                                    return Verdict::Error(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Not among the rows the verdict rests on, but among the table's own: a table
+                // these trials got a row into was not empty on every instance the pair was run
+                // on ([`Timing::caveat`]).
+                let by_table = timing.rows_by_table.entry(t.clone()).or_default();
+                by_table.0 += drawn;
+                by_table.1 += taken[ti].len();
+            }
+            for ((t, _), rows) in targets.iter().zip(taken) {
+                rowdata.insert(t.clone(), rows);
+            }
         }
 
         let mut binds: HashMap<u32, Val> = HashMap::new();
@@ -3564,8 +3769,10 @@ fn run_pair(
         // per table when every row is accepted, else row by row, twice, so that the rows of tables
         // that reference each other still find the row they name.
         let mut kept: RowData = RowData::new();
+        // A constraint trial's rows are loaded already, and are all kept.
         let all: Vec<String> = insert_order
             .iter()
+            .filter(|_| !constraint)
             .map(|&i| &targets[i])
             .filter_map(|(k, t)| insert_sql(t, &rowdata[k].iter().collect::<Vec<_>>()))
             .collect();
@@ -3752,6 +3959,13 @@ fn run_pair(
                         timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
                         continue;
                     }
+                    // And a constraint trial's a value a `CHECK` lets in, far from the small
+                    // domains, and tables as full as their foreign keys allow.
+                    if constraint {
+                        constraint_over = true;
+                        timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
+                        continue;
+                    }
                     return Verdict::Error(e.msg);
                 }
                 // The gather rule's one outcome beside two result sets: one side raises and the other
@@ -3934,7 +4148,7 @@ fn run_pair(
     // what the earlier trials found stands.
     debug_assert!(
         before_rows.as_ref().is_none_or(|(err, ok)| *err == last_err && *ok == ok_trials),
-        "a row, an extended or a NULL trial changed what the trials before it found"
+        "a row, an extended, a NULL, a pattern or a constraint trial changed what the trials before it found"
     );
 
     if let Some(why) = &probe {
@@ -4340,10 +4554,10 @@ create table "s"."t" ("a" INTEGER);"#;
         {
             let earlier = total + literal + special + wide;
             for i in 0..earlier {
-                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0, 0), before(i, total, literal, special), "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0, 0, 0), before(i, total, literal, special), "{i}");
             }
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0, 0), Block::Row, "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, 40, 0, 0, 0), Block::Row, "{i}");
             }
         }
     }
@@ -4375,11 +4589,11 @@ create table "s"."t" ("a" INTEGER);"#;
         ] {
             let earlier = total + literal + special + wide + row;
             for i in 0..earlier {
-                assert_eq!(trial_block(i, total, literal, special, wide, row, 40, 0), before(i, total, literal, special, wide), "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, row, 40, 0, 0), before(i, total, literal, special, wide), "{i}");
             }
             // What is past them is an extended trial, with row trials before it or without.
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide, row, 40, 0), Block::Extended, "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, row, 40, 0, 0), Block::Extended, "{i}");
             }
         }
     }
@@ -4414,14 +4628,14 @@ create table "s"."t" ("a" INTEGER);"#;
             let earlier = total + literal + special + wide + row + extended;
             for i in 0..earlier {
                 assert_eq!(
-                    trial_block(i, total, literal, special, wide, row, extended, 40),
+                    trial_block(i, total, literal, special, wide, row, extended, 40, 0),
                     before(i, total, literal, special, wide, row),
                     "{i}"
                 );
             }
             // Whatever is past them is a NULL trial, with extended trials before it or without.
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide, row, extended, 40), Block::Null, "{i}");
+                assert_eq!(trial_block(i, total, literal, special, wide, row, extended, 40, 0), Block::Null, "{i}");
             }
         }
     }
@@ -4458,14 +4672,78 @@ create table "s"."t" ("a" INTEGER);"#;
             let earlier = total + literal + special + wide + row + extended + null;
             for i in 0..earlier {
                 assert_eq!(
-                    trial_block(i, total, literal, special, wide, row, extended, null),
+                    trial_block(i, total, literal, special, wide, row, extended, null, 40),
                     before(i, total, literal, special, wide, row, extended),
                     "{i}"
                 );
             }
             // Whatever is past them is a pattern trial, with NULL trials before it or without.
             for i in earlier..earlier + 40 {
-                assert_eq!(trial_block(i, total, literal, special, wide, row, extended, null), Block::Pattern, "{i}");
+                assert_eq!(
+                    trial_block(i, total, literal, special, wide, row, extended, null, 40),
+                    Block::Pattern,
+                    "{i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_constraint_trials_change_the_block_of_no_earlier_trial() {
+        // The classification as it was before there were constraint trials, written out:
+        // whatever was past the NULL trials was a pattern trial.
+        #[allow(clippy::too_many_arguments)]
+        fn before(
+            i: usize,
+            total: usize,
+            literal: usize,
+            special: usize,
+            wide: usize,
+            row: usize,
+            extended: usize,
+            null: usize,
+        ) -> Block {
+            if i < total {
+                Block::Ordinary
+            } else if i < total + literal {
+                Block::Literal
+            } else if i < total + literal + special {
+                Block::Special
+            } else if i < total + literal + special + wide {
+                Block::Wide
+            } else if i < total + literal + special + wide + row {
+                Block::Row
+            } else if i < total + literal + special + wide + row + extended {
+                Block::Extended
+            } else if i < total + literal + special + wide + row + extended + null {
+                Block::Null
+            } else {
+                Block::Pattern
+            }
+        }
+        for (total, literal, special, wide, row, extended, null, pattern) in [
+            (150, 30, 30, 30, 30, 30, 30, 30),
+            (150, 0, 30, 0, 30, 0, 30, 0),
+            (150, 30, 0, 30, 0, 30, 0, 30),
+            (150, 0, 0, 0, 0, 0, 0, 30),
+            (150, 0, 0, 0, 0, 0, 0, 0),
+            (5, 1, 1, 1, 1, 1, 1, 1),
+        ] {
+            let earlier = total + literal + special + wide + row + extended + null + pattern;
+            for i in 0..earlier {
+                assert_eq!(
+                    trial_block(i, total, literal, special, wide, row, extended, null, pattern),
+                    before(i, total, literal, special, wide, row, extended, null),
+                    "{i}"
+                );
+            }
+            // Whatever is past them is a constraint trial, with pattern trials before it or without.
+            for i in earlier..earlier + 40 {
+                assert_eq!(
+                    trial_block(i, total, literal, special, wide, row, extended, null, pattern),
+                    Block::Constraint,
+                    "{i}"
+                );
             }
         }
     }

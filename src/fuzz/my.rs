@@ -61,6 +61,12 @@
 //! store) is left out, so every instance is one the DDL allows. Each trial runs in a transaction
 //! that is rolled back; a table that is not InnoDB would keep its rows, and is not loaded.
 //!
+//! **A table whose constraints no drawn row meets gets rows of its own.** Where the DDL has a
+//! `CHECK` that holds a column against constants, or a foreign key, a last `--trials / 4` trials
+//! draw a held column from the values its `CHECK` accepts and fill a foreign key from a row
+//! MySQL accepted into the table it references ([`crate::fuzz::constraints`]). They count
+//! toward nothing: a pair can only gain a counterexample by them.
+//!
 //! **The clock is an input**, as on Postgres: `SET timestamp` holds `NOW()`, `CURDATE()` and
 //! every other reading of the statement's start to one of three instants, in turn
 //! (`CLOCKS`). `SYSDATE()` reads the real clock whatever is set, and is `NONDET-SKIP` with
@@ -110,6 +116,7 @@ use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
+use crate::fuzz::constraints::{self, Fk, Pool};
 use crate::fuzz::gen::{randval, Val};
 use crate::fuzz::lex::{is_literal_token, lex_as_mysql, split_statements_mysql, Tok};
 use crate::fuzz::limits::{self, Choice, Equality, Family};
@@ -189,6 +196,8 @@ const CLOCKS: [(u64, &str); 3] = [
 /// Seeds the literal trials' stream and the special trials', apart from the others'.
 const LITERAL_STREAM: u64 = 0x11e7_e4a1_5eed_3306;
 const SPECIAL_STREAM: u64 = 0x5bec_1a15_5eed_3306;
+/// And the constraint trials', apart from every other as well.
+const CONSTRAINT_STREAM: u64 = 0xc0a5_7a1e_5eed_3306;
 
 /// The server's error for a `SELECT` that ran past `max_execution_time`.
 const ER_QUERY_TIMEOUT: u16 = 3024;
@@ -634,6 +643,17 @@ struct Loaded {
     model: Table,
     /// The tables its foreign keys reference.
     parents: BTreeSet<String>,
+    /// Its foreign keys, column by column.
+    references: Vec<Reference>,
+}
+
+/// A foreign key as `information_schema` names it: the table it references, and each of its
+/// columns with the column referenced.
+#[derive(Clone, Debug)]
+struct Reference {
+    constraint: String,
+    parent: String,
+    columns: Vec<(String, String)>,
 }
 
 /// The value domain of a MySQL type. A type with none of its own (a `set`, a `blob`, a geometry)
@@ -707,7 +727,13 @@ fn catalog(s: &mut Session) -> Result<Vec<Loaded>, Verdict> {
                 "ddl: two tables are named {name} but for the case of a letter"
             )));
         }
-        tables.push(Loaded { name, cols: Vec::new(), model: Table::default(), parents: BTreeSet::new() });
+        tables.push(Loaded {
+            name,
+            cols: Vec::new(),
+            model: Table::default(),
+            parents: BTreeSet::new(),
+            references: Vec::new(),
+        });
     }
     let columns = s
         .texts(
@@ -780,9 +806,11 @@ fn catalog(s: &mut Session) -> Result<Vec<Loaded>, Verdict> {
     }
     let references = s
         .texts(
-            "SELECT TABLE_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME \
+            "SELECT TABLE_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, CONSTRAINT_NAME, \
+                    COLUMN_NAME, REFERENCED_COLUMN_NAME \
              FROM information_schema.KEY_COLUMN_USAGE \
-             WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL",
+             WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL \
+             ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
         )
         .map_err(failed)?;
     let here = s.current.clone().unwrap_or_default();
@@ -795,9 +823,31 @@ fn catalog(s: &mut Session) -> Result<Vec<Loaded>, Verdict> {
         }
         if let Some(t) = tables.iter_mut().find(|t| t.name == text(&r[0])) {
             t.parents.insert(text(&r[2]));
+            let column = (text(&r[4]), text(&r[5]));
+            match t.references.last_mut() {
+                Some(last) if last.constraint == text(&r[3]) => last.columns.push(column),
+                _ => t.references.push(Reference {
+                    constraint: text(&r[3]),
+                    parent: text(&r[2]),
+                    columns: vec![column],
+                }),
+            }
         }
     }
     Ok(parents_first(tables))
+}
+
+/// Each table's foreign keys by the place of their tables and columns in `tables`, for
+/// [`constraints::refer`]. One that names a table or a column that is not there is left out.
+fn foreign_keys(tables: &[Loaded]) -> Vec<Vec<Fk>> {
+    let place = |t: &Loaded, name: &str| t.cols.iter().position(|c| c.name.eq_ignore_ascii_case(name));
+    let key = |t: &Loaded, r: &Reference| {
+        let parent = tables.iter().position(|p| p.name.eq_ignore_ascii_case(&r.parent))?;
+        let cols: Option<Vec<usize>> = r.columns.iter().map(|(c, _)| place(t, c)).collect();
+        let to: Option<Vec<usize>> = r.columns.iter().map(|(_, c)| place(&tables[parent], c)).collect();
+        Some(Fk { cols: cols?, parent, to: to? })
+    };
+    tables.iter().map(|t| t.references.iter().filter_map(|r| key(t, r)).collect()).collect()
 }
 
 /// The tables with each one after the tables its foreign keys reference, so that a row's parent
@@ -1422,6 +1472,17 @@ fn read_ddl(ddl: &str) -> Result<Vec<String>, Verdict> {
         out.push(piece.to_string());
     }
     Ok(out)
+}
+
+/// The DDL as the parser reads it, for the values its `CHECK`s hold a column to
+/// ([`constraints::checks`]) and nothing else: MySQL runs the text as the pair wrote it.
+fn parsed_ddl(statements: &[String]) -> Vec<Statement> {
+    let read = |text: &String| {
+        let mut parsed = crate::parse::sql(&MySqlDialect {}, text).ok()?;
+        crate::depth::check(&mut parsed).ok()?;
+        Some(parsed)
+    };
+    statements.iter().filter_map(read).flatten().collect()
 }
 
 /// What the aggregates of [`ARBITRARY_AGGREGATES`] leave determined in `q`'s result.
@@ -2531,6 +2592,61 @@ fn load(s: &mut Session, tables: &[Loaded], rows: &[Vec<Vec<Val>>], until: Insta
     (!over(s)).then_some(kept)
 }
 
+/// Draw and insert the rows of a constraint trial, table by table, a referenced table before
+/// the ones that reference it: each column from its pool or its small domain, and each foreign
+/// key from a row MySQL has just accepted into the table it references
+/// ([`constraints::refer`]). A table's rows go in as one statement, and one by one where MySQL
+/// rejects that. The rows drawn and the rows kept, per table; `None` as [`load`] gives it.
+fn load_referring(
+    s: &mut Session,
+    tables: &[Loaded],
+    pools: &[Vec<Pool<Val>>],
+    fks: &[Vec<Fk>],
+    size: usize,
+    rng: &mut StdRng,
+    until: Instant,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut kept: Vec<Vec<Vec<Val>>> = vec![Vec::new(); tables.len()];
+    let mut drawn = vec![0usize; tables.len()];
+    let over = |s: &Session| s.lost() || Instant::now() >= until;
+    for (ti, t) in tables.iter().enumerate() {
+        let nullable: Vec<bool> = t.model.cols.iter().map(|m| !m.notnull).collect();
+        let mut rows: Vec<Vec<Val>> = Vec::with_capacity(size);
+        for _ in 0..size {
+            let mut row: Vec<Val> = t
+                .cols
+                .iter()
+                .zip(&t.model.cols)
+                .enumerate()
+                .map(|(j, (c, m))| {
+                    let v = pools[ti][j].cell(!m.notnull, &Val::Null, rng).unwrap_or_else(|| draw(c, m, rng));
+                    // As the `INSERT` writes it ([`lit`]), so that a row that references it names it.
+                    if c.auto_increment && v == Val::Int(0) { Val::Int(3) } else { v }
+                })
+                .collect();
+            constraints::refer(&mut row, &fks[ti], ti, &kept, &rows, &nullable, &Val::Null, rng);
+            if fresh(&t.model, &rows, &row) {
+                rows.push(row);
+            }
+        }
+        drawn[ti] = rows.len();
+        let Some(sql) = insert_sql(t, &rows.iter().collect::<Vec<_>>()) else { continue };
+        if s.exec(&sql).is_ok() {
+            kept[ti] = rows;
+            continue;
+        }
+        for row in rows {
+            if over(s) {
+                return None;
+            }
+            if insert_sql(t, &[&row]).is_some_and(|sql| s.exec(&sql).is_ok()) {
+                kept[ti].push(row);
+            }
+        }
+    }
+    (!over(s)).then(|| (drawn, kept.iter().map(Vec::len).collect()))
+}
+
 /// A bag of rows, in an order of its own: two bags are the same text when these are equal. The
 /// bytes are compared as sent, so a NULL is no string and two values of a binary column that are
 /// not the same bytes are not the same text.
@@ -2973,13 +3089,54 @@ fn run_pair(
     let special_trials = if any(&special_pools) { cfg.trials / 4 } else { 0 };
     timing.trials = ordinary + literal_trials + special_trials;
 
+    // --- the rows the schema's own constraints let in (`constraints`) ---
+    // A column a `CHECK` holds against constants draws the values the `CHECK` accepts, and the
+    // pair's literals for it as far as the `CHECK` leaves room; a foreign key is filled from a
+    // row of the table it references. Where the schema has either, another `--trials / 4`
+    // trials, after every other and from a stream of their own, draw so. They count toward
+    // nothing: a pair can only gain a counterexample.
+    let checks = constraints::checks(&parsed_ddl(&statements));
+    let fks = foreign_keys(&tables);
+    let negative = |v: &Val| matches!(v, Val::Int(i) if *i < 0) || matches!(v, Val::Dbl(d) if *d < 0.0);
+    let constraint_pools: Vec<Vec<Pool<Val>>> = tables
+        .iter()
+        .enumerate()
+        .map(|(ti, t)| {
+            let checked = checks.get(&t.name.to_lowercase());
+            t.cols
+                .iter()
+                .zip(&t.model.cols)
+                .enumerate()
+                .map(|(j, (c, m))| {
+                    if !c.labels.is_empty() || c.generated {
+                        return Pool::default();
+                    }
+                    let held = checked.and_then(|h| h.get(&m.name)).map_or(&[][..], Vec::as_slice);
+                    let mut values = constraints::values(m.vt, range_name(&c.data_type), held);
+                    values.retain(|v| fits(c, v) && !(c.unsigned && negative(v)));
+                    let room = constraints::room(m.vt, held);
+                    let takes = |v: &Val| room.takes(constraints::measure(m.vt, v));
+                    Pool::new(!held.is_empty(), values, &literal_pools[ti][j], takes)
+                })
+                .collect()
+        })
+        .collect();
+    let constrained = fks.iter().any(|f| !f.is_empty()) || constraint_pools.iter().flatten().any(|p| p.held);
+    let constraint_trials = if constrained { cfg.trials / 4 } else { 0 };
+    timing.constraint_trials = constraint_trials;
+
     let mut full_rng = StdRng::seed_from_u64(cfg.seed);
     let mut small_rng = StdRng::seed_from_u64(cfg.seed ^ SMALL_STREAM);
     let mut literal_rng = StdRng::seed_from_u64(cfg.seed ^ LITERAL_STREAM);
     let mut special_rng = StdRng::seed_from_u64(cfg.seed ^ SPECIAL_STREAM);
+    let mut constraint_rng = StdRng::seed_from_u64(cfg.seed ^ CONSTRAINT_STREAM);
     let small_trials = cfg.trials / 4;
     // Set once a special trial has run into the statement timeout: the rest of them are skipped.
+    // And the same for the constraint trials.
     let mut special_over = false;
+    let mut constraint_over = false;
+    // What the trials before the constraint trials found, which those leave as it is.
+    let mut before: Option<(Option<String>, usize, usize, usize)> = None;
     let mut last_err: Option<String> = None;
     let mut ok_trials = 0usize;
     // The first instance on which the two sides returned the same rows as two lists, where the
@@ -2992,24 +3149,44 @@ fn run_pair(
     let out_of_time =
         || format!("the pair's trials were not through in {} s: the rest were not run", PAIR_BUDGET.as_secs());
 
-    for i in 0..timing.trials {
+    for i in 0..timing.trials + constraint_trials {
         let literal = (ordinary..ordinary + literal_trials).contains(&i);
-        let special = i >= ordinary + literal_trials;
+        let special = (ordinary + literal_trials..timing.trials).contains(&i);
+        // A constraint trial counts toward nothing the verdict rests on: it is not one of the
+        // trials that ran, what it raises is not reported, and where it cannot go on, the pair
+        // is answered as the trials before it left it. None is begun where a special trial ran
+        // into the statement timeout, since a statement one value keeps running may be kept
+        // running by another, nor where no trial ran both sides: the pair's verdict is then the
+        // error those raised, which is no verdict to turn into a counterexample.
+        let constraint = i >= timing.trials;
         if special && special_over {
             continue;
         }
+        if constraint && (special_over || constraint_over || ok_trials == 0) {
+            continue;
+        }
         if Instant::now() >= until {
-            last_err = Some(out_of_time());
+            if !constraint {
+                last_err = Some(out_of_time());
+            }
             break;
+        }
+        if constraint && before.is_none() {
+            before = Some((last_err.clone(), ok_trials, timing.uncomparable, timing.eq_agreed));
         }
         let small = i < ordinary && i % 5 == 4 && i / 5 < small_trials;
         let t_trial = Instant::now();
         // By the trial's number, not the generator, so every value drawn is the one it would be.
         let (instant, clock) = CLOCKS[i % CLOCKS.len()];
         if let Err(e) = s.exec(&format!("SET timestamp = {instant}; START TRANSACTION")) {
+            if constraint {
+                break;
+            }
             return Verdict::Error(e.msg);
         }
-        let rng: &mut StdRng = if special {
+        let rng: &mut StdRng = if constraint {
+            &mut constraint_rng
+        } else if special {
             &mut special_rng
         } else if literal {
             &mut literal_rng
@@ -3025,33 +3202,42 @@ fn run_pair(
         } else {
             None
         };
-        let rowdata: Vec<Vec<Vec<Val>>> = tables
-            .iter()
-            .enumerate()
-            .map(|(ti, t)| {
-                let size = if small { small_size(rng, cfg.nrows) } else { cfg.nrows };
-                let mut rows: Vec<Vec<Val>> = Vec::with_capacity(size);
-                for _ in 0..size {
-                    let row: Vec<Val> = t
-                        .cols
-                        .iter()
-                        .zip(&t.model.cols)
-                        .enumerate()
-                        .map(|(j, (c, m))| match pools.map(|p| &p[ti][j]) {
-                            Some(pool) if !pool.is_empty() && rng.random_bool(0.5) => {
-                                pool.choose(rng).unwrap().clone()
-                            }
-                            _ => draw(c, m, rng),
-                        })
-                        .collect();
-                    if fresh(&t.model, &rows, &row) {
-                        rows.push(row);
+        let loaded = if constraint {
+            load_referring(s, &tables, &constraint_pools, &fks, cfg.nrows, rng, until)
+        } else {
+            let rowdata: Vec<Vec<Vec<Val>>> = tables
+                .iter()
+                .enumerate()
+                .map(|(ti, t)| {
+                    let size = if small { small_size(rng, cfg.nrows) } else { cfg.nrows };
+                    let mut rows: Vec<Vec<Val>> = Vec::with_capacity(size);
+                    for _ in 0..size {
+                        let row: Vec<Val> = t
+                            .cols
+                            .iter()
+                            .zip(&t.model.cols)
+                            .enumerate()
+                            .map(|(j, (c, m))| match pools.map(|p| &p[ti][j]) {
+                                Some(pool) if !pool.is_empty() && rng.random_bool(0.5) => {
+                                    pool.choose(rng).unwrap().clone()
+                                }
+                                _ => draw(c, m, rng),
+                            })
+                            .collect();
+                        if fresh(&t.model, &rows, &row) {
+                            rows.push(row);
+                        }
                     }
-                }
-                rows
-            })
-            .collect();
-        let Some(kept) = load(s, &tables, &rowdata, until) else {
+                    rows
+                })
+                .collect();
+            load(s, &tables, &rowdata, until).map(|kept| (rowdata.iter().map(Vec::len).collect(), kept))
+        };
+        let Some((drawn, kept)): Option<(Vec<usize>, Vec<usize>)> = loaded else {
+            if constraint {
+                let _ = s.exec("ROLLBACK");
+                break;
+            }
             if s.lost() {
                 return Verdict::Error(match s.line {
                     Line::Silent => format!(
@@ -3065,11 +3251,16 @@ fn run_pair(
             last_err = Some(out_of_time());
             break;
         };
-        timing.rows_tried += rowdata.iter().map(Vec::len).sum::<usize>();
-        timing.rows_kept += kept.iter().sum::<usize>();
+        // A constraint trial's rows are not among the ones the verdict rests on. They are among
+        // a table's own: a table these trials got a row into was not empty on every instance
+        // the pair was run on ([`Timing::caveat`]).
+        if !constraint {
+            timing.rows_tried += drawn.iter().sum::<usize>();
+            timing.rows_kept += kept.iter().sum::<usize>();
+        }
         for (ti, t) in tables.iter().enumerate() {
             let e = timing.rows_by_table.entry(t.name.clone()).or_default();
-            e.0 += rowdata[ti].len();
+            e.0 += drawn[ti];
             e.1 += kept[ti];
         }
 
@@ -3087,6 +3278,7 @@ fn run_pair(
         let (ra, rb) = match sides {
             Ok(both) => both,
             // Nothing more is said on a connection that is down, or that gave no answer.
+            Err(_) if s.lost() && constraint => break,
             Err(e) if s.lost() => return Verdict::Error(e.msg),
             Err(e) => {
                 let _ = s.exec("ROLLBACK");
@@ -3096,6 +3288,11 @@ fn run_pair(
                     // to a zero a negative number never reaches), which says nothing of the pair.
                     if special {
                         special_over = true;
+                        continue;
+                    }
+                    // And so can a value a `CHECK` lets in, far from the small domains.
+                    if constraint {
+                        constraint_over = true;
                         continue;
                     }
                     return Verdict::Error(e.msg);
@@ -3181,12 +3378,20 @@ fn run_pair(
             }
         }
         if let Err(e) = s.exec("ROLLBACK") {
+            if constraint && verdict.is_none() {
+                break;
+            }
             return Verdict::Error(e.msg);
         }
         timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
         if let Some(v) = verdict {
             return v;
         }
+    }
+    // A constraint trial adds a counterexample or nothing: what the earlier trials found stands.
+    if let Some((err, ok, uncomparable, eq_agreed)) = before {
+        (last_err, ok_trials) = (err, ok);
+        (timing.uncomparable, timing.eq_agreed) = (uncomparable, eq_agreed);
     }
     // No trial told the rows apart, and one told the two lists apart.
     if let Some(witness) = unordered {

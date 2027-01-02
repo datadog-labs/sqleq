@@ -45,6 +45,7 @@
 //! uniqueness enforcement, time freezing, LIMIT/OFFSET handling, array canonicalization, the
 //! cardinality-only rule, and value-from-data param biasing. `README.md` states each one.
 
+pub mod constraints;
 // DuckDB, the other engine, behind the off-by-default `duckdb` feature.
 #[cfg(feature = "duckdb")]
 pub mod duck;

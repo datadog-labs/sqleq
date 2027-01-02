@@ -69,6 +69,13 @@
 //! and a last one draws values SQLite treats in a way of its own (`specials`). Each block has a
 //! stream of random numbers of its own.
 //!
+//! **A table whose constraints few drawn rows meet gets rows of its own.** Where the DDL has a
+//! `CHECK` that holds a column against constants, or a foreign key, a further block of
+//! `--trials / 4` trials draws a held column from the values its `CHECK` accepts alone, and
+//! fills a foreign key from a row SQLite accepted into the table it refers to
+//! ([`crate::fuzz::constraints`]). These count toward nothing: a pair can only gain a
+//! counterexample by them.
+//!
 //! **Two results are the same when SQLite's `=` says so.** SQLite has no `EXCEPT ALL`, so the two
 //! bags are compared here (`bags`), by SQLite's rule: the integer 1 and the float 1.0 are one
 //! value, a string is never a number, and two NULLs are the same row. A float is compared to a
@@ -126,6 +133,7 @@ use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
+use crate::fuzz::constraints::{self, Fk, Pool};
 use crate::fuzz::gen::{randval, Val};
 use crate::fuzz::lex::{lex_as_sqlite, split_statements_sqlite, Tok};
 use crate::fuzz::limits::{self, Choice, Equality};
@@ -204,6 +212,8 @@ const PAIR_BUDGET: Duration = Duration::from_secs(120);
 const LITERAL_STREAM: u64 = 0x11e7_e4a1_5eed_3550;
 const SPECIAL_STREAM: u64 = 0x5bec_1a15_5eed_3550;
 const DENSE_STREAM: u64 = 0xde5e_11e7_5eed_3550;
+/// And the constraint trials', apart from every other as well.
+const CONSTRAINT_STREAM: u64 = 0xc0a5_7a1e_5eed_3550;
 
 /// The scalar and window functions a side may call: SQLite's own that return what their
 /// arguments determine, by the names SQLite resolves them to. The mathematical ones are in
@@ -784,6 +794,20 @@ struct Loaded {
     model: Table,
     /// The tables its foreign keys refer to, lower-cased.
     parents: BTreeSet<String>,
+    /// Its foreign keys, column by column.
+    references: Vec<Reference>,
+    /// The columns of its `PRIMARY KEY`, in the key's order: what a foreign key that names no
+    /// column of it refers to.
+    key: Vec<usize>,
+}
+
+/// A foreign key as SQLite lists it: the table it refers to, lower-cased, and each of its
+/// columns with the column referred to, or with none where the key names the table alone.
+#[derive(Clone, Debug)]
+struct Reference {
+    id: i64,
+    parent: String,
+    columns: Vec<(String, Option<String>)>,
 }
 
 fn text_of(cell: &Cell) -> String {
@@ -894,15 +918,47 @@ fn catalog(db: &Db) -> Result<Vec<Loaded>, Verdict> {
                 }
             }
         }
-        let parents = db
-            .rows("SELECT DISTINCT \"table\" FROM pragma_foreign_key_list(?1)", &table)
-            .map_err(failed)?
-            .iter()
-            .map(|p| text_of(&p[0]).to_lowercase())
-            .collect();
-        out.push(Loaded { name, cols, model, parents });
+        let listed = db
+            .rows("SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1) ORDER BY id, seq", &table)
+            .map_err(failed)?;
+        let mut references: Vec<Reference> = Vec::new();
+        for part in &listed {
+            let column = (text_of(&part[2]), matches!(part[3], Cell::Text(_)).then(|| text_of(&part[3])));
+            match references.last_mut() {
+                Some(last) if last.id == int_of(&part[0]) => last.columns.push(column),
+                _ => references.push(Reference {
+                    id: int_of(&part[0]),
+                    parent: text_of(&part[1]).to_lowercase(),
+                    columns: vec![column],
+                }),
+            }
+        }
+        let parents = references.iter().map(|r| r.parent.clone()).collect();
+        let mut key: Vec<(i64, usize)> =
+            columns.iter().enumerate().filter(|(_, c)| int_of(&c[3]) > 0).map(|(i, c)| (int_of(&c[3]), i)).collect();
+        key.sort();
+        let key = key.into_iter().map(|(_, i)| i).collect();
+        out.push(Loaded { name, cols, model, parents, references, key });
     }
     Ok(parents_first(out))
+}
+
+/// Each table's foreign keys by the place of their tables and columns in `tables`, for
+/// [`constraints::refer`]. One that names a table or a column that is not there, or as many
+/// columns as its parent's key has not, is left out: SQLite takes no row of such a table.
+fn foreign_keys(tables: &[Loaded]) -> Vec<Vec<Fk>> {
+    let place = |t: &Loaded, name: &str| t.model.cols.iter().position(|c| c.name == name.to_lowercase());
+    let key = |t: &Loaded, r: &Reference| {
+        let parent = tables.iter().position(|p| p.name.to_lowercase() == r.parent)?;
+        let cols: Option<Vec<usize>> = r.columns.iter().map(|(c, _)| place(t, c)).collect();
+        let to: Option<Vec<usize>> = if r.columns.iter().all(|(_, to)| to.is_none()) {
+            Some(tables[parent].key.clone()).filter(|key| key.len() == r.columns.len())
+        } else {
+            r.columns.iter().map(|(_, to)| place(&tables[parent], to.as_deref()?)).collect()
+        };
+        Some(Fk { cols: cols?, parent, to: to? })
+    };
+    tables.iter().map(|t| t.references.iter().filter_map(|r| key(t, r)).collect()).collect()
 }
 
 /// The tables with each one after those its foreign keys refer to, where that is an order; a
@@ -2180,6 +2236,72 @@ fn load(db: &mut Db, tables: &[Loaded], rows: &[Vec<Vec<Stored>>], timing: &mut 
     held(db, tables)
 }
 
+/// Draw and insert the rows of a constraint trial, table by table, a table that is referred to
+/// before the ones that refer to it: each column from its pool or its small domain, and each
+/// foreign key from a row SQLite has just accepted into the table it refers to
+/// ([`constraints::refer`]). The rows drawn and the rows kept, per table; `None` where the load
+/// cannot go on.
+fn load_referring(
+    db: &mut Db,
+    tables: &[Loaded],
+    pools: &[Vec<Pool<Stored>>],
+    fks: &[Vec<Fk>],
+    size: usize,
+    rng: &mut StdRng,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut kept: Vec<Vec<Vec<Stored>>> = vec![Vec::new(); tables.len()];
+    for (ti, t) in tables.iter().enumerate() {
+        let nullable: Vec<bool> = t.model.cols.iter().map(|m| !m.notnull).collect();
+        let mut rows: Vec<Vec<Stored>> = Vec::with_capacity(size);
+        for _ in 0..size {
+            let mut row: Vec<Stored> = t
+                .cols
+                .iter()
+                .zip(&t.model.cols)
+                .enumerate()
+                .map(|(j, (c, m))| {
+                    pools[ti][j].cell(!m.notnull, &Stored::Null, rng).unwrap_or_else(|| draw(c.kind, m, rng))
+                })
+                .collect();
+            constraints::refer(&mut row, &fks[ti], ti, &kept, &rows, &nullable, &Stored::Null, rng);
+            rows.push(row);
+        }
+        let columns: Vec<String> = t.cols.iter().map(|c| qi(&c.name)).collect();
+        let places: Vec<String> = (1..=t.cols.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!("INSERT INTO {} ({}) VALUES ({})", qi(&t.name), columns.join(", "), places.join(", "));
+        let taken = db.held(Mode::Load, |conn| {
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(stmt) => stmt,
+                // As in [`load`]: a table SQLite compiles no `INSERT` into takes no row.
+                Err(e) if message(&e).starts_with("foreign key mismatch") => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            let mut taken: Vec<bool> = Vec::with_capacity(rows.len());
+            for row in &rows {
+                match stmt.execute(rusqlite::params_from_iter(row.iter())) {
+                    Ok(_) => taken.push(true),
+                    Err(e) if raised_clock(&e) => return Err(e),
+                    Err(_) => taken.push(false),
+                }
+            }
+            Ok(taken)
+        });
+        let taken = taken.ok()?;
+        kept[ti] = rows.into_iter().zip(taken).filter(|(_, took)| *took).map(|(row, _)| row).collect();
+    }
+    Some((vec![size; tables.len()], kept.iter().map(Vec::len).collect()))
+}
+
+/// What [`constraints::Room::takes`] measures a value of a column of `kind` by.
+fn measure(kind: Kind, v: &Stored) -> Option<f64> {
+    match (kind, v) {
+        (Kind::Integer | Kind::Real, Stored::Integer(i)) => Some(*i as f64),
+        (Kind::Integer | Kind::Real, Stored::Real(x)) => Some(*x),
+        (Kind::Date, Stored::Text(t)) => literals::days(t).map(|d| d as f64),
+        _ => None,
+    }
+}
+
 /// What SQLite holds in the pair's tables, each in the order it stores it.
 fn held(db: &Db, tables: &[Loaded]) -> Load {
     let mut out = Vec::with_capacity(tables.len());
@@ -2725,14 +2847,53 @@ fn run_loaded(
     let special_trials = if any(&special_pools) { cfg.trials / 4 } else { 0 };
     timing.trials = ordinary + literal_trials + dense_trials + special_trials;
 
+    // --- the rows the schema's own constraints let in (`constraints`) ---
+    // The pools above hold the bound of a `CHECK` and values on both sides of it, for half a
+    // table's cells or nine in ten, so the rows SQLite accepts are few where two columns are
+    // held, and a row that must name a row of another table by two columns names one seldom.
+    // Where the schema has such a `CHECK` or a foreign key, another `--trials / 4` trials,
+    // after every other and from a stream of their own, draw a held column from the values
+    // its `CHECK` accepts, and the pair's literals for it as far as the `CHECK` leaves room,
+    // and fill a foreign key from a row of the table it refers to. They count toward nothing:
+    // a pair can only gain a counterexample.
+    let held_to = constraints::checks(checks);
+    let fks = foreign_keys(tables);
+    let constraint_pools: Vec<Vec<Pool<Stored>>> = tables
+        .iter()
+        .enumerate()
+        .map(|(ti, t)| {
+            let checked = held_to.get(&t.name.to_lowercase());
+            t.cols
+                .iter()
+                .zip(&t.model.cols)
+                .enumerate()
+                .map(|(j, (c, m))| {
+                    let held = checked.and_then(|h| h.get(&m.name)).map_or(&[][..], Vec::as_slice);
+                    let values = constraints::values(c.kind.vt(), "bigint", held).into_iter().map(stored).collect();
+                    let room = constraints::room(c.kind.vt(), held);
+                    let takes = |v: &Stored| room.takes(measure(c.kind, v));
+                    Pool::new(!held.is_empty(), values, &literal_pools[ti][j], takes)
+                })
+                .collect()
+        })
+        .collect();
+    let constrained = fks.iter().any(|f| !f.is_empty()) || constraint_pools.iter().flatten().any(|p| p.held);
+    let constraint_trials = if constrained { cfg.trials / 4 } else { 0 };
+    timing.constraint_trials = constraint_trials;
+
     let mut full_rng = StdRng::seed_from_u64(cfg.seed);
     let mut small_rng = StdRng::seed_from_u64(cfg.seed ^ SMALL_STREAM);
     let mut literal_rng = StdRng::seed_from_u64(cfg.seed ^ LITERAL_STREAM);
     let mut special_rng = StdRng::seed_from_u64(cfg.seed ^ SPECIAL_STREAM);
     let mut dense_rng = StdRng::seed_from_u64(cfg.seed ^ DENSE_STREAM);
+    let mut constraint_rng = StdRng::seed_from_u64(cfg.seed ^ CONSTRAINT_STREAM);
     let small_trials = cfg.trials / 4;
     // Set once a special trial has run into the statement's deadline: the rest are skipped.
+    // And the same for the constraint trials.
     let mut special_over = false;
+    let mut constraint_over = false;
+    // What the trials before the constraint trials found, which those leave as it is.
+    let mut before: Option<(Option<String>, usize, usize, usize)> = None;
     let mut last_err: Option<String> = None;
     let mut ok_trials = 0usize;
     // The trials on which a side's result changed with the order its rows were read in.
@@ -2742,23 +2903,40 @@ fn run_loaded(
     let mut unordered: Option<String> = None;
     let until = Instant::now() + PAIR_BUDGET;
 
-    for i in 0..timing.trials {
+    for i in 0..timing.trials + constraint_trials {
         let literal = (ordinary..ordinary + literal_trials).contains(&i);
         let dense = (ordinary + literal_trials..ordinary + literal_trials + dense_trials).contains(&i);
-        let special = i >= ordinary + literal_trials + dense_trials;
+        let special = (ordinary + literal_trials + dense_trials..timing.trials).contains(&i);
+        // A constraint trial counts toward nothing the verdict rests on: it is not one of the
+        // trials that ran, what it raises is not reported, and where it cannot go on, the pair
+        // is answered as the trials before it left it. None is begun where a special trial ran
+        // into the statement's deadline, since a statement one value keeps running may be kept
+        // running by another, nor where no trial was compared: the pair's verdict is then what
+        // those raised, which is no verdict to turn into a counterexample.
+        let constraint = i >= timing.trials;
         if special && special_over {
             continue;
         }
+        if constraint && (special_over || constraint_over || ok_trials == 0) {
+            continue;
+        }
         if Instant::now() >= until {
-            last_err = Some(format!(
-                "the pair's trials were not through in {} s: the rest were not run",
-                PAIR_BUDGET.as_secs()
-            ));
+            if !constraint {
+                last_err = Some(format!(
+                    "the pair's trials were not through in {} s: the rest were not run",
+                    PAIR_BUDGET.as_secs()
+                ));
+            }
             break;
+        }
+        if constraint && before.is_none() {
+            before = Some((last_err.clone(), ok_trials, unsettled, timing.uncomparable));
         }
         let small = i < ordinary && i % 5 == 4 && i / 5 < small_trials;
         let t_trial = Instant::now();
-        let rng: &mut StdRng = if special {
+        let rng: &mut StdRng = if constraint {
+            &mut constraint_rng
+        } else if special {
             &mut special_rng
         } else if dense {
             &mut dense_rng
@@ -2777,32 +2955,61 @@ fn run_loaded(
             None
         };
         let share = if dense { 0.9 } else { 0.5 };
-        let rowdata: Vec<Vec<Vec<Stored>>> = tables
-            .iter()
-            .enumerate()
-            .map(|(ti, t)| {
-                let size = if small { small_size(rng, cfg.nrows) } else { cfg.nrows };
-                (0..size)
-                    .map(|_| {
-                        t.cols
-                            .iter()
-                            .zip(&t.model.cols)
-                            .enumerate()
-                            .map(|(j, (c, m))| match pools.map(|p| &p[ti][j]) {
-                                Some(pool) if !pool.is_empty() && rng.random_bool(share) => {
-                                    pool.choose(rng).cloned().unwrap_or(Stored::Null)
-                                }
-                                _ => draw(c.kind, m, rng),
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect();
+        // A constraint trial draws its rows as it loads them, below.
+        let rowdata: Vec<Vec<Vec<Stored>>> = if constraint {
+            Vec::new()
+        } else {
+            tables
+                .iter()
+                .enumerate()
+                .map(|(ti, t)| {
+                    let size = if small { small_size(rng, cfg.nrows) } else { cfg.nrows };
+                    (0..size)
+                        .map(|_| {
+                            t.cols
+                                .iter()
+                                .zip(&t.model.cols)
+                                .enumerate()
+                                .map(|(j, (c, m))| match pools.map(|p| &p[ti][j]) {
+                                    Some(pool) if !pool.is_empty() && rng.random_bool(share) => {
+                                        pool.choose(rng).cloned().unwrap_or(Stored::Null)
+                                    }
+                                    _ => draw(c.kind, m, rng),
+                                })
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
         if let Err(e) = db.own("BEGIN") {
+            if constraint {
+                break;
+            }
             return Verdict::Error(e.msg);
         }
-        let rows = match load(db, tables, &rowdata, timing) {
+        let loaded = if constraint {
+            match load_referring(db, tables, &constraint_pools, &fks, cfg.nrows, rng) {
+                // The rows are among each table's own, though not among the ones the verdict
+                // rests on: a table these trials got a row into was not empty on every instance
+                // the pair was run on ([`Timing::caveat`]).
+                Some((drawn, kept)) => {
+                    for (t, (drawn, kept)) in tables.iter().zip(drawn.iter().zip(&kept)) {
+                        let by_table = timing.rows_by_table.entry(t.name.clone()).or_default();
+                        by_table.0 += drawn;
+                        by_table.1 += kept;
+                    }
+                    held(db, tables)
+                }
+                None => {
+                    let _ = db.own("ROLLBACK");
+                    break;
+                }
+            }
+        } else {
+            load(db, tables, &rowdata, timing)
+        };
+        let rows = match loaded {
             Load::Held(rows) => rows,
             Load::Untyped(why) => {
                 let _ = db.own("ROLLBACK");
@@ -2811,15 +3018,29 @@ fn run_loaded(
                 }
                 continue;
             }
+            Load::End(_) if constraint => {
+                let _ = db.own("ROLLBACK");
+                break;
+            }
             Load::End(verdict) => return verdict,
         };
         let ran = run_trial(db, tables, &rows, &side_a.body, &side_b.body, &compared);
         if let Err(e) = db.own("ROLLBACK") {
+            if constraint {
+                break;
+            }
             return Verdict::Error(e.msg);
         }
         timing.trial_ms.push(t_trial.elapsed().as_secs_f64() * 1000.0);
         let trial = match ran {
             Ok(trial) => trial,
+            // Whatever a constraint trial raises, it says nothing of the pair. One that ran
+            // into the statement's deadline ends them: a value a `CHECK` lets in, far from the
+            // small domains, can keep a statement running as a special value can.
+            Err(e) if constraint => {
+                constraint_over |= e.end == End::Timeout;
+                continue;
+            }
             Err(e) if e.msg.starts_with(CLOCK) => return Verdict::NotComparable(e.msg),
             Err(Raised { end: End::Denied(denied), .. }) => return denied.verdict(),
             Err(e) => {
@@ -2879,6 +3100,11 @@ fn run_loaded(
             }
             Bags::Same => {}
         }
+    }
+    // A constraint trial adds a counterexample or nothing: what the earlier trials found stands.
+    if let Some((err, ok, unsettled_before, uncomparable)) = before {
+        (last_err, ok_trials, unsettled) = (err, ok, unsettled_before);
+        timing.uncomparable = uncomparable;
     }
     // No trial told the rows apart, and one told the two lists apart.
     if let Some(witness) = unordered {
