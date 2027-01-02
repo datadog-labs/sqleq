@@ -635,7 +635,13 @@ fn msg(e: &postgres::Error) -> String {
 /// What one pair cost, beside its verdict.
 #[derive(Clone, Debug, Default)]
 pub struct Timing {
+    /// What the pair's set-up took, in milliseconds: its schema as written, in place.
     pub ddl_ms: f64,
+    /// What putting the pair's schema away took, in milliseconds. The MySQL engine times it: a
+    /// pair's database is dropped on a server it shares with other pairs, and a schema of many
+    /// tables takes as long to drop as to create. The other engines leave it at zero: Postgres
+    /// rolls the pair's transaction back, and a SQLite database is the pair's own.
+    pub down_ms: f64,
     pub trial_ms: Vec<f64>,
     /// The trials the pair was given whose agreement counts toward its verdict:
     /// [`Config::total_trials`], the literal trials where a column is compared with a literal, the

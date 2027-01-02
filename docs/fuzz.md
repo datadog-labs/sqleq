@@ -1324,9 +1324,24 @@ on one and not on the other. Both options together run at most `N` rounds within
 
 The budget is counted from the start of `sqleq-fuzz` in `file` and `row` mode, its database
 server's start included, since that is what a caller's own time limit is counted from; in `csv`
-mode from the start of each row. No round is begun with less than 150 ms left. A round that is
-under way at the end stops before its next trial, so `sqleq-fuzz` is through about when the
-budget is, and a caller that kills it should leave a second or two past it.
+mode from the start of each row. A round that is under way at the end stops before its next
+trial, so `sqleq-fuzz` is through about when the budget is, and a caller that kills it should
+leave a second or two past it.
+
+**When a round is begun, and when its trials end.** A round puts the pair's schema in place
+over again, in a database of its own, and puts it away at its end. Nothing holds either to the
+budget, since a round's statement limit is for its `SELECT`s, and on a schema of many tables,
+on a MySQL server busy with other pairs, each takes a second or two. So the engine times the
+set-up on the pair itself, and the MySQL engine the drop of the pair's database as well
+(PostgreSQL rolls a pair's transaction back, and a SQLite database is the pair's own). With the
+longest of each, over the fixed schedule and the rounds so far:
+
+- a round is begun only with more left of the budget than twice what the schema costs to put
+  in place and away, which leaves its trials at least as long as that, and never with 150 ms
+  or less;
+- a round's trials are over before the budget's end by what putting the schema away takes.
+
+A round begun with less ran past the budget by up to that cost, without a trial (#609).
 
 What a budget does not change: which pairs are compared (a pair the fixed schedule withdrew, or
 could not run, gets no round), the gather rule's pairs, and the DuckDB engine, which has no
